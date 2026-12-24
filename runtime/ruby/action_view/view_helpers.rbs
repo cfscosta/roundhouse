@@ -45,6 +45,8 @@ module ActionView
     def self.builder_xml_chars: (String s) -> String
   def self.h: (untyped value) -> String
   def self.tag_attr: (String key, untyped value) -> String
+  def self.escaped_or_nil: (untyped value) -> String?
+  def self.nested_tag_attr: (String key, untyped value) -> String
     # Percent-encoding for a query-string value; ASCII-only (see the .rb).
     def self.url_encode: (String s) -> String
     def self.erb_url_encode: (String s) -> String
@@ -276,6 +278,13 @@ module ActionView
     def self.form_with: (?Hash[Symbol, untyped] opts) -> String
     def self.sanitize_id_byte: (Integer b) -> String
     def self.sanitize_to_id: (String name) -> String
+    def self.temporal_attr: (String name, String kind, untyped value) -> String
+    def self.temporal_text: (String kind, String s) -> String
+    def self.iso_week_text: (Integer year, Integer month, Integer day) -> String
+    def self.zero_padded: (Integer number, Integer width) -> String
+    def self.day_number: (Integer year, Integer month, Integer day) -> Integer
+    def self.sanitized_id_value: (String text) -> String
+    def self.id_value_char: (String c) -> String
     # Schema column union (plus nil). Bodies nil-check and stringify.
     def self.name_attr: (String | Symbol | Integer | Float | bool | nil name) -> String
     def self.value_attr: (String | Symbol | Integer | Float | bool | nil value) -> String
@@ -332,6 +341,7 @@ module ActionView
     def self.form_input_tag: (String ty, String name, String id, String value_attr, Hash[Symbol, untyped] opts) -> String
     def self.form_text_area_tag: (String name, String id, String escaped_body, Hash[Symbol, untyped] opts) -> String
     def self.attr_value_text: (String name, untyped v) -> String
+    def self.nested_attr_text: (String name, untyped v) -> String
     # Rails' ERB::Util.xml_name_escape on an attribute name (ASCII
     # rule exact; a non-ASCII character becomes "_").
     def self.xml_name_escape: (String name) -> String

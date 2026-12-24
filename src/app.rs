@@ -55,6 +55,33 @@ impl IncluderGuard {
     }
 }
 
+/// A stretch of a Concern's `included do` block, and the `include` that ran
+/// it on the class (synthetic when no statement of the class did).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IncludedBlock {
+    pub part: Span,
+    pub at: Span,
+}
+
+/// Where an item of a class body runs: at `offset` in the class's own
+/// file; there, for what a Concern's block gave the class, by block and by
+/// its place in the block ([`App::block_position`]); and for what a class
+/// macro's call ran, by its `step` in that call (`ExprCold::macro_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BodyPosition {
+    pub offset: u32,
+    pub block: usize,
+    pub within: u32,
+    pub step: u32,
+}
+
+impl BodyPosition {
+    /// What the class itself writes at `offset`.
+    pub fn own(offset: u32) -> Self {
+        BodyPosition { offset, block: 0, within: 0, step: 0 }
+    }
+}
+
 /// One item of [`App::concern_guarded_items`]: the guard, the item, and
 /// `at`, the number of the module's unconditional items
 /// (`concern_model_items`) declared before it.
@@ -735,6 +762,16 @@ pub struct App {
     /// `ingest::database_yml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub database_pragmas: Vec<(String, Vec<String>)>,
+    /// `config/database.yml`'s per-environment `pragmas:` for the primary
+    /// database with typed YAML scalar values, exposed in
+    /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_pragma_options: Vec<(String, Vec<(String, crate::database::PragmaValue)>)>,
+    /// `config/database.yml`'s per-environment `timeout:` for the primary
+    /// database (in milliseconds), exposed in `configuration_hash[:timeout]`
+    /// and applied to SQLite's busy handler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_timeouts: Vec<(String, u32)>,
     /// `config/database.yml`'s per-environment pool size for the primary
     /// database (`max_connections:`, or `pool:`), when a literal: the
     /// Db shims' pool when `configure` is not given one (see
@@ -961,6 +998,16 @@ pub struct App {
     /// name (#2349).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_hook_definers: HashMap<ClassId, Vec<(Option<Symbol>, Span)>>,
+    /// The statements of each Concern's `included do` that a model including
+    /// it is not given ([`crate::ingest`]'s concern scan), reported there.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub concern_dropped: HashMap<ClassId, Vec<Span>>,
+    /// Where each class that isn't a model runs its Concerns' `included do`
+    /// blocks, in run order. What a block gave the class keeps the
+    /// Concern's spans, whose offsets are another file's: anything that
+    /// orders a class body asks [`App::block_position`] first.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub included_blocks: HashMap<ClassId, Vec<IncludedBlock>>,
     /// Instance-method names a concern's `included do` block (re)defines
     /// (`def x`, `alias_method :x, ...`, `define_method`, `attr_*`), keyed by
     /// module. Those statements are not carried as `concern_model_items`, so
@@ -1350,6 +1397,19 @@ pub struct ImportmapPin {
 }
 
 impl App {
+    /// Where `span`, in `class`'s body, runs, when a Concern's `included do`
+    /// gave it to the class; `None` for what the class writes itself, which
+    /// runs at its own offset. Comparing `span.start` across the two compares
+    /// offsets of different files.
+    pub fn block_position(&self, class: &ClassId, span: Span) -> Option<BodyPosition> {
+        let blocks = self.included_blocks.get(class)?;
+        let block = blocks.iter().position(|b| b.part.contains(span))?;
+        let at = blocks[block].at;
+        // No statement of the class ran it (an `on_load` hook): after them all.
+        let offset = if at.is_synthetic() { u32::MAX } else { at.end };
+        Some(BodyPosition { offset, block, within: span.start, step: 0 })
+    }
+
     /// Each of the app's classes and its superclass, a leading `::`
     /// dropped. A subclass of a model with no table of its own is a
     /// library class (chatwoot's `SuperAdmin < User`, campfire's
@@ -1787,6 +1847,8 @@ impl App {
             app_requires: Vec::new(),
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
+            database_pragma_options: Vec::new(),
+            database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),
             databases: Vec::new(),
             model_databases: indexmap::IndexMap::new(),
@@ -1822,6 +1884,8 @@ impl App {
             concern_prepended_items: HashMap::default(),
             concern_hook_aliases: HashMap::default(),
             concern_hook_definers: HashMap::default(),
+            concern_dropped: HashMap::default(),
+            included_blocks: HashMap::default(),
             concern_included_redefs: HashMap::default(),
             validates_with_guards: Vec::new(),
             current_attribute_classes: Vec::new(),

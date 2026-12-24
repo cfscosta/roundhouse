@@ -123,6 +123,12 @@ module Main
     request = env["roundhouse.parsed_request"] ||= CgiIo.parse_request(env, stdin)
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
     Main.restore_session(env, request[:cookies] || {})
+    # Not the parsed request alone, whose verb parse_request may have overridden already: the controller's request reads
+    # the env's, as after Rack::MethodOverride.
+    if env["REQUEST_METHOD"] == "POST" && request[:method] != "POST"
+      env["rack.methodoverride.original_method"] = "POST"
+      env["REQUEST_METHOD"] = request[:method]
+    end
     # Infer the response format while retaining the full request path.
     # Router.match owns suffix matching and the literal-path fallback;
     # stripping here would make an explicit `/feed.json` route unreachable.

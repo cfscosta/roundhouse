@@ -865,7 +865,9 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                     .map(String::as_str),
                 _ => None,
             };
-            let presence_ident = if implicit_slot.is_some() && !strict_names.contains(raw.as_str()) {
+            let presence_ident = if (implicit_slot.is_some() && !strict_names.contains(raw.as_str()))
+                || strict_local_default(view, raw).is_some()
+            {
                 let mut pres = format!("__rh_has_{ident}");
                 while used_params.contains(&pres)
                     || template_bound_locals.contains(&pres)
@@ -888,6 +890,38 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         .iter()
         .map(|(raw, ident)| (raw.as_str(), ident.as_str()))
         .collect();
+    // `<%# locals: (title: "Untitled") %>`, in the order declared: a default may read a local before it. Not the
+    // parameter's own default: the controller passes every slot, and an explicit nil stays nil. Not after the rewrites
+    // below: `local_assigns` keeps the value as passed, which they save from a body that assigns the local.
+    if !is_partial && !is_layout {
+        refused_template_defaults(view);
+    }
+    let mut defaults: Vec<Expr> = Vec::new();
+    for declared in view.strict_locals.iter().flatten() {
+        let raw = declared.name.as_str();
+        let Some(default) = strict_local_default(view, raw) else { continue };
+        let Some(at) = template_local_pairs.iter().position(|(r, _)| r == raw) else { continue };
+        let (ident, Some(given)) = &template_local_params[at] else { continue };
+        let var = |name: &str| Expr::new(default.span, ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+        let value = default.clone();
+        let chosen = ExprNode::If { cond: var(given), then_branch: var(ident), else_branch: value };
+        defaults.push(Expr::new(
+            default.span,
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from(ident.as_str()) },
+                value: Expr::new(default.span, chosen),
+            },
+        ));
+    }
+    if !defaults.is_empty() {
+        let body = std::mem::replace(&mut rewritten, nil_lit());
+        let span = body.span;
+        match *body.node {
+            ExprNode::Seq { exprs } => defaults.extend(exprs),
+            node => defaults.push(Expr { node: Box::new(node), ..body }),
+        }
+        rewritten = Expr::new(span, ExprNode::Seq { exprs: defaults });
+    }
     rewrite_local_assigns_to_locals_with_map(&mut rewritten, &keyword_locals, &template_local_map);
     if !template_local_pairs.is_empty() {
         let strict_names: crate::det::HashSet<&str> = view
@@ -1070,7 +1104,13 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // callers bind provided keyword locals by name, omitted ones default.
     // Not the declared form local of a bound partial: its `f.*` calls inline at compile time, and a caller has no builder to pass.
     let strict_without_form = view.strict_locals.as_ref().map(|sl| {
-        sl.iter().filter(|p| form_binding.is_none_or(|b| b.builder.is_some() || p.name.as_str() != b.form_local)).cloned().collect::<Vec<Param>>()
+        let mut sl = sl.iter().filter(|p| form_binding.is_none_or(|b| b.builder.is_some() || p.name.as_str() != b.form_local)).cloned().collect::<Vec<Param>>();
+        // The captured body a block render passes (`YIELD_BODY`), as the callers' contract has it.
+        let takes_body = view_key.as_ref().and_then(|k| lx.strict_locals.get(k)).is_some_and(|d| d.iter().any(|p| p.name.as_str() == YIELD_BODY));
+        if takes_body && !sl.is_empty() && !sl.iter().any(|p| p.name.as_str() == YIELD_BODY) {
+            sl.push(Param::keyword(Symbol::from(YIELD_BODY), Some(nil_lit())));
+        }
+        sl
     });
     if let Some(sl) = strict_without_form.as_ref().filter(|sl| is_partial && !sl.is_empty()) {
         use crate::ty::{FnTy, Param as TyParam, ParamKind, Ty};
@@ -1126,6 +1166,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 name: p.name.clone(),
                 ty: if is_bool_default {
                     Ty::Bool.into()
+                } else if p.name.as_str() == YIELD_BODY {
+                    Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }.into()
                 } else {
                     declared_local_ty(view, p.name.as_str(), &known_models, lx.app).into()
                 },
@@ -2344,6 +2386,10 @@ pub(crate) fn insert_framework_stubs(
     vh.class_methods.insert(
         Symbol::from("sanitize_to_id"),
         fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("sanitized_id_value"),
+        fn_sig(vec![(Symbol::from("text"), Ty::Str)], Ty::Str),
     );
     vh.class_methods.insert(
         Symbol::from("radio_button_tag"),
@@ -3606,13 +3652,15 @@ pub(crate) fn render_locals_keys(
                 }
             }
         }
-        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node {
+        if let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node {
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty()
             {
+                // A block render hands a partial that keeps its record its body by name (`YIELD_BODY`).
+                let block_key = block.is_some().then(|| YIELD_BODY.to_string());
                 if let ExprNode::Hash { entries, kwargs: true } = &*args[0].node {
                     let mut partial: Option<String> = None;
-                    let mut keys: Vec<String> = Vec::new();
+                    let mut keys: Vec<String> = block_key.into_iter().collect();
                     for (k, v) in entries {
                         let key = match &*k.node {
                             ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
@@ -3659,7 +3707,7 @@ pub(crate) fn render_locals_keys(
                     // out of the def signature, so the partial's body
                     // read them as unbound frees (lobsters inbox
                     // partials — an AOT compile stop).
-                    let mut keys: Vec<String> = Vec::new();
+                    let mut keys: Vec<String> = block_key.into_iter().collect();
                     if let Some(h) = args.get(1) {
                         if let ExprNode::Hash { entries, kwargs: true } = &*h.node {
                             for (lk, _) in entries {
@@ -4096,6 +4144,61 @@ pub(crate) fn partial_call_contracts(
         );
     }
     out
+}
+
+/// The default a template's `locals:` header gives `name`, unless it is nil, which an omitted local already is. `None`
+/// too for one that reads more than the locals declared before it, which `refused_template_defaults` reports.
+fn strict_local_default<'v>(view: &'v View, name: &str) -> Option<&'v Expr> {
+    let declared = view.strict_locals.as_ref()?;
+    let at = declared.iter().position(|p| p.name.as_str() == name)?;
+    declared[at].default.as_ref().filter(|d| {
+        !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }) && reads_only_locals(d, &declared[..at])
+    })
+}
+
+/// Whether `expr` is settled by literals and `locals`. Not an instance variable, a helper, `local_assigns` or a render:
+/// what a view needs from its controller is collected from its body, where a default does not stand.
+fn reads_only_locals(expr: &Expr, locals: &[Param]) -> bool {
+    let local = |name: &Symbol| locals.iter().any(|p| p.name == *name);
+    let settled = match &*expr.node {
+        ExprNode::Var { name, .. } => local(name),
+        ExprNode::Send { recv: None, method, args, block: None, .. } => args.is_empty() && local(method),
+        ExprNode::Send { recv: Some(_), block: None, .. }
+        | ExprNode::Lit { .. }
+        | ExprNode::StringInterp { .. }
+        | ExprNode::Array { .. }
+        | ExprNode::Hash { .. }
+        | ExprNode::BoolOp { .. }
+        | ExprNode::If { .. } => true,
+        _ => false,
+    };
+    let mut all = settled;
+    expr.node.for_each_child(&mut |c| all = all && reads_only_locals(c, locals));
+    all
+}
+
+/// Reported, not dropped: an omitted local read nil where Rails shows the default.
+fn refused_template_defaults(view: &View) {
+    for param in view.strict_locals.iter().flatten() {
+        let Some(default) = param.default.as_ref().filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil })) else { continue };
+        if strict_local_default(view, param.name.as_str()).is_some() {
+            continue;
+        }
+        let mut diagnostic = crate::lower::residue_diagnostic(
+            "view_to_library",
+            "template-local-default",
+            // Not the default's: the header is parsed on its own, and its spans name no file.
+            view.body.span,
+            "template local default not lowered",
+            format!(
+                "the default of `{}` in the `locals:` header of `{}` reads more than literals and the locals declared before it",
+                param.name.as_str(),
+                view.name.as_str()
+            ),
+        );
+        diagnostic.severity = crate::diagnostic::Severity::Error;
+        crate::emit::diagnostics::push(diagnostic);
+    }
 }
 
 /// Collect sorted `locals:` keys for non-partial, non-layout templates from
@@ -4670,7 +4773,8 @@ pub(crate) fn action_view_ivar_map(
                         }
                         _ => false,
                     };
-                    let needs_presence = collides_implicit && !strict_names.contains(k.as_str());
+                    let needs_presence =
+                        (collides_implicit && !strict_names.contains(k.as_str())) || strict_local_default(v, k).is_some();
                     (Symbol::from(k.as_str()), needs_presence)
                 })
                 .collect()
@@ -5619,10 +5723,23 @@ pub(crate) fn dynamic_partial_pools(
 /// look up whether the target declares strict locals, which closure
 /// ivars to suppress, and which names it binds by keyword. Consumers
 /// skip index 0 (the positional record) when binding keywords.
+/// The local a block render hands a partial its captured body in, when
+/// the partial's record slot holds its record (it reads it, or declares
+/// strict locals): a keyword of a strict-locals partial that yields
+/// (`strict_locals_by_key`), else a `locals:` key of each block render
+/// (`render_locals_keys`). Its `yield` reads it (`partial::emit_yield`).
+pub(crate) const YIELD_BODY: &str = "yield_body";
+
 fn strict_locals_by_key(views: &[View], library_classes: &[crate::dialect::LibraryClass]) -> crate::det::HashMap<ViewKey, Vec<Param>> {
     let stems = PartialStems::of(views);
     let bindings = partial_form_bindings(views, library_classes);
-    let mut out = crate::det::HashMap::default();
+    let mut out: crate::det::HashMap<ViewKey, Vec<Param>> = crate::det::HashMap::default();
+    // Any format that yields gives every format the keyword: a caller binds it by the shared key.
+    let yielding: crate::det::HashSet<ViewKey> = views
+        .iter()
+        .filter(|v| v.strict_locals.is_some() && yields_body(&v.body))
+        .filter_map(|v| view_key_of(v, &stems))
+        .collect();
     for v in views {
         let Some(sl) = v.strict_locals.as_ref() else { continue };
         let Some(key) = view_key_of(v, &stems) else { continue };
@@ -5631,6 +5748,11 @@ fn strict_locals_by_key(views: &[View], library_classes: &[crate::dialect::Libra
         // Not an empty contract: the definition skips strict lowering for one, and a caller reading it as strict would bind nothing.
         if !declared.is_empty() {
             out.insert(key, declared);
+        }
+    }
+    for (key, declared) in out.iter_mut() {
+        if yielding.contains(key) && !declared.iter().any(|p| p.name.as_str() == YIELD_BODY) {
+            declared.push(Param::keyword(Symbol::from(YIELD_BODY), Some(nil_lit())));
         }
     }
     out
@@ -5650,19 +5772,21 @@ pub(crate) fn yields_body(e: &Expr) -> bool {
 /// A partial body that yields and never reads its record local `record`:
 /// the record slot can carry the yielded markup.
 pub(crate) fn carries_yield(body: &Expr, record: &str) -> bool {
-    fn reads(e: &Expr, name: &str) -> bool {
-        // `local_assigns[:name]` reads it too: this runs on the raw body,
-        // before `rewrite_local_assigns_to_locals`.
-        let hit = match &*e.node {
-            ExprNode::Var { name: n, .. } => n.as_str() == name,
-            ExprNode::Send { recv: None, method, args, .. } => method.as_str() == name && args.is_empty(),
-            _ => false,
-        } || local_assigns_key(e).is_some_and(|key| key == name);
-        let mut found = hit;
-        e.node.for_each_child(&mut |c| found = found || reads(c, name));
-        found
-    }
-    !record.is_empty() && yields_body(body) && !reads(body, record)
+    !record.is_empty() && yields_body(body) && !reads_local(body, record)
+}
+
+/// Whether a raw view body reads the local `name`: bare, as a call with
+/// no arguments, or as `local_assigns[:name]` (this runs before
+/// `rewrite_local_assigns_to_locals`).
+pub(crate) fn reads_local(e: &Expr, name: &str) -> bool {
+    let hit = match &*e.node {
+        ExprNode::Var { name: n, .. } => n.as_str() == name,
+        ExprNode::Send { recv: None, method, args, .. } => method.as_str() == name && args.is_empty(),
+        _ => false,
+    } || local_assigns_key(e).is_some_and(|key| key == name);
+    let mut found = hit;
+    e.node.for_each_child(&mut |c| found = found || reads_local(c, name));
+    found
 }
 
 /// The partials that carry their yielded markup in the record slot,
@@ -8248,7 +8372,7 @@ fn time_column_names(
         let mut set = crate::det::HashSet::default();
         if let Some(table) = app.schema.tables.get(&m.table.0) {
             for col in &table.columns {
-                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date) {
+                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time) {
                     set.insert(col.name.as_str().to_string());
                 }
             }

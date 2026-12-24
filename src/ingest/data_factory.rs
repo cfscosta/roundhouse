@@ -1,6 +1,6 @@
 use ruby_prism::{CallNode, Node};
 
-use crate::dialect::{LibraryClass, LibraryClassOrigin};
+use crate::dialect::{LibraryClass, LibraryClassOrigin, MethodReceiver};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 
@@ -32,6 +32,7 @@ pub(super) fn declaration<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
                 || statement
                     .as_call_node()
                     .is_some_and(|call| visibility::marker(&call) || constant_include(&call).is_some())
+                || super::define_method_loop::defining_loop_shape(statement)
         })
         .then_some(call)
 }
@@ -124,6 +125,10 @@ pub(super) fn collect(
         return Ok((factories, constants));
     };
     let statements = flatten_statements(body);
+    // The block's constants are the owner body's: Ruby resolves `STATES` in
+    // `Data.define(...) do STATES.each { … } end` lexically, from the class
+    // the constant is written in, not from the new Data class.
+    let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(owner, &statements));
     let data_names = statements.iter().filter_map(|stmt| stmt.as_constant_write_node()).filter(|write| write.value().as_call_node().is_some_and(|call| constant_id_str(&call.name()) == "define" && call.receiver().and_then(|recv| constant_path_of(&recv)).is_some_and(|path| path == ["Data"]))).map(|write| constant_id_str(&write.name()).to_string()).collect::<Vec<_>>();
     // Read from the source: the owner's walk has already taken a Struct or `Class.new` constant out of its list.
     let owner_names: Vec<String> = statements.iter().filter_map(|stmt| {
@@ -168,7 +173,12 @@ pub(super) fn collect(
         let mut factory_constants = Vec::new();
         let mut unknown_calls = Vec::new();
         let (mut includes, mut include_spans) = (Vec::new(), Vec::new());
-        for statement in flatten_statements(body) {
+        let block_statements = flatten_statements(body);
+        let named = super::define_method_loop::named_visibility(&block_statements);
+        // A bare `private` before the loop would make its methods private;
+        // that reach into a block's `define_method` is not modeled.
+        let mut bare_marker = false;
+        for statement in block_statements {
             if let Some(def) = visibility::definition(&statement) {
                 if def
                     .receiver()
@@ -223,6 +233,12 @@ pub(super) fn collect(
                 }
                 // The shared delegate pass validates options and expands these forwarders.
                 unknown_calls.push(ingest_expr(&statement, file)?);
+            } else if !bare_marker
+                && super::define_method_loop::defining_loop_shape(&statement)
+                && let Some(unrolled) = super::define_method_loop::unroll(&statement, &id, file, MethodReceiver::Instance, &named, false)
+            {
+                // `STATES.each { |state| define_method(:"#{state}?") { … } }`: one `def` per element of the literal constant.
+                methods.extend(unrolled);
             } else if let Some(paths) = statement.as_call_node().and_then(|call| constant_include(&call)) {
                 // `Data.define(:value) { include Name }`: Ruby runs the block on the new class, so the module is its own include.
                 for path in paths {
@@ -264,6 +280,11 @@ pub(super) fn collect(
                     return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
                 }
                 constants.push((Symbol::from(constant_id_str(&name)), Symbol::from(constant), value));
+            } else if statement.as_call_node().is_some_and(|call| {
+                call.receiver().is_none() && call.block().is_none() && call.arguments().is_none()
+                    && matches!(constant_id_str(&call.name()), "public" | "protected" | "private")
+            }) {
+                bare_marker = true;
             } else if !statement.as_call_node().is_some_and(|call| {
                 visibility::marker(&call)
                     && call.receiver().is_none()

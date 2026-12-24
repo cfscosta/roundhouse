@@ -23,6 +23,7 @@ enum SourceKind {
 
 impl EnumConstants {
     pub(in crate::ingest) fn record(&mut self, source: &[u8], file: &str) {
+        self.column_exceptions.record(source);
         self.collect(source, file, SourceKind::Inputs, false);
     }
 
@@ -44,6 +45,7 @@ impl EnumConstants {
     /// ([`super::super::ConstTaint::scan_boot`]). Its own top-level
     /// `NAME = …` defines a top-level name and taints no other owner's.
     pub(in crate::ingest) fn record_boot(&mut self, source: &[u8], file: &str) {
+        self.column_exceptions.record(source);
         self.collect(source, file, SourceKind::Boot, true);
     }
 

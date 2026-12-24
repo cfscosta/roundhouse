@@ -195,7 +195,8 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                             // Stamp with the appended chunk's span — one
                             // notch tighter than the enclosing
                             // `_buf = _buf + …` statement walk_body uses.
-                            let mut out = emit_io_append(&args[0], ctx);
+                            let shown = value_block_as_template(&args[0], ctx);
+                            let mut out = emit_io_append(shown.as_ref().unwrap_or(&args[0]), ctx);
                             for e in &mut out {
                                 e.inherit_span(args[0].span);
                             }
@@ -1100,6 +1101,19 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         }
         if method.as_str() == "check_box_tag" {
             return emit_check_box_tag(sa, ctx);
+        }
+        if matches!(method.as_str(), "number_field_tag" | "range_field_tag")
+            && let Some((last, before)) = sa.split_last()
+            && let ExprNode::Hash { entries, kwargs } = &*last.node
+        {
+            let bounds = super::form_builder::range_bounds(entries);
+            if bounds != *entries {
+                let mut call = inner.clone();
+                let ExprNode::Send { args, .. } = &mut *call.node else { unreachable!() };
+                *args = before.to_vec();
+                args.push(Expr::new(last.span, ExprNode::Hash { entries: bounds, kwargs: *kwargs }));
+                return emit_io_append(&call, ctx);
+            }
         }
         if method.as_str() == "radio_button_tag" && !ctx.app_helper_names.contains(method.as_str()) {
             return emit_radio_button_tag(sa, ctx);
@@ -3119,6 +3133,77 @@ pub(super) fn reads_name(e: &Expr, name: &str) -> bool {
     let mut found = here;
     e.node.for_each_child(&mut |c| found = found || reads_name(c, name));
     found
+}
+
+/// `<%= content_tag(:p, class: "x") { title } %>` as `<%= content_tag(:p, class: "x") do %><%= title %><% end %>`: a tag
+/// helper's block that answers its content, not one that writes it, is read as the other form, which the walk expands.
+/// Not a name the app defines.
+fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv, method, args, block: Some(block), .. } = &*unwrap_to_s(shown).node else { return None };
+    let builder = matches!(recv.as_ref().map(|r| &*r.node),
+        Some(ExprNode::Send { recv: None, method, args, block: None, .. }) if method.as_str() == "tag" && args.is_empty() && !ctx.is_local("tag"));
+    let name = if builder { "tag" } else { method.as_str() };
+    let form = matches!(method.as_str(), "button" | "label")
+        && recv.as_ref().and_then(|r| super::form_with::form_param_ref_name(r))
+            .is_some_and(|name| ctx.form_records.iter().any(|b| b.form_param == name && !b.overridden.contains(method.as_str())));
+    let helper = builder || form || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to");
+    if !helper || !form && ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+        return None;
+    }
+    let ExprNode::Lambda { body, .. } = &*block.node else { return None };
+    if block_body_is_template(body) {
+        return None;
+    }
+    let mut out = shown.clone();
+    let call = match &mut *out.node {
+        ExprNode::Send { recv: Some(inner), method, block: None, .. } if method.as_str() == "to_s" => inner,
+        _ => &mut out,
+    };
+    let ExprNode::Send { block: Some(block), .. } = &mut *call.node else { return None };
+    let ExprNode::Lambda { body, .. } = &mut *block.node else { return None };
+    let last = match &mut *body.node {
+        ExprNode::Seq { exprs } => exprs.last_mut()?,
+        _ => body,
+    };
+    // Not a jump, which has no value to show: `(next "x").to_s` does not parse.
+    if matches!(&*last.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. }) {
+        return None;
+    }
+    let span = last.span;
+    let content = std::mem::replace(last, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+    let buf = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
+    // `capture` keeps a String only: `tag.p { 5 }` is an empty paragraph.
+    let literal = matches!(&*content.node, ExprNode::Lit { value } if !matches!(value, Literal::Str { .. }));
+    let no_text = literal || matches!(&content.ty, Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool | crate::ty::Ty::Sym | crate::ty::Ty::Nil));
+    if no_text {
+        // Assigned, as a bare `a && b` is no statement of a template; and an empty text after it, so the block still writes one.
+        let empty = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: String::new() } });
+        let append = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
+                value: Expr::new(span, ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![empty], block: None, parenthesized: false }),
+            },
+        );
+        let dropped = (!literal).then(|| {
+            Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("rh_dropped") }, value: content })
+        });
+        *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([append]).collect() };
+        return Some(out);
+    }
+    let text = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(content), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
+    );
+    let joined = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![text], block: None, parenthesized: false },
+    );
+    *last.node = ExprNode::Assign {
+        target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
+        value: joined,
+    };
+    Some(out)
 }
 
 /// Whether a helper's block is template markup: it writes the ERB buffer
