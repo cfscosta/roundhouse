@@ -32,8 +32,8 @@ class RackUtilsTest < Minitest::Test
     # The Spinel overlay reopens String and ViewHelpers. Isolate it from
     # the other framework tests, which share this process.
     probe = <<~'RUBY'
-      require "action_view/view_helpers"
       require "rack_utils"
+      raise unless Rack::Utils.escape_html("<&>") == "&lt;&amp;&gt;"
       require "safe_string_spinel"
       marked = "<&>".html_safe
       raise unless ActionView::ViewHelpers.html_escape(marked).equal?(marked)

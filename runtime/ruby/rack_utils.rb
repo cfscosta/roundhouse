@@ -1,4 +1,6 @@
 # frozen_string_literal: true
+require_relative "action_view/view_helpers"
+
 # `Rack::Utils.q_values`, `Rack::Utils.select_best_encoding`, `Rack::Utils.unescape_path`,
 # `Rack::Utils.escape_html`, `Rack::Utils.escape`, `Rack::Utils.secure_compare` and
 # `Rack::Utils::HTTP_STATUS_CODES`, ported from rack 3.2
