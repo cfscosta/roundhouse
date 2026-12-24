@@ -2123,6 +2123,13 @@ impl<'a> BodyTyper<'a> {
                 if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() {
                     return Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() };
                 }
+                // Each a value of the request again, whose own reads take a Symbol; a row of them for several keys.
+                if method.as_str() == "pluck" && !args.is_empty() {
+                    let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
+                    let several = args.len() > 1 || matches!(&*args[0].node, ExprNode::Splat { .. });
+                    let elem = if several { Ty::Array { elem: std::sync::Arc::new(value) } } else { value };
+                    return Ty::Array { elem: std::sync::Arc::new(elem) };
+                }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
         }
@@ -5981,7 +5988,6 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
         "tap" | "dup" | "freeze" | "compact_blank" => pv(),
-        "pluck" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,

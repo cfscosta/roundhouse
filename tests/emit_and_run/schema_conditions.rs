@@ -42,6 +42,7 @@ fn a_condition_the_schema_does_not_settle_stays_reported() {
         "  validates :title, presence: true if column_names.include?(\"title\") && ENV[\"STRICT\"]\n",
         "  validates :title, presence: { message: <<~TEXT } if column_names.include?(\"missing\")\n    is needed\n  TEXT\n",
         "  def self.table_exists? = false\n  validates :title, presence: true if table_exists?\n",
+        "  if column_names.include?(\"title\")\n    validates :title, presence: { message: <<~TEXT }\n      is needed\n    TEXT\n  end\n",
         "  include Module.new\n  validates :title, presence: true if column_names.include?(\"title\")\n",
         // Rails' list leaves the ignored one out.
         "  self.ignored_columns = [\"title\"]\n  validates :title, presence: true if column_names.include?(\"title\")\n",
@@ -64,6 +65,14 @@ fn a_column_a_parent_ignores_is_not_the_schemas_to_answer() {
 fn a_condition_before_the_table_name_stays_reported() {
     let errors = real_blog()
         .write("app/models/note.rb", "class Note < ApplicationRecord\n  validates :title, presence: true if column_names.include?(\"title\")\n  self.table_name = \"articles\"\n\n  def self.column_names_for_export = []\nend\n")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("validates")), "{errors:#?}");
+}
+
+#[test]
+fn a_column_an_initializer_ignores_is_not_the_schemas_to_answer() {
+    let errors = app("  validates :title, presence: true if column_names.include?(\"title\")\n")
+        .write("config/initializers/columns.rb", "Rails.application.config.to_prepare do\n  ApplicationRecord.ignored_columns = [\"title\"]\nend\n")
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("validates")), "{errors:#?}");
 }

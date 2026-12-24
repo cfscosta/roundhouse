@@ -42,8 +42,25 @@ impl Exceptions {
                     self.0.insert(constant_id_str(&node.name()).to_string());
                     ruby_prism::visit_module_node(self, node);
                 }
+                // `ApplicationRecord.ignored_columns = …`, from an initializer.
+                fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+                    if constant_id_str(&node.name()).starts_with("ignored_columns")
+                        && let Some(receiver) = node.receiver()
+                    {
+                        if let Some(name) = receiver.as_constant_read_node() {
+                            self.0.insert(constant_id_str(&name.name()).to_string());
+                        } else if let Some(name) = receiver.as_constant_path_node().and_then(|path| path.name()) {
+                            self.0.insert(constant_id_str(&name).to_string());
+                        }
+                    }
+                    ruby_prism::visit_call_node(self, node);
+                }
             }
-            ruby_prism::Visit::visit(&mut Names(&mut self.ignoring), &super::prism::parse_silent(source).node());
+            let mut names = crate::det::HashSet::default();
+            ruby_prism::Visit::visit(&mut Names(&mut names), &super::prism::parse_silent(source).node());
+            // Written for a class the file does not name.
+            self.overridden |= names.is_empty();
+            self.ignoring.extend(names);
         }
     }
 
@@ -78,8 +95,8 @@ pub(super) fn settled(
         if named_at.is_some_and(|named| at.start_offset() < named) {
             continue;
         }
-        // A heredoc's lines stand after the statement that opens it, and would be left as code.
-        if kept.is_none() && source[at.start_offset()..at.end_offset()].windows(2).any(|w| w == b"<<") {
+        // A heredoc's lines stand after the statement that opens it: they would be left as code, or lost from the branch kept.
+        if source[at.start_offset()..at.end_offset()].windows(2).any(|w| w == b"<<") {
             continue;
         }
         for i in at.start_offset()..at.end_offset() {
