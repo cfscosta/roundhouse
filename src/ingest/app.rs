@@ -3593,6 +3593,11 @@ end
     catalog.available_unknown = available_unknown;
     catalog.field_error_proc = field_error_proc_file(vfs, dir);
     catalog.escape_js_separators = read_escape_js_separators(vfs, dir);
+    let customize_full = read_i18n_customize_full_message(vfs, dir);
+    catalog.customize_full_message = customize_full;
+    for other in &mut catalog.others {
+        other.customize_full_message = customize_full;
+    }
     catalog.plurals = plural_rules(vfs, dir, app.gem_lock.as_ref(), &catalog);
     catalog.freeze();
     // Shared, not copied, by the analyzer and the lowerings that read it:
@@ -21165,6 +21170,52 @@ fn read_escape_js_separators<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
         }
     }
     escape
+}
+
+/// `config.active_model.i18n_customize_full_message = true` / `false` or
+/// `ActiveModel::Error.i18n_customize_full_message = true` / `false`.
+pub(super) fn i18n_customize_full_message_line(line: &str) -> Option<bool> {
+    let rest = line
+        .strip_prefix("Rails.application.config.active_model.i18n_customize_full_message")
+        .or_else(|| line.strip_prefix("config.active_model.i18n_customize_full_message"))
+        .or_else(|| line.strip_prefix("::ActiveModel::Error.i18n_customize_full_message"))
+        .or_else(|| line.strip_prefix("ActiveModel::Error.i18n_customize_full_message"))?;
+    let rest = rest.split('#').next().unwrap_or("");
+    let value = rest.trim().strip_prefix('=')?.trim();
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_i18n_customize_full_message<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    let code_lines = |bytes: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.starts_with('#'))
+            .collect()
+    };
+    let mut files: Vec<Vec<String>> = Vec::new();
+    if let Ok(source) = vfs.read(&dir.join("config/application.rb")) {
+        files.push(code_lines(&source));
+    }
+    let init_dir = dir.join("config/initializers");
+    if vfs.is_dir(&init_dir) {
+        for path in read_rb_files(vfs, &init_dir).unwrap_or_default() {
+            if let Ok(source) = vfs.read(&path) {
+                files.push(code_lines(&source));
+            }
+        }
+    }
+    let mut customize = false;
+    for line in files.iter().flatten() {
+        if let Some(v) = i18n_customize_full_message_line(line) {
+            customize = v;
+        }
+    }
+    customize
 }
 
 #[cfg(all(test, unix))]
