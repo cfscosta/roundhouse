@@ -102,8 +102,8 @@ fn module_includers(app: &App) -> crate::det::HashMap<ClassId, Vec<ClassId>> {
     out
 }
 
-/// The models and every model below them: a method they define runs on a subclass's record too, whose table may have
-/// columns an abstract parent (`SolidQueue::Execution`) has none of.
+/// The models and every class below them: a method they define runs on a subclass's record too, whose table may have
+/// columns an abstract parent (`SolidQueue::Execution`) has none of. An STI subclass is a library class.
 fn with_subclasses(app: &App, models: &[ClassId]) -> Vec<ClassId> {
     let mut out = models.to_vec();
     let mut at = 0;
@@ -111,8 +111,10 @@ fn with_subclasses(app: &App, models: &[ClassId]) -> Vec<ClassId> {
         let below: Vec<ClassId> = app
             .models
             .iter()
-            .filter(|m| m.parent.as_ref() == Some(&out[at]) && !out.contains(&m.name))
-            .map(|m| m.name.clone())
+            .map(|m| (&m.name, &m.parent))
+            .chain(app.library_classes.iter().filter(|c| !c.is_module).map(|c| (&c.name, &c.parent)))
+            .filter(|(name, parent)| parent.as_ref() == Some(&out[at]) && !out.contains(name))
+            .map(|(name, _)| name.clone())
             .collect();
         out.extend(below);
         at += 1;
@@ -131,8 +133,8 @@ fn names_below(app: &App, models: &[ClassId]) -> Names {
     let any = names_of(app, &models);
     let mut all: crate::det::HashSet<String> = any.iter().cloned().collect();
     // Not a model with no table: it is abstract, and no record is one.
-    for model in app.models.iter().filter(|m| models.contains(&m.name) && app.schema.tables.contains_key(&m.table.0)) {
-        let own: crate::det::HashSet<String> = names_of(app, std::slice::from_ref(&model.name)).into_iter().collect();
+    for class in models.iter().filter(|id| !app.models.iter().any(|m| m.name == **id && !app.schema.tables.contains_key(&m.table.0))) {
+        let own: crate::det::HashSet<String> = names_of(app, std::slice::from_ref(class)).into_iter().collect();
         all.retain(|name| own.contains(name));
     }
     Names { any, all }
@@ -144,32 +146,32 @@ fn names_below(app: &App, models: &[ClassId]) -> Names {
 fn names_of(app: &App, models: &[ClassId]) -> Vec<String> {
     let mut names: crate::det::HashSet<String> = crate::det::HashSet::default();
     let mut chain: Vec<&crate::dialect::Model> = Vec::new();
-    for model in app.models.iter().filter(|m| models.contains(&m.name)) {
-        let mut at = Some(model);
-        while let Some(m) = at {
-            if chain.iter().any(|c| c.name == m.name) {
+    let mut modules: Vec<ClassId> = Vec::new();
+    for id in models {
+        let mut at = Some(id);
+        while let Some(id) = at {
+            if let Some(m) = app.models.iter().find(|m| m.name == *id) {
+                if chain.iter().any(|c| c.name == m.name) {
+                    break;
+                }
+                chain.push(m);
+                at = m.parent.as_ref();
+            } else if !modules.contains(id) {
+                // An STI subclass, whose methods and includes are read below as a module's are.
+                modules.push(id.clone());
+                at = app.library_classes.iter().find(|c| c.name == *id && !c.is_module).and_then(|c| c.parent.as_ref());
+            } else {
                 break;
             }
-            chain.push(m);
-            at = m.parent.as_ref().and_then(|p| app.models.iter().find(|x| x.name == *p));
         }
     }
+    extend_with_modules(app, modules, &mut names);
     for model in chain {
         names.extend(model.methods().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
         for item in &model.body {
             names.extend(declared_names(app, model, item));
         }
-        let mut pending = crate::analyze::model_includes(model);
-        let mut seen = crate::det::HashSet::default();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            for lc in app.library_classes.iter().filter(|c| c.name == id) {
-                names.extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
-                pending.extend(lc.includes.iter().cloned());
-            }
-        }
+        extend_with_modules(app, crate::analyze::model_includes(model), &mut names);
         if let Some(table) = app.schema.tables.get(&model.table.0) {
             for column in table.columns.iter() {
                 for (prefix, suffix) in ATTRIBUTE_AFFIXES {
@@ -190,6 +192,19 @@ fn names_of(app: &App, models: &[ClassId]) -> Vec<String> {
     let mut names: Vec<String> = names.into_iter().collect();
     names.sort();
     names
+}
+
+fn extend_with_modules(app: &App, mut pending: Vec<ClassId>, names: &mut crate::det::HashSet<String>) {
+    let mut seen = crate::det::HashSet::default();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        for lc in app.library_classes.iter().filter(|c| c.name == id) {
+            names.extend(lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Instance).map(|m| m.name.as_str().to_string()));
+            pending.extend(lc.includes.iter().cloned());
+        }
+    }
 }
 
 /// Not `model.methods()`: these are written as methods only after this pass runs.

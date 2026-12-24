@@ -13,6 +13,14 @@ const MODULE: &str = r##"module TakesAttributes
   def takes?(name)
     respond_to?("#{name}=")
   end
+
+  def told(name)
+    send("#{name}_value")
+  end
+
+  def tells?(name)
+    respond_to?("#{name}_value")
+  end
 end
 "##;
 
@@ -31,11 +39,17 @@ rescue NoMethodError
   true
 end
 raise "missing" unless refused
+special = SpecialArticle.new(title: "Heading", body: "A body long enough")
+raise "special #{special.told(:special).inspect}" unless special.told(:special) == "special"
+raise "plain #{special.told(:plain).inspect}" unless special.told(:plain) == "plain"
+raise "tells" unless [special.tells?(:special), got.tells?(:special), got.tells?(:plain)] == [true, false, true]
 puts "built send subclass passed"
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .write("app/models/takes_attributes.rb", MODULE)
+        .write("app/models/special_article.rb", "class SpecialArticle < Article\n  def special_value\n    \"special\"\n  end\nend\n")
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  def plain_value\n    \"plain\"\n  end\n\n")
         .edit("app/models/application_record.rb", "  primary_abstract_class\n", "  primary_abstract_class\n  include TakesAttributes\n  attr_accessor :note\n")
 }
