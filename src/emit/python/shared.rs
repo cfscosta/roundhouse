@@ -1,5 +1,9 @@
 //! Small helpers shared across Python emission submodules.
 
+pub(crate) fn ruby_to_s_import(body: &str) -> &'static str {
+    if body.contains("ruby_to_s") { "from app.ruby_text import ruby_to_s\n" } else { "" }
+}
+
 pub(super) fn indent_py(s: &str) -> String {
     s.lines()
         .map(|l| if l.is_empty() { String::new() } else { format!("    {l}") })

@@ -2332,6 +2332,19 @@ const PYTHON_RUNTIME: &[RuntimeEntry] = &[
     },
 ];
 
+fn python_unit<F>(entry: &RuntimeEntry, transform: &mut F) -> Result<RuntimeUnit, String>
+where
+    F: FnMut(&str, Vec<LibraryClass>) -> Vec<LibraryClass>,
+{
+    let mut unit = transpile_entry(entry, &PYTHON_TARGET, "#", transform)?;
+    let import = crate::emit::python::shared::ruby_to_s_import(&unit.content);
+    if !import.is_empty() {
+        let prelude = PYTHON_TARGET.module_prelude;
+        unit.content = unit.content.replacen(prelude, &format!("{prelude}{import}"), 1);
+    }
+    Ok(unit)
+}
+
 /// Parse + emit the Python runtime files. Strangler scaffold — the
 /// `transform` hook is the tree-shake/registration seam (identity for
 /// now). Mirrors `elixir_units` / `typescript_units`.
@@ -2341,7 +2354,7 @@ where
 {
     let mut out = Vec::with_capacity(PYTHON_RUNTIME.len());
     for entry in PYTHON_RUNTIME {
-        out.push(transpile_entry(entry, &PYTHON_TARGET, "#", &mut transform)?);
+        out.push(python_unit(entry, &mut transform)?);
     }
     Ok(out)
 }
@@ -2359,7 +2372,7 @@ where
     let mut out = Vec::new();
     for entry in PYTHON_RUNTIME {
         if keep.contains(&entry.out_path) {
-            out.push(transpile_entry(entry, &PYTHON_TARGET, "#", &mut transform)?);
+            out.push(python_unit(entry, &mut transform)?);
         }
     }
     Ok(out)

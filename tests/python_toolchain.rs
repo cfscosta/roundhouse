@@ -593,8 +593,12 @@ fn with_widget_model(app: emit_and_run::Overlay) -> emit_and_run::Overlay {
 fn assert_probe_passes(app: emit_and_run::Overlay, probe: &str) {
     let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
     assert!(errors.is_empty(), "{errors:?}");
+    run_probe(&emitted, probe);
+}
+
+fn run_probe(emitted: &Path, probe: &str) {
     std::fs::write(emitted.join("probe.py"), format!("{probe}\nprint(\"probe passed\")\n")).expect("write probe");
-    let output = Command::new("python3").arg("probe.py").current_dir(&*emitted).output().expect("run python3");
+    let output = Command::new("python3").arg("probe.py").current_dir(emitted).output().expect("run python3");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("probe passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
@@ -662,5 +666,76 @@ fn app_without_views_serves_a_page() {
 response = dispatch.handle("GET", "/page")
 if (response.status, response.body) != (200, "hi"):
     raise AssertionError(f"{response.status} {response.body!r}")
+"#);
+}
+
+/// #1643: a Bool or nil turned into text is spelled as Ruby spells it.
+#[test]
+#[ignore]
+fn bool_and_nil_to_s_are_spelled_as_ruby() {
+    let app = with_widget_model(page_app())
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n    @links = [widgets_path(active: true), widgets_path(active: false), widgets_path(active: nil)]\n  end\nend\n")
+        .write("app/views/pages/show.html.erb", "<p><%= @links.join(\" \") %> <%= true %> <%= nil %>.</p>\n")
+        .write("app/models/widget.rb", r##"class Widget < ApplicationRecord
+  def self.label(flag)
+    "on: #{flag}"
+  end
+
+  def self.labels
+    [label(true), label(false), label(nil), label(1), label("a"), nil.to_s, true.to_s, false.to_s]
+  end
+
+  def self.text(flag)
+    flag.to_s
+  end
+
+  def self.joined
+    [true, nil, 1, "a", false].join(",")
+  end
+
+  def self.starred
+    [true, false] * "-"
+  end
+
+  def shown
+    "name: #{name}."
+  end
+
+  def settled
+    "#{id}/#{id.to_s}/#{"a".upcase}"
+  end
+end
+"##);
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    let models = std::fs::read_to_string(emitted.join("app/v2/models.py")).expect("models.py");
+    let settled = models.split("def settled").nth(1).expect("settled").split("def ").next().unwrap();
+    assert!(!settled.contains("ruby_to_s"), "{settled}");
+    run_probe(&emitted, r#"from app.v2.models import Widget
+from app.v2.route_helpers import RouteHelpers
+from app.v2 import dispatch
+
+got = [
+    Widget.labels(),
+    [Widget.text(True), Widget.text(False), Widget.text(None), Widget.text(7)],
+    Widget.joined(),
+    Widget.starred(),
+    [Widget().shown(), Widget({"name": "w"}).shown()],
+    Widget({"id": 7}).settled(),
+    [RouteHelpers.widgets_path(active=v) for v in (True, False, None, "x", 1)],
+    dispatch.handle("GET", "/page").body.strip(),
+]
+want = [
+    ["on: true", "on: false", "on: ", "on: 1", "on: a", "", "true", "false"],
+    ["true", "false", "", "7"],
+    "true,,1,a,false",
+    "true-false",
+    ["name: .", "name: w."],
+    "7/7/A",
+    ["/widgets?active=true", "/widgets?active=false", "/widgets", "/widgets?active=x", "/widgets?active=1"],
+    "<p>/widgets?active=true /widgets?active=false /widgets true .</p>",
+]
+if got != want:
+    raise AssertionError(f"{got!r}")
 "#);
 }
