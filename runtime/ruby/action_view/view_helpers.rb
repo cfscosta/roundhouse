@@ -2165,13 +2165,12 @@ module ActionView
       zero_padded(in_year, 4) + "-W" + zero_padded(week, 2)
     end
 
-    # Not `rjust`, which four targets have no emit for.
+    # Not `rjust`, which four targets have no emit for, nor a loop over the text, which Elixir has none for.
     def self.zero_padded(number, width)
       text = number.to_s
-      while text.length < width
-        text = "0" + text
-      end
-      text
+      return text if text.length >= width
+      padded = "0000" + text
+      padded[padded.length - width, width].to_s
     end
 
     # Days since 0000-03-01, a Wednesday. Not since 1970: a remainder of a negative count is not every target's same one.
