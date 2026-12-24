@@ -1127,6 +1127,141 @@ fn absurd_raise(span: Span, value: Expr) -> ExprNode {
     }
 }
 
+enum DefinedGroup<'pr> {
+    None,
+    Empty,
+    One(Node<'pr>),
+    Many,
+}
+
+/// Not always `"expression"`: Ruby looks through the parentheses of a lone statement, so `defined?((MISSING))` is `nil`.
+fn defined_group<'pr>(node: &Node<'pr>) -> DefinedGroup<'pr> {
+    let statements = if let Some(parens) = node.as_parentheses_node() {
+        parens.body().and_then(|body| body.as_statements_node())
+    } else if let Some(begin) = node.as_begin_node()
+        && begin.rescue_clause().is_none() && begin.else_clause().is_none() && begin.ensure_clause().is_none()
+    {
+        begin.statements()
+    } else {
+        return DefinedGroup::None;
+    };
+    let mut body = statements.iter().flat_map(|s| s.body().iter());
+    match (body.next(), body.next()) {
+        (None, _) => DefinedGroup::Empty,
+        (Some(only), None) => DefinedGroup::One(only),
+        _ => DefinedGroup::Many,
+    }
+}
+
+/// Not every array or hash is `"expression"`: `defined?([MISSING])` is `nil`, so each element must be decided by its kind too.
+fn defined_syntax_answer(node: &Node<'_>) -> Option<&'static str> {
+    match defined_group(node) {
+        DefinedGroup::None => {}
+        DefinedGroup::Empty => return Some("nil"),
+        DefinedGroup::One(only) => return defined_syntax_answer(&only),
+        DefinedGroup::Many => return Some("expression"),
+    }
+    match node {
+        Node::SelfNode { .. } => Some("self"),
+        Node::NilNode { .. } => Some("nil"),
+        Node::TrueNode { .. } => Some("true"),
+        Node::FalseNode { .. } => Some("false"),
+        Node::AndNode { .. } | Node::OrNode { .. }
+        | Node::IfNode { .. } | Node::UnlessNode { .. } | Node::CaseNode { .. }
+        | Node::StringNode { .. } | Node::InterpolatedStringNode { .. }
+        | Node::SymbolNode { .. } | Node::InterpolatedSymbolNode { .. }
+        | Node::RegularExpressionNode { .. } | Node::InterpolatedRegularExpressionNode { .. }
+        | Node::IntegerNode { .. } | Node::FloatNode { .. } | Node::RationalNode { .. } | Node::ImaginaryNode { .. }
+        | Node::RangeNode { .. } | Node::LambdaNode { .. } | Node::DefinedNode { .. } => Some("expression"),
+        Node::LocalVariableWriteNode { .. } | Node::LocalVariableOperatorWriteNode { .. }
+        | Node::LocalVariableOrWriteNode { .. } | Node::LocalVariableAndWriteNode { .. }
+        | Node::InstanceVariableWriteNode { .. } | Node::InstanceVariableOperatorWriteNode { .. }
+        | Node::InstanceVariableOrWriteNode { .. } | Node::InstanceVariableAndWriteNode { .. }
+        | Node::ClassVariableWriteNode { .. } | Node::ClassVariableOperatorWriteNode { .. }
+        | Node::ClassVariableOrWriteNode { .. } | Node::ClassVariableAndWriteNode { .. }
+        | Node::GlobalVariableWriteNode { .. } | Node::GlobalVariableOperatorWriteNode { .. }
+        | Node::GlobalVariableOrWriteNode { .. } | Node::GlobalVariableAndWriteNode { .. }
+        | Node::ConstantWriteNode { .. } | Node::ConstantPathWriteNode { .. } => Some("assignment"),
+        Node::ArrayNode { .. } => {
+            node.as_array_node()?.elements().iter().all(|e| defined_syntax_answer(&e).is_some()).then_some("expression")
+        }
+        Node::HashNode { .. } => node.as_hash_node()?.elements().iter().all(|e| {
+            e.as_assoc_node().is_some_and(|a| defined_syntax_answer(&a.key()).is_some() && defined_syntax_answer(&a.value()).is_some())
+        }).then_some("expression"),
+        _ => None,
+    }
+}
+
+/// Not folded away unseen: Ruby's parser declares the local (`defined?(x = 1); x` is `nil`), so without the operand a later read is a NameError.
+fn local_only_defined_declares(operand: &Node<'_>, file: &str) -> Option<String> {
+    #[derive(Default)]
+    struct Locals {
+        at: (usize, usize),
+        declared: Vec<String>,
+        written: Vec<String>,
+        read: Vec<String>,
+    }
+    impl Locals {
+        fn note(&mut self, node: &Node<'_>) {
+            let start = node.location().start_offset();
+            let name = |id: ruby_prism::ConstantId<'_>| constant_id_str(&id).to_string();
+            if let Some(read) = node.as_local_variable_read_node() {
+                if start >= self.at.1 {
+                    self.read.push(name(read.name()));
+                }
+                return;
+            }
+            let Some(declared) = node.as_local_variable_write_node().map(|n| name(n.name()))
+                .or_else(|| node.as_local_variable_target_node().map(|n| name(n.name())))
+                .or_else(|| node.as_local_variable_or_write_node().map(|n| name(n.name())))
+                .or_else(|| node.as_local_variable_and_write_node().map(|n| name(n.name())))
+                .or_else(|| node.as_local_variable_operator_write_node().map(|n| name(n.name())))
+                .or_else(|| node.as_required_parameter_node().map(|n| name(n.name())))
+                .or_else(|| node.as_optional_parameter_node().map(|n| name(n.name())))
+                .or_else(|| node.as_required_keyword_parameter_node().map(|n| name(n.name())))
+                .or_else(|| node.as_optional_keyword_parameter_node().map(|n| name(n.name())))
+            else {
+                return;
+            };
+            if start < self.at.0 {
+                self.declared.push(declared);
+            } else if start < self.at.1 {
+                self.written.push(declared);
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Locals {
+        fn visit_branch_node_enter(&mut self, node: Node<'pr>) {
+            self.note(&node);
+        }
+        fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
+            self.note(&node);
+        }
+        fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
+            let loc = node.location();
+            if loc.start_offset() <= self.at.0 && self.at.1 <= loc.end_offset() {
+                *self = Locals { at: self.at, ..Locals::default() };
+                ruby_prism::visit_def_node(self, node);
+                // Not the reads after the method: they are another scope's.
+                self.at.1 = usize::MAX;
+            }
+        }
+    }
+    let mut own = Locals { at: (0, usize::MAX), ..Locals::default() };
+    ruby_prism::Visit::visit(&mut own, operand);
+    let first = own.written.first()?.clone();
+    let loc = operand.location();
+    let at = (loc.start_offset(), loc.end_offset());
+    // Not a template: its positions are the generated Ruby's, not the registered text's.
+    let Some(text) = super::sources::text_of(file).filter(|t| t.as_bytes().get(at.0..at.1) == Some(loc.as_slice())) else {
+        return Some(first);
+    };
+    let result = ruby_prism::parse(text.as_bytes());
+    let mut locals = Locals { at, ..Locals::default() };
+    ruby_prism::Visit::visit(&mut locals, &result.node());
+    own.written.into_iter().find(|name| locals.read.contains(name) && !locals.declared.contains(name))
+}
+
 /// A defined? operand is syntax, not an expression to normalize. In
 /// particular, framework predicates and Sorbet assertions must stay calls.
 fn ingest_defined_operand(node: &Node<'_>, file: &str) -> IngestResult<Expr> {
@@ -1838,16 +1973,19 @@ fn ingest_expr_node(node: &Node<'_>, file: &str, tail: bool) -> IngestResult<Exp
         // have a dedicated node so no ordinary-call pass rewrites them.
         n if n.as_defined_node().is_some() => {
             let d = n.as_defined_node().unwrap();
-            let inner = d.value();
+            let mut inner = d.value();
+            while let DefinedGroup::One(only) = defined_group(&inner) {
+                inner = only;
+            }
             // These syntax-only answers are known without evaluating an
             // operand or consulting native storage, on every target.
-            let descriptor = if inner.as_self_node().is_some() { Some("self") }
-                else if inner.as_nil_node().is_some() { Some("nil") }
-                else if inner.as_true_node().is_some() { Some("true") }
-                else if inner.as_false_node().is_some() { Some("false") }
-                else if inner.as_integer_node().is_some() { Some("expression") }
-                else { None };
-            if let Some(descriptor) = descriptor {
+            if let Some(descriptor) = defined_syntax_answer(&inner) {
+                if let Some(name) = local_only_defined_declares(&inner, file) {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: format!("`defined?` declares the local `{name}`, which is read after it; assign `{name}` before the `defined?`"),
+                    });
+                }
                 return Ok(Expr::new(span, ExprNode::Lit {
                     value: Literal::Str { value: descriptor.into() },
                 }));
