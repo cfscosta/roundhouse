@@ -214,6 +214,10 @@ mod temporal_fields;
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
 mod to_json_escapes;
+#[path = "support/data_attribute_app.rs"]
+mod data_attribute_app;
+#[path = "spinel_toolchain/data_attribute_values.rs"]
+mod data_attribute_values;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
 #[path = "spinel_toolchain/helper_escaping.rs"]
@@ -562,6 +566,14 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "spinel_toolchain/relation_extremes.rs"]
+mod relation_extremes;
+#[path = "support/param_collections_app.rs"]
+mod param_collections_app;
+#[path = "spinel_toolchain/param_collections.rs"]
+mod param_collections;
 #[path = "support/rails_nilable_receivers_app.rs"]
 mod rails_nilable_receivers_app;
 #[path = "spinel_toolchain/rails_nilable_receivers.rs"]

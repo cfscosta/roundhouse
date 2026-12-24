@@ -818,8 +818,15 @@ class String
       s = tr("_", " ").lstrip
       s = s.delete_suffix(" id") unless keep_id_suffix
       s = s.downcase
-      capitalize ? s.sub(/\A\w/) { |m| m.upcase } : s
+      capitalize ? s.sub(/\A[[:alpha:]]/) { |m| m.upcase } : s
     end
+  end
+
+  unless method_defined?(:titleize)
+    def titleize(keep_id_suffix: false)
+      underscore.humanize(keep_id_suffix: keep_id_suffix).gsub(/\b(?<!\w['’`()])[[:lower:]]/) { |m| m.upcase }
+    end
+    alias_method :titlecase, :titleize unless method_defined?(:titlecase)
   end
 
   unless method_defined?(:dasherize)
@@ -2556,7 +2563,8 @@ module ActiveSupport
       if (real = _tzinfo_real)
         return real.utc_to_local(time)
       end
-      offset = ActiveSupport::TimeZone.new(@name).utc_offset
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      offset = zone ? zone.utc_offset : 0
       t = time.respond_to?(:to_time) ? time.to_time : time
       Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) + offset
     end
@@ -2565,7 +2573,8 @@ module ActiveSupport
       if (real = _tzinfo_real)
         return dst.nil? ? real.local_to_utc(time) : real.local_to_utc(time, dst)
       end
-      offset = ActiveSupport::TimeZone.new(@name).utc_offset
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      offset = zone ? zone.utc_offset : 0
       t = time.respond_to?(:to_time) ? time.to_time : time
       Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) - offset
     end
@@ -2597,14 +2606,14 @@ module RoundhouseDayOfWeekCalculations
     target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
     delta = (target - wday) % 7
     delta = 7 if delta == 0
-    is_a?(::Date) ? self + delta : advance(days: delta)
+    is_a?(::Date) ? self + delta : ActiveSupport.days_since(self, delta)
   end
 
   def prev_occurring(day_of_week)
     target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
     delta = (wday - target) % 7
     delta = 7 if delta == 0
-    is_a?(::Date) ? self - delta : advance(days: -delta)
+    is_a?(::Date) ? self - delta : ActiveSupport.days_ago(self, delta)
   end
 end
 

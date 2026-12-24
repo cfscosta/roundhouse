@@ -133,10 +133,16 @@ class RuntimeParityTest < ActionDispatch::IntegrationTest
       assert_equal "mine", session.dig(:filters, :tab)
     end
     assert_equal "default-token", Rails.configuration.x.api_token
+    Rails.configuration.x.stub(:dynamic_flag, "enabled") do
+      assert_equal "enabled", Rails.application.config.x.dynamic_flag
+      assert_equal "enabled", Rails.application.x[:dynamic_flag]
+    end
+    assert_nil Rails.application.config.x.dynamic_flag
 
     get dashboard_path
     assert_response :success
     assert_equal "42:mine:true:Hello", response.body
+    assert_equal "2026", ActionController::Base.helpers.l(Time.utc(2026, 12, 2, 15, 0, 0), format: "%Y")
 
     options "/ping"
     assert_response :success

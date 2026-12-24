@@ -999,6 +999,7 @@ end
 module ActionView
   class TestCase
     include RequestDispatch if defined?(RequestDispatch)
+    include ActionView::Helpers::NumberHelper if defined?(ActionView::Helpers::NumberHelper)
     attr_reader :rendered
 
     def flash

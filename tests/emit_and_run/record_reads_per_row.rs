@@ -283,7 +283,7 @@ hashes = lambda do |limit|
 ensure
   GC.enable
 end
-check("Hashes per loaded row", (hashes.(101) - hashes.(1)) / 100.0, 1.0)
+check("Hashes per loaded row", (hashes.(101) - hashes.(1)) / 100.0, 0.0)
 row = Message.order(:id).first
 row.attributes["title"] = "mine"
 check("after the app wrote in what `attributes` answered", [row.changed?, row.title, row.attributes["title"]], [false, "one", "one"])

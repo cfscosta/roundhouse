@@ -734,6 +734,10 @@ mod routing_redirect_host;
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
 mod time_zone_missing_zonefile;
+#[path = "emit_and_run/param_collections.rs"]
+mod param_collections;
+#[path = "support/param_collections_app.rs"]
+mod param_collections_app;
 #[path = "emit_and_run/rails_nilable_receivers.rs"]
 mod rails_nilable_receivers;
 #[path = "support/rails_nilable_receivers_app.rs"]
@@ -17394,6 +17398,10 @@ mod preload_scope_order_app;
 mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
+#[path = "support/data_attribute_app.rs"]
+mod data_attribute_app;
+#[path = "emit_and_run/data_attribute_values.rs"]
+mod data_attribute_values;
 #[path = "emit_and_run/string_bytes.rs"]
 mod string_bytes;
 #[path = "support/helper_escaping_app.rs"]
@@ -23469,6 +23477,8 @@ mod rails_settings_cached;
 mod simple_form;
 #[path = "emit_and_run/classvar_block_initializers.rs"]
 mod classvar_block_initializers;
+#[path = "emit_and_run/schema_conditions.rs"]
+mod schema_conditions;
 #[path = "emit_and_run/conditional_model_declaration.rs"]
 mod conditional_model_declaration;
 #[path = "emit_and_run/concern_class_settings.rs"]
@@ -23529,6 +23539,10 @@ mod routing_method_boot_state;
 mod boot_base_mixins;
 #[path = "support/duration_calendar_app.rs"]
 mod duration_calendar_app;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "emit_and_run/relation_extremes.rs"]
+mod relation_extremes;
 #[path = "emit_and_run/duration_value.rs"]
 mod duration_value;
 #[path = "emit_and_run/duration_calendar.rs"]

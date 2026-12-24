@@ -122,7 +122,7 @@ module ActionView
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(nested_attr_text(inner_name, inner_v)) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
@@ -920,7 +920,9 @@ module ActiveSupport
 
       def present_in_zone(t, zone)
         out = _rh_shared_present_in_zone(t, zone)
-        out.instance_variable_set(:@__rh_time_zone_name, zone.name) unless out.frozen?
+        unless out.frozen? || (out.instance_variable_defined?(:@__rh_time_zone_name) && out.instance_variable_get(:@__rh_time_zone_name) == zone.name)
+          out.instance_variable_set(:@__rh_time_zone_name, zone.name)
+        end
         out
       end
     end
@@ -1020,8 +1022,10 @@ module ActionView
       return false if req.nil?
       target = if options.is_a?(String)
         options
-      elsif !options.nil? && respond_to?(:url_for)
+      elsif !options.nil? && !options.is_a?(Hash) && respond_to?(:url_for)
         url_for(options).to_s
+      elsif options.is_a?(Hash)
+        return false
       elsif options.respond_to?(:to_s)
         options.to_s
       else
@@ -1064,24 +1068,6 @@ module ActionView
         key.to_s
       end
     end
-
-    def self.l(object, **options)
-      localize(object, **options)
-    end
-
-    def self.localize(object, **options)
-      unless defined?(::I18n)
-        i18n_path = File.expand_path("i18n_locale.rb", __dir__)
-        require i18n_path if File.file?(i18n_path)
-      end
-      if defined?(::I18n) && ::I18n.respond_to?(:localize)
-        ::I18n.localize(object, **options)
-      elsif defined?(::I18n) && ::I18n.respond_to?(:l)
-        ::I18n.l(object, **options)
-      else
-        object.to_s
-      end
-    end
   end
 end
 
@@ -1092,20 +1078,38 @@ module ActionController
       @method_owners = method_owners
     end
 
-    def t(key, **options)
-      ActionView::ViewHelpers.translate(key, **options)
+    def _find_registered_owner(name)
+      owner = @method_owners[name.to_s]
+      return owner if owner && owner.respond_to?(name)
+      @modules.find { |mod| mod.respond_to?(name) }
     end
 
-    def translate(key, **options)
-      ActionView::ViewHelpers.translate(key, **options)
+    def t(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:t))
+        return kwargs.empty? ? owner.public_send(:t, *args, &block) : owner.public_send(:t, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.translate(*args, **kwargs)
     end
 
-    def l(object, **options)
-      ActionView::ViewHelpers.localize(object, **options)
+    def translate(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:translate))
+        return kwargs.empty? ? owner.public_send(:translate, *args, &block) : owner.public_send(:translate, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.translate(*args, **kwargs)
     end
 
-    def localize(object, **options)
-      ActionView::ViewHelpers.localize(object, **options)
+    def l(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:l))
+        return kwargs.empty? ? owner.public_send(:l, *args, &block) : owner.public_send(:l, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.localize(*args, **kwargs)
+    end
+
+    def localize(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:localize))
+        return kwargs.empty? ? owner.public_send(:localize, *args, &block) : owner.public_send(:localize, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.localize(*args, **kwargs)
     end
 
     def method_missing(name, *args, **kwargs, &block)

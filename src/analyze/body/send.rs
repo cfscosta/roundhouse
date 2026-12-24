@@ -421,8 +421,11 @@ impl<'a> BodyTyper<'a> {
         // A local variable or named scope may already represent a grouped
         // relation. Without retained grouping provenance, do not guess that
         // it is scalar; the catalog deliberately supplies no fallback type.
+        // The runtime reads the groups itself and answers a Hash or a value.
         if !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
-            return None;
+            let relation = matches!(recv_ty, Some(Ty::Relation { .. }))
+                || recv.is_some_and(|expr| self.relation_behind_scopes(expr, model, instance_self));
+            return relation.then_some(Ty::Untyped);
         }
         Some(union_of(value_ty, Ty::Nil))
     }
@@ -558,6 +561,17 @@ impl<'a> BodyTyper<'a> {
             }
             _ => false,
         }
+    }
+
+    /// A direct chain with the model's own scopes, or class methods that answer a relation, along it.
+    fn relation_behind_scopes(&self, expr: &Expr, model: &ClassId, instance_self: Option<&Ty>) -> bool {
+        let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else { return false };
+        let Some(cls) = self.classes().get(model) else { return false };
+        let scope = !cls.materializing_scopes.contains(method)
+            && cls.class_methods.get(method).is_some_and(|ty| matches!(unwrap_fn_ret(ty), Ty::Relation { of } if of == *model));
+        let builder = crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Relation)
+            .is_some_and(|entry| entry.chain == crate::catalog::ChainKind::Builder);
+        (scope || builder) && (self.direct_relation_chain(recv, model, instance_self) || self.relation_behind_scopes(recv, model, instance_self))
     }
 
     /// `owner.<assoc>` where `<assoc>` is a has_many of the owner's model
@@ -2108,6 +2122,13 @@ impl<'a> BodyTyper<'a> {
                 }
                 if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() {
                     return Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() };
+                }
+                // Each a value of the request again, whose own reads take a Symbol; a row of them for several keys.
+                if method.as_str() == "pluck" && !args.is_empty() {
+                    let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
+                    let several = args.len() > 1 || matches!(&*args[0].node, ExprNode::Splat { .. });
+                    let elem = if several { Ty::Array { elem: std::sync::Arc::new(value) } } else { value };
+                    return Ty::Array { elem: std::sync::Arc::new(elem) };
                 }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
@@ -5925,8 +5946,14 @@ pub(super) fn params_as_hash() -> Ty {
 /// The request-params value a nested read answers: a scalar, a hash or an array, whichever the request carried.
 pub(crate) const PARAM_VALUE: &str = "Roundhouse::ParamValue";
 
-fn is_param_value(ty: &Ty) -> bool {
-    matches!(ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE)
+pub(crate) fn is_param_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, .. } => id.0.as_str() == PARAM_VALUE,
+        Ty::Union { variants } => {
+            variants.iter().any(is_param_value) && variants.iter().all(|v| matches!(v, Ty::Nil) || is_param_value(v))
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn param_value_ty() -> Ty {
@@ -5960,7 +5987,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_d" => Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() },
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
-        "tap" | "dup" | "freeze" => pv(),
+        "tap" | "dup" | "freeze" | "compact_blank" => pv(),
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,

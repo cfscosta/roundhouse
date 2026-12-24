@@ -153,6 +153,34 @@ class Date
   def on_weekday?
     ActiveSupport.on_weekday?(ActiveSupport.date_at_midnight(self))
   end
+
+  def beginning_of_day
+    ActiveSupport.date_beginning_of_day(self)
+  end
+
+  def at_beginning_of_day
+    beginning_of_day
+  end
+
+  def midnight
+    beginning_of_day
+  end
+
+  def at_midnight
+    beginning_of_day
+  end
+
+  def end_of_day
+    ActiveSupport.date_end_of_day(self)
+  end
+
+  def at_end_of_day
+    end_of_day
+  end
+
+  def all_day
+    beginning_of_day..end_of_day
+  end
 end
 
 # Not the Date wrappers above: the date_* helpers build a Date, dropping the clock and offset.

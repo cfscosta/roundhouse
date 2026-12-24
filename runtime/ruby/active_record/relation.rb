@@ -2107,7 +2107,7 @@ module ActiveRecord
             @orders << o
           end
         else
-          clauses = o.include?("(") || o.include?("'") ? [o] : o.split(",")
+          clauses = o.include?("(") || o.include?("'") || o.include?("\"") ? [o] : o.split(",")
           clauses.each do |clause|
             term = qualify_order_term(clause.strip, other.table_sql)
             unless @orders.include?(term)

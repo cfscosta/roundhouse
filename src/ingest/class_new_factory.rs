@@ -61,6 +61,7 @@ pub(super) fn constant_classes(
             methods,
             constants,
             unknown_calls,
+            class_body_calls: _,
             class_initializers,
             class_attributes: _, conditional_definitions,
         }) = walk_decl_body(block_body, &id, file, DeclBodyMode::Instance)

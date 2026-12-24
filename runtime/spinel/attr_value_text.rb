@@ -39,6 +39,19 @@ module ActionView
       tokens.join(" ")
     end
 
+    # Rails' rule for a value under `data:`: what is not a String, a Symbol or a number is its JSON, which a Stimulus
+    # value reads. Under `aria:` a list or a Hash is the tokens a `class:` one is.
+    def self.nested_attr_text(name, v)
+      if name.start_with?("aria-")
+        return attr_value_text(name, v.is_a?(Hash) ? [v] : v)
+      end
+      return ActiveSupport::JSON.encode(v) if v.is_a?(Array) || v.is_a?(Hash) || v.is_a?(Time)
+      # JSON Strings, quotes and all. Asked of `defined?` first: a Spinel tree may load no Date.
+      return "\"#{v.strftime("%Y-%m-%dT%H:%M:%S.%L%:z")}\"" if defined?(DateTime) && v.is_a?(DateTime)
+      return ActiveSupport::JSON.encode(v.to_s) if v.is_a?(Range) || defined?(Date) && v.is_a?(Date)
+      v.to_s
+    end
+
     # The shared one, over a Time's own text with its milliseconds, which `to_s` drops and `time_field` writes.
     def self.temporal_attr(name, kind, value)
       return "" if value.nil?

@@ -270,7 +270,8 @@ fn a_non_integer_key_is_unsupported_per_target_not_at_ingest() {
 /// The shipped `base.rbs` declares the key contract over `Integer`;
 /// an app with a string key ships it widened to `(Integer | String)`
 /// for `id`, `id=` and `_adapter_insert`, and an integer-only app
-/// ships it byte-for-byte.
+/// ships it byte-for-byte, but the types Spinel gives up on
+/// (`spinel_loose_signatures.txt`).
 #[test]
 fn the_spinel_sidecars_key_contract_is_as_wide_as_the_apps_keys() {
     use roundhouse::project::{target_files, BuildTarget};
@@ -286,7 +287,7 @@ fn the_spinel_sidecars_key_contract_is_as_wide_as_the_apps_keys() {
     let (uuid, _) = app(UUID_SCHEMA, MODEL, SHOW);
     let wide = sidecar(&uuid);
     assert!(wide.contains("def id: () -> (Integer | String)"), "{wide}");
-    assert!(wide.contains("def id=: (Integer | String) -> (Integer | String)"), "{wide}");
+    assert!(wide.contains("def id=: (untyped) -> (Integer | String)"), "{wide}");
     assert!(wide.contains("def _adapter_insert: () -> (Integer | String)"), "{wide}");
     let (int, _) = app(INT_SCHEMA, MODEL, SHOW);
     let narrow = sidecar(&int);
@@ -296,6 +297,9 @@ fn the_spinel_sidecars_key_contract_is_as_wide_as_the_apps_keys() {
     // reopen (connection.rbs) re-declares: the Spinel tree keeps one
     // declaration per method (`project::resolve_runtime_sig_conflicts`).
     let source = std::fs::read_to_string("runtime/ruby/active_record/base.rbs").expect("source sidecar");
+    let mut source = [("runtime/active_record/base.rbs".to_string(), source)];
+    roundhouse::spinel_signatures::loosen(&mut source);
+    let source = &source[0].1;
     let reopened: std::collections::HashSet<String> =
         std::fs::read_to_string("runtime/ruby/active_record/connection.rbs")
             .expect("connection.rbs")
