@@ -24,7 +24,7 @@ use crate::{Symbol, TableRef};
 
 use super::util::{
     bool_value, constant_id_str, find_first_class, flatten_statements, integer_value,
-    string_value, symbol_value, walk_calls,
+    string_value, symbol_or_string_value, symbol_value, walk_calls,
 };
 use super::{IngestError, IngestResult};
 
@@ -501,6 +501,21 @@ fn apply_table_verb(
         });
     }
 
+    // Not a braced hash: `change_column_default :posts, :meta, { 1 => "a" }` is data.
+    let unchecked_below = matches!(
+        verb,
+        "drop_table" | "rename_table" | "remove_column" | "rename_column" | "change_column_null" | "change_column_default"
+            | "add_timestamps" | "remove_timestamps" | "add_reference" | "add_belongs_to" | "remove_reference"
+            | "remove_belongs_to" | "add_index" | "remove_index"
+    );
+    if unchecked_below && args.iter().any(|arg| arg.as_keyword_hash_node().is_some() && hides_options(std::slice::from_ref(arg))) {
+        let line = super::sources::line_at(file, args[0].location().start_offset()).unwrap_or(1);
+        return Err(IngestError::Unsupported {
+            file: file.into(),
+            message: format!("line {line}: migration `{verb}` options cannot use keyword splats or computed keys: the schema fold cannot tell which options they set"),
+        });
+    }
+
     // Key changes cancel the evidence for a plain id:false table; they
     // do not infer new constraints with adapter-specific semantics.
     let changes_key = match verb {
@@ -852,7 +867,7 @@ fn apply_table_verb(
                         (columns, expression) = index_keys(&value, file)?;
                     }
                 }
-                if expression.is_some() && (has_column_option_splats(&args[1..])
+                if expression.is_some() && (hides_options(&args[1..])
                     || kwarg_value(args.iter().skip(1), "name").is_some_and(|v| name_value(&v).is_none())) {
                     let line = super::sources::line_at(file, args[1].location().start_offset()).unwrap_or(1);
                     return Err(IngestError::Unsupported { file: file.into(), message: format!("line {line}: expression index removal options must be literal") });
@@ -906,7 +921,7 @@ fn apply_table_verb(
                 } else {
                     let name = kwarg_value(args.iter().skip(1), "name").map(|n| name_value(&n).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: "CHECK name must be literal".into() })).transpose()?;
                     let expression = args.get(1).and_then(string_value);
-                    if has_column_option_splats(&args[1..]) || name.is_none() && expression.is_none()
+                    if hides_options(&args[1..]) || name.is_none() && expression.is_none()
                         || args.get(1).is_some_and(|n| n.as_keyword_hash_node().is_none() && n.as_nil_node().is_none() && string_value(n).is_none()) {
                         return Err(IngestError::Unsupported { file: file.into(), message: "remove_check_constraint requires a literal name or expression".into() });
                     }
@@ -958,15 +973,12 @@ fn apply_database_object_verb(verb: &str, args: &[Node<'_>], file: &str, schema:
             }
         }
         "disable_extension" => {
-            // A keyword splat (`**{ force: :cascade }`, `**options`)
-            // hides the `force:` it may carry.
-            let splat = args.iter().skip(1).any(|arg| {
-                arg.as_keyword_hash_node().is_some_and(|hash| hash.elements().iter().any(|e| e.as_assoc_splat_node().is_some()))
-            });
-            if splat {
+            // A keyword splat (`**{ force: :cascade }`, `**options`) or a
+            // computed key (`key => :cascade`) hides the `force:` it may carry.
+            if hides_options(&args[1..]) {
                 return Err(IngestError::Unsupported {
                     file: file.into(),
-                    message: format!("disable_extension \"{name}\" with a ** keyword splat may carry force: :cascade, which drops what depends on the extension and is not modelled; a db/schema.rb dumped after it holds the result"),
+                    message: format!("disable_extension \"{name}\" with a ** keyword splat or a computed key may carry force: :cascade, which drops what depends on the extension and is not modelled; a db/schema.rb dumped after it holds the result"),
                 });
             }
             // Rails adds CASCADE only for `force: :cascade`; any other
@@ -988,7 +1000,7 @@ fn apply_database_object_verb(verb: &str, args: &[Node<'_>], file: &str, schema:
         }
         "create_schema" => {
             // `force:` (anything but a literal false or nil, or a `**`
-            // splat that may carry it) is `drop_schema` first.
+            // splat or computed key that may carry it) is `drop_schema` first.
             if create_schema_forced(args) {
                 drop_folded_schema(&name, &format!("create_schema \"{name}\" with force:"), file, schema)?;
             }
@@ -1002,9 +1014,9 @@ fn apply_database_object_verb(verb: &str, args: &[Node<'_>], file: &str, schema:
 }
 
 /// `create_schema`'s `force:`: anything but a literal false or nil, or a
-/// `**` splat that may carry it, runs `drop_schema` first.
+/// `**` splat or computed key that may carry it, runs `drop_schema` first.
 fn create_schema_forced(args: &[Node<'_>]) -> bool {
-    args.iter().skip(1).any(|arg| arg.as_keyword_hash_node().is_some_and(|hash| hash.elements().iter().any(|e| e.as_assoc_splat_node().is_some())))
+    args.get(1..).is_some_and(hides_options)
         || kwarg_value(args.iter().skip(1), "force").is_some_and(|force| force.as_false_node().is_none() && force.as_nil_node().is_none())
 }
 
@@ -1017,7 +1029,7 @@ fn create_schema_forced(args: &[Node<'_>]) -> bool {
 /// a `disable_extension` with `force:`, refused as a literal one is.
 fn unread_name(verb: &str, args: &[Node<'_>], file: &str, schema: &Schema) -> Result<(), IngestError> {
     let (call, removes) = match verb {
-        // Its only keyword is `force:`, so one given (or a `**` splat) may cascade to what the fold can't see.
+        // Its only keyword is `force:`, so one given (or a `**` splat or computed key) may cascade to what the fold can't see.
         "disable_extension" => ("disable_extension", !schema.extensions.is_empty() || args.iter().skip(1).any(|arg| arg.as_keyword_hash_node().is_some())),
         "drop_schema" => ("drop_schema", !schema.schemas.is_empty() || !schema.extensions.is_empty()),
         "create_schema" if create_schema_forced(args) => ("create_schema with force:", !schema.schemas.is_empty() || !schema.extensions.is_empty()),
@@ -1105,11 +1117,11 @@ fn fold_column(
             });
         }
     }
-    if has_column_option_splats(option_args) {
+    if hides_options(option_args) {
         return Err(IngestError::Unsupported {
             file: file.into(),
             message: format!(
-                "column options for {t}.{c} cannot use keyword splats because generated-column metadata may be hidden"
+                "column options for {t}.{c} cannot use keyword splats or computed keys because generated-column metadata may be hidden"
             ),
         });
     }
@@ -1784,7 +1796,7 @@ fn add_table_foreign_key(
             "requires literal, compatible key options and existing source columns",
         )
     };
-    if has_column_option_splats(options) {
+    if hides_options(options) {
         return Err(gap());
     }
     let kw = |key: &str| foreign_key_option(options, key);
@@ -1889,7 +1901,7 @@ fn apply_reference_foreign_key(
         .unwrap_or(1);
     let gap = || foreign_key_gap(file, line, "requires a literal reference and options");
     let name = args.first().and_then(name_value).ok_or_else(gap)?;
-    if has_column_option_splats(&args[1..]) {
+    if hides_options(&args[1..]) {
         return Err(gap());
     }
     let Some(fk) = foreign_key_option(&args[1..], "foreign_key")
@@ -1941,7 +1953,7 @@ fn apply_remove_foreign_key(args: &[Node<'_>], file: &str, schema: &mut Schema) 
     let Some(from_t) = args.first().and_then(table_name_value) else {
         return Err(gap("names its table by a non-literal"));
     };
-    if has_column_option_splats(&args[1..]) { return Err(gap("uses keyword splats")); }
+    if hides_options(&args[1..]) { return Err(gap("uses keyword splats or computed keys")); }
     let positional_to = args.get(1).filter(|arg| arg.as_keyword_hash_node().is_none());
     let to_table = match positional_to {
         Some(arg) => Some(table_name_value(arg).ok_or_else(|| gap("names its target table by a non-literal"))?),
@@ -1992,23 +2004,28 @@ fn referential_action(sym: &str) -> crate::schema::ReferentialAction {
     }
 }
 
-/// First kwarg with key `key` among `nodes` (each a KeywordHashNode or
-/// positional to skip).
+/// Not the first match: Ruby keeps the last of repeated keywords.
 fn kwarg_value<'pr>(
     nodes: impl Iterator<Item = &'pr Node<'pr>>,
     key: &str,
 ) -> Option<Node<'pr>> {
-    for node in nodes {
-        let Some(kh) = node.as_keyword_hash_node() else { continue };
-        for el in kh.elements().iter() {
-            let Some(assoc) = el.as_assoc_node() else { continue };
-            let Some(k) = symbol_value(&assoc.key()) else { continue };
-            if k.as_str() == key {
-                return Some(assoc.value());
-            }
-        }
+    nodes
+        .filter_map(|node| node.as_keyword_hash_node())
+        .flat_map(|kh| last_values(&kh.elements()))
+        .filter(|(k, _)| k == key)
+        .last()
+        .map(|(_, value)| value)
+}
+
+/// Not the elements in turn: a reader that skips a value it can't use (`limit: 5, limit: nil`) would keep the one Ruby dropped.
+fn last_values<'pr>(elements: &ruby_prism::NodeList<'pr>) -> Vec<(String, Node<'pr>)> {
+    let mut out: Vec<(String, Node<'pr>)> = Vec::new();
+    for assoc in elements.iter().filter_map(|el| el.as_assoc_node()) {
+        let Some(key) = symbol_value(&assoc.key()) else { continue };
+        out.retain(|(k, _)| *k != key);
+        out.push((key, assoc.value()));
     }
-    None
+    out
 }
 
 /// One column-name positional: a bare name or an array of names.
@@ -2044,12 +2061,11 @@ fn build_index<'pr>(
         } else {
             continue;
         };
-        for el in elements.iter() {
-            let Some(assoc) = el.as_assoc_node() else {
-                return Err(IngestError::Unsupported { file: file.into(), message: format!("index options on {table_name} must be literal") });
-            };
-            let Some(key) = symbol_value(&assoc.key()) else { continue };
-            let value = &assoc.value();
+        if hides_options(std::slice::from_ref(node)) {
+            return Err(IngestError::Unsupported { file: file.into(), message: format!("index options on {table_name} must be literal") });
+        }
+        for (key, value) in last_values(&elements) {
+            let value = &value;
             match key.as_str() {
                 "name" => explicit_name = Some(name_value(value).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: format!("index name on {table_name} must be literal") })?),
                 "unique" => unique = bool_value(value).ok_or_else(|| IngestError::Unsupported { file: file.into(), message: format!("index unique: on {table_name} must be literal") })?,
@@ -2092,7 +2108,7 @@ fn index_keys(node: &Node<'_>, file: &str) -> IngestResult<(Vec<Symbol>, Option<
 fn check_constraint(args: &[Node<'_>], file: &str, table: &str) -> IngestResult<crate::schema::CheckConstraint> {
     let gap = || IngestError::Unsupported { file: file.into(), message: "CHECK requires literal SQL and literal options".into() };
     let expression = args.first().and_then(string_value).filter(|s| !s.trim().is_empty()).ok_or_else(gap)?;
-    if has_column_option_splats(&args[1..]) || args[1..].iter().any(|n| n.as_keyword_hash_node().is_none()) { return Err(gap()); }
+    if hides_options(&args[1..]) || args[1..].iter().any(|n| n.as_keyword_hash_node().is_none()) { return Err(gap()); }
     for options in &args[1..] {
         for element in options.as_keyword_hash_node().unwrap().elements().iter() {
             let key = element.as_assoc_node().and_then(|a| symbol_value(&a.key()));
@@ -2312,32 +2328,28 @@ fn table_from_create_table(
     let limit_of = |node: &Node<'_>| integer_value(node).and_then(|n| u32::try_from(n).ok());
     for arg in args.arguments().iter().skip(1) {
         let Some(kh) = arg.as_keyword_hash_node() else { continue };
-        for el in kh.elements().iter() {
-            let Some(assoc) = el.as_assoc_node() else { continue };
-            let Some(key) = symbol_value(&assoc.key()) else { continue };
+        for (key, value) in last_values(&kh.elements()) {
             match key.as_str() {
                 "id" => {
-                    let value = assoc.value();
                     if let Some(false) = bool_value(&value) {
                         has_id = false;
                     } else if let Some(t) = symbol_value(&value) {
                         id_type = Some(t);
                     } else if let Some(hash) = value.as_hash_node() {
-                        for el in hash.elements().iter() {
-                            let Some(opt) = el.as_assoc_node() else { continue };
-                            match symbol_value(&opt.key()).as_deref() {
-                                Some("type") => id_type = name_value(&opt.value()),
-                                Some("limit") => hash_limit = Some(limit_of(&opt.value())),
-                                Some("default") => id_default = true,
+                        for (key, value) in last_values(&hash.elements()) {
+                            match key.as_str() {
+                                "type" => id_type = name_value(&value),
+                                "limit" => hash_limit = Some(limit_of(&value)),
+                                "default" => id_default = true,
                                 _ => {}
                             }
                         }
                     }
                 }
-                "limit" => outer_limit = limit_of(&assoc.value()),
+                "limit" => outer_limit = limit_of(&value),
                 "default" => id_default = true,
                 "primary_key" => {
-                    if let Some(n) = name_value(&assoc.value()) {
+                    if let Some(n) = name_value(&value) {
                         id_name = n;
                     }
                 }
@@ -2347,8 +2359,8 @@ fn table_from_create_table(
     }
 
     let table_options: Vec<_> = args.arguments().iter().skip(1).collect();
-    if has_column_option_splats(&table_options) {
-        gaps.push(IngestError::Unsupported { file: file.into(), message: format!("key options for {table_name} cannot use keyword splats") });
+    if hides_options(&table_options) {
+        gaps.push(IngestError::Unsupported { file: file.into(), message: format!("key options for {table_name} cannot use keyword splats or computed keys") });
     }
     let mut primary_key_columns = Vec::new();
     if has_id {
@@ -2361,7 +2373,7 @@ fn table_from_create_table(
         }
     }
     let mut known_keyless = !has_id
-        && !has_column_option_splats(&table_options)
+        && !hides_options(&table_options)
         && kwarg_value(table_options.iter(), "primary_key").is_none();
     let mut columns = Vec::new();
     let mut indexes: Vec<Index> = Vec::new();
@@ -3164,10 +3176,8 @@ fn parse_column_opts<'pr>(nodes: impl Iterator<Item = &'pr Node<'pr>>) -> Column
             (None, Some(h)) => h.elements(),
             _ => continue,
         };
-        for el in elements.iter() {
-            let Some(assoc) = el.as_assoc_node() else { continue };
-            let Some(key) = symbol_value(&assoc.key()) else { continue };
-            let value = &assoc.value();
+        for (key, value) in last_values(&elements) {
+            let value = &value;
             match key.as_str() {
                 "null" => opts.nullable = bool_value(value),
                 "default" => {
@@ -3229,21 +3239,22 @@ fn has_generated_column_options(nodes: &[Node<'_>]) -> bool {
     })
 }
 
-/// An option splat can hide `as:`, `stored:`, or `type:` from this schema
-/// fold. Do not let the ordinary-column path silently discard that metadata.
-fn has_column_option_splats(nodes: &[Node<'_>]) -> bool {
+/// Not splats alone: a computed key (`key => :cascade`) hides an option as `**options` does. A `default: { … }` hash is data.
+fn hides_options(nodes: &[Node<'_>]) -> bool {
     nodes.iter().any(|node| {
-        node.as_assoc_splat_node().is_some()
-            || node.as_keyword_hash_node().is_some_and(|hash| {
-                hash.elements()
-                    .iter()
-                    .any(|element| element.as_assoc_splat_node().is_some())
-            })
-            || node.as_hash_node().is_some_and(|hash| {
-                hash.elements()
-                    .iter()
-                    .any(|element| element.as_assoc_splat_node().is_some())
-            })
+        let elements = match (node.as_keyword_hash_node(), node.as_hash_node()) {
+            (Some(hash), _) => hash.elements(),
+            (None, Some(hash)) => hash.elements(),
+            _ => return node.as_assoc_splat_node().is_some(),
+        };
+        elements.iter().any(|element| {
+            let Some(assoc) = element.as_assoc_node() else { return true };
+            match symbol_or_string_value(&assoc.key()).as_deref() {
+                None => true,
+                Some("id" | "index" | "foreign_key" | "polymorphic") => hides_options(&[assoc.value()]),
+                Some(_) => false,
+            }
+        })
     })
 }
 
@@ -3556,11 +3567,11 @@ fn column_from_call(
                 message: format!("generated column declaration has no name in {table}"),
             });
         };
-        if has_column_option_splats(&args[1..]) {
+        if hides_options(&args[1..]) {
             return Err(IngestError::Unsupported {
                 file: file.into(),
                 message: format!(
-                    "column options for {table}.{col_name} cannot use keyword splats because generated-column metadata may be hidden"
+                    "column options for {table}.{col_name} cannot use keyword splats or computed keys because generated-column metadata may be hidden"
                 ),
             });
         }
@@ -3582,11 +3593,11 @@ fn column_from_call(
         let line = super::sources::line_at(file, call.location().start_offset()).unwrap_or(1);
         return Err(IngestError::Unsupported { file: file.into(), message: format!("line {line}: SQL defaults with primary_key options are unsupported: {table}.{col_name}") });
     }
-    if has_column_option_splats(&args[1..]) {
+    if hides_options(&args[1..]) {
         return Err(IngestError::Unsupported {
             file: file.into(),
             message: format!(
-                "column options for {table}.{col_name} cannot use keyword splats because generated-column metadata may be hidden"
+                "column options for {table}.{col_name} cannot use keyword splats or computed keys because generated-column metadata may be hidden"
             ),
         });
     }
