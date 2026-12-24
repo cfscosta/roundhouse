@@ -7761,6 +7761,8 @@ pub(super) struct ViewCtx {
 pub(super) struct HtmlSafeMarks {
     classes: crate::det::HashMap<String, MarkClass>,
     marked: crate::det::HashSet<(String, String, bool)>,
+    /// The ones a view calls through their escaped copy (`App::html_safe_twins`).
+    twins: crate::det::HashSet<(String, String, bool)>,
 }
 
 #[derive(Default)]
@@ -8092,13 +8094,17 @@ impl HtmlSafeMarks {
                 }
             }
         }
-        HtmlSafeMarks { classes, marked: app.html_safe_method_defs.iter().cloned().collect() }
+        HtmlSafeMarks {
+            classes,
+            marked: app.html_safe_method_defs.iter().cloned().collect(),
+            twins: app.html_safe_twins.iter().cloned().collect(),
+        }
     }
 
     /// Whether any definition of `method` is marked: the cheap test
     /// before a receiver is resolved.
     pub(super) fn names(&self, method: &str) -> bool {
-        self.marked.iter().any(|(_, m, _)| m == method)
+        self.marked.iter().chain(&self.twins).any(|(_, m, _)| m == method)
     }
 
     /// Whether `method` on an instance of `class` (or, with `singleton`,
@@ -8114,6 +8120,15 @@ impl HtmlSafeMarks {
     /// or extended module this app doesn't have could define. An
     /// extended module's own method isn't trusted either.
     pub(super) fn resolves_marked(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.resolves_in(&self.marked, class, method, singleton)
+    }
+
+    /// As `resolves_marked`, for a definition with a copy for the view.
+    pub(super) fn resolves_to_twin(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.resolves_in(&self.twins, class, method, singleton)
+    }
+
+    fn resolves_in(&self, set: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {
         let mut order = Vec::new();
         self.lookup_order(class, singleton, Via::Class, &mut order);
         for (c, via) in &order {
@@ -8135,7 +8150,7 @@ impl HtmlSafeMarks {
                 continue;
             }
             if k.defines.contains(&(method.to_string(), singleton)) {
-                return self.marked.contains(&(c.clone(), method.to_string(), singleton));
+                return set.contains(&(c.clone(), method.to_string(), singleton));
             }
         }
         false

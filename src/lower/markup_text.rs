@@ -14,7 +14,7 @@
 
 use crate::app::App;
 use crate::det::{HashMap, HashSet};
-use crate::dialect::{MethodDef, MethodReceiver};
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
 use crate::expr::{BoolOpKind, Expr, ExprNode, LValue, Literal, OpAssignOp};
 use crate::ident::{ClassId, Symbol};
 use crate::ty::Ty;
@@ -51,6 +51,161 @@ impl Kind {
 
 type Key = (ClassId, Symbol);
 
+/// Whose method a body is, which decides what a bare call can reach.
+#[derive(Clone, Copy, PartialEq)]
+enum Host<'a> {
+    Helper,
+    /// A model, where a bare `label` or `tag` is a column or an association before it is a helper's name.
+    Model,
+    /// Any other class: Action View's helper of a name the class does not define.
+    Class(&'a LibraryClass),
+}
+
+/// A method outside the helpers whose body marks a String.
+#[derive(Clone, Copy)]
+enum Site {
+    Model(usize, usize),
+    Class(usize, usize),
+}
+
+impl Site {
+    fn method(self, app: &App) -> (&ClassId, &MethodDef, Host<'_>) {
+        match self {
+            Site::Model(m, i) => match &app.models[m].body[i] {
+                ModelBodyItem::Method { method, .. } => (&app.models[m].name, method, Host::Model),
+                _ => unreachable!("a site is a method"),
+            },
+            Site::Class(c, i) => (&app.library_classes[c].name, &app.library_classes[c].methods[i], Host::Class(&app.library_classes[c])),
+        }
+    }
+}
+
+/// The name of the copy of `name` a view calls, whose text returns are escaped.
+pub(crate) fn twin_name(name: &str) -> String {
+    format!("rh_markup_{name}")
+}
+
+/// What a model's or a plain class's marked method answers, as `(class, method, class method?)` with whether a view
+/// may show it unescaped. One that answers markup here and text there keeps both for its other callers (a JSON value is
+/// the text itself), and gets a copy for the view.
+pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryClass, &MethodDef) -> bool) -> Vec<((String, String, bool), bool)> {
+    fn marks(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv: Some(_), method, args, .. } if method.as_str() == "html_safe" && args.is_empty());
+        e.node.for_each_child(&mut |c| found = found || marks(c));
+        found
+    }
+    /// Whether `e` calls one of `names` on its own object.
+    fn calls_own(e: &Expr, names: &HashSet<Symbol>) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { recv, method, .. }
+            if names.contains(method) && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)));
+        e.node.for_each_child(&mut |c| found = found || calls_own(c, names));
+        found
+    }
+    let mut sites = Vec::new();
+    // Those of one class that mark, and those that call one of them (`linked_name + title`).
+    let mut class_sites = |methods: Vec<(Site, &MethodDef)>| {
+        let mut names: HashSet<Symbol> = methods.iter().filter(|(_, m)| marks(&m.body)).map(|(_, m)| m.name.clone()).collect();
+        while !names.is_empty() {
+            let more: Vec<Symbol> =
+                methods.iter().filter(|(_, m)| !names.contains(&m.name) && calls_own(&m.body, &names)).map(|(_, m)| m.name.clone()).collect();
+            if more.is_empty() {
+                break;
+            }
+            names.extend(more);
+        }
+        sites.extend(methods.into_iter().filter(|(_, m)| marks(&m.body) || calls_own(&m.body, &names)).map(|(site, _)| site));
+    };
+    for (m, model) in app.models.iter().enumerate() {
+        class_sites(
+            model
+                .body
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| match item {
+                    ModelBodyItem::Method { method, .. } => Some((Site::Model(m, i), method)),
+                    _ => None,
+                })
+                .collect(),
+        );
+    }
+    for (c, lc) in app.library_classes.iter().enumerate() {
+        class_sites(lc.methods.iter().enumerate().filter(|(_, m)| read(app, lc, m)).map(|(i, m)| (Site::Class(c, i), m)).collect());
+    }
+    let none = HashSet::default();
+    let mut summaries: HashMap<Key, Kind> = HashMap::default();
+    // Each round only adds markup, one call further from a mark.
+    for _ in 0..=sites.len() {
+        let mut next: HashMap<Key, Kind> = HashMap::default();
+        for site in &sites {
+            let (owner, method, host) = site.method(app);
+            let mut body = Body::of(app, &summaries, &none, owner, method, false);
+            body.host = host;
+            let kind = body.read_mixed(&mut method.body.clone());
+            // A name on both sides of the class: which one a call reaches is not known here.
+            next.entry((owner.clone(), method.name.clone())).and_modify(|k| if *k != kind { *k = Kind::Text }).or_insert(kind);
+        }
+        if next == summaries {
+            break;
+        }
+        summaries = next;
+    }
+    let mut answers = Vec::new();
+    let mut out = Vec::new();
+    for &site in &sites {
+        let (owner, method, host) = site.method(app);
+        let whole = |markup: bool| {
+            let mut body = Body::of(app, &summaries, &none, owner, method, markup);
+            body.host = host;
+            let mut e = method.body.clone();
+            let kind = body.read_mixed(&mut e);
+            (kind, e)
+        };
+        let (kind, plain) = whole(false);
+        // It calls a marked method and answers no markup: left as it was.
+        if !matches!(kind, Kind::Markup | Kind::Mixed) && !marks(&method.body) {
+            continue;
+        }
+        let name = method.name.as_str();
+        let mut safe = kind == Kind::Markup;
+        let mut twin = None;
+        if kind == Kind::Mixed {
+            let (_, shown) = whole(true);
+            // Its text is a number, or a literal with nothing to escape.
+            safe = shown == plain;
+            if !safe && !name.ends_with(['?', '!', '=']) {
+                twin = Some(MethodDef { name: Symbol::from(twin_name(name)), body: shown, ..method.clone() });
+            }
+        }
+        let singleton = method.receiver == MethodReceiver::Class;
+        let key = (owner.0.as_str().to_string(), name.to_string(), singleton);
+        if twin.is_some() {
+            out.push((site, plain, twin, Some(key.clone())));
+        } else {
+            out.push((site, plain, twin, None));
+        }
+        answers.push((key, safe));
+    }
+    for (site, plain, twin, key) in out {
+        app.html_safe_twins.extend(key);
+        match site {
+            Site::Model(m, i) => {
+                let body = &mut app.models[m].body;
+                if let ModelBodyItem::Method { method, .. } = &mut body[i] {
+                    method.body = plain;
+                }
+                // At the end: the other sites are held by position.
+                body.extend(twin.map(|method| ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true }));
+            }
+            Site::Class(c, i) => {
+                let methods = &mut app.library_classes[c].methods;
+                methods[i].body = plain;
+                methods.extend(twin);
+            }
+        }
+    }
+    answers
+}
+
 /// One helper body (or template), read top to bottom: `vars` is what each local holds at the point reached.
 struct Body<'a> {
     app: &'a App,
@@ -68,6 +223,7 @@ struct Body<'a> {
     returned: Kind,
     /// Whether the helper answers markup, so each value it returns is made so.
     markup: bool,
+    host: Host<'a>,
 }
 
 /// The helper parameters with a default that no call in the app passes, as `(helper, parameter)`.
@@ -199,6 +355,7 @@ impl<'a> Body<'a> {
             joined: HashSet::default(),
             returned: Kind::Empty,
             markup: false,
+            host: Host::Helper,
         }
     }
 
@@ -234,12 +391,27 @@ impl<'a> Body<'a> {
 
     /// Escape text where the body joins it to markup, and answer what the body returns.
     fn read(&mut self, body: &mut Expr) -> Kind {
-        let tail = self.flow(body, true);
-        match tail.join(std::mem::replace(&mut self.returned, Kind::Empty)) {
+        match self.read_mixed(body) {
             // Its text returns are made markup too, once it is known to answer some.
             Kind::Mixed | Kind::Markup => Kind::Markup,
             Kind::Empty => Kind::Text,
             other => other,
+        }
+    }
+
+    fn read_mixed(&mut self, body: &mut Expr) -> Kind {
+        let tail = self.flow(body, true);
+        tail.join(std::mem::replace(&mut self.returned, Kind::Empty))
+    }
+
+    /// What a bare call answers outside a helper.
+    fn own_call(&self, method: &Symbol, args: &[Expr]) -> Kind {
+        if self.summaries.contains_key(&(self.module.clone(), method.clone())) {
+            return self.answered(self.module, method, args);
+        }
+        match self.host {
+            Host::Class(lc) if answers_markup(method.as_str()) && lc.methods.iter().all(|m| m.name != *method) => Kind::Markup,
+            _ => Kind::Text,
         }
     }
 
@@ -555,9 +727,9 @@ impl<'a> Body<'a> {
                 let value = else_branch.as_deref().unwrap_or(body);
                 rescues.iter().fold(self.kind(value), |kind, clause| kind.join(self.kind(&clause.body)))
             }
-            ExprNode::Super { .. } if self.name.as_ref().is_some_and(|name| answers_markup(name.as_str())) => Kind::Markup,
+            ExprNode::Super { .. } if self.host == Host::Helper && self.name.as_ref().is_some_and(|name| answers_markup(name.as_str())) => Kind::Markup,
             // A template's block writes its own page text, escaped as it goes.
-            ExprNode::Yield { .. } => Kind::Markup,
+            ExprNode::Yield { .. } if self.host == Host::Helper => Kind::Markup,
             ExprNode::Send { recv: Some(recv), method, args, .. }
                 if method.as_str() == "call" && matches!(&*recv.node, ExprNode::Var { name, .. } if self.lambdas.contains_key(name)) =>
             {
@@ -582,6 +754,9 @@ impl<'a> Body<'a> {
         let name = method.as_str();
         let framework = |name: &str| if answers_markup(name) { Kind::Markup } else { Kind::Text };
         let Some(recv) = recv.filter(|r| !matches!(&*r.node, ExprNode::SelfRef)) else {
+            if self.host != Host::Helper {
+                return self.own_call(method, args);
+            }
             return match self.app_helper(method) {
                 Some(owner) => self.answered(&owner, method, args),
                 None => framework(name),
@@ -640,6 +815,12 @@ impl<'a> Body<'a> {
 
     /// The bare `tag` of `tag.div`.
     fn tag_builder(&self, recv: &Expr) -> bool {
+        let shadowed = match self.host {
+            Host::Helper => false,
+            Host::Model => true,
+            Host::Class(lc) => lc.methods.iter().any(|m| m.name.as_str() == "tag"),
+        };
+        !shadowed &&
         matches!(&*recv.node, ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "tag" && args.is_empty())
             && self.app_helper(&Symbol::from("tag")).is_none()
     }
@@ -786,6 +967,7 @@ impl<'a> Body<'a> {
                 self.escape(right);
             }
             ExprNode::Lit { value: Literal::Str { value } } if !value.contains(['<', '>', '&', '"', '\'']) => {}
+            _ if self.host != Host::Helper && matches!(&e.ty, Some(Ty::Int | Ty::Float)) => {}
             _ => {
                 let inner = std::mem::replace(e, Expr::new(e.span, ExprNode::Seq { exprs: vec![] }));
                 *e = escaped(inner);

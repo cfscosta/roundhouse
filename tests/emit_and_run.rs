@@ -17393,6 +17393,10 @@ mod preload_scope_order_app;
 mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
+#[path = "support/model_markup_app.rs"]
+mod model_markup_app;
+#[path = "emit_and_run/model_markup.rs"]
+mod model_markup;
 #[path = "support/data_attribute_app.rs"]
 mod data_attribute_app;
 #[path = "emit_and_run/data_attribute_values.rs"]

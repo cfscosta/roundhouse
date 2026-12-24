@@ -25,8 +25,9 @@
 //! a score, `"~"`, or `"&nbsp;".html_safe`; the two unmarked branches
 //! are a number and a tilde, so not escaping them renders identically.
 //! A method mixing marked markup with genuinely escapable user text
-//! would need per-branch tracking, which a view helper gets
-//! (`lower::markup_text`); a model's method is still taken whole.
+//! is read branch by branch (`lower::markup_text`): a view helper's text
+//! is escaped where it returns, and a model's method gets a copy that
+//! does so for the view to call.
 //!
 //! Views and CONTROLLERS are deliberately left alone, for the same
 //! reason in two places: a mark written at a call site is answered by
@@ -79,6 +80,15 @@ use crate::ident::Symbol;
 
 pub fn apply_html_safe_lowering(app: &mut App) {
     apply_filter_chain_h_exemption(app);
+    let components_of = components(app);
+    let read = |app: &App, lc: &crate::dialect::LibraryClass, m: &crate::dialect::MethodDef| {
+        !components_of.contains(lc.name.0.as_str())
+            && !app.helper_modules.contains(&lc.name)
+            && !from_source_gem(&app.sources, m)
+            && !from_view_helper(&app.sources, m)
+    };
+    let answers: crate::det::HashMap<(String, String, bool), bool> =
+        super::markup_text::apply_outside_helpers(app, &read).into_iter().collect();
     // Collect before rewriting: the marks are what is about to be erased.
     let mut safe: Vec<(String, Symbol, bool)> = Vec::new();
     let mut whole: Vec<(String, Symbol, bool)> = Vec::new();
@@ -88,7 +98,8 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         for item in &model.body {
             if let ModelBodyItem::Method { method, .. } = item {
                 let own = if singleton(method) { &class } else { &instance };
-                if returns_html_safe(&method.body, own) {
+                let key = (model.name.0.as_str().to_string(), method.name.as_str().to_string(), singleton(method));
+                if answers.get(&key).copied().unwrap_or_else(|| returns_html_safe(&method.body, own)) {
                     safe.push((model.name.0.as_str().to_string(), method.name.clone(), singleton(method)));
                 }
             }
@@ -97,7 +108,8 @@ pub fn apply_html_safe_lowering(app: &mut App) {
     for lc in &app.library_classes {
         for m in &lc.methods {
             let own = if singleton(m) { &class } else { &instance };
-            if returns_html_safe(&m.body, own) {
+            let key = (lc.name.0.as_str().to_string(), m.name.as_str().to_string(), singleton(m));
+            if answers.get(&key).copied().unwrap_or_else(|| returns_html_safe(&m.body, own)) {
                 safe.push((lc.name.0.as_str().to_string(), m.name.clone(), singleton(m)));
             }
             if wholly_html_safe(&m.body) {

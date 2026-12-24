@@ -2081,10 +2081,18 @@ pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         return None;
     }
     let (classes, singleton) = receiver_classes(r)?;
-    classes
-        .iter()
-        .all(|c| ctx.html_safe_methods.resolves_marked(c, method.as_str(), singleton))
-        .then(|| e.clone())
+    let marks = &ctx.html_safe_methods;
+    if classes.iter().all(|c| marks.resolves_marked(c, method.as_str(), singleton)) {
+        return Some(e.clone());
+    }
+    if !classes.iter().all(|c| marks.resolves_to_twin(c, method.as_str(), singleton)) {
+        return None;
+    }
+    let mut shown = e.clone();
+    if let ExprNode::Send { method, .. } = &mut *shown.node {
+        *method = Symbol::from(crate::lower::markup_text::twin_name(method.as_str()));
+    }
+    Some(shown)
 }
 
 /// The classes a receiver can be, when they are all known, and whether
@@ -3750,6 +3758,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             marked: [("Hat".to_string(), "to_html_label".to_string(), false)].into_iter().collect(),
+            twins: Default::default(),
         });
         ctx
     }
