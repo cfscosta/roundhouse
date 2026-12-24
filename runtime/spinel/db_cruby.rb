@@ -199,7 +199,10 @@ module Db
     # one process queue on the write permit (`exec`) and never reach
     # this; it is for a writer in ANOTHER process (a clustered Puma
     # sibling, a console, a migration).
-    db.busy_handler_timeout = 5000
+    busy_timeout = 5000
+    # >>> generated: database-timeout
+    # <<< generated: database-timeout
+    db.busy_handler_timeout = busy_timeout
     # The app's SQL functions (`create_function` / `create_aggregate`
     # in an initializer), per connection as Rails' adapter registers
     # them. Defined only when the app has some (runtime/sql_functions.rb

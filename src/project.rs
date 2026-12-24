@@ -6491,6 +6491,7 @@ fn ruby_family_runtime_files(
             ));
             apply_database_pragmas(&mut files, app);
             apply_database_pool_sizes(&mut files, app);
+            apply_database_config_options(&mut files, app);
             apply_jruby_gemfile(&mut files)?;
         }
     }
@@ -6659,6 +6660,7 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    apply_seeds_boot_require(&mut files);
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
     apply_ruby_gem_package(&mut files, app, "paper_trail")?;
@@ -8876,6 +8878,105 @@ fn apply_database_pool_sizes(files: &mut [(String, String)], app: &App) {
         }
         generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
         content.replace_range(mark..end, &generated);
+    }
+}
+
+/// Inject `config/database.yml`'s primary `timeout:` and `pragmas:` options
+/// into `runtime/active_record_db_config.rb` (for `HashConfig#configuration_hash`)
+/// and `runtime/db*.rb` (for SQLite's `busy_handler_timeout`).
+fn apply_database_config_options(files: &mut [(String, String)], app: &App) {
+    if !app.database_timeouts.is_empty() || !app.database_pragma_options.is_empty() {
+        const MARK: &str = "# >>> generated: database-config-options\n";
+        const TAIL_MARK: &str = "# <<< generated: database-config-options\n";
+        let mut envs: Vec<String> = app
+            .database_timeouts
+            .iter()
+            .map(|(e, _)| e.clone())
+            .chain(app.database_pragma_options.iter().map(|(e, _)| e.clone()))
+            .collect();
+        envs.sort();
+        envs.dedup();
+        for (path, content) in files.iter_mut() {
+            if path != "runtime/active_record_db_config.rb" {
+                continue;
+            }
+            let Some(mark) = content.find(MARK) else { continue };
+            let line_start = content[..mark].rfind('\n').map_or(0, |i| i + 1);
+            let indent = content[line_start..mark].to_string();
+            let Some(rel_end) = content[mark..].find(TAIL_MARK) else { continue };
+            let end = mark + rel_end + TAIL_MARK.len();
+            let mut generated = format!("{MARK}{indent}case env\n");
+            for env in &envs {
+                let names = if env == "development" {
+                    format!("{}, \"\"", crate::emit::ruby::expr::ruby_str_literal(env))
+                } else {
+                    crate::emit::ruby::expr::ruby_str_literal(env)
+                };
+                generated.push_str(&format!("{indent}when {names}\n"));
+                if let Some((_, timeout)) = app.database_timeouts.iter().find(|(e, _)| e == env) {
+                    generated.push_str(&format!("{indent}  opts[:timeout] = {timeout}\n"));
+                }
+                if let Some((_, pragmas)) = app.database_pragma_options.iter().find(|(e, _)| e == env) {
+                    let pairs: Vec<String> = pragmas
+                        .iter()
+                        .map(|(k, v)| {
+                            let val = match v {
+                                crate::database::PragmaValue::Bool(b) => b.to_string(),
+                                crate::database::PragmaValue::Int(n) => n.to_string(),
+                                crate::database::PragmaValue::Str(s) => crate::emit::ruby::expr::ruby_str_literal(s),
+                            };
+                            format!("{} => {val}", crate::emit::ruby::expr::ruby_str_literal(k))
+                        })
+                        .collect();
+                    generated.push_str(&format!("{indent}  opts[:pragmas] = {{ {} }}\n", pairs.join(", ")));
+                }
+            }
+            generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
+            content.replace_range(mark..end, &generated);
+        }
+    }
+    if !app.database_timeouts.is_empty() {
+        const MARK: &str = "# >>> generated: database-timeout\n";
+        const TAIL_MARK: &str = "# <<< generated: database-timeout\n";
+        for (path, content) in files.iter_mut() {
+            if !path.starts_with("runtime/db") || !path.ends_with(".rb") {
+                continue;
+            }
+            let Some(mark) = content.find(MARK) else { continue };
+            let line_start = content[..mark].rfind('\n').map_or(0, |i| i + 1);
+            let indent = content[line_start..mark].to_string();
+            let Some(rel_end) = content[mark..].find(TAIL_MARK) else { continue };
+            let end = mark + rel_end + TAIL_MARK.len();
+            let mut generated = format!("{MARK}{indent}case Rails.env_name.to_s\n");
+            for (env, ms) in &app.database_timeouts {
+                let names = if env == "development" {
+                    format!("{}, \"\"", crate::emit::ruby::expr::ruby_str_literal(env))
+                } else {
+                    crate::emit::ruby::expr::ruby_str_literal(env)
+                };
+                generated.push_str(&format!("{indent}when {names}\n{indent}  busy_timeout = {ms}\n"));
+            }
+            generated.push_str(&format!("{indent}end\n{indent}{TAIL_MARK}"));
+            content.replace_range(mark..end, &generated);
+        }
+    }
+}
+
+/// Require `db/seeds.rb` from `boot.rb` when the app ships seeds, so
+/// `Rails.application.load_seed` reaches `Seeds.run` in both serving and tests.
+fn apply_seeds_boot_require(files: &mut [(String, String)]) {
+    if !files.iter().any(|(p, _)| p == "db/seeds.rb") {
+        return;
+    }
+    let req = "require_relative \"db/seeds\"\n";
+    let anchor = "require_relative \"app/models\"\n";
+    for (path, boot) in files.iter_mut() {
+        if path != "boot.rb" || boot.contains(req) {
+            continue;
+        }
+        if let Some(at) = boot.find(anchor) {
+            boot.insert_str(at + anchor.len(), req);
+        }
     }
 }
 
@@ -13803,6 +13904,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // is read in later, by `ruby_family_runtime_files`.
     apply_database_pragmas(&mut files, app);
     apply_database_pool_sizes(&mut files, app);
+    apply_database_config_options(&mut files, app);
+    apply_seeds_boot_require(&mut files);
     apply_database_routes(&mut files, app);
     apply_attachable_locate(&mut files, app);
     // Same reason: both lanes require `runtime/job_registry.rb`.

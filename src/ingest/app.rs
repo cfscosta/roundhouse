@@ -2382,30 +2382,56 @@ end
                 }
             }
         }
-        // App-defined config keys — `config.app_version = …` in
-        // application.rb or an initializer, read back as
-        // `Rails.application.config.app_version`. Rails' config object
-        // takes arbitrary keys, so the assignment IS the definition;
-        // each becomes a reader on this reopen and `lower::config_reader`
-        // rewrites the reads. Framework keys are skipped: they either
-        // already have a synthesized reader above (`time_zone`) or are
-        // the railtie noise ingest deliberately does not model.
+        // App-defined config keys — `config.app_version = …` / `config.x.* = …`
+        // in application.rb, config/environments/<env>.rb, or an initializer,
+        // read back as `Rails.application.config.<key>`. Rails' config object
+        // takes arbitrary keys, so the assignment IS the definition; each
+        // becomes a reader on this reopen and `lower::config_reader` rewrites
+        // the reads. Framework keys are skipped: they either already have a
+        // synthesized reader above (`time_zone`) or are the railtie noise
+        // ingest deliberately does not model.
         {
-            let mut sources: Vec<(String, Vec<u8>)> = vec![(
-                dir.join("config/application.rb").display().to_string(),
-                source.clone(),
-            )];
+            let app_path = dir.join("config/application.rb").display().to_string();
+            let mut initializers: Vec<(String, Vec<u8>)> = Vec::new();
             let init_dir = dir.join("config/initializers");
             if vfs.is_dir(&init_dir) {
                 for entry in read_rb_files(vfs, &init_dir)? {
                     if let Ok(bytes) = vfs.read(&entry) {
-                        sources.push((entry.display().to_string(), bytes));
+                        initializers.push((entry.display().to_string(), bytes));
                     }
                 }
             }
-            let mut assignments: Vec<(Vec<String>, String)> = Vec::new();
-            for (path, bytes) in &sources {
-                assignments.extend(extract_config_assignments(bytes, path));
+            let env_dir = dir.join("config/environments");
+            let mut environments: Vec<(String, String, Vec<u8>)> = Vec::new();
+            if vfs.is_dir(&env_dir) {
+                let mut paths = read_rb_files(vfs, &env_dir)?;
+                paths.sort();
+                for entry in paths {
+                    if let Some(env) = entry.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                        && let Ok(bytes) = vfs.read(&entry)
+                    {
+                        environments.push((env, entry.display().to_string(), bytes));
+                    }
+                }
+            }
+            // Collect all distinct keys across application.rb, environments/*.rb,
+            // and initializers/*.rb in discovery order.
+            let mut all_assignments: Vec<(Vec<String>, String)> = Vec::new();
+            let app_assignments = extract_config_assignments(&source, &app_path);
+            all_assignments.extend(app_assignments.iter().cloned());
+            for (_, path, bytes) in &environments {
+                all_assignments.extend(extract_config_assignments(bytes, path));
+            }
+            for (path, bytes) in &initializers {
+                all_assignments.extend(extract_config_assignments(bytes, path));
+            }
+            let mut unique_keys: Vec<(Vec<String>, String)> = Vec::new();
+            let mut seen_names: crate::det::HashSet<String> = crate::det::HashSet::default();
+            for (segments, value) in &all_assignments {
+                let name = segments.join("_");
+                if seen_names.insert(name) {
+                    unique_keys.push((segments.clone(), value.clone()));
+                }
             }
             // ONCE PER PROCESS. An initializer runs at boot, so the
             // value an assignment writes is built one time and every
@@ -2419,29 +2445,73 @@ end
             // pool it could see, never saw the tasks.
             //
             // Three methods per leaf. `<key>__build` is the expression
-            // verbatim (app code; the analyzer types it, and
-            // `lower::config_reader` reads the reader's type off it).
+            // (or per-environment program in Rails boot order: application ->
+            // environment -> initializers), typed by the analyzer so
+            // `lower::config_reader` reads the reader's type off it.
             // `<key>` builds once under the lock into a per-key slot and
-            // answers it. `<key>=` is the write a test makes
-            // (campfire's `test_helper` replaces the pool before every
-            // test). The slot is a one-element Array constant, not an
-            // ivar: `Rails.application` constructs its object per call,
-            // so instance state would not survive two reads — and the
-            // single-element-Array holder is the shape every stub slot
-            // in the runtime already uses, typed by its push on spinel.
+            // answers it. `<key>=` is the write a test makes.
             let mut slots: Vec<(String, String)> = Vec::new();
-            for (segments, value) in &assignments {
+            for (segments, raw_value) in &unique_keys {
                 let name = segments.join("_");
                 if FRAMEWORK_CONFIG_KEYS.contains(&name.as_str())
                     || methods.iter().any(|m| m.name.as_str() == name)
                 {
                     continue;
                 }
+                let app_prog = setting_program(&source, &app_path, segments);
+                let env_progs: Vec<(&str, String)> = environments
+                    .iter()
+                    .filter_map(|(env, path, bytes)| {
+                        setting_program(bytes, path, segments).map(|p| (env.as_str(), p))
+                    })
+                    .collect();
+                let init_progs: Vec<String> = initializers
+                    .iter()
+                    .filter_map(|(path, bytes)| setting_program(bytes, path, segments))
+                    .collect();
+                // Simple single-source assignment with no locals or env overrides:
+                // emit the direct expression so type inference stays exact.
+                let simple_app_only = env_progs.is_empty()
+                    && init_progs.is_empty()
+                    && app_prog.as_deref().is_some_and(|p| p.trim() == format!("__value = {}", raw_value.trim()));
+                let simple_init_only = app_prog.is_none()
+                    && env_progs.is_empty()
+                    && init_progs.len() == 1
+                    && init_progs[0].trim() == format!("__value = {}", raw_value.trim());
+                let (helpers, build_body) = if simple_app_only || simple_init_only {
+                    (String::new(), format!("  {raw_value}"))
+                } else {
+                    let mut helpers = String::new();
+                    let mut source_call = |program: String| {
+                        let index = helpers.matches("\ndef ").count() + usize::from(helpers.starts_with("def "));
+                        helpers.push_str(&format!("def {name}__from_{index}(__value)\n{program}__value\nend\n"));
+                        format!("{name}__from_{index}")
+                    };
+                    let from_app = app_prog.map(&mut source_call);
+                    let mut arms = String::new();
+                    for (env, prog) in env_progs {
+                        let helper = source_call(prog);
+                        arms.push_str(&format!("  when {env:?}\n    __value = {helper}(__value)\n"));
+                    }
+                    let from_inits: Vec<String> = init_progs.into_iter().map(&mut source_call).collect();
+                    let mut body = match from_app {
+                        Some(helper) => format!("  __value = {helper}(nil)\n"),
+                        None => String::from("  __value = nil\n"),
+                    };
+                    if !arms.is_empty() {
+                        body.push_str(&format!("  case Rails.env.to_s\n{arms}  end\n"));
+                    }
+                    for helper in from_inits {
+                        body.push_str(&format!("  __value = {helper}(__value)\n"));
+                    }
+                    body.push_str("  __value");
+                    (helpers, body)
+                };
                 let slot = format!("{}_SLOT", name.to_uppercase());
                 if let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
-                    "def {name}__build\n  {value}\nend\n\
-                     def {name}\n  slot = {slot}\n  CONFIG_LOCK.synchronize do\n    slot.push({name}__build) if slot.empty?\n  end\n  slot[0]\nend\n\
-                     def {name}=(value)\n  CONFIG_LOCK.synchronize do\n    {slot}.clear\n    {slot}.push(value)\n  end\n  value\nend\n"
+                    "{helpers}def {name}__build\n{build_body}\nend\n\
+                     def {name}\n  slot = {slot}\n  if slot.empty?\n    if CONFIG_LOCK.owned?\n      slot.push({name}__build)\n    else\n      CONFIG_LOCK.synchronize do\n        slot.push({name}__build) if slot.empty?\n      end\n    end\n  end\n  slot[0]\nend\n\
+                     def {name}=(value)\n  if CONFIG_LOCK.owned?\n    {slot}.clear\n    {slot}.push(value)\n  else\n    CONFIG_LOCK.synchronize do\n      {slot}.clear\n      {slot}.push(value)\n    end\n  end\n  value\nend\n"
                 )) {
                     methods.append(&mut synth);
                     slots.push((name, slot));
@@ -2473,12 +2543,15 @@ end
             {
                 use std::collections::BTreeMap;
                 let mut groups: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
-                for (segments, _) in &assignments {
+                for (segments, _) in &unique_keys {
                     if segments.len() >= 2 {
-                        groups
+                        let entry = groups
                             .entry(segments[..segments.len() - 1].to_vec())
-                            .or_default()
-                            .push(segments[segments.len() - 1].clone());
+                            .or_default();
+                        let leaf = &segments[segments.len() - 1];
+                        if !entry.contains(leaf) {
+                            entry.push(leaf.clone());
+                        }
                     }
                 }
                 let prefixes: Vec<Vec<String>> = groups.keys().cloned().collect();
@@ -2635,6 +2708,8 @@ end
     // `config/database.yml`'s `pragmas:`, run on each connection after
     // the Db shim's own (see `database_yml`).
     app.database_pragmas = super::database_yml::database_pragmas(vfs, dir);
+    app.database_pragma_options = super::database_yml::database_pragma_options(vfs, dir);
+    app.database_timeouts = super::database_yml::database_timeouts(vfs, dir);
     // Its pool size, the connections a test's threads can hold at once.
     app.database_pool_sizes = super::database_yml::database_pool_sizes(vfs, dir);
     // Its configurations, resolved at build time; registered as a source

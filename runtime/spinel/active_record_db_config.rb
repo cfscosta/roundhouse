@@ -30,6 +30,19 @@
 # (`project::RUBY_SPINEL_ONLY_METHODS`).
 module ActiveRecord
   module DatabaseConfigurations
+    # Per-environment primary database options (`timeout:`, `pragmas:`) read
+    # from `config/database.yml` (`project::apply_database_config_options`).
+    def self.default_options_for(env_name, adapter)
+      opts = {}
+      env = env_name.to_s
+      # >>> generated: database-config-options
+      # <<< generated: database-config-options
+      if !opts.key?(:timeout) && adapter.to_s.include?("sqlite")
+        opts[:timeout] = 5000
+      end
+      opts
+    end
+
     class HashConfig
       # `new(env, name, database, adapter)` is what `connection_db_config`
       # builds. `new(env, name, configuration_hash)` is what a test writes
@@ -66,8 +79,13 @@ module ActiveRecord
       end
 
       def configuration_hash
-        return @configuration unless @configuration.nil?
-        { "adapter" => @adapter, "database" => @database }
+        unless @configuration.nil?
+          out = {}
+          @configuration.each { |k, v| out[k.is_a?(String) ? k.to_sym : k] = v }
+          return out
+        end
+        opts = ActiveRecord::DatabaseConfigurations.default_options_for(@env_name, @adapter)
+        { adapter: @adapter, database: @database }.merge(opts)
       end
 
       def schema_dump(_format = nil)

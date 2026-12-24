@@ -28,6 +28,15 @@ use serde::{Deserialize, Serialize};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
 
+/// A typed pragma value read from `config/database.yml`'s `pragmas:` mapping,
+/// preserving YAML scalar kinds for `HashConfig#configuration_hash[:pragmas]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PragmaValue {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
 /// The adapter a configuration names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
