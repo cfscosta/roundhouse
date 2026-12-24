@@ -32,7 +32,10 @@ module ActiveSupport
   # `String#remove(*patterns)` — literal substring delete, not a Regexp
   # rewrite. Patterns that are not strings are stringified once.
   def self.remove(text, pattern)
-    text.to_s.split(pattern.to_s).join("")
+    s = text.to_s
+    # Not split by " ", which splits at tabs and newlines too.
+    return s.gsub(" ", "") if pattern.to_s == " "
+    s.split(pattern.to_s).join("")
   end
 
   # `String#strip_heredoc`: Rails removes `scan(/^[ \t]*(?=\S)/).min` from each line's start,
@@ -79,7 +82,8 @@ module ActiveSupport
   def self.humanize(text)
     raise NoMethodError, "undefined method 'humanize' for nil" if text.nil?
     s = text.to_s.tr("_", " ").lstrip
-    s = s[0, s.length - 3].to_s if s.end_with?(" id")
+    # Not " id" alone: Rails keeps the one in "employee id".
+    s = s[0, s.length - 3].to_s if s.end_with?(" id") && text.to_s.end_with?("_id")
     s = s.downcase
     return s if s.empty?
     s[0].to_s.upcase + s[1, s.length - 1].to_s
