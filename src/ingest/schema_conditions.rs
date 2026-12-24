@@ -19,6 +19,10 @@ pub(super) fn settled(source: &[u8], body: Node<'_>, table: &Table) -> Option<Ve
     for statement in flatten_statements(body) {
         let Some(kept) = branch(&statement, table) else { continue };
         let at = statement.location();
+        // A heredoc's lines stand after the statement that opens it, and would be left as code.
+        if kept.is_none() && source[at.start_offset()..at.end_offset()].windows(2).any(|w| w == b"<<") {
+            continue;
+        }
         for i in at.start_offset()..at.end_offset() {
             if out[i] != b'\n' && !kept.as_ref().is_some_and(|k| k.contains(&i)) {
                 out[i] = b' ';

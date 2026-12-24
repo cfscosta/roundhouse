@@ -39,6 +39,7 @@ fn a_condition_the_schema_does_not_settle_stays_reported() {
     for body in [
         "  validates :title, presence: true if column_names.include?(ENV[\"COLUMN\"])\n",
         "  validates :title, presence: true if column_names.include?(\"title\") && ENV[\"STRICT\"]\n",
+        "  validates :title, presence: { message: <<~TEXT } if column_names.include?(\"missing\")\n    is needed\n  TEXT\n",
         // Rails' list leaves the ignored one out.
         "  self.ignored_columns = [\"title\"]\n  validates :title, presence: true if column_names.include?(\"title\")\n",
     ] {
