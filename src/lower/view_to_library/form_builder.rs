@@ -5041,11 +5041,10 @@ fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr)]) {
         };
         // `data: { confirm: … }` fans out to `data-<key>` attributes at
         // COMPILE time (Rails walks the hash at request time). A
-        // non-literal value gets the runtime nil-guard Rails has —
-        // `unless dv.nil?` — as an inline conditional part, so a nil
+        // non-literal value goes through `nested_tag_attr`, so a nil
         // `confirm` drops the whole attribute instead of rendering
         // `data-confirm=""` (lobsters' link_post passes `confirm`
-        // through optionally).
+        // through optionally), and a list is written as JSON.
         // `aria:` fans out by the SAME rule Rails applies to `data:`
         // (`aria: { label: … }` → `aria-label="…"`), and this loop had
         // only ever handled `data`. An `aria:` hash therefore reached
@@ -5070,44 +5069,9 @@ fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr)]) {
                     // builder uses); it kept the underscores, so every
                     // multi-word Stimulus target on a form input was
                     // silently inert.
-                    let attr_name = format!(
-                        " {}-{}=\"",
-                        key.as_str(),
-                        dkey.as_str().replace('_', "-")
-                    );
-                    if matches!(&*dv.node, ExprNode::Lit { value: Literal::Str { .. } }) {
-                        parts.push(InterpPart::Text { value: attr_name });
-                        parts.push(InterpPart::Expr {
-                            expr: view_helpers_call("html_escape", vec![dv.clone()]),
-                        });
-                        parts.push(InterpPart::Text { value: "\"".to_string() });
-                    } else {
-                        let rendered = string_interp(vec![
-                            InterpPart::Text { value: attr_name },
-                            InterpPart::Expr {
-                                expr: view_helpers_call(
-                                    "html_escape",
-                                    vec![lit_str_coerce(dv.clone())],
-                                ),
-                            },
-                            InterpPart::Text { value: "\"".to_string() },
-                        ]);
-                        parts.push(InterpPart::Expr {
-                            expr: Expr::new(
-                                Span::synthetic(),
-                                ExprNode::If {
-                                    cond: send(
-                                        Some(dv.clone()),
-                                        "nil?",
-                                        Vec::new(),
-                                        None,
-                                        false,
-                                    ),
-                                    then_branch: lit_str(String::new()),
-                                    else_branch: rendered,
-                                },
-                            ),
-                        });
+                    let attr_name = format!("{}-{}", key.as_str(), dkey.as_str().replace('_', "-"));
+                    if !matches!(&*dv.node, ExprNode::Lit { value: Literal::Nil }) {
+                        super::attr_parts::push_nested_attr(parts, &attr_name, dv);
                     }
                 }
                 continue;

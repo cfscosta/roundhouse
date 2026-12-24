@@ -1051,6 +1051,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "void_tag"
             | "content_tag"
             | "tag_attr"
+            | "nested_tag_attr"
             | "link_to"
             | "link_to_if"
             | "link_to_unless"
@@ -1716,11 +1717,17 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // the TS pipeline; was previously missing from spinel emit.
     let seeds_funcs = crate::lower::lower_seeds_to_library_functions(app);
     if !seeds_funcs.is_empty() {
-        files.extend(library::emit_module_file_pair(
+        let mut pair = library::emit_module_file_pair(
             &seeds_funcs,
             app,
             PathBuf::from("db/seeds.rb"),
-        ));
+        );
+        if let Some(seeds_rb) = pair.iter_mut().find(|f| f.path == PathBuf::from("db/seeds.rb")) {
+            seeds_rb.content.push_str(
+                "\nmodule Rails\n  class Application\n    def load_seed\n      Seeds.run\n      nil\n    end\n  end\nend\n",
+            );
+        }
+        files.extend(pair);
     }
 
     // Lower fixtures up-front so the test_helper renderer can list them
@@ -3112,6 +3119,23 @@ unless Object.method_defined?(:stub)
 end
 "#,
         );
+        if !names.is_empty() {
+            out.push_str("\nclass TestBase\n");
+            for name in &names {
+                let stem = fixture_file_stem(name);
+                writeln!(
+                    out,
+                    "  unless method_defined?(:{stem})\n\
+                     \x20   def {stem}(*names)\n\
+                     \x20     return {name}.public_send(names[0]) if names.length == 1\n\
+                     \x20     names.map {{ |n| {name}.public_send(n) }}\n\
+                     \x20   end\n\
+                     \x20 end"
+                )
+                .unwrap();
+            }
+            out.push_str("end\n");
+        }
     }
     out
 }
