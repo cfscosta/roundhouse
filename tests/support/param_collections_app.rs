@@ -11,7 +11,8 @@ pub fn app() -> Overlay {
   def show
     ids = params[:q][:ids].compact_blank.map(&:to_i)
     names = params[:q][:rows].pluck(:name)
-    pairs = params[:q][:rows].pluck(:id, :name)
+    key = :id
+    pairs = params[:q][:rows].pluck(key, "name")
     kept = params[:q][:h].compact_blank
     render plain: [ids.sum, names.join("+"), pairs.map { |pair| pair.join(":") }.join("+"), kept.keys.join("+")].join(",")
   end
