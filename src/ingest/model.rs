@@ -909,6 +909,10 @@ pub(super) fn type_alias_methods(app: &mut crate::App) {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
             let [to, from] = args.as_slice() else { continue };
             let (Some(new), Some(old), "alias_method") = (name(to), name(from), method.as_str()) else { continue };
+            // Not an alias to itself, which Ruby leaves alone: its forwarder would call itself.
+            if new == old {
+                continue;
+            }
             // Not a def of this body, which was copied already unless it calls `super`: a renamed copy would reach its own.
             if model.body[..i].iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. }
                 if method.name == old && method.receiver == crate::dialect::MethodReceiver::Instance))
@@ -6607,6 +6611,7 @@ fn parse_primary_key_decl(stmt: &Node<'_>, constants: &EnumConstants, owners: &[
 /// table singular in front (`Rule::Condition::Note` is `rule_condition_notes`), or `None` for the bare default.
 fn nested_table(name: &str, prefix: &str, schema: &Schema, bases: &super::library_class::ModelBases) -> Option<String> {
     let (parent, _) = name.rsplit_once("::")?;
+    let parent = bases.table_owner(parent);
     let parent_table = match bases.concrete_model_table(parent)? {
         Some(declared) => declared.to_string(),
         None => nested_table(parent, prefix, schema, bases).unwrap_or_else(|| format!("{prefix}{}", crate::naming::rails_table_name(parent))),
