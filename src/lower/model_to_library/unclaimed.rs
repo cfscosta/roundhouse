@@ -50,6 +50,30 @@ pub(crate) fn unclaimed_calls(model: &Model, schema: &Schema) -> Vec<Unclaimed> 
     calls(model, schema, None)
 }
 
+/// A statement that leaves the program as it is, wherever it stands.
+fn changes_nothing(expr: &crate::expr::Expr) -> bool {
+    let ExprNode::Send { recv, method, args, .. } = &*expr.node else { return false };
+    let value = |wanted: &dyn Fn(&Literal) -> bool| matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value } if wanted(value)));
+    match method.as_str() {
+        // A bare visibility keyword is a marker for the `def`s after it (the method walk reads it as one).
+        "private" | "protected" | "public" => recv.is_none(),
+        // It restricts access from outside the class, which a program that runs on Rails never makes.
+        "private_constant" => true,
+        // Rails' own default (no `config.active_record.strict_loading_by_default`).
+        "strict_loading_by_default=" => recv.is_some() && value(&|v| matches!(v, Literal::Bool { value: false })),
+        // Rails' own default too.
+        "inheritance_column=" => {
+            recv.is_some()
+                && value(&|v| match v {
+                    Literal::Str { value } => value == "type",
+                    Literal::Sym { value } => value.as_str() == "type",
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Each declaration written in a branch of an `if` or a `case` that is a statement of the body: no pass reads one there.
 fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
     fn branch(e: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
@@ -57,14 +81,14 @@ fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
         let claimed = e.decisions & (BODY_STATEMENT | CONCERN_PREPEND | INHERITED_VISIBILITY | REPLAYED_CLASS_BODY) != 0;
         // Not here: `lower::encrypts` refuses one under a condition itself.
         let refused = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "encrypts");
-        if claimed || refused || e.diagnostic().is_some() || crate::ingest::database_ownership::claims_model_statement(e) {
+        if claimed || refused || changes_nothing(e) || e.diagnostic().is_some() || crate::ingest::database_ownership::claims_model_statement(e) {
             return;
         }
         match &*e.node {
             ExprNode::Seq { exprs } => exprs.iter().for_each(|e| branch(e, out)),
             ExprNode::Send { recv, method, .. }
                 if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
-                    && !matches!(method.as_str(), "raise" | "require" | "require_relative" | "puts" | "warn" | "private" | "protected" | "public" | "private_constant") =>
+                    && !matches!(method.as_str(), "raise" | "require" | "require_relative" | "puts" | "warn" | "==" | "!=" | "===") =>
             {
                 out.push(Unclaimed {
                     span: e.span,
@@ -158,19 +182,6 @@ fn calls(
             if crate::lower::sti_scope::turns_sti_off(expr).is_some() {
                 continue;
             }
-            // `false` is Rails' own default (no `config.active_record.strict_loading_by_default`), so writing it changes nothing.
-            if name == "strict_loading_by_default="
-                && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: Literal::Bool { value: false } }))
-            {
-                continue;
-            }
-            // `"type"` is Rails' own default, so writing it changes nothing.
-            if name == "inheritance_column="
-                && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: Literal::Str { value } } if value == "type")
-                    || matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "type"))
-            {
-                continue;
-            }
             // Literal table settings are consumed by ingest::model's
             // explicit_class_setting; dynamic values remain unsupported.
             if matches!(&*recv.node, ExprNode::SelfRef)
@@ -181,13 +192,7 @@ fn calls(
                 continue;
             }
         }
-        // A bare visibility keyword is a marker for the `def`s after
-        // it (the method walk reads it as one); it is not a DSL call.
-        if recv.is_none() && matches!(name, "private" | "protected" | "public") {
-            continue;
-        }
-        // `private_constant` restricts access from outside the class, which a program that runs on Rails never makes.
-        if name == "private_constant" {
+        if changes_nothing(expr) {
             continue;
         }
         // `attr_accessor`/`attr_reader`/`attr_writer` — claimed by
