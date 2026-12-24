@@ -2126,6 +2126,9 @@ fn emit_send(
         }
         match crate::emit::shared::ops::classify_binop(method) {
             crate::emit::shared::ops::BinopCase::NativeInfix(op) => {
+                if let Some(divides) = crate::emit::shared::operand::floors(op, r, &args[0]) {
+                    return format!("{}({}, {})", if divides { "Math.floorDiv" } else { "Math.floorMod" }, emit_expr(r), args_s[0]);
+                }
                 let left = crate::emit::shared::operand::grouped_operand(op, r, false, emit_expr(r));
                 let right = crate::emit::shared::operand::grouped_operand(op, &args[0], true, args_s[0].clone());
                 return format!("{left} {op} {right}");

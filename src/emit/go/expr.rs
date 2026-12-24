@@ -1655,6 +1655,9 @@ pub(super) fn emit_send(
                     format!("({rhs} == nil || {lhs} != *{rhs})")
                 };
             }
+            if let Some(divides) = crate::emit::shared::operand::floors(method, r, &args[0]) {
+                return format!("{}({}, {})", if divides { "RhFloorDiv" } else { "RhFloorMod" }, emit_expr(ctx, r), args_s[0]);
+            }
             return format!("{lhs} {op} {grouped_rhs}");
         }
     }

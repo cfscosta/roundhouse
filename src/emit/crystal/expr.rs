@@ -1704,6 +1704,8 @@ pub(super) fn emit_send_base(
         (Some(r), op) if is_binary_operator(op) && args_s.len() == 1 => {
             let left = crate::emit::shared::operand::grouped_operand(op, r, false, emit_expr(r));
             let right = crate::emit::shared::operand::grouped_operand(op, &args[0], true, args_s[0].clone());
+            // Not `/`, which answers a Float for two Integers; `//` floors as Ruby's does, and so does its `%`.
+            let op = if crate::emit::shared::operand::floors(op, r, &args[0]) == Some(true) { "//" } else { op };
             format!("{left} {op} {right}")
         }
         (Some(r), name) if is_setter_method(name) && args_s.len() == 1 => {

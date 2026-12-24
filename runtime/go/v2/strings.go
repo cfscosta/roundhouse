@@ -106,3 +106,21 @@ func RhLast[T any](xs []T) T {
 	}
 	return xs[len(xs)-1]
 }
+
+// RhFloorDiv and RhFloorMod are Ruby's Integer#/ and #%: the quotient is
+// floored and the remainder takes the divisor's sign. Go's own truncate.
+func RhFloorDiv[T ~int | ~int64](a, b T) T {
+	q := a / b
+	if a%b != 0 && (a < 0) != (b < 0) {
+		return q - 1
+	}
+	return q
+}
+
+func RhFloorMod[T ~int | ~int64](a, b T) T {
+	m := a % b
+	if m != 0 && (m < 0) != (b < 0) {
+		return m + b
+	}
+	return m
+}

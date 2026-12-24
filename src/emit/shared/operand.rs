@@ -93,6 +93,16 @@ pub fn grouped_operand(parent: &str, operand: &Expr, right: bool, emitted: Strin
     if needs { format!("({emitted})") } else { emitted }
 }
 
+/// An Integer's `/` or `%` by an Integer, which Ruby floors (`-7 / 2` is -4, `-7 % 3` is 2) and most targets' own operator
+/// does not: `Some(true)` for the division.
+pub fn floors(method: &str, lhs: &Expr, rhs: &Expr) -> Option<bool> {
+    match method {
+        "/" if matches!(super::div_pow::classify_div_pow(lhs, rhs), super::div_pow::DivPowCase::IntFloor) => Some(true),
+        "%" if matches!(super::modulo::classify_modulo(lhs, rhs), super::modulo::ModuloCase::IntFloor) => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether the text is one parenthesized expression already.
 fn is_wrapped(s: &str) -> bool {
     if !s.starts_with('(') || !s.ends_with(')') {

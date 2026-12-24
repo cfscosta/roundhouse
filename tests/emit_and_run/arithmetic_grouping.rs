@@ -26,12 +26,12 @@ fn text_of(dir: &std::path::Path, out: &mut String) {
 fn a_grouped_operand_keeps_its_parentheses() {
     // Each target's `id`, the suffix of its Integer literals, and its remainder where that is a call.
     let cases = [
-        (BuildTarget::CSharp, "this.Id", "L", None),
-        (BuildTarget::Go, "self.ID", "", None),
+        (BuildTarget::CSharp, "this.Id", "L", Some("RhRuntime.FloorMod(this.Id + 2L, 7L)")),
+        (BuildTarget::Go, "self.ID", "", Some("RhFloorMod(self.ID + 2, 7)")),
         (BuildTarget::Rust, "self.id()", "_i64", Some("(self.id() + 2_i64, 7_i64)")),
         (BuildTarget::Crystal, "id.not_nil!", "_i64", None),
-        (BuildTarget::Kotlin, "this.id", "L", None),
-        (BuildTarget::Swift, "self.id", "", None),
+        (BuildTarget::Kotlin, "this.id", "L", Some("Math.floorMod(this.id + 2L, 7L)")),
+        (BuildTarget::Swift, "self.id", "", Some("RhInt.floorMod(self.id + 2, 7)")),
         (BuildTarget::Elixir, "record.id", "", Some("Integer.mod(record.id + 2, 7)")),
     ];
     for (target, id, s, remainder) in cases {
@@ -49,5 +49,28 @@ fn a_grouped_operand_keeps_its_parentheses() {
             assert!(text.contains(&want), "{target:?}: no `{want}`");
         }
         assert!(!text.contains(&format!("({id} * 5{s})")), "{target:?}: parentheses that say nothing");
+    }
+}
+
+/// Ruby floors an Integer's `/` and `%`: `-7 / 2` is -4 and `-7 % 3` is 2. Four targets truncated both, and Crystal's `/`
+/// answers a Float.
+#[test]
+fn an_integer_s_division_floors() {
+    let cases = [
+        (BuildTarget::CSharp, "RhRuntime.FloorDiv(this.Id - 9L, 2L)"),
+        (BuildTarget::Go, "RhFloorDiv(self.ID - 9, 2)"),
+        (BuildTarget::Crystal, "(id.not_nil! - 9_i64) // 2_i64"),
+        (BuildTarget::Kotlin, "Math.floorDiv(this.id - 9L, 2L)"),
+        (BuildTarget::Swift, "RhInt.floorDiv(self.id - 9, 2)"),
+        (BuildTarget::Elixir, "Integer.floor_div(record.id - 9, 2)"),
+    ];
+    for (target, want) in cases {
+        let (dir, errors) = emit_and_run::real_blog()
+            .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  def zz_half = (id - 9) / 2\n")
+            .emit(target);
+        assert!(errors.is_empty(), "{target:?}: {errors:?}");
+        let mut text = String::new();
+        text_of(&dir, &mut text);
+        assert!(text.contains(want), "{target:?}: no `{want}`");
     }
 }
