@@ -1,11 +1,10 @@
 # frozen_string_literal: true
-# Rails' request-parameter builder, for the spinel lane: a query string
-# or urlencoded body into the nested params a controller reads.
+# The CGI and Spinel HTTP servers use this Rails request-parameter
+# builder for query strings and URL-encoded bodies.
 #
 # A port of actionpack's `ActionDispatch::QueryParser.each_pair` (split
 # and decode) and `ActionDispatch::ParamBuilder#store_nested_param`
-# (nest), at the revision campfire pins. The ruby family runs Rack and
-# never reaches this file.
+# (nest), at the revision campfire pins.
 #
 # WHY A PORT, and not the flat parse it replaces. tep parsed a body into
 # a String->String hash, so a repeated key kept its last value, and
@@ -17,10 +16,10 @@
 # arrays (`a[][b]`), several resources in one request, a key with no
 # `=` as nil.
 #
-# THE ORACLE is Rails itself: tests/fixtures/params_vectors.json holds
+# THE ORACLE is Rails itself: tests/params_vectors/params_vectors.json holds
 # 2,755 query strings and what `ParamBuilder.from_query_string` makes of
 # them (null where Rails raises, which it answers with a 400), generated
-# by tests/fixtures/params_vectors.rb — borrowed from once-campfire-rust,
+# by tests/params_vectors/params_vectors.rb — borrowed from once-campfire-rust,
 # and byte-identical when regenerated with our oracle's bundle.
 # tests/spinel_param_builder.rs holds this file to it under CRuby and
 # compiled by spinel.
