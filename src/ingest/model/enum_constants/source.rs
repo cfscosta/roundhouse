@@ -47,6 +47,35 @@ impl EnumConstants {
         self.collect(source, file, SourceKind::Boot, true);
     }
 
+    /// The list and Hash constants written without `.freeze`, whatever their owner: what a file read after the models may still change.
+    pub(in crate::ingest) fn unfrozen_list_names(&self) -> crate::det::HashSet<String> {
+        self.owner_consts
+            .values()
+            .flatten()
+            .flat_map(|table| {
+                let lists = table.lists.keys().filter(|name| !table.frozen_lists.contains(*name));
+                lists.chain(table.hash_keys.keys().filter(|name| !table.frozen_hash_keys.contains(*name)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Taints those of `names` this source changes, or lets a variable hold. Not every name it reads that way: a frozen
+    /// list a controller assigns to a local would stop folding for nothing.
+    pub(in crate::ingest) fn record_list_changes(&mut self, source: &[u8], names: &crate::det::HashSet<String>) {
+        let result = prism::parse_silent(source);
+        if result.errors().next().is_some() {
+            return;
+        }
+        let namespaces: crate::det::HashSet<String> =
+            self.values.iter().filter(|(_, value)| matches!(value, EnumConstant::Namespace)).map(|(name, _)| name.clone()).collect();
+        let (tainted, ..) = super::super::ConstTaint::scan_boot(&result.node(), Default::default(), namespaces);
+        for name in tainted.into_iter().filter(|name| names.contains(name)) {
+            self.foreign_key_taint.insert(name.clone());
+            self.foreign_taint.insert(name);
+        }
+    }
+
     fn collect(&mut self, source: &[u8], file: &str, kind: SourceKind, silent: bool) {
         struct Collector<'a, 'pr> {
             constants: &'a mut EnumConstants,
