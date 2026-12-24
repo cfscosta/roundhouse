@@ -62,6 +62,10 @@ mod array_excluding_native;
 mod haml_class_shortcut_merge;
 #[path = "spinel_toolchain/haml_class_shortcut_merge.rs"]
 mod haml_class_shortcut_merge_native;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "spinel_toolchain/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
 #[path = "support/loaded_framework_branch_app.rs"]

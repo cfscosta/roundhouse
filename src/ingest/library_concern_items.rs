@@ -3,24 +3,15 @@
 //! `ActiveJob::Base` its `attr_accessor :status, …` and its
 //! `thread_cattr_accessor :current_queue_adapter` that way. Models take
 //! the block through `splice_concerns_into_models`; a library class takes
-//! the accessors here, before `thread_mattr` lowers the thread-local ones,
-//! and the modules the block includes, which then carry their class-method
-//! module and their own `included` block to it.
+//! the modules the block includes here, which then carry their class-method
+//! module and their own `included` block to it, and the block's `def`s, and
+//! everything else in [`super::included_blocks`].
 
 use crate::app::App;
 use crate::dialect::{LibraryClass, MethodDef, MethodReceiver, ModelBodyItem};
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{ExprNode, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
-
-const THREAD_DECLS: &[&str] = &[
-    "thread_mattr_accessor",
-    "thread_mattr_reader",
-    "thread_mattr_writer",
-    "thread_cattr_accessor",
-    "thread_cattr_reader",
-    "thread_cattr_writer",
-];
 
 pub(super) fn splice(app: &mut App) {
     // The defs each class writes itself, before this splice copies any hook
@@ -45,7 +36,6 @@ pub(super) fn splice(app: &mut App) {
         // it names runs its own block there in turn, as on a model.
         let mut includes: Vec<ClassId> = lc.includes.clone();
         let mut added: Vec<(ClassId, Span)> = Vec::new();
-        let mut statements: Vec<Expr> = Vec::new();
         let mut k = 0;
         while k < includes.len() {
             let module = includes[k].clone();
@@ -53,12 +43,8 @@ pub(super) fn splice(app: &mut App) {
             let Some(items) = app.concern_model_items.get(&module) else { continue };
             for item in items {
                 let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-                let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
-                    statements.push(expr.clone());
-                    continue;
-                };
+                let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
                 if method.as_str() != "include" {
-                    statements.push(expr.clone());
                     continue;
                 }
                 for arg in args {
@@ -167,41 +153,6 @@ pub(super) fn splice(app: &mut App) {
             lc.includes.push(id);
             lc.include_spans.push(span);
         }
-        for stmt in statements {
-            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*stmt.node else { continue };
-            let names: Option<Vec<Symbol>> = args
-                .iter()
-                .map(|a| match &*a.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
-                    _ => None,
-                })
-                .collect();
-            let Some(names) = names.filter(|n| !n.is_empty()) else { continue };
-            let kw = method.as_str();
-            if THREAD_DECLS.contains(&kw) {
-                if !lc.unknown_calls.iter().any(|c| *c == stmt) {
-                    lc.unknown_calls.push(stmt.clone());
-                }
-                continue;
-            }
-            let (reader, writer) = match kw {
-                "attr_accessor" => (true, true),
-                "attr_reader" => (true, false),
-                "attr_writer" => (false, true),
-                _ => continue,
-            };
-            for name in names {
-                let defines = |lc: &crate::dialect::LibraryClass, n: &str| {
-                    lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == n)
-                };
-                if reader && !defines(lc, name.as_str()) {
-                    lc.methods.push(super::library_class::synth_attr_reader(&lc.name, &name, MethodReceiver::Instance));
-                }
-                if writer && !defines(lc, &format!("{}=", name.as_str())) {
-                    lc.methods.push(super::library_class::synth_attr_writer(&lc.name, &name, MethodReceiver::Instance));
-                }
-            }
-        }
         // After the block's accessors: an `attr_reader` the block declares
         // after its def replaces the def on the includer, as it does here,
         // and one declared above the def gives way to it.
@@ -286,7 +237,7 @@ fn reader_above(app: &App, module: &ClassId, def: &MethodDef) -> bool {
 
 /// The modules the classes above `parent` and `parent` itself include, with
 /// what those modules include in turn: a library class's or a controller's.
-fn inherited_modules(app: &App, parent: Option<&ClassId>) -> crate::det::HashSet<ClassId> {
+pub(super) fn inherited_modules(app: &App, parent: Option<&ClassId>) -> crate::det::HashSet<ClassId> {
     let mut out: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
     let mut walked: Vec<ClassId> = Vec::new();
     let mut next = parent.cloned();
