@@ -449,6 +449,10 @@ mod built_accessor_send_app;
 mod alias_method_targets;
 #[path = "emit_and_run/built_accessor_send.rs"]
 mod built_accessor_send;
+#[path = "support/built_send_subclass_app.rs"]
+mod built_send_subclass_app;
+#[path = "emit_and_run/built_send_subclass.rs"]
+mod built_send_subclass;
 #[path = "emit_and_run/time_zone_default.rs"]
 mod time_zone_default;
 #[path = "emit_and_run/form_option_presence.rs"]

@@ -40,16 +40,19 @@ const ATTRIBUTE_AFFIXES: &[(&str, &str)] = &[("", ""), ("", "="), ("", "?")];
 pub(super) fn devirtualize(app: &mut App) {
     devirtualize_controllers(app);
     let includers = module_includers(app);
-    let mut plans: Vec<(Option<usize>, Option<usize>, Vec<String>)> = Vec::new();
+    let mut plans: Vec<(Option<usize>, Option<usize>, Names)> = Vec::new();
     for (mi, model) in app.models.iter().enumerate() {
-        plans.push((Some(mi), None, names_of(app, std::slice::from_ref(&model.name))));
+        if !model.methods().any(|m| m.receiver == MethodReceiver::Instance && sends_built(&m.body)) {
+            continue;
+        }
+        plans.push((Some(mi), None, names_below(app, std::slice::from_ref(&model.name))));
     }
     for (li, lc) in app.library_classes.iter().enumerate() {
-        if !lc.is_module {
+        if !lc.is_module || !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && sends_built(&m.body)) {
             continue;
         }
         let Some(models) = includers.get(&lc.name) else { continue };
-        plans.push((None, Some(li), names_of(app, models)));
+        plans.push((None, Some(li), names_below(app, models)));
     }
     for (mi, li, names) in plans {
         let bodies: Vec<&mut Expr> = match (mi, li) {
@@ -97,6 +100,42 @@ fn module_includers(app: &App) -> crate::det::HashMap<ClassId, Vec<ClassId>> {
         }
     }
     out
+}
+
+/// The models and every model below them: a method they define runs on a subclass's record too, whose table may have
+/// columns an abstract parent (`SolidQueue::Execution`) has none of.
+fn with_subclasses(app: &App, models: &[ClassId]) -> Vec<ClassId> {
+    let mut out = models.to_vec();
+    let mut at = 0;
+    while at < out.len() {
+        let below: Vec<ClassId> = app
+            .models
+            .iter()
+            .filter(|m| m.parent.as_ref() == Some(&out[at]) && !out.contains(&m.name))
+            .map(|m| m.name.clone())
+            .collect();
+        out.extend(below);
+        at += 1;
+    }
+    out
+}
+
+/// The names the records of a method's `self` may answer, and those every one of them does.
+struct Names {
+    any: Vec<String>,
+    all: crate::det::HashSet<String>,
+}
+
+fn names_below(app: &App, models: &[ClassId]) -> Names {
+    let models = with_subclasses(app, models);
+    let any = names_of(app, &models);
+    let mut all: crate::det::HashSet<String> = any.iter().cloned().collect();
+    // Not a model with no table: it is abstract, and no record is one.
+    for model in app.models.iter().filter(|m| models.contains(&m.name) && app.schema.tables.contains_key(&m.table.0)) {
+        let own: crate::det::HashSet<String> = names_of(app, std::slice::from_ref(&model.name)).into_iter().collect();
+        all.retain(|name| own.contains(name));
+    }
+    Names { any, all }
 }
 
 /// Every instance method name the models answer, their own, their parents' and their modules', and the Dirty
@@ -181,7 +220,21 @@ fn declared_names(app: &App, model: &crate::dialect::Model, item: &ModelBodyItem
     }
 }
 
-fn rewrite(e: &mut Expr, names: &[String]) {
+/// Does `rewrite` have a send to look at in this body?
+fn sends_built(e: &Expr) -> bool {
+    if let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node
+        && matches!(method.as_str(), "send" | "public_send" | "__send__" | "respond_to?")
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        && args.first().is_some_and(|name| built(name).is_some())
+    {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || sends_built(c));
+    found
+}
+
+fn rewrite(e: &mut Expr, names: &Names) {
     e.node.for_each_child_mut(&mut |c| rewrite(c, names));
     let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return };
     if !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) {
@@ -221,6 +274,7 @@ fn rewrite(e: &mut Expr, names: &[String]) {
     }
     // Not an operator (`[]=`): a built name is an attribute's or a method's.
     let matching: Vec<&String> = names
+        .any
         .iter()
         .filter(|n| n.len() > prefix.len() + suffix.len() && n.starts_with(&prefix) && n.ends_with(&suffix) && !n.starts_with('['))
         // Not a writer where nothing is passed: `self.email=` with no value is a syntax error in the emitted Ruby.
@@ -236,8 +290,12 @@ fn rewrite(e: &mut Expr, names: &[String]) {
         .iter()
         .map(|n| {
             let infix = &n[prefix.len()..n.len() - suffix.len()];
-            let body = if asks {
+            let body = if asks && names.all.contains(n.as_str()) {
                 Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } })
+            } else if asks {
+                // Not `true`: another of the models this `self` may be has no such method.
+                let asked = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } });
+                Expr::new(span, ExprNode::Send { recv: Some(Expr::new(span, ExprNode::SelfRef)), method: Symbol::from("respond_to?"), args: vec![asked], block: None, parenthesized: true })
             } else if public {
                 // Not the plain call: `public_send` still refuses a private method of the name.
                 let mut sent = vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } })];
@@ -412,7 +470,7 @@ fn devirtualize_controllers(app: &mut App) {
         .iter()
         .map(|c| (c.name.clone(), c.actions().map(|a| a.name.as_str().to_string()).collect()))
         .collect();
-    let mut plans: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut plans: Vec<(usize, Names)> = Vec::new();
     for (i, c) in app.controllers.iter().enumerate() {
         let mut names: crate::det::HashSet<String> = crate::det::HashSet::default();
         let mut at = Some(c.name.clone());
@@ -422,9 +480,23 @@ fn devirtualize_controllers(app: &mut App) {
             at = parents.get(&id).cloned();
             depth += 1;
         }
-        let mut names: Vec<String> = names.into_iter().collect();
-        names.sort();
-        plans.push((i, names));
+        // A subclass's own too: the method runs on its instances.
+        let mut any: crate::det::HashSet<String> = names.clone();
+        for (id, methods) in &own {
+            let mut at = parents.get(id);
+            let mut depth = 0;
+            while let Some(parent) = at.filter(|_| depth < 32) {
+                if *parent == c.name {
+                    any.extend(methods.iter().cloned());
+                    break;
+                }
+                at = parents.get(parent);
+                depth += 1;
+            }
+        }
+        let mut any: Vec<String> = any.into_iter().collect();
+        any.sort();
+        plans.push((i, Names { any, all: names }));
     }
     for (i, names) in plans {
         for a in app.controllers[i].actions_mut() {
