@@ -199,7 +199,7 @@ impl Reach {
 
 /// The methods the app defines by reopening `String`, its included
 /// modules' among them.
-fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
+pub(crate) fn app_string_methods(app: &App) -> crate::det::HashSet<Symbol> {
     let mut out = crate::det::HashSet::default();
     let mut seen = crate::det::HashSet::default();
     let mut stack = vec![crate::ident::ClassId(Symbol::from("String"))];
@@ -284,6 +284,45 @@ fn rewrite(expr: &mut Expr, facts: &Facts, owner: Option<&crate::ident::ClassId>
         ExprNode::Send { recv: call_recv, method, .. } if inquirers.contains(method)
             && inquirer_call_reaches(facts, owner, call_recv.as_ref(), method)
     );
+    if !recv_is_inquirer {
+        // Without a proven `.inquiry` receiver, only rely on `Ty::Str` when
+        // the predicate is not a standard Numeric/Enumerable/Object predicate
+        // and the receiver is not a dynamic subscript (`h[:key]`, whose value
+        // type can collapse to `Str` from heterogeneous hash entries).
+        if matches!(&*recv.node, ExprNode::Send { method: idx, .. } if idx.as_str() == "[]")
+            || matches!(
+                method.as_str(),
+                "positive?"
+                    | "negative?"
+                    | "zero?"
+                    | "nonzero?"
+                    | "even?"
+                    | "odd?"
+                    | "finite?"
+                    | "infinite?"
+                    | "nan?"
+                    | "integer?"
+                    | "real?"
+                    | "any?"
+                    | "none?"
+                    | "one?"
+                    | "all?"
+                    | "empty?"
+                    | "present?"
+                    | "blank?"
+                    | "nil?"
+                    | "frozen?"
+                    | "respond_to?"
+                    | "is_a?"
+                    | "kind_of?"
+                    | "instance_of?"
+                    | "equal?"
+                    | "eql?"
+            )
+        {
+            return;
+        }
+    }
     if !matches!(recv.ty, Some(Ty::Str)) && !recv_is_inquirer {
         return;
     }

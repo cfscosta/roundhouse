@@ -1768,14 +1768,12 @@ fn an_included_hooks_alias_method_of_a_superclass_def_gives_nothing() {
 }
 
 /// A plain module that includes the concern runs its hook: Ruby's `label`
-/// is aliased there, `"real"`, whatever `value` the controller defines.
-/// The controller gets no alias from a hook that ran on another module, so
-/// it has no `label`, as before (#2349).
+/// is aliased there, `"real"`, whatever `value` the controller defines, and
+/// the controller inherits it from the module (#2349).
 #[test]
-fn an_included_hooks_alias_method_on_a_wrapper_gives_the_controller_nothing() {
+fn an_included_hooks_alias_method_on_a_wrapper_is_the_wrappers() {
     let wrapper = ("hook_alias_wrapper", "module HookAliasWrapper\n  include HookAliasLabeled\nend\n");
-    let controller = emitted_controller(&[HOOK_ALIAS_LABELED, wrapper], "  def value\n    \"own\"\n  end\n\n  include HookAliasWrapper\n", BuildTarget::Ruby);
-    assert!(!controller.contains("def label"), "{controller}");
+    single_case(&[HOOK_ALIAS_LABELED, wrapper], "  def value\n    \"own\"\n  end\n\n  include HookAliasWrapper\n", "label", "real");
 }
 
 /// The controller's own `label`, written after the `include`, replaces the

@@ -15,6 +15,7 @@ pub mod bytecode;
 pub mod catalog;
 /// Machine-readable `roundhouse check` inventory + ranked hotspot report.
 pub mod check_report;
+pub mod class_body;
 pub mod controller_layout;
 pub mod diagnostic;
 pub mod database;
@@ -92,6 +93,7 @@ pub mod session;
 pub mod timings;
 pub mod treeshake;
 pub mod source_gem_shake;
+pub mod spinel_signatures;
 pub mod version;
 pub mod schema;
 pub mod span;

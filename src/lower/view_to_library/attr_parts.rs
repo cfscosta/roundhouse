@@ -22,6 +22,18 @@ use super::{lit_str, send, view_helpers_call};
 /// `build_tag_values` does.
 pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr)]) {
     for (k, v) in opts {
+        if let ExprNode::KeywordSplat { value } = &*k.node {
+            let mut hash_arg = if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
+                value.clone()
+            } else {
+                v.clone()
+            };
+            hash_arg.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            parts.push(InterpPart::Expr {
+                expr: view_helpers_call("render_attrs", vec![hash_arg]),
+            });
+            continue;
+        }
         let key_str: &str = match &*k.node {
             ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
             ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
@@ -61,7 +73,7 @@ pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr
                     continue;
                 }
                 let kebab = inner_key.replace('_', "-");
-                push_escaped_attr(parts, &format!("{}-{}", key_str, kebab), iv);
+                push_nested_attr(parts, &format!("{}-{}", key_str, kebab), iv);
             }
             continue;
         }
@@ -120,13 +132,34 @@ pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr
 /// `Current.account` (`Account.first`) and formats its `updated_at`, and
 /// the page called it four times for Rails' two.
 pub(crate) fn push_escaped_attr(parts: &mut Vec<InterpPart>, key: &str, value: &Expr) {
+    push_attr_by(parts, key, value, "tag_attr");
+}
+
+/// The same for a value inside a `data:` or `aria:` Hash, which Rails writes by another rule than one keyed
+/// `"data-items"` in full.
+pub(crate) fn push_nested_attr(parts: &mut Vec<InterpPart>, key: &str, value: &Expr) {
+    // Rails' `xml_name_escape` of the whole name, which starts with a letter here; settled now, as the key is written out.
+    let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '@') || c >= '\u{C0}' && !matches!(c, '\u{D7}' | '\u{F7}');
+    let name: String = key.chars().map(|c| if named(c) { c } else { '_' }).collect();
+    push_attr_by(parts, &name, value, "nested_tag_attr");
+}
+
+fn push_attr_by(parts: &mut Vec<InterpPart>, key: &str, value: &Expr, at_run_time: &str) {
+    // A String has no `html_safe` on Spinel, where the mark is `raw`'s.
+    let marked = match &*value.node {
+        ExprNode::Send { recv: Some(text), method, args, block: None, .. } if method.as_str() == "html_safe" && args.is_empty() => {
+            Some(view_helpers_call("raw", vec![text.clone()]))
+        }
+        _ => None,
+    };
+    let value = marked.as_ref().unwrap_or(value);
     let open = InterpPart::Text { value: format!(" {key}=\"") };
     let escaped = InterpPart::Expr {
         expr: view_helpers_call("html_escape", vec![lit_str_coerce(value.clone())]),
     };
     let close = InterpPart::Text { value: "\"".to_string() };
-    // `class_names` always answers a String, and a nil guard would evaluate its hash twice
-    let never_nil = matches!(&*value.node, ExprNode::Send { method, .. } if method.as_str() == "class_names");
+    // `class_names` / `token_list` always answer a String, and a nil guard would evaluate their hash twice
+    let never_nil = matches!(&*value.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "class_names" | "token_list"));
     if never_nil || matches!(
         &*value.node,
         ExprNode::Lit { .. } | ExprNode::StringInterp { .. }
@@ -137,7 +170,7 @@ pub(crate) fn push_escaped_attr(parts: &mut Vec<InterpPart>, key: &str, value: &
         return;
     }
     parts.push(InterpPart::Expr {
-        expr: view_helpers_call("tag_attr", vec![lit_str(key.to_string()), value.clone()]),
+        expr: view_helpers_call(at_run_time, vec![lit_str(key.to_string()), value.clone()]),
     });
 }
 

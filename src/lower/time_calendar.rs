@@ -27,6 +27,15 @@ pub(crate) fn rewrite_find_zone(expr: &mut Expr) -> bool {
     false
 }
 
+/// `"…".to_date`, not where the app defines a `String#to_date` of its own.
+pub(crate) fn rewrite_string_to_date(expr: &mut Expr) {
+    let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node else { return };
+    if method.as_str() == "to_date" && args.is_empty() && may_be_string(r) {
+        *expr.node = active_support_call("value_to_date", vec![r.clone()]);
+        expr.ty = Some(Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() });
+    }
+}
+
 pub(crate) fn rewrite_node(expr: &mut Expr) {
     // Crystal prints these names literally. The rewrite used to live in
     // `emit/crystal/expr.rs`. `time_current` calls the same function on
@@ -80,6 +89,20 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         if !is_tzinfo {
             expr.ty = Some(Ty::Time);
         }
+        return;
+    }
+    if is_time_const(r)
+        && let ("days_in_month", [month, rest @ ..]) = (method.as_str(), args.as_slice())
+        && rest.len() <= 1
+        && args.iter().all(|a| matches!(a.ty, Some(Ty::Int)))
+        // The runtime takes the year first, so two calls would run in the other order.
+        && (rest.is_empty() || args.iter().all(effect_free))
+    {
+        let year = rest.first().cloned().unwrap_or_else(|| {
+            Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(now()), method: Symbol::from("year"), args: vec![], block: None, parenthesized: false })
+        });
+        *expr.node = active_support_call("days_in_month", vec![year, month.clone()]);
+        expr.ty = Some(Ty::Int);
         return;
     }
     // Rails `Date.current` / `Date.yesterday` / `Date.tomorrow` — class-side.
@@ -173,7 +196,38 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         *expr.node = active_support_call("on_wday?", vec![r.clone(), lit]);
         return;
     }
+    if let Some(parts) = (method.as_str() == "advance").then(|| advance_args(args, true)).flatten() {
+        *expr.node = active_support_call("advance_time", std::iter::once(r.clone()).chain(parts).collect());
+        expr.ty = Some(Ty::Time);
+        return;
+    }
+    // Not left to Ruby: `Time` has no `since`, and Rails' is `self + seconds`.
+    if matches!(method.as_str(), "since" | "in" | "ago")
+        && let [seconds] = args.as_slice()
+        && matches!(seconds.ty, Some(Ty::Int | Ty::Float))
+    {
+        let op = Symbol::from(if method.as_str() == "ago" { "-" } else { "+" });
+        *expr.node = ExprNode::Send { recv: Some(r.clone()), method: op, args: args.clone(), block: None, parenthesized: false };
+        expr.ty = Some(Ty::Time);
+        return;
+    }
+    if let Some((target, wday)) = occurring(method.as_str(), args) {
+        *expr.node = active_support_call(target, vec![r.clone(), wday]);
+        expr.ty = Some(Ty::Time);
+        return;
+    }
     let (target, max_args) = match method.as_str() {
+        "beginning_of_quarter" | "at_beginning_of_quarter" => ("beginning_of_quarter", 0),
+        "end_of_quarter" | "at_end_of_quarter" => ("end_of_quarter", 0),
+        "next_quarter" => ("next_quarter", 0),
+        "prev_quarter" | "last_quarter" => ("prev_quarter", 0),
+        "quarter" => ("quarter", 0),
+        "monday" => ("beginning_of_week", 0),
+        "sunday" => ("end_of_week", 0),
+        "next_weekday" => ("next_weekday", 0),
+        "prev_weekday" | "last_weekday" => ("prev_weekday", 0),
+        "seconds_since_midnight" => ("seconds_since_midnight", 0),
+        "seconds_until_end_of_day" => ("seconds_until_end_of_day", 0),
         "beginning_of_minute" | "at_beginning_of_minute" => ("beginning_of_minute", 0),
         "end_of_minute" | "at_end_of_minute" => ("end_of_minute", 0),
         "beginning_of_hour" | "at_beginning_of_hour" => ("beginning_of_hour", 0),
@@ -370,7 +424,36 @@ fn rewrite_date_value(expr: &mut Expr, r: &Expr, method: &str, args: &[Expr]) {
         expr.ty = Some(Ty::Date);
         return;
     }
+    if let Some(parts) = (method == "advance").then(|| advance_args(args, false)).flatten() {
+        *expr.node = active_support_call("date_advance", std::iter::once(r.clone()).chain(parts).collect());
+        expr.ty = Some(Ty::Date);
+        return;
+    }
+    if let Some(parts) = (method == "change").then(|| option_slots(args, &DATE_PARTS)).flatten() {
+        *expr.node = active_support_call("date_change", std::iter::once(r.clone()).chain(parts).collect());
+        expr.ty = Some(Ty::Date);
+        return;
+    }
+    if let Some((target, wday)) = occurring(method, args) {
+        *expr.node = active_support_call(&format!("date_{target}"), vec![r.clone(), wday]);
+        expr.ty = Some(Ty::Date);
+        return;
+    }
+    if method == "quarter" && args.is_empty() {
+        let midnight = time_expr(active_support_call("date_at_midnight", vec![r.clone()]));
+        *expr.node = active_support_call("quarter", vec![midnight]);
+        expr.ty = Some(Ty::Int);
+        return;
+    }
     let (target, max_args) = match method {
+        "beginning_of_quarter" | "at_beginning_of_quarter" => ("date_beginning_of_quarter", 0),
+        "end_of_quarter" | "at_end_of_quarter" => ("date_end_of_quarter", 0),
+        "next_quarter" => ("date_next_quarter", 0),
+        "prev_quarter" | "last_quarter" => ("date_prev_quarter", 0),
+        "monday" => ("date_beginning_of_week", 0),
+        "sunday" => ("date_end_of_week", 0),
+        "next_weekday" => ("date_next_weekday", 0),
+        "prev_weekday" | "last_weekday" => ("date_prev_weekday", 0),
         "beginning_of_week" | "at_beginning_of_week" => ("date_beginning_of_week", 1),
         "end_of_week" | "at_end_of_week" => ("date_end_of_week", 1),
         "beginning_of_month" | "at_beginning_of_month" => ("date_beginning_of_month", 0),
@@ -433,6 +516,7 @@ fn all_range_unit(method: &str) -> Option<&'static str> {
         "all_day" => Some("day"),
         "all_week" => Some("week"),
         "all_month" => Some("month"),
+        "all_quarter" => Some("quarter"),
         "all_year" => Some("year"),
         _ => None,
     }
@@ -496,13 +580,50 @@ fn change_usec_arg(args: &[Expr]) -> Option<Expr> {
 /// option not given. Only a literal options Hash of those keys with
 /// Integer values: `:offset` / `:zone` and a computed Hash keep the call.
 fn change_time_args(args: &[Expr]) -> Option<Vec<Expr>> {
-    const KEYS: [&str; 8] = ["year", "month", "day", "hour", "min", "sec", "usec", "nsec"];
+    option_slots(args, &["year", "month", "day", "hour", "min", "sec", "usec", "nsec"])
+}
+
+const DATE_PARTS: [&str; 3] = ["year", "month", "day"];
+
+/// `advance`'s options in the runtime's order. A Date takes the date units only: Rails' `Date#advance` drops the others.
+fn advance_args(args: &[Expr], time: bool) -> Option<Vec<Expr>> {
+    let units = ["years", "months", "weeks", "days", "hours", "minutes", "seconds"];
+    option_slots(args, if time { &units } else { &units[..4] })
+}
+
+/// Whether the lowering answers this call on a Date, so the analyzer types no other.
+pub(crate) fn date_options_answered(method: &str, args: &[Expr]) -> bool {
+    match method {
+        "advance" => advance_args(args, false).is_some(),
+        "change" => option_slots(args, &DATE_PARTS).is_some(),
+        _ => occurring(method, args).is_some(),
+    }
+}
+
+/// `next_occurring(:monday)`: the runtime function and the day's number.
+fn occurring(method: &str, args: &[Expr]) -> Option<(&'static str, Expr)> {
+    let target = match method {
+        "next_occurring" => "next_occurring",
+        "prev_occurring" => "prev_occurring",
+        _ => return None,
+    };
+    let [day] = args else { return None };
+    let mut wday = Expr::new(day.span, ExprNode::Lit { value: Literal::Int { value: week_start_wday(day)? } });
+    wday.ty = Some(Ty::Int);
+    Some((target, wday))
+}
+
+fn effect_free(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. })
+}
+
+fn option_slots(args: &[Expr], keys: &[&str]) -> Option<Vec<Expr>> {
     let [options] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*options.node else { return None };
     if entries.is_empty() {
         return None;
     }
-    let mut out: Vec<Option<Expr>> = vec![None; KEYS.len()];
+    let mut out: Vec<Option<Expr>> = vec![None; keys.len()];
     // The positional call evaluates the values in slot order. When that is
     // not the order written, only values whose reading has no effect may
     // move (`change(sec: shift, min: shift)` must shift for `sec` first).
@@ -510,7 +631,7 @@ fn change_time_args(args: &[Expr]) -> Option<Vec<Expr>> {
     let mut last_slot = 0;
     for (key, value) in entries {
         let ExprNode::Lit { value: Literal::Sym { value: name } } = &*key.node else { return None };
-        let slot = KEYS.iter().position(|k| *k == name.as_str())?;
+        let slot = keys.iter().position(|k| *k == name.as_str())?;
         if !matches!(value.ty, Some(Ty::Int)) || out[slot].is_some() {
             return None;
         }
@@ -518,7 +639,6 @@ fn change_time_args(args: &[Expr]) -> Option<Vec<Expr>> {
         last_slot = slot;
         out[slot] = Some(value.clone());
     }
-    let effect_free = |e: &Expr| matches!(&*e.node, ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. });
     if !in_order && !entries.iter().all(|(_, value)| effect_free(value)) {
         return None;
     }
@@ -698,6 +818,22 @@ fn is_time_zone_send(e: &Expr) -> bool {
 }
 
 // Not every `Time`-typed receiver: the `Time` constant and `Time.zone` flatten onto the same type as a Time value.
+/// A String or a request parameter, or one of those beside the shapes `ActiveSupport.value_to_date` answers or refuses.
+fn may_be_string(e: &Expr) -> bool {
+    let param = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "ActionController::Parameters" | crate::analyze::PARAM_VALUE));
+    let known = |t: &Ty| {
+        param(t)
+            || matches!(t, Ty::Str | Ty::Nil | Ty::Date | Ty::Time | Ty::Int | Ty::Float | Ty::Bool | Ty::Array { .. } | Ty::Hash { .. })
+            || matches!(t, Ty::Class { id, .. } if id.0.as_str() == "ActionDispatch::Http::UploadedFile")
+    };
+    match &e.ty {
+        Some(Ty::Str) => true,
+        Some(Ty::Union { variants }) => variants.iter().any(|v| *v == Ty::Str || param(v)) && variants.iter().all(known),
+        Some(ty) => param(ty),
+        None => false,
+    }
+}
+
 fn is_time_value(e: &Expr) -> bool {
     if is_time_const(e) || is_time_zone_send(e) {
         return false;

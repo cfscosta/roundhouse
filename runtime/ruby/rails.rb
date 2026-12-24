@@ -158,6 +158,10 @@ module Rails
       File.read(@base)
     end
 
+    def binread
+      File.binread(@base)
+    end
+
     def exist?
       File.exist?(@base)
     end
@@ -240,6 +244,10 @@ module Rails
 
   def self.application
     Application.new
+  end
+
+  def self.backtrace_cleaner
+    BacktraceCleaner.new
   end
 
   # Rails' `Rails.configuration`, the application's config.
@@ -735,6 +743,12 @@ module Rails
       nil
     end
 
+    # `Rails.application.load_seed` runs the app's `db/seeds.rb`. Default is a
+    # no-op; apps that emit `db/seeds.rb` reopen this method to run `Seeds.run`.
+    def load_seed
+      nil
+    end
+
     # The key every signed message derives from — see the parked slot
     # on `Rails` itself, which the scaffold fills from the environment.
     def secret_key_base
@@ -837,6 +851,15 @@ module Rails
     # test harness answers a mapped exception with its status unless "none".
     def config_test_show_exceptions
       "all"
+    end
+
+    # Whether `capture_turbo_stream_broadcasts` with a block returns only
+    # the broadcasts emitted during the block (`turbo-rails >= 2.0.21`)
+    # instead of the cumulative stream log (`turbo-rails <= 2.0.20`).
+    # Ingest overrides this to `true` when `Gemfile.lock` pins
+    # `turbo-rails >= 2.0.21`.
+    def config_turbo_broadcast_delta
+      false
     end
 
     # `config.filter_parameters`: the keys `request.filtered_parameters`
@@ -1058,6 +1081,11 @@ module Rails
       Rails.application.eager_load
     end
 
+    # `config.enable_reloading` — transpiled apps never reload source files at runtime.
+    def enable_reloading
+      false
+    end
+
     def action_controller
       @action_controller
     end
@@ -1125,7 +1153,11 @@ end
 # name is half the URI. A fuller GlobalID — `Locator.locate`, which the
 # subscribe side needs to turn a name back into a record — would earn its
 # own file; minting alone does not.
-module GlobalID
+class GlobalID
+  def self.app
+    Rails.application.global_id_app
+  end
+
   # `record.to_gid_param`, spelled from parts the caller already knows.
   # globalid 1.3.0:
   #

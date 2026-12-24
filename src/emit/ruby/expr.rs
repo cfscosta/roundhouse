@@ -137,6 +137,230 @@ fn source_file_path(e: &Expr) -> Option<String> {
     ))
 }
 
+fn is_source_file_rb(e: &Expr) -> bool {
+    e.decisions & crate::expr::SOURCE_FILE_PATH != 0
+        && matches!(&*e.node, ExprNode::Lit { value: Literal::Str { value } } if value.ends_with(".rb"))
+}
+
+fn is_runtime_path_read(e: &Expr) -> bool {
+    matches!(
+        &*e.node,
+        ExprNode::Send { recv: Some(_), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "path" | "absolute_path")
+    )
+}
+
+/// Top-level rest multi-write (`a, = rhs`, `a, *b = rhs`) desugars to
+/// `__mw_N = rhs; a = __mw_N[0]; ...; __mw_N` (possibly flattened into a
+/// larger `Seq`). In Ruby, a `nil` or non-Array RHS coerces via
+/// `Array.try_convert` (or wraps as `[rhs]`) rather than raising
+/// `NoMethodError: undefined method '[]' for nil`.
+/// Rewrite each top-level `__mw_*` run in a `Seq` to coerce through a
+/// fresh `__rh_ma_<tmp>` while keeping the trailing `__mw_N` value equal
+/// to the original RHS.
+fn emit_coerced_rest_multi_write(exprs: &[Expr]) -> Option<String> {
+    fn is_uncoerced_mw_start(exprs: &[Expr], i: usize) -> Option<Symbol> {
+        let ExprNode::Assign { target: LValue::Var { name: tmp, .. }, value } = &*exprs[i].node else {
+            return None;
+        };
+        if !tmp.as_str().starts_with("__mw_") {
+            return None;
+        }
+        // An explicit Array literal (`a, *b, c = [1, 2, 3, 4]`) is already an
+        // Array and needs no runtime coercion (which also preserves IR
+        // round-trip stability on literal rest multi-writes).
+        if matches!(&*value.node, ExprNode::Array { .. }) {
+            return None;
+        }
+        // Nested rest desugar already emits `__mc_<stem> = Array.try_convert(__mw_<stem>)`.
+        if exprs.get(i + 1).is_some_and(|next| {
+            matches!(&*next.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with("__mc_"))
+        }) {
+            return None;
+        }
+        // Only treat as a top-level rest multi-write when the following
+        // statement indexes `tmp` as an array (`__mw_N[0]`, `__mw_N.drop(k)`,
+        // `__mw_N.length`). Named-capture regex matches (`/(?<word>foo)/ =~ s`)
+        // also bind a `__mw_N` MatchData temporary, but read it via `tmp[:word]`
+        // and `tmp.begin(0)` — never integer indexing or array methods.
+        let next = exprs.get(i + 1)?;
+        if is_rest_mw_read(next, tmp) && !is_match_data_read(next, tmp) {
+            Some(tmp.clone())
+        } else {
+            None
+        }
+    }
+
+    fn is_rest_mw_read(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name == target)
+                    && ((method.as_str() == "[]"
+                        && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Int { .. } })))
+                        || matches!(method.as_str(), "drop" | "length"))
+        );
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && is_rest_mw_read(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
+    fn is_match_data_read(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name == target)
+                    && ((method.as_str() == "[]"
+                        && matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { value: Literal::Sym { .. } })))
+                        || method.as_str() == "begin")
+        );
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && is_match_data_read(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
+    fn expr_mentions_var(e: &Expr, target: &Symbol) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Var { name, .. } if name == target);
+        if !found {
+            match &*e.node {
+                ExprNode::Assign { target: lv, .. } | ExprNode::OpAssign { target: lv, .. } => {
+                    found = lvalue_mentions_var(lv, target);
+                }
+                ExprNode::MultiAssign { targets, .. } => {
+                    found = targets.iter().any(|lv| lvalue_mentions_var(lv, target));
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            e.node.for_each_child(&mut |c| {
+                if !found && expr_mentions_var(c, target) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
+    fn lvalue_mentions_var(lv: &LValue, target: &Symbol) -> bool {
+        match lv {
+            LValue::Index { recv, index } => expr_mentions_var(recv, target) || expr_mentions_var(index, target),
+            LValue::Attr { recv, .. } => expr_mentions_var(recv, target),
+            _ => false,
+        }
+    }
+
+    fn replace_var(e: &mut Expr, from: &Symbol, to: &Symbol) -> bool {
+        let mut changed = false;
+        match &mut *e.node {
+            ExprNode::Var { name, .. } if name == from => {
+                *name = to.clone();
+                changed = true;
+            }
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+                changed |= replace_lvalue(target, from, to);
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    changed |= replace_lvalue(t, from, to);
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child_mut(&mut |c| {
+            if replace_var(c, from, to) {
+                changed = true;
+            }
+        });
+        changed
+    }
+
+    fn replace_lvalue(lv: &mut LValue, from: &Symbol, to: &Symbol) -> bool {
+        match lv {
+            LValue::Index { recv, index } => {
+                let a = replace_var(recv, from, to);
+                let b = replace_var(index, from, to);
+                a || b
+            }
+            LValue::Attr { recv, .. } => replace_var(recv, from, to),
+            _ => false,
+        }
+    }
+
+    if !(BODY_STATEMENTS.with(Cell::get) || SPINEL_APP_EMIT.with(Cell::get)) {
+        return None;
+    }
+
+    if !(0..exprs.len()).any(|i| is_uncoerced_mw_start(exprs, i).is_some()) {
+        return None;
+    }
+
+    let mut out = String::new();
+    let last = exprs.len().saturating_sub(1);
+    let mut first = true;
+    let mut i = 0;
+    while i < exprs.len() {
+        let e = &exprs[i];
+        if i < last && crate::expr::is_self_binding(e) {
+            i += 1;
+            continue;
+        }
+        if !first {
+            out.push('\n');
+            if e.leading_blank_line {
+                out.push('\n');
+            }
+            if let Some(m) = super::source_markers::marker_for(&e.span) {
+                out.push_str(&m);
+                out.push('\n');
+            }
+        }
+        first = false;
+        if let Some(tmp) = is_uncoerced_mw_start(exprs, i) {
+            let mc = format!("__rh_mc_{}", tmp.as_str());
+            let ma = Symbol::from(format!("__rh_ma_{}", tmp.as_str()));
+            out.push_str(&emit_expr(e));
+            out.push('\n');
+            out.push_str(&format!(
+                "{mc} = Array.try_convert({t})\n{ma_s} = {mc}.nil? ? [{t}] : {mc}",
+                t = tmp.as_str(),
+                ma_s = ma.as_str()
+            ));
+            i += 1;
+            while i < exprs.len() {
+                if matches!(&*exprs[i].node, ExprNode::Var { name, .. } if name == &tmp) {
+                    out.push('\n');
+                    out.push_str(&emit_expr(&exprs[i]));
+                    i += 1;
+                    break;
+                }
+                if !expr_mentions_var(&exprs[i], &tmp) {
+                    break;
+                }
+                let mut cloned = exprs[i].clone();
+                replace_var(&mut cloned, &tmp, &ma);
+                out.push('\n');
+                out.push_str(&emit_expr(&cloned));
+                i += 1;
+            }
+        } else {
+            out.push_str(&emit_expr(e));
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 /// Run `f` while emitting a core-class reopen's body (or not). The
 /// library emitter wraps each file, restoring the previous setting
 /// after — nested emits (a synthesized sibling rendered mid-file) do
@@ -186,7 +410,7 @@ pub(crate) fn with_spinel_app_emit<R>(yes: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn spinel_app_emit_enabled() -> bool {
+pub(crate) fn spinel_app_emit_enabled() -> bool {
     SPINEL_APP_EMIT.with(Cell::get) && !BODY_STATEMENTS.with(Cell::get)
 }
 
@@ -339,7 +563,10 @@ fn is_empty_branch(e: &Expr) -> bool {
 fn contains_assign(e: &Expr) -> bool {
     if matches!(
         &*e.node,
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. }
+        ExprNode::Assign { .. }
+            | ExprNode::OpAssign { .. }
+            | ExprNode::MultiAssign { .. }
+            | ExprNode::Let { .. }
     ) {
         return true;
     }
@@ -513,6 +740,11 @@ fn emit_node(n: &ExprNode) -> String {
             format!("(({}) => {})", emit_expr(value), emit_match_pattern(pattern))
         }
         ExprNode::Seq { exprs } => {
+            if BODY_STATEMENTS.get()
+                && let Some(coerced) = emit_coerced_rest_multi_write(exprs)
+            {
+                return coerced;
+            }
             let mut out = String::new();
             let last = exprs.len().saturating_sub(1);
             let mut first = true;
@@ -548,7 +780,11 @@ fn emit_node(n: &ExprNode) -> String {
             let rhs = emit_expr(value);
             // `x = (y if c)`: bare, `x = y if c` assigns only when `c`
             // holds, where the `if` without an else gives nil.
-            let rhs = if is_multi_seq(value) || assigns_as_modifier_if(value) || is_word_bool_op(value) {
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
                 format!("({rhs})")
             } else {
                 rhs
@@ -562,7 +798,15 @@ fn emit_node(n: &ExprNode) -> String {
             // `x ||= (y if c)`, every form below: bare, the modifier
             // guards the assignment.
             let rhs = emit_expr(value);
-            let rhs = if assigns_as_modifier_if(value) || is_word_bool_op(value) { format!("({rhs})") } else { rhs };
+            let rhs = if is_multi_seq(value)
+                || assigns_as_modifier_if(value)
+                || is_word_bool_op(value)
+                || matches!(&*value.node, ExprNode::Let { .. })
+            {
+                format!("({rhs})")
+            } else {
+                rhs
+            };
             // `ENV[k] ||= v`: spinel models ENV only as a call receiver,
             // and an op-assign target reads it as a value. Expand to the
             // read-then-write Ruby defines it as.
@@ -628,13 +872,19 @@ fn emit_node(n: &ExprNode) -> String {
                 format!("return {}", paren_multiline(emit_expr(value)))
             }
         }
-        ExprNode::Super { args } => match args {
-            None => "super".to_string(),
-            Some(args) => {
-                let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
-                format!("super({})", args_s.join(", "))
+        ExprNode::Super { args, block } => {
+            let base = match args {
+                None => "super".to_string(),
+                Some(args) => {
+                    let args_s: Vec<String> = args.iter().map(emit_keyword_forward_arg).collect();
+                    format!("super({})", args_s.join(", "))
+                }
+            };
+            match block {
+                None => base,
+                Some(b) => emit_do_block(&base, b),
             }
-        },
+        }
         ExprNode::Next { value } => match value {
             None => "next".to_string(),
             Some(v) => format!("next {}", paren_multiline(emit_expr(v))),
@@ -703,7 +953,8 @@ fn emit_node(n: &ExprNode) -> String {
             let op = if *exclusive { "..." } else { ".." };
             let b = begin.as_ref().map(emit_expr).unwrap_or_default();
             let e = end.as_ref().map(emit_expr).unwrap_or_default();
-            format!("{b}{op}{e}")
+            // Not bare: `days = from..` takes the next line as its end.
+            if end.is_none() { format!("({b}{op})") } else { format!("{b}{op}{e}") }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, implicit } => {
             let mut s = String::new();
@@ -987,7 +1238,12 @@ fn emit_bool_op_operand(
         // as `a && (user = (find && user.active?))` — evaluating
         // `user.active?` before `user` is bound (nil crash), then
         // binding `user` to a boolean.
-        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } => {
+        ExprNode::Assign { .. }
+        | ExprNode::OpAssign { .. }
+        | ExprNode::Let { .. } => {
+            return format!("({s})");
+        }
+        ExprNode::Seq { exprs } if exprs.len() > 1 => {
             return format!("({s})");
         }
         // A command (`raise E`, `puts a, b`) or a method assignment
@@ -1002,12 +1258,9 @@ fn emit_bool_op_operand(
         {
             return format!("({s})");
         }
-        ExprNode::Seq { exprs } if exprs.len() > 1 => {
-            return format!("({s})");
-        }
         // `..`/`...` bind looser than `&&`/`||`: `r || a..b` is
         // `(r || a)..b`.
-        ExprNode::Range { .. } => {
+        ExprNode::Range { end: Some(_), .. } => {
             return format!("({s})");
         }
         // A CONDITIONAL AS AN OPERAND, same argument one construct over.
@@ -1328,6 +1581,7 @@ fn assigns_as_modifier_if(e: &Expr) -> bool {
 /// `(a\nb)` as one grouped expression answering `b`.
 fn is_multi_seq(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Seq { exprs } if exprs.len() > 1)
+        || matches!(&*e.node, ExprNode::Let { .. })
 }
 
 fn recv_needs_parens(r: &Expr) -> bool {
@@ -1337,7 +1591,8 @@ fn recv_needs_parens(r: &Expr) -> bool {
     }
     match &*r.node {
         ExprNode::Seq { exprs } if exprs.len() > 1 => true,
-        ExprNode::BoolOp { .. } | ExprNode::Range { .. } | ExprNode::RescueModifier { .. } => true,
+        ExprNode::Let { .. } => true,
+        ExprNode::BoolOp { .. } | ExprNode::Range { end: Some(_), .. } | ExprNode::RescueModifier { .. } => true,
         // `raise E.new(m).f` raises `E.new(m).f`: the call would bind inside the raise's argument.
         ExprNode::Raise { .. } | ExprNode::Return { .. } => true,
         // An assignment as receiver (`(rd = session[:k]).present?`,
@@ -1385,42 +1640,109 @@ fn recv_needs_parens(r: &Expr) -> bool {
 /// `classify_add`/`_sub`/`_cmp` operator dispatch) where a future
 /// indifferent-access *effect/color* would be consulted in place of the
 /// raw type: the emit site stays put, only the predicate swaps.
-fn is_string_keyed_hash(recv: &Expr) -> bool {
-    match recv.ty.as_ref() {
-        Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
-        // Not left to the source's Symbol keys: every hash in a request's params is String-keyed at run time.
-        Some(Ty::Class { id, .. }) => id.0.as_str() == crate::analyze::PARAM_VALUE,
-        _ => false,
-    }
-}
-
-/// Is `recv` a request's params, the indifferent-access store? Either a
-/// params value (`ParamValue`) or the lowered controller's own `@params`,
-/// which is typed as a plain `Hash[String, untyped]` and is told apart
-/// from other hashes by being that ivar.
+/// Does `recv` carry a request-params indifferent-access hash?
+/// `@params`, `Roundhouse::ParamValue`, and `Hash[String, Roundhouse::ParamValue]`
+/// (`Current.controller.params`, `request.params`, `request.query_parameters`,
+/// `request.request_parameters`) hold String keys at run time while Rails lets
+/// callers index them with Symbols. A plain `Hash[String, _]` (such as a JSON
+/// column or a method parameter inferred from String-keyed call sites) is NOT
+/// indifferent — rewriting `h[:read] || h["read"]` to `h["read"] || h["read"]`
+/// breaks callers that pass Symbol-keyed Hashes.
 fn is_indifferent_params(recv: &Expr) -> bool {
+    let ty = recv.ty.as_ref().map(Ty::peel_nilable);
+    let is_param_ty = |t: Option<&Ty>| match t {
+        Some(Ty::Class { id, .. }) => {
+            id.0.as_str() == crate::analyze::PARAM_VALUE
+                || id.0.as_str() == "ActionController::Parameters"
+        }
+        Some(Ty::Hash { key, value }) => {
+            matches!(key.as_ref(), Ty::Str)
+                && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+        }
+        _ => false,
+    };
     match &*recv.node {
-        ExprNode::Ivar { name } if name.as_str() == "params" => true,
-        _ => matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE),
+        ExprNode::Ivar { name } if name.as_str() == "params" => match ty {
+            None | Some(Ty::Untyped | Ty::Var { .. }) => true,
+            Some(Ty::Hash { key, .. }) => matches!(key.as_ref(), Ty::Str),
+            other => is_param_ty(other),
+        },
+        // Unlowered controller `params` call (e.g. Futamura specialization) is
+        // Rails' native ActionController::Parameters and keeps symbol keys.
+        ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "params" && args.is_empty() => false,
+        _ => is_param_ty(ty),
     }
 }
 
-/// Coerce a key indexing a string-keyed hash: a symbol literal `:id` →
-/// `"id"`, an already-string key unchanged, and a dynamic key wrapped
-/// with `.to_s`. On params (`indifferent`) every dynamic key is wrapped:
-/// the key may hold a Symbol the static type does not show, and the store
-/// reads it by its String. On a plain `Hash[String, _]` only a key typed
-/// Symbol is, since the signature may sit over a hash that natively
-/// misses a Symbol key and an untyped key is then emitted as written.
+fn is_string_keyed_hash(recv: &Expr) -> bool {
+    is_indifferent_params(recv)
+}
+
+/// Whether `recv` may hold an indifferent params hash (including controller
+/// `params[:k]` unions like `String | Array | ActionController::Parameters | Nil`
+/// and `ParamValue?`), without containing an unrelated `Hash` variant whose
+/// Symbol keys must stay distinct from String keys. Used for splat indexing
+/// (`recv[*keys]`, `recv[*keys] = v`, `recv[*keys] ||= v`) so Symbol keys in
+/// splats normalize for Hash receivers while preserving native multi-arg
+/// String/Array indexing (`"abc"[*[0, 1]]`).
+fn holds_indifferent_params_for_splat(recv: &Expr) -> bool {
+    if is_indifferent_params(recv) {
+        return true;
+    }
+    fn has_param(t: &Ty) -> bool {
+        match t {
+            Ty::Class { id, .. } => {
+                id.0.as_str() == crate::analyze::PARAM_VALUE
+                    || id.0.as_str() == "ActionController::Parameters"
+            }
+            Ty::Hash { key, value } => {
+                matches!(key.as_ref(), Ty::Str)
+                    && matches!(value.as_ref().peel_nilable(), Ty::Class { id, .. } if id.0.as_str() == crate::analyze::PARAM_VALUE)
+            }
+            Ty::Union { variants } => variants.iter().any(has_param),
+            _ => false,
+        }
+    }
+    fn no_other_hash(t: &Ty) -> bool {
+        match t {
+            Ty::Hash { .. } => has_param(t),
+            Ty::Union { variants } => variants.iter().all(no_other_hash),
+            _ => true,
+        }
+    }
+    recv.ty.as_ref().is_some_and(|t| has_param(t) && no_other_hash(t))
+}
+
+/// Coerce a key indexing an indifferent params hash: a symbol literal `:id` →
+/// `"id"`, an already-string or non-Symbol scalar literal/type unchanged, a
+/// Symbol-typed expression via `.to_s`, and an untyped dynamic key via
+/// `ActiveSupport.indifferent_key` so Symbols normalize to Strings while
+/// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
-        ExprNode::Lit { value: Literal::Str { .. } } => emit_expr(key),
-        _ if !indifferent && !matches!(key.ty, Some(Ty::Sym)) => emit_expr(key),
-        _ => {
+        ExprNode::Lit {
+            value:
+                Literal::Str { .. }
+                | Literal::Int { .. }
+                | Literal::Float { .. }
+                | Literal::Bool { .. }
+                | Literal::Nil,
+        } => emit_expr(key),
+        _ if matches!(key.ty, Some(Ty::Sym)) => {
             let k = emit_expr(key);
             if recv_needs_parens(key) { format!("({k}).to_s") } else { format!("{k}.to_s") }
         }
+        _ if !indifferent
+            || matches!(
+                key.ty,
+                Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)
+            ) =>
+        {
+            emit_arg(key)
+        }
+        _ => format!("ActiveSupport.indifferent_key({})", emit_arg(key)),
     }
 }
 
@@ -1442,13 +1764,21 @@ fn coerce_str_sym_key(key: &Expr) -> String {
 /// normalized here at the single emit chokepoint (covering the dynamic
 /// `h[x]` → `h[x.to_s]` case a literal-only pre-pass could not).
 fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<String> {
-    let recv_s = emit_expr(recv);
+    let recv_s = emit_postfix_recv(recv);
     let indifferent = is_indifferent_params(recv);
+    let param_value = matches!(
+        recv.ty.as_ref().map(Ty::peel_nilable),
+        Some(Ty::Class { id, .. }) if id.0.as_str() == crate::analyze::PARAM_VALUE
+    );
     match method {
         "[]" if args.len() == 1 => {
             let key = &args[0];
-            let param_value = matches!(recv.ty.as_ref(), Some(Ty::Class { id, .. })
-                if id.0.as_str() == crate::analyze::PARAM_VALUE);
+            if matches!(&*key.node, ExprNode::Splat { .. }) {
+                return Some(format!("{recv_s}[*ActiveSupport.indifferent_keys([{}])]", emit_arg(key)));
+            }
+            if matches!(&*key.node, ExprNode::ForwardArgs) {
+                return Some(format!("{recv_s}[{}]", emit_arg(key)));
+            }
             let string_key = matches!(&*key.node,
                 ExprNode::Lit { value: Literal::Str { .. } | Literal::Sym { .. } })
                 || key.ty.as_ref().is_some_and(Ty::is_stringish);
@@ -1459,13 +1789,25 @@ fn emit_str_hash_access(recv: &Expr, method: &str, args: &[Expr]) -> Option<Stri
             };
             Some(format!("{recv_s}[{key_s}]"))
         }
-        "[]=" if args.len() == 2 => Some(format!(
-            "{recv_s}[{}] = {}",
-            coerce_str_key(&args[0], indifferent),
-            emit_arg(&args[1])
-        )),
+        "[]=" if args.len() == 2 => {
+            let key_s = if matches!(&*args[0].node, ExprNode::Splat { .. }) {
+                format!("*ActiveSupport.indifferent_keys([{}])", emit_arg(&args[0]))
+            } else if matches!(&*args[0].node, ExprNode::ForwardArgs) {
+                emit_arg(&args[0])
+            } else {
+                coerce_str_key(&args[0], indifferent)
+            };
+            Some(format!("{recv_s}[{key_s}] = {}", emit_arg(&args[1])))
+        }
         "fetch" | "key?" | "has_key?" | "include?" | "delete" if !args.is_empty() => {
-            let mut parts = vec![coerce_str_sym_key(&args[0])];
+            let first = if matches!(&*args[0].node, ExprNode::Splat { .. }) {
+                emit_arg(&args[0])
+            } else if matches!(method, "key?" | "has_key?") || !param_value {
+                coerce_str_key(&args[0], indifferent)
+            } else {
+                coerce_str_sym_key(&args[0])
+            };
+            let mut parts = vec![first];
             parts.extend(args[1..].iter().map(emit_arg));
             Some(format!("{recv_s}.{method}({})", parts.join(", ")))
         }
@@ -1578,6 +1920,25 @@ pub(super) fn emit_send_base(
             if let Some(s) = emit_str_hash_access(r, m, args) {
                 return s;
             }
+        } else if holds_indifferent_params_for_splat(r) {
+            match m {
+                "[]" if args.len() == 1 && matches!(&*args[0].node, ExprNode::Splat { .. }) => {
+                    return format!(
+                        "{}[*ActiveSupport.indifferent_keys([{}])]",
+                        emit_postfix_recv(r),
+                        emit_arg(&args[0])
+                    );
+                }
+                "[]=" if args.len() == 2 && matches!(&*args[0].node, ExprNode::Splat { .. }) => {
+                    return format!(
+                        "{}[*ActiveSupport.indifferent_keys([{}])] = {}",
+                        emit_postfix_recv(r),
+                        emit_arg(&args[0]),
+                        emit_arg(&args[1])
+                    );
+                }
+                _ => {}
+            }
         }
     }
     // Index-read (`recv[idx]`) and index-write (`recv[idx] = value`)
@@ -1587,7 +1948,7 @@ pub(super) fn emit_send_base(
     // `[]=`, not valid Ruby in those positions).
     if m == "[]" && !args_s.is_empty() {
         if let Some(r) = recv {
-            return format!("{}[{}]", emit_postfix_recv(r), args_s.join(", "));
+            return format!("{}[{}]", emit_postfix_recv(r), index_args(args, &args_s));
         }
     }
     if m == "[]=" && args_s.len() == 2 {
@@ -1663,7 +2024,7 @@ pub(super) fn emit_send_base(
         return format!("{method} {}", args_s.join(", "));
     }
     match (recv, m) {
-        (Some(r), "[]") => format!("{}[{}]", emit_postfix_recv(r), args_s.join(", ")),
+        (Some(r), "[]") => format!("{}[{}]", emit_postfix_recv(r), index_args(args, &args_s)),
         // Binary operator methods (`@x == 0`, `a + b`) round-trip as
         // infix syntax — Ruby parses them as `Send` with method names
         // like `==`, `+`, etc., but emitting `recv.== 0` is technically
@@ -1678,6 +2039,17 @@ pub(super) fn emit_send_base(
         // looser OR equal (left-associativity: `a - (b - c)` needs the
         // parens even at equal precedence).
         (Some(r), op) if is_binary_operator(op) && args_s.len() == 1 => {
+            // Comparing a runtime callsite/backtrace path (`loc.path != __FILE__`)
+            // against `__FILE__` asks whether the frame is the currently
+            // executing file, not its pre-relocation source path.
+            if matches!(op, "==" | "!=") {
+                if is_runtime_path_read(r) && is_source_file_rb(&args[0]) {
+                    return format!("{} {op} __FILE__", emit_expr(r));
+                }
+                if is_source_file_rb(r) && is_runtime_path_read(&args[0]) {
+                    return format!("__FILE__ {op} {}", args_s[0]);
+                }
+            }
             let prec = binop_prec(op);
             // Equality/comparison operators are non-associative in Ruby:
             // `a <=> b == 0` does not parse, so an equal-precedence left
@@ -1909,7 +2281,7 @@ fn with_block_locals(ps: Vec<String>, block_locals: &[Symbol]) -> String {
 /// body; `do … end` spans multiple lines when the body has newlines.
 pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     use crate::expr::BlockStyle;
-    let ExprNode::Lambda { params, rest_param, extra_params, block_locals, body, block_style, .. } = &*block.node else {
+    let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style, .. } = &*block.node else {
         // A non-Lambda block expression is a Proc FORWARD (`&block` —
         // ingest lowers the block-pass arg to a bare Var in the block
         // slot). Rendering it as a literal `{ block }` block made the
@@ -1933,7 +2305,13 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     // The splat has to survive to the emitted source: the body reads
     // `args`, and an emitted module answers a bare name from its own
     // functions when no local binds it.
-    let ps = lambda_params(params, extra_params, rest_param.as_ref());
+    let mut ps = lambda_params(params, extra_params, rest_param.as_ref());
+    if let Some(b) = block_param {
+        ps.push(format!("&{b}"));
+    }
+    if block.hint() == &Some(crate::expr::IrHint::TakesRowApart) && ps.len() == 1 {
+        ps[0].push(',');
+    }
     let params_str = if ps.is_empty() && block_locals.is_empty() {
         String::new()
     } else {
@@ -2069,16 +2447,35 @@ pub(super) fn emit_literal(l: &Literal) -> String {
     }
 }
 
+/// The brackets close an endless range, so `s[1..]` keeps its source spelling.
+fn index_args(args: &[Expr], rendered: &[String]) -> String {
+    match (args, rendered) {
+        ([arg], [text]) if matches!(&*arg.node, ExprNode::Range { end: None, .. }) => {
+            text.strip_prefix('(').and_then(|t| t.strip_suffix(')')).unwrap_or(text).to_string()
+        }
+        _ => rendered.join(", "),
+    }
+}
+
 fn emit_lvalue(lv: &LValue) -> String {
     match lv {
         LValue::Var { name, .. } => name.to_string(),
         LValue::Ivar { name } => format!("@{name}"),
         LValue::Attr { recv, name } => format!("{}.{name}", emit_postfix_recv(recv)),
         LValue::Index { recv, index } => {
-            // Index-write target (`h[:x] = …`): coerce the key when writing
-            // to a string-keyed hash, same as the read path above.
-            let key = if is_string_keyed_hash(recv) {
-                coerce_str_key(index, is_indifferent_params(recv))
+            // Index-write target (`h[:x] = …`, `h[*keys] ||= …`): coerce the key when writing
+            // to a string-keyed hash, preserving splat packets for both Hash Symbol keys and
+            // multi-argument String slicing.
+            let key = if matches!(&*index.node, ExprNode::Splat { .. })
+                && holds_indifferent_params_for_splat(recv)
+            {
+                format!("*ActiveSupport.indifferent_keys([{}])", emit_arg(index))
+            } else if is_string_keyed_hash(recv) {
+                if matches!(&*index.node, ExprNode::ForwardArgs) {
+                    emit_arg(index)
+                } else {
+                    coerce_str_key(index, is_indifferent_params(recv))
+                }
             } else {
                 emit_expr(index)
             };

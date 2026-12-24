@@ -735,20 +735,29 @@ module ActiveRecord
       rel.lock_clause!(clause)
     end
 
-    def create_or_find_by(conditions)
+    def create_or_find_by(conditions, &block)
+      refuse_unsaved_owner
       created = build(conditions)
       begin
-        model.transaction(requires_new: true) { created.save }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          # Not left to `save`'s own answer: a record that is not saved takes back what the block wrote.
+          raise ActiveRecord::Rollback unless created.save
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
       created
     end
 
-    def create_or_find_by!(conditions)
+    def create_or_find_by!(conditions, &block)
+      refuse_unsaved_owner
       created = build(conditions)
       begin
-        model.transaction(requires_new: true) { created.save! }
+        model.transaction(requires_new: true) do
+          yield created if block_given?
+          created.save!
+        end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
       end
@@ -900,6 +909,13 @@ module ActiveRecord
     # (Relation#integer_query_limit). Schema-generated models list theirs.
     def self.schema_integer_query_limits
       {}
+    end
+
+    # The model a condition under another name (`where(comments: { … })`)
+    # is on (Relation#column_predicate). Models with associations list
+    # theirs.
+    def self._condition_model(_name)
+      nil
     end
 
     # The PostgreSQL uuid columns whose query values cast as Rails' uuid
@@ -1312,46 +1328,80 @@ module ActiveRecord
         else
           ActiveRecord::Base._txn_note_joinable(new_depth, parent_joinable)
         end
-        finished = false
+        result = nil
+        rolled_back = false
+        body_errored = false
         begin
           begin
-            result = yield
-            # Where this savepoint runs its writes' commit callbacks (an
-            # unjoinable parent: a transactional test's), it is where
-            # their deferred touches land too, before the RELEASE.
-            ActiveRecord::Base._flush_deferred_touches_from(mark) if run_callbacks
-            Db.exec("RELEASE SAVEPOINT #{savepoint}") unless savepoint.nil?
-            finished = true
-            result
-          rescue ActiveRecord::Rollback
-            # Swallowed by the joined block that saw it, as in Rails: the
-            # outer transaction carries on and commits.
-            Db._txn_depth = depth
-            unless savepoint.nil?
-              RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-              ActiveRecord::Base._rollback_enlisted(mark)
+            begin
+              result = yield
+              nil
+            rescue Exception => e
+              body_errored = true
+              raise e
             end
-            result = nil
-          rescue Exception => e
-            Db._txn_depth = depth
-            unless savepoint.nil?
-              RawConnection._rollback_savepoint(savepoint)
-              ActiveRecord::Base._drop_after_commits_from(after_mark)
-              ActiveRecord::Base._rollback_enlisted(mark)
+          ensure
+            if run_callbacks && !body_errored && !Db.thread_aborting?
+              ActiveRecord::Base._flush_deferred_touches_from(mark)
             end
-            raise e
           end
-        ensure
+        rescue ActiveRecord::Rollback
+          # Swallowed by the joined block that saw it, as in Rails: the
+          # outer transaction carries on and commits.
+          rolled_back = true
           Db._txn_depth = depth
-          # After the frame is popped, so a callback's own save sees
-          # the parent. Spinel skips this ensure when the rescue
-          # re-raises; `finished` is false on that path anyway.
-          if finished && run_callbacks
-            ActiveRecord::Base._commit_enlisted_from(mark)
-            ActiveRecord::Base._run_after_commits_from(after_mark)
+          unless savepoint.nil?
+            RawConnection._rollback_savepoint(savepoint)
+            ActiveRecord::Base._drop_after_commits_from(after_mark)
+            ActiveRecord::Base._rollback_enlisted(mark)
+          end
+          result = nil
+          nil
+        rescue Exception => e
+          rolled_back = true
+          Db._txn_depth = depth
+          unless savepoint.nil?
+            RawConnection._rollback_savepoint(savepoint)
+            ActiveRecord::Base._drop_after_commits_from(after_mark)
+            ActiveRecord::Base._rollback_enlisted(mark)
+          end
+          raise e
+        ensure
+          if rolled_back
+            Db._txn_depth = depth
+          elsif Db.thread_aborting?
+            Db._txn_depth = depth
+            unless savepoint.nil?
+              RawConnection._rollback_savepoint(savepoint)
+              ActiveRecord::Base._drop_after_commits_from(after_mark)
+              ActiveRecord::Base._rollback_enlisted(mark)
+            end
+          else
+            # Normal exit or non-local return/break/throw (including a
+            # non-local throw from an after_touch callback during flush):
+            # release the savepoint before popping depth and running commit
+            # callbacks, matching Rails' `ensure` commit path.
+            begin
+              Db.exec("RELEASE SAVEPOINT #{savepoint}") unless savepoint.nil?
+            rescue Exception => e
+              Db._txn_depth = depth
+              unless savepoint.nil?
+                RawConnection._rollback_savepoint(savepoint)
+                ActiveRecord::Base._drop_after_commits_from(after_mark)
+                ActiveRecord::Base._rollback_enlisted(mark)
+              end
+              raise e
+            end
+            Db._txn_depth = depth
+            # After the frame is popped, so a callback's own save sees
+            # the parent.
+            if run_callbacks
+              ActiveRecord::Base._commit_enlisted_from(mark)
+              ActiveRecord::Base._run_after_commits_from(after_mark)
+            end
           end
         end
+        result
       elsif Db.transaction_open?
         # A transaction opened BELOW ActiveRecord (a raw `BEGIN`, or
         # `raw_connection.transaction`) owns the connection: a BEGIN of
@@ -1369,40 +1419,51 @@ module ActiveRecord
         ActiveRecord::TransactionHooks.began
         Db._txn_depth = 1
         ActiveRecord::Base._txn_note_joinable(1, joinable)
+        result = nil
         rolled_back = false
+        body_errored = false
         begin
           begin
-            result = yield
-            # Rails' `before_committed!`: the touches deferred by
-            # `touch_later` are written now, while the transaction is
-            # still open, so a failed one rolls the whole write back.
-            ActiveRecord::Base._flush_deferred_touches
-            result
-          rescue ActiveRecord::Rollback
-            # Rails' quiet way out: roll back, raise nothing, answer nil.
-            rolled_back = true
-            Db._txn_depth = 0
-            Db.exec("ROLLBACK")
-            ActiveRecord::Base._drop_after_commits_from(0)
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
-            result = nil
-          rescue Exception => e
-            rolled_back = true
-            Db._txn_depth = 0
             begin
-              Db.exec("ROLLBACK")
-            rescue StandardError
-              # SQLite may already have ended the transaction itself (a
-              # constraint violation it resolves by aborting the whole
-              # transaction, not just the statement, does this) — the
-              # ROLLBACK's own failure must not hide the real error below.
+              result = yield
+              nil
+            rescue Exception => e
+              body_errored = true
+              raise e
             end
-            ActiveRecord::Base._drop_after_commits_from(0)
-            ActiveRecord::TransactionHooks.rolled_back
-            ActiveRecord::Base._rollback_enlisted(0)
-            raise e
+          ensure
+            # Rails' `before_committed!`: flush touches deferred by
+            # `touch_later` while the transaction is still open (including on
+            # non-local `return`), so a failed flush rolls the whole write back
+            # and a non-local `throw` from `after_touch` still reaches the outer
+            # `ensure` to commit and restore `Db._txn_depth`.
+            ActiveRecord::Base._flush_deferred_touches if !body_errored && !Db.thread_aborting?
           end
+        rescue ActiveRecord::Rollback
+          # Rails' quiet way out: roll back, raise nothing, answer nil.
+          rolled_back = true
+          Db._txn_depth = 0
+          Db.exec("ROLLBACK")
+          ActiveRecord::Base._drop_after_commits_from(0)
+          ActiveRecord::TransactionHooks.rolled_back
+          ActiveRecord::Base._rollback_enlisted(0)
+          result = nil
+          nil
+        rescue Exception => e
+          rolled_back = true
+          Db._txn_depth = 0
+          begin
+            Db.exec("ROLLBACK")
+          rescue StandardError
+            # SQLite may already have ended the transaction itself (a
+            # constraint violation it resolves by aborting the whole
+            # transaction, not just the statement, does this) — the
+            # ROLLBACK's own failure must not hide the real error below.
+          end
+          ActiveRecord::Base._drop_after_commits_from(0)
+          ActiveRecord::TransactionHooks.rolled_back
+          ActiveRecord::Base._rollback_enlisted(0)
+          raise e
         ensure
           if rolled_back
             nil
@@ -1420,10 +1481,11 @@ module ActiveRecord
             ActiveRecord::TransactionHooks.rolled_back
             ActiveRecord::Base._rollback_enlisted(0)
           else
-            Db._txn_depth = 0
             begin
+              Db._txn_depth = 0
               Db.exec("COMMIT")
             rescue Exception => e
+              Db._txn_depth = 0
               # A failed COMMIT (SQLITE_BUSY, a deferred constraint) leaves
               # the transaction open: end it, and tell the hooks it rolled
               # back so nothing held for it is queued by a later COMMIT.
@@ -1457,6 +1519,7 @@ module ActiveRecord
             ActiveRecord::TransactionHooks.committed
           end
         end
+        result
       end
     end
 
@@ -1498,6 +1561,7 @@ module ActiveRecord
     # after the lock is held, so it reads what the holder committed.
     # SQLite keeps base.rb's behaviour (`_lock_row` does nothing there).
     def lock!(lock = nil)
+      return self unless persisted?
       _lock_row(lock)
       reload
     end
@@ -1553,10 +1617,14 @@ module ActiveRecord
     def self.update_counters(id, counters)
       parts = []
       counters.each do |col, delta|
-        parts.push("#{col} = COALESCE(#{col}, 0) + #{delta.to_i}")
+        name = ActiveRecord.adapter.quote_column_name(col.to_s)
+        # Not `to_i` for every delta: a decimal column's 0.5 would add nothing.
+        amount = delta.is_a?(Integer) || delta.is_a?(String) ? delta.to_i : delta.to_f
+        parts.push("#{name} = COALESCE(#{name}, 0) + #{amount}")
       end
+      parts.push(_lock_bump_sql) unless _lock_column == "" || counters.key?(_lock_column.to_sym)
       key = ActiveRecord.adapter.quote_column_name(primary_key.to_s)
-      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(id)}"
+      sql = "UPDATE #{table_name} SET #{parts.join(", ")} WHERE #{key} = #{ActiveRecord.adapter.escape_value(_cast_primary_key(id))}"
       ActiveRecord.adapter.execute_ddl(sql)
       ActiveRecord.adapter.changes
     end
@@ -1853,6 +1921,7 @@ module ActiveRecord
       _raise_readonly_record_error if readonly?
       _enlist_direct_write
       key = name.to_s
+      _note_lock unless self.class._lock_column == ""
       self[key.to_sym] = value
       @__write_only = [key]
       begin
@@ -1860,8 +1929,52 @@ module ActiveRecord
       ensure
         @__write_only = nil
       end
-      clear_attribute_change(key) unless @__last_saved_attributes.nil?
-      true
+      clear_attribute_change(key) unless _dirty_baseline.nil?
+      _direct_write_landed?
+    end
+
+    # Rails' mark an autosaving association reads (`ingest::nested_attributes`): the owner's save destroys the record.
+    # Alone it changes nothing, as in Rails, and `reload` takes it off.
+    def mark_for_destruction
+      @__marked_for_destruction = true
+    end
+
+    def marked_for_destruction?
+      @__marked_for_destruction == true
+    end
+
+    # Rails' `increment` / `decrement`: the attribute alone, a nil one counted from 0.
+    def increment(attribute, by = 1)
+      name = self.class._resolve_attribute_alias(attribute.to_s).to_sym
+      self[name] = (self[name] || 0) + by
+      self
+    end
+
+    def decrement(attribute, by = 1)
+      increment(attribute, -by)
+    end
+
+    # Rails' `increment!`: the row's own value moves by the difference, so another writer's count is kept, with no
+    # validation, callback or timestamp. Not with `touch:` here, which writes timestamps as well.
+    def increment!(attribute, by = 1, touch: nil)
+      raise NotImplementedError, "increment!'s touch: is not supported here" if touch
+      raise ActiveRecordError, "cannot update a new record" if new_record?
+      _raise_readonly_record_error if readonly?
+      name = self.class._resolve_attribute_alias(attribute.to_s)
+      increment(name, by)
+      self.class.update_counters(_primary_key_value, { name.to_sym => self[name.to_sym] - (attribute_in_database(name) || 0) })
+      clear_attribute_change(name)
+      lock = self.class._lock_column
+      unless lock == ""
+        held = _held_lock
+        _hold_lock((held.nil? ? 0 : held) + 1)
+        clear_attribute_change(lock)
+      end
+      self
+    end
+
+    def decrement!(attribute, by = 1, touch: nil)
+      increment!(attribute, -by, touch: touch)
     end
 
     # `record.update_columns(a: 1, b: 2)` — several attributes at once,
@@ -1879,6 +1992,7 @@ module ActiveRecord
       has_touch = false
       touch_opt = nil
       columns = self.class.schema_columns
+      _note_lock unless self.class._lock_column == ""
       attributes.each do |name, value|
         key = name.to_s
         canonical = self.class._resolve_attribute_alias(key)
@@ -1930,14 +2044,16 @@ module ActiveRecord
       ensure
         @__write_only = nil
       end
-      names.each { |name| clear_attribute_change(name) } unless @__last_saved_attributes.nil?
-      true
+      names.each { |name| clear_attribute_change(name) } unless _dirty_baseline.nil?
+      _direct_write_landed?
     end
 
     # `record.delete` — the row goes, with no callbacks (Rails'
     # `Persistence#delete`, beside `destroy`, which runs them).
     def delete
-      _adapter_delete if persisted?
+      if persisted?
+        self.class._lock_column == "" ? _adapter_delete : _delete_row_at_lock
+      end
       @persisted = false
       @destroyed = true
       self
@@ -2032,11 +2148,11 @@ module ActiveRecord
     end
 
     def self.create_or_find_by(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by(conditions.to_h) { |record| yield record if block_given? }
     end
 
     def self.create_or_find_by!(conditions)
-      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h)
+      ActiveRecord::Relation.new(self).create_or_find_by!(conditions.to_h) { |record| yield record if block_given? }
     end
 
     # `Model.find_sole_by(attrs)` — Rails' `where(attrs).sole`; see
@@ -2093,10 +2209,34 @@ module ActiveRecord
       ActiveRecord::Relation.new(self, false)
     end
 
+    NO_DEFAULT_SCOPE_WHERE = {}.freeze
+
     # The conditions of the model's `default_scope { where(…) }`, which
     # `Relation#initialize` adds; a scoped model's emit overrides this.
+    # One Hash for every model with none: each has_many read asks
+    # (`_read_through_relation?`), and so does `apply_default_scope!`.
     def self._default_scope_where
-      {}
+      NO_DEFAULT_SCOPE_WHERE
+    end
+
+    # Whether the model has default scopes that build on a relation
+    # (`default_scope { where("…") }`), and what they make of one, each run
+    # on what the one before it answered. A scoped model's emit overrides
+    # both.
+    def self._default_scoped?
+      false
+    end
+
+    def self._apply_default_scopes(relation)
+      relation
+    end
+
+    # The default scope as the end of a join's ON clause (`" AND …"`, or
+    # nothing), for a scope whose values are read as the query is built:
+    # Rails' association join narrows by it too, and not by a current scope
+    # (`Song.where(…).scoping { … }`).
+    def self._default_scope_join_sql
+      ActiveRecord::Relation.new(self).drop_inherited_scope!.join_scope_sql
     end
 
     # Whether a class-level read has to go through the Relation, the one
@@ -2104,7 +2244,7 @@ module ActiveRecord
     # and a current scope (`rel.scoping { … }` of this model), as every
     # Rails class-level query starts from `all`.
     def self._read_through_relation?
-      !_default_scope_where.empty? || !ActiveRecord::Relation.current_scope_for(self).nil?
+      _default_scoped? || !_default_scope_where.empty? || !ActiveRecord::Relation.current_scope_for(self).nil?
     end
 
     # A scoped model is read only through its Relation: these class
@@ -2245,8 +2385,8 @@ module ActiveRecord
       all.annotate(*comments)
     end
 
-    def self.from(source)
-      all.from(source)
+    def self.from(source, subquery_name = nil)
+      all.from(source, subquery_name)
     end
 
     def self.group(*parts)
@@ -2426,10 +2566,37 @@ module ActiveRecord
     end
 
     # One value of a bulk write as SQL: an Array through `encode_written`
-    # first, every value through the adapter's quoting.
+    # first, a String through the column's type, every value through the
+    # adapter's quoting.
     def self._written_sql(column, value)
       value = encode_written(column, value) if value.is_a?(Array)
+      return _written_text_sql(column.to_sym, value) if value.is_a?(String)
       ActiveRecord.adapter.escape_value(value)
+    end
+
+    # What was sent (`update_all(article_id: params[:to])`) as Rails casts
+    # it for an enum, a boolean or an integer column: "2-a-slug" is 2, "a"
+    # is 0 and a blank nil. One the column can't hold is left for the
+    # database to refuse. A text for an enum that stores text is written as
+    # given: it may be the stored one already, which `lower::enum_symbols`
+    # writes for a literal label.
+    def self._written_text_sql(column, text)
+      adapter = ActiveRecord.adapter
+      if schema_enum_columns.include?(column)
+        # A mapping that stores text writes the text as given: a literal
+        # label is already its stored value here (`lower::enum_symbols`
+        # writes that for a raw write), and reading it as a label again
+        # casts it twice — to nil, so `NULL`, where the stored text is
+        # another label's name.
+        return adapter.escape_value(text) unless schema_column_types[column] == :integer
+        return adapter.escape_value(_enum_where_value(column.to_s, text))
+      end
+      return adapter.escape_value(ActiveSupport.cast_boolean(text)) if schema_boolean_columns.include?(column)
+      return adapter.escape_value(text) unless schema_integer_query_limits.key?(column)
+      cast = IntegerKeyCast.parse(text)
+      return adapter.escape_value(cast.value) if cast.valid
+      return adapter.escape_value(nil) if ActiveSupport.blank?(text)
+      text.to_i == 0 ? adapter.escape_value(0) : adapter.escape_value(text)
     end
 
     # Not in base.rb: a block here would put one on every strict target's runtime.
@@ -2619,7 +2786,7 @@ module ActiveRecord
       # as Rails' `restore_transaction_record_state` leaves them.
       unless @__rollback_saved
         @__rollback_saved = true
-        @__rollback_baseline = @__last_saved_attributes
+        @__rollback_baseline = _dirty_baseline
         @__rollback_unloaded_writes = @__unloaded_writes
       end
       _enlist_or_run(kind)
@@ -2639,7 +2806,7 @@ module ActiveRecord
       return nil if Db._txn_depth == 0
       unless @__rollback_saved
         @__rollback_saved = true
-        @__rollback_baseline = @__last_saved_attributes
+        @__rollback_baseline = _dirty_baseline
         @__rollback_unloaded_writes = @__unloaded_writes
       end
       Db._txn_records << ActiveRecord::EnlistedRecord.new(self, 4)
@@ -2726,10 +2893,11 @@ module ActiveRecord
         _enlist_direct_write
         fill_timestamps(false)
         _adapter_update
-        if @__last_saved_attributes.nil?
+        if _dirty_baseline.nil?
           _note_touched
         else
           @__last_saved_attributes = _attributes_snapshot
+          _clear_lazy_dirty
           @__touched_updated_at = nil
           @__unloaded_writes = nil
           @__forced_changes = nil
@@ -2989,6 +3157,7 @@ module ActiveRecord
       _forget_before_last_save unless kind == 3 || kind == 4
       if @__rollback_saved
         @__last_saved_attributes = @__rollback_baseline
+        _clear_lazy_dirty
         # A partial row's assigned left-out columns are pending again too.
         @__unloaded_writes = @__rollback_unloaded_writes
         @__forced_changes = nil
@@ -3008,7 +3177,7 @@ module ActiveRecord
     # no baseline yet, so its FIRST update over-reports;
     # baseline-at-hydration is future work.
     def __track_saved_changes(was_new)
-      previous = @__last_saved_attributes
+      previous = _dirty_baseline
       current = attributes
       forced = @__forced_changes
       changes = {}
@@ -3018,6 +3187,7 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       @__forced_changes = nil
@@ -3106,6 +3276,14 @@ module ActiveRecord
       nil
     end
 
+    def _dirty_baseline
+      @__last_saved_attributes
+    end
+
+    def _clear_lazy_dirty
+      nil
+    end
+
     def _note_hydrated
       # (the text a typed_store column was loaded with, which the snapshot's settled value is not)
       # Read before the snapshot: `attributes` settles a typed_store column.
@@ -3113,6 +3291,7 @@ module ActiveRecord
       snap = _attributes_snapshot
       # A model with no typed_store column hands back one frozen empty Hash: nothing to merge, no third Hash per row.
       @__last_saved_attributes = stored.empty? ? snap : snap.merge(stored)
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       nil
@@ -3133,16 +3312,19 @@ module ActiveRecord
       @destroyed = false
       # Not the last save's changes: Rails' copy keeps them (`saved_changes`, `attribute_previously_was`).
       @__last_saved_attributes = nil
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       # Not the original's rollback snapshot: a rollback of the copy's first save would put the original's state back.
       @__rollback_saved = false
       @__rollback_baseline = nil
       @__rollback_unloaded_writes = nil
+      _hold_lock(0) unless self.class._lock_column == ""
       _clear_for_dup
       nil
     end
 
     def _note_reloaded
+      @__marked_for_destruction = false
       _note_hydrated
       @saved_changes = nil
       @id_previously_changed = false
@@ -3228,7 +3410,7 @@ module ActiveRecord
     # here; nil-default columns, which is what validations guard on,
     # agree.
     def changes_to_save
-      previous = @__last_saved_attributes
+      previous = _dirty_baseline
       touched = @__touched_updated_at
       forced = @__forced_changes
       changes = {}
@@ -3264,6 +3446,12 @@ module ActiveRecord
       else
         forced.push(key) unless forced.include?(key)
       end
+      nil
+    end
+
+    def _forget_forced_change(key)
+      forced = @__forced_changes
+      forced.delete(key) unless forced.nil?
       nil
     end
 
@@ -3303,6 +3491,10 @@ module ActiveRecord
       self
     end
 
+    def _writes_named_columns?
+      !@__write_only.nil?
+    end
+
     # The columns the emitted `_adapter_update` writes, as Rails' partial
     # updates choose them: the ones with a pending change, among them a
     # column the row's `select` left out that has been assigned since — a
@@ -3314,7 +3506,7 @@ module ActiveRecord
     def _columns_to_write
       only = @__write_only
       return only unless only.nil?
-      return attributes.keys if @__last_saved_attributes.nil?
+      return attributes.keys if _dirty_baseline.nil?
       columns = changes_to_save.keys
       wrote = @__unloaded_writes
       return columns if wrote.nil?
@@ -3364,10 +3556,11 @@ module ActiveRecord
     # Rails' `clear_<col>_change`: the column's current value becomes its
     # baseline, so it is no longer pending. Other columns stay as they were.
     def clear_attribute_change(name)
-      baseline = @__last_saved_attributes
+      baseline = _dirty_baseline
       baseline = baseline.nil? ? {} : baseline.dup
       baseline[name] = _attributes_snapshot[name]
       @__last_saved_attributes = baseline
+      _clear_lazy_dirty
       @__touched_updated_at = nil if name == "updated_at"
       wrote = @__unloaded_writes
       wrote.delete(name) unless wrote.nil?
@@ -3392,28 +3585,49 @@ module ActiveRecord
       nil
     end
 
-    # Rails' `restore_attributes`: every pending change written back, as
-    # `restore_attribute!` writes one, answering the names it restored. A
-    # write to a column the row's `select` left out is pending too, though
-    # the diff may not show it (nil over the unloaded nil): restoring it
-    # drops the write and leaves the column unloaded again, so a save
-    # leaves it as the row holds it and a later write is noted afresh.
-    def restore_attributes
-      names = changes_to_save.keys
-      names.each { |name| restore_attribute!(name) }
+    # Rails' `restore_attributes(attributes = changed)`: every pending change
+    # (or only the named attributes, when given) written back, as
+    # `restore_attribute!` writes one, answering the supplied selector (or the
+    # initial pending names when called with no argument). A write to a column
+    # the row's `select` left out is pending too, though the diff may not show
+    # it (nil over the unloaded nil): restoring it drops the write and leaves
+    # the column unloaded again right after that attribute finishes, so a later
+    # writer that raises or re-writes an already-restored column sees the live
+    # unloaded state and a writer's `clear_attribute_changes` is never undone.
+    def restore_attributes(attributes = nil)
+      if attributes.nil?
+        names = changes_to_save.keys
+        wrote = @__unloaded_writes
+        unless wrote.nil?
+          wrote.each { |name| names.push(name) unless names.include?(name) }
+        end
+        names.each { |name| _restore_attribute_and_unloaded(name) }
+        names
+      else
+        attributes.each { |attr| _restore_attribute_and_unloaded(attr.to_s) }
+        attributes
+      end
+    end
+
+    def _restore_attribute_and_unloaded(name)
       wrote = @__unloaded_writes
-      unless wrote.nil?
+      was_unloaded = !wrote.nil? && wrote.include?(name)
+      restore_attribute!(name)
+      if was_unloaded
+        live = @__unloaded_writes
+        unless live.nil?
+          live.delete(name)
+          @__unloaded_writes = nil if live.empty?
+        end
         unloaded = @__unloaded_columns
-        unloaded = [] if unloaded.nil?
-        wrote.each do |name|
-          names.push(name) unless names.include?(name)
+        if unloaded.nil?
+          @__unloaded_columns = [name.to_sym]
+        else
           column = name.to_sym
           unloaded.push(column) unless unloaded.include?(column)
         end
-        @__unloaded_columns = unloaded
-        @__unloaded_writes = nil
       end
-      names
+      nil
     end
 
     # ---- cache_key / cache_version / cache_key_with_version ---------

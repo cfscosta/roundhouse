@@ -55,6 +55,14 @@ impl IncluderGuard {
     }
 }
 
+/// A stretch of a Concern's `included do` block, and the `include` that ran
+/// it on the class (synthetic when no statement of the class did).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IncludedBlock {
+    pub part: Span,
+    pub at: Span,
+}
+
 /// One item of [`App::concern_guarded_items`]: the guard, the item, and
 /// `at`, the number of the module's unconditional items
 /// (`concern_model_items`) declared before it.
@@ -232,6 +240,18 @@ pub struct App {
     /// What `config/sitemap.rb` asks of sitemap_generator that the compiled config does not carry (`ingest::sitemap_config`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sitemap_gaps: Vec<crate::diagnostic::Diagnostic>,
+    /// Each `has_attached_file` whose reader `ingest::paperclip` wrote, as the error that says what it does not do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paperclip_attachments: Vec<crate::diagnostic::Diagnostic>,
+    /// Some attachment's files are stored by the emitted app (`runtime/gems/paperclip/storing.rb`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paperclip_stores: bool,
+    /// And some in an S3 bucket (`runtime/gems/paperclip/s3.rb`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paperclip_bucket: bool,
+    /// Each such model's declarations and what was written for them, for a target that leaves them to a person (Roda).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paperclip_sources: Vec<(crate::ident::ClassId, Vec<crate::ingest::paperclip::Replaced>)>,
     /// `RouteHelpers` methods a gem's load generates from its route tables (Devise's `new_session_path(resource_or_scope)`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generated_route_helpers: Vec<crate::dialect::MethodDef>,
@@ -275,6 +295,13 @@ pub struct App {
     /// and every other reader use the ids.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_spellings: crate::rbs::MethodSpellings,
+    /// Which of the methods `rbs_signatures` holds were declared as INSTANCE methods. That table keys a class's
+    /// methods by name only, so a `def self.h` fills the same slot as a `def h`; this says which one the declaration
+    /// was. A reader trusted for what a `sig/` says about it reads this first.
+    /// Each is held with the source gem whose `sig/` declared it, `None` for the app's own: a gem speaks for the
+    /// methods its own code defines, the app for any.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_instance_methods: HashMap<ClassId, BTreeMap<Symbol, Option<String>>>,
     /// What a `sig/**/*.rbs` sidecar says a class INCLUDES, keyed by
     /// the declaring class and holding the module names as written.
     ///
@@ -716,6 +743,16 @@ pub struct App {
     /// `ingest::database_yml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub database_pragmas: Vec<(String, Vec<String>)>,
+    /// `config/database.yml`'s per-environment `pragmas:` for the primary
+    /// database with typed YAML scalar values, exposed in
+    /// `ActiveRecord::Base.connection_db_config.configuration_hash[:pragmas]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_pragma_options: Vec<(String, Vec<(String, crate::database::PragmaValue)>)>,
+    /// `config/database.yml`'s per-environment `timeout:` for the primary
+    /// database (in milliseconds), exposed in `configuration_hash[:timeout]`
+    /// and applied to SQLite's busy handler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub database_timeouts: Vec<(String, u32)>,
     /// `config/database.yml`'s per-environment pool size for the primary
     /// database (`max_connections:`, or `pool:`), when a literal: the
     /// Db shims' pool when `configure` is not given one (see
@@ -942,6 +979,16 @@ pub struct App {
     /// name (#2349).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub concern_hook_definers: HashMap<ClassId, Vec<(Option<Symbol>, Span)>>,
+    /// The statements of each Concern's `included do` that a model including
+    /// it is not given ([`crate::ingest`]'s concern scan), reported there.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub concern_dropped: HashMap<ClassId, Vec<Span>>,
+    /// Where each class that isn't a model runs its Concerns' `included do`
+    /// blocks, in run order. What a block gave the class keeps the
+    /// Concern's spans, whose offsets are another file's: what orders a class
+    /// body reads [`LibraryClass::ran`], which has them in their place.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub included_blocks: HashMap<ClassId, Vec<IncludedBlock>>,
     /// Instance-method names a concern's `included do` block (re)defines
     /// (`def x`, `alias_method :x, ...`, `define_method`, `attr_*`), keyed by
     /// module. Those statements are not carried as `concern_model_items`, so
@@ -1331,6 +1378,12 @@ pub struct ImportmapPin {
 }
 
 impl App {
+    /// Whether a Concern's `included do` gave `class` what `span` names. Its
+    /// offsets are another file's, not to be compared with the class's own.
+    pub fn in_included_block(&self, class: &ClassId, span: Span) -> bool {
+        self.included_blocks.get(class).is_some_and(|blocks| blocks.iter().any(|b| b.part.contains(span)))
+    }
+
     /// Each of the app's classes and its superclass, a leading `::`
     /// dropped. A subclass of a model with no table of its own is a
     /// library class (chatwoot's `SuperAdmin < User`, campfire's
@@ -1377,11 +1430,95 @@ impl App {
 
     pub(crate) fn model_param_key(&self, name: &str) -> String {
         let name = name.trim_start_matches("::");
+        if let Some(explicit) = self.explicit_model_name(name) {
+            return crate::naming::model_param_key(explicit);
+        }
         let relative = self.isolated_namespaces.iter()
             .filter_map(|namespace| name.strip_prefix(namespace.as_str()).and_then(|tail| tail.strip_prefix("::")))
             .min_by_key(|tail| tail.len()).unwrap_or(name);
         crate::naming::model_param_key(relative)
     }
+
+    /// `def self.model_name; ActiveModel::Name.new(self, nil, "Loop"); end`
+    /// on a model or form/library class: Rails derives the param key from the
+    /// explicit name literal (`"Loop"` -> `"loop"`) rather than the class name.
+    fn explicit_model_name(&self, name: &str) -> Option<&str> {
+        for model in &self.models {
+            if model.name.0.as_str() == name {
+                if let Some(lit) = explicit_model_name_of_methods(model.methods()) {
+                    return Some(lit);
+                }
+            }
+        }
+        for lc in &self.library_classes {
+            if lc.name.0.as_str() == name {
+                if let Some(lit) = explicit_model_name_of_methods(lc.methods.iter()) {
+                    return Some(lit);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Extract the literal model name from a `def self.model_name; ActiveModel::Name.new(...); end`
+/// method on a model or form/library class. Recognizes both the pre-lowering 3-arg Rails form
+/// `ActiveModel::Name.new(self, nil, "Loop")` and the post-`lower_active_model_name` 6-arg form
+/// `ActiveModel::Name.new("Loop", ...)`.
+pub(crate) fn explicit_model_name_of_methods<'a>(
+    methods: impl Iterator<Item = &'a crate::dialect::MethodDef>,
+) -> Option<&'a str> {
+    use crate::dialect::MethodReceiver;
+    use crate::expr::{Expr, ExprNode, Literal};
+
+    fn extract_literal_name(expr: &Expr) -> Option<&str> {
+        match &*expr.node {
+            ExprNode::Seq { exprs } => exprs.last().and_then(extract_literal_name),
+            ExprNode::Return { value } => extract_literal_name(value),
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "new" =>
+            {
+                let ExprNode::Const { path } = &*r.node else { return None };
+                let segs: Vec<&str> = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+                if segs != ["ActiveModel", "Name"] {
+                    return None;
+                }
+                match args.as_slice() {
+                    [klass, ns, name]
+                        if matches!(&*klass.node, ExprNode::SelfRef)
+                            && matches!(&*ns.node, ExprNode::Lit { value: Literal::Nil }) =>
+                    {
+                        match &*name.node {
+                            ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => {
+                                Some(value.as_str())
+                            }
+                            _ => None,
+                        }
+                    }
+                    [name, _, _, _, _, _] => match &*name.node {
+                        ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => {
+                            Some(value.as_str())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    for m in methods {
+        if m.receiver == MethodReceiver::Class && m.name.as_str() == "model_name" {
+            if let Some(lit) = extract_literal_name(&m.body) {
+                return Some(lit);
+            }
+        }
+    }
+    None
+}
+
+impl App {
 
     /// Module → the one non-module class that includes it, directly or
     /// through another module; absent when none or several do. A
@@ -1616,6 +1753,10 @@ impl App {
             current_attribute_refusals: Vec::new(),
             gem_route_gaps: Vec::new(),
             sitemap_gaps: Vec::new(),
+            paperclip_attachments: Vec::new(),
+            paperclip_stores: false,
+            paperclip_bucket: false,
+            paperclip_sources: Vec::new(),
             generated_route_helpers: Vec::new(),
             importmap: None,
             engine_importmaps: Vec::new(),
@@ -1624,6 +1765,7 @@ impl App {
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
             rbs_spellings: HashMap::default(),
+            rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),
             gem_lock: None,
             loaded_frameworks: None,
@@ -1679,6 +1821,8 @@ impl App {
             app_requires: Vec::new(),
             sql_functions: Vec::new(),
             database_pragmas: Vec::new(),
+            database_pragma_options: Vec::new(),
+            database_timeouts: Vec::new(),
             database_pool_sizes: Vec::new(),
             databases: Vec::new(),
             model_databases: indexmap::IndexMap::new(),
@@ -1714,6 +1858,8 @@ impl App {
             concern_prepended_items: HashMap::default(),
             concern_hook_aliases: HashMap::default(),
             concern_hook_definers: HashMap::default(),
+            concern_dropped: HashMap::default(),
+            included_blocks: HashMap::default(),
             concern_included_redefs: HashMap::default(),
             validates_with_guards: Vec::new(),
             current_attribute_classes: Vec::new(),
@@ -1789,8 +1935,10 @@ mod includers_of_modules_tests {
             includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods: Vec::new(),
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),

@@ -327,6 +327,18 @@ module ActiveStorage
     end
   end
 
+  class Analyzer
+    def self.accept?(_blob)
+      false
+    end
+
+    class NullAnalyzer < Analyzer
+      def self.accept?(_blob)
+        true
+      end
+    end
+  end
+
   # The video previewer's swap point. Drawing is the class-side
   # `Previewer.poster` (ffmpeg on the ruby family); Rails' instance API
   # lives under the nested `VideoPreviewer` so an app can subclass it
@@ -901,8 +913,14 @@ module ActiveStorage
       # The poster goes with its video — Rails' `has_one_attached
       # :preview_image` cascades the same way.
       preview_image.purge
-      Blob.service.delete(@key)
+      # Delete the DB row before the service bytes, matching Rails'
+      # `ActiveStorage::Blob#purge` (`destroy` then `delete`): a blob
+      # still referenced by another attachment raises InvalidForeignKey
+      # and is left intact.
       ActiveRecord.adapter.delete("active_storage_blobs", @id)
+      Blob.service.delete(@key)
+      nil
+    rescue ActiveRecord::InvalidForeignKey
       nil
     end
 
@@ -1391,6 +1409,7 @@ module ActiveStorage
       @attachment_id = 0
       @blob = nil
       @staged = nil
+      @replaced = false
     end
 
     def variations
@@ -1410,6 +1429,21 @@ module ActiveStorage
       staged = @staged
       @staged = nil
       staged
+    end
+
+    # Stage a pending blob assigned via `record.<attr> = ...` before save so
+    # `attached?`, `blob`, `metadata`, etc. reflect the staged blob immediately.
+    def stage_blob(blob)
+      @staged = blob
+      nil
+    end
+
+    # Whether `attach_blob` wrote an attachment directly for a persisted
+    # record since the last check; cancels a pending `record.<attr> = nil`.
+    def take_replaced
+      replaced = @replaced
+      @replaced = false
+      replaced
     end
 
     # The attachment row and its blob, in one join. `attachment_id` 0
@@ -1631,6 +1665,8 @@ module ActiveStorage
       load_row
       current = @blob
       if !(current.nil?) && current.id == blob.id
+        @staged = nil
+        @replaced = true
         return nil
       end
       purge
@@ -1641,7 +1677,9 @@ module ActiveStorage
         "blob_id" => blob.id,
         "created_at" => ActiveSupport.db_now,
       })
+      @staged = nil
       @row_loaded = false
+      @replaced = true
       nil
     end
 
@@ -1959,14 +1997,32 @@ module ActiveStorage
         next if kept.include?(bid)
         kept.push(bid)
         blob = Blob.find(bid)
-        attach_blob(blob) unless blob.nil?
+        _insert_attachment(blob) unless blob.nil?
       end
       nil
     end
 
     # APPEND — prior attachments under `@name` stay. One's `attach_blob`
-    # purges first; Many must not.
+    # purges first; Many must not. A blob that is attached already stays
+    # attached once, as Rails keeps it: the index of its migration is
+    # unique for a record, a name and a blob.
     def attach_blob(blob)
+      @rows_loaded = false
+      return nil if _attached_already?(blob)
+      _insert_attachment(blob)
+    end
+
+    def _attached_already?(blob)
+      return false if @record_id.nil? || @record_id == 0
+      sql = "SELECT id FROM active_storage_attachments WHERE record_type = " +
+            ActiveRecord.adapter.escape_value(@record_type) +
+            " AND record_id = " + ActiveRecord::Relation.marked_literal(@record_id) +
+            " AND name = " + ActiveRecord.adapter.escape_value(@name) +
+            " AND blob_id = " + ActiveRecord.adapter.escape_value(blob.id) + " LIMIT 1"
+      ActiveRecord.adapter.select_rows(sql).length > 0
+    end
+
+    def _insert_attachment(blob)
       # Rails keeps the attachment of a record that is not saved yet
       # until `save`. This proxy keeps no such changes, and a row for
       # record 0 would belong to no record.

@@ -207,8 +207,9 @@ fn a_partial_carries_the_yield_only_when_every_format_does() {
 }
 
 /// A strict-locals partial that only yields keeps its declared first
-/// local: `check` refuses a block render to it, so it never carries the
-/// yield, and a block-less render passes its record (review, mod.rs:3828).
+/// local: it never carries the yield (a block render hands it the body as
+/// `yield_body:`), and a block-less render passes its record (review,
+/// mod.rs:3828).
 #[test]
 fn a_strict_locals_partial_keeps_its_declared_local() {
     let overlay = || {
@@ -275,3 +276,69 @@ fn a_partial_reading_its_record_through_local_assigns_keeps_it() {
 }
 
 
+
+/// The block renders `ingest::yield_partials` leaves as written (here the
+/// block writes the caller's `n`, which renaming it apart would miss)
+/// still run when the partial keeps its record slot: a strict-locals
+/// partial yielding in either branch of an `if`, a partial reading its record
+/// local, and a layout render nested in another's block. The partial takes the
+/// (`yield_body`), and rendered without a block yields nothing.
+#[test]
+fn a_block_render_hands_a_partial_keeping_its_record_the_body_by_name() {
+    let app = || {
+        emit_and_run::real_blog()
+            .write(
+                "app/views/shared/_modal.html.erb",
+                "<%# locals: (id:, title:, size: \"medium\", body: true) -%>\n<aside id=\"<%= id %>\" data-size=\"<%= size %>\"><h2><%= title %></h2><% if body %><div class=\"modal-body\"><%= yield %></div><% else %><%= yield %><% end %></aside>\n",
+            )
+            .write("app/views/articles/_wrap.html.erb", "<p class=\"wrap\"><%= article.title %>:<%= yield %></p>\n")
+            .edit(
+                "app/views/articles/show.html.erb",
+                "<% content_for :title, \"Showing article\" %>\n",
+                concat!(
+                    "<% content_for :title, \"Showing article\" %>\n",
+                    "<% n = 0 %>\n",
+                    "<%= render layout: \"shared/modal\", locals: { id: \"m1\", title: \"T\", size: \"large\" } do %><% n += 1 %><i>one</i><% end %>\n",
+                    "<%= render layout: \"shared/modal\", locals: { id: \"m2\", title: \"U\", body: false } do %><% n += 1 %><i>two</i><% end %>\n",
+                    "<%= render \"shared/modal\", id: \"m3\", title: \"V\" %>\n",
+                    "<%= render layout: \"articles/wrap\", locals: { article: @article } do %><% n += 1 %><b>w</b><% end %>\n",
+                    "<%= render layout: \"shared/modal\", locals: { id: \"m4\", title: \"W\" } do %><%= render layout: \"articles/wrap\", locals: { article: @article } do %><% n += 1 %>in<% end %>out<% end %>\n",
+                    "<p id=\"n\"><%= n %></p>\n",
+                ),
+            )
+    };
+    let errors = app().check_errors();
+    assert!(!errors.iter().any(|e| e.contains("render with a block")), "{errors:?}");
+    let test = r#"require "test_helper"
+
+class ModalBlockControllerTest < ActionDispatch::IntegrationTest
+  test "the body reaches each yield by name" do
+    article = articles(:one)
+    get article_url(article)
+    assert_response :success
+    assert_includes response.body, %(<aside id="m1" data-size="large"><h2>T</h2><div class="modal-body"><i>one</i></div></aside>)
+    assert_includes response.body, %(<aside id="m2" data-size="medium"><h2>U</h2><i>two</i></aside>)
+    assert_includes response.body, %(<aside id="m3" data-size="medium"><h2>V</h2><div class="modal-body"></div></aside>)
+    assert_includes response.body, %(<p class="wrap">#{article.title}:<b>w</b></p>)
+    assert_includes response.body, %(<div class="modal-body"><p class="wrap">#{article.title}:in</p>\nout</div>)
+    assert_includes response.body, %(<p id="n">4</p>)
+  end
+end
+"#;
+    app().write("test/controllers/modal_block_controller_test.rb", test).run_test("test/controllers/modal_block_controller_test.rb").assert_passes();
+}
+
+/// A partial with its own `yield_body` local can't take the captured body
+/// under that name, and the block render stays refused.
+#[test]
+fn a_partial_reading_its_own_yield_body_local_is_refused() {
+    let errors = emit_and_run::real_blog()
+        .write("app/views/articles/_wrap.html.erb", "<p><%= article.title %><%= yield_body %><%= yield %></p>\n")
+        .edit(
+            "app/views/articles/show.html.erb",
+            "<% content_for :title, \"Showing article\" %>\n",
+            "<% content_for :title, \"Showing article\" %>\n<% n = 0 %><%= render layout: \"articles/wrap\", locals: { article: @article, yield_body: \"y\" } do %><% n += 1 %>x<% end %><%= n %>\n",
+        )
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("render with a block") && e.contains("yield_body")), "{errors:?}");
+}

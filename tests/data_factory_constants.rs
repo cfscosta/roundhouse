@@ -990,8 +990,12 @@ fn core_data_new_remains_unsupported() {
 fn custom_factory_blocks_are_not_silently_discarded() {
     let source = b"class Owner; State = Data.define(:name) do; def label; name; end; end; end";
     assert!(roundhouse::ingest::ingest_library_class(source, "probe.rb").is_err());
+    // A constant the block writes is the owner's, kept there (Ruby's block is a closure).
+    let source = b"class Owner; State = Data.define(:name) do def label; name; end; LIMIT = 4; end; end";
+    let classes = roundhouse::ingest::ingest_library_classes(source, "probe.rb").unwrap();
+    let owner = classes.iter().find(|c| c.name.0.as_str() == "Owner").unwrap();
+    assert!(owner.constants.iter().any(|(name, _)| name.as_str() == "LIMIT"), "{:?}", owner.constants);
     for block in [
-        "def label; name; end; LIMIT = 4",
         "def label; name; end; puts 'side effect'",
         "def other.label; 1; end",
         "|value| value; def label; name; end",
@@ -1434,4 +1438,99 @@ fn a_replayed_include_drops_the_serialization_marker() {
     let replayed: Vec<String> = stat.unknown_calls.iter().map(|e| format!("{:?}", e.node)).collect();
     assert!(!replayed.is_empty(), "the computed include is replayed");
     assert!(replayed.iter().all(|r| !r.contains("Serialization")), "{replayed:#?}");
+}
+
+#[test]
+fn data_define_block_supports_singleton_class_methods_and_visibility() {
+    let source = r##"class Report
+  Entry = Data.define(:label, :count) do
+    class << self
+      def build(label, count)
+        new(label: normalize(label), count: count)
+      end
+
+      private
+
+      def normalize(label)
+        label.to_s.strip
+      end
+    end
+
+    def summary
+      "#{label}:#{count}"
+    end
+  end
+
+  OnlyFactory = Data.define(:tag) do
+    class << self
+      def for_tag(tag)
+        new(tag: tag.to_s.upcase)
+      end
+    end
+  end
+end
+"##;
+    let mut app = review_record(source, "app/models/report.rb", None);
+    let diags = errors(&mut app);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:#?}");
+
+    let entry = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Report::Entry")
+        .expect("Report::Entry lifted");
+    let build = entry
+        .methods
+        .iter()
+        .find(|m| m.name.as_str() == "build")
+        .expect("Entry.build");
+    assert_eq!(build.receiver, roundhouse::dialect::MethodReceiver::Class);
+    assert_eq!(build.visibility, roundhouse::dialect::MethodVisibility::Public);
+    let normalize = entry
+        .methods
+        .iter()
+        .find(|m| m.name.as_str() == "normalize")
+        .expect("Entry.normalize");
+    assert_eq!(normalize.receiver, roundhouse::dialect::MethodReceiver::Class);
+    assert_eq!(normalize.visibility, roundhouse::dialect::MethodVisibility::Private);
+
+    let only = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "Report::OnlyFactory")
+        .expect("Report::OnlyFactory lifted");
+    assert!(only.methods.iter().any(|m| m.name.as_str() == "for_tag" && m.receiver == roundhouse::dialect::MethodReceiver::Class));
+
+    let files = roundhouse::emit::ruby::emit_library(&app);
+    let ruby = &files
+        .iter()
+        .find(|f| f.path.to_string_lossy().ends_with("report.rb"))
+        .expect("emitted report.rb")
+        .content;
+    assert!(ruby.contains("def self.build("), "{ruby}");
+    assert!(ruby.contains("private_class_method :normalize"), "{ruby}");
+    assert!(ruby.contains("def self.for_tag("), "{ruby}");
+
+    let status = std::process::Command::new("ruby")
+        .arg("-e")
+        .arg(format!(
+            "{ruby}\ne = Report::Entry.build('  ok  ', 3)\nraise unless e.summary == 'ok:3'\nraise unless Report::OnlyFactory.for_tag('ab').tag == 'AB'\nbegin\n  Report::Entry.normalize('x')\n  raise 'expected NoMethodError'\nrescue NoMethodError\nend\n"
+        ))
+        .status()
+        .expect("run ruby");
+    assert!(status.success(), "emitted Data.define singleton class must run cleanly:\n{ruby}");
+}
+
+#[test]
+fn data_define_singleton_class_rejects_nested_receiver_and_foreign_singleton() {
+    for snippet in [
+        "    class << self\n      def self.bad = 1\n    end\n",
+        "    class << String\n      def bad = 1\n    end\n",
+        "    class << self\n      attr_reader :bad\n    end\n",
+    ] {
+        let source = format!("class Container\n  Sample = Data.define(:x) do\n{snippet}  end\nend\n");
+        let tree = HashMap::from([(PathBuf::from("app/models/container.rb"), source.into_bytes())]);
+        let res = roundhouse::ingest::ingest_app_from_tree(tree);
+        assert!(res.is_err(), "expected refusal for:\n{snippet}");
+    }
 }

@@ -173,6 +173,25 @@ fn bundled_requires_are_written_for_every_target() {
     }
 }
 
+// Not covered by the gate above: with `module JSON` in a file that does not require the library, the pass reads JSON as the program's own and reports no gap anywhere, which is how the runtime's `::JSON.generate` reached Spinel with no `require "json"`.
+#[test]
+fn the_runtimes_own_json_module_does_not_hide_the_json_library() {
+    let (app, fixture) = blog();
+    let files = target_files(&app, &fixture, BuildTarget::Spinel).expect("spinel target files");
+    let ext = files
+        .iter()
+        .find(|(path, _)| path.ends_with("runtime/active_support_ext.rb"))
+        .expect("the runtime's core extensions");
+    assert!(ext.1.contains("module JSON"), "the runtime no longer opens ActiveSupport::JSON here");
+    assert!(ext.1.lines().any(|line| line == "require \"json\""), "{} names ::JSON and does not require json", ext.0);
+    let probe = ("app/models/probe.rb".to_string(), "class Probe\n  def self.read(text)\n    JSON.parse(text)\n  end\nend\n".to_string());
+    assert_eq!(
+        roundhouse::project::missing_bundled_requires(&[ext.clone(), probe]),
+        ["app/models/probe.rb: require \"json\""],
+        "a file beside the runtime that names JSON must still be given the require",
+    );
+}
+
 #[test]
 fn bundled_class_constants_are_ledgered_only_on_targets_without_them() {
     let tree = [
@@ -273,6 +292,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
     [Arel::Nodes, Arel::Nodes::Node, Arel::Nodes::SqlLiteral, Arel::Nodes::Quoted,
      Arel::Nodes::Not, Arel::Nodes::Case, Arel::Nodes::NamedFunction,
      Arel::Nodes::Ordering, Arel::Nodes::Ascending, Arel::Nodes::Descending, Arel::Nodes::Predicate,
+     Arel::Nodes::Grouping,
      ActiveModel::UnknownAttributeError,
      ActiveRecord::ConnectionFailed, ActiveRecord::ConnectionTimeoutError,
      ActiveRecord::NoDatabaseError,
@@ -289,6 +309,7 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveSupport::IsolatedExecutionState, ActiveSupport::Notifications,
      ActiveSupport::Notifications::Event, ActiveSupport::ConfigurationFile,
      ActiveSupport::OrderedOptions, ActiveSupport::Gzip,
+     ActiveStorage::Analyzer, ActiveStorage::Analyzer::NullAnalyzer,
      ActiveStorage::Transformers, ActiveStorage::Transformers::Transformer,
      ActiveStorage::Transformers::ImageProcessingTransformer,
      ActiveStorage::Service::GCSService,
@@ -303,7 +324,8 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      ActiveStorage::Transformers::ImageProcessingTransformer::UnsupportedImageProcessingArgument,
      ActiveJob::EnqueueError, ActiveJob::Continuable,
      ActionDispatch::Http::Parameters::ParseError,
-     ActionView::OutputBuffer, ActionView::LookupContext]
+     ActionView::Template, ActionView::Template::Error,
+     ActionView::OutputBuffer, ActionView::LookupContext, ActionView::PartialIteration]
   end
 end
 "#),
@@ -347,8 +369,8 @@ end
             continue;
         }
         if target == BuildTarget::Spinel {
-            assert_eq!(gaps.len(), 5, "{gaps:?}");
-            for name in ["ActiveSupport::ConfigurationFile", "Arel::Nodes::Ordering", "Arel::Nodes::Ascending", "Arel::Nodes::Descending", "Arel::Nodes::Predicate"] {
+            assert_eq!(gaps.len(), 6, "{gaps:?}");
+            for name in ["ActiveSupport::ConfigurationFile", "Arel::Nodes::Ordering", "Arel::Nodes::Ascending", "Arel::Nodes::Descending", "Arel::Nodes::Predicate", "Arel::Nodes::Grouping"] {
                 assert!(gaps.iter().any(|g| g.message.contains(name)), "{name}: {gaps:?}");
             }
             continue;

@@ -52,6 +52,8 @@ module Params
       mode = modes.fetch(key, "hash")
       if mode == "scalars"
         filtered[key] = sub.fetch(key, nil) if Params.scalar_list_provided(sub, key)
+      elsif mode == "scalar_or_list"
+        filtered[key] = Params.scalar_or_list(sub, key) if Params.scalar_or_list_provided(sub, key)
       else
         value = Params.nested(sub, key, allowed, mode)
         filtered[key] = value unless value.nil?
@@ -375,6 +377,31 @@ module Params
     value.is_a?(Array) && Params.scalars_only(value)
   end
 
+  # When a key is permitted as BOTH scalar and array (`permit(:k, k: [])`),
+  # accept either a scalar value or an array of scalars, preserving original
+  # value types (booleans, numbers, strings, and scalar array elements).
+  def self.scalar_or_list(sub, key)
+    return nil unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    if value.is_a?(Array)
+      Params.scalars_only(value) ? value : nil
+    elsif value.is_a?(Hash) || value.nil?
+      nil
+    else
+      value
+    end
+  end
+
+  def self.scalar_or_list_provided(sub, key)
+    return false unless sub.key?(key)
+    value = sub.fetch(key, nil)
+    if value.is_a?(Array)
+      Params.scalars_only(value)
+    else
+      !value.is_a?(Hash) && !value.nil?
+    end
+  end
+
   def self.nested_provided(sub, key, allowed, mode)
     !Params.nested(sub, key, allowed, mode).nil?
   end
@@ -386,17 +413,101 @@ module Params
   # Not `key?` asked of a value that is no Hash: a controller's typed params object answers `delete` and `[]` by
   # either key itself.
   def self.indifferent_delete(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method 'delete' for nil" if hash.nil?
     return hash.delete(key) unless hash.is_a?(Hash)
     return hash.delete(key) if hash.key?(key)
-    hash.delete(key.to_s)
+    key.is_a?(Symbol) ? hash.delete(key.to_s) : nil
   end
 
   def self.indifferent_read(hash, key)
-    return nil if hash.nil?
+    raise NoMethodError, "undefined method '[]' for nil" if hash.nil?
     return hash[key] unless hash.is_a?(Hash)
     return hash[key] if hash.key?(key)
-    hash[key.to_s]
+    key.is_a?(Symbol) ? hash[key.to_s] : hash[key]
+  end
+
+  def self.indifferent_key?(hash, key)
+    return hash.key?(key) unless hash.is_a?(Hash)
+    return true if hash.key?(key)
+    key.is_a?(Symbol) ? hash.key?(key.to_s) : false
+  end
+
+  def self.indifferent_fetch(hash, key)
+    return hash.fetch(key) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s) : hash.fetch(key)
+  end
+
+  def self.indifferent_fetch_or(hash, key, default)
+    return hash.fetch(key, default) unless hash.is_a?(Hash)
+    return hash[key] if hash.key?(key)
+    key.is_a?(Symbol) ? hash.fetch(key.to_s, default) : hash.fetch(key, default)
+  end
+
+  # Not the String for an empty Hash, which may be a `permit` result: those hold Symbols, and a read finds either.
+  def self.held_key(hash, key)
+    return key if !key.is_a?(Symbol) || hash.key?(key)
+    text = key.to_s
+    return text if hash.key?(text)
+    held = hash.keys.first
+    held.nil? || held.is_a?(Symbol) ? key : text
+  end
+
+  # Not `dup`: a store into it counts as one into the caller's Hash, which Spinel refuses when that one is typed.
+  def self.copied(hash)
+    out = {}
+    hash.each { |key, value| out[key] = value }
+    out
+  end
+
+  def self.indifferent_merge(hash, other)
+    raise NoMethodError, "undefined method 'merge' for nil" if hash.nil?
+    out = Params.copied(hash)
+    other.each { |key, value| out[Params.held_key(hash, key)] = value }
+    out
+  end
+
+  def self.indifferent_defaults(hash, defaults)
+    raise NoMethodError, "undefined method 'reverse_merge' for nil" if hash.nil?
+    out = Params.copied(hash)
+    defaults.each do |key, value|
+      held = Params.held_key(hash, key)
+      out[held] = value unless hash.key?(held)
+    end
+    out
+  end
+
+  def self.indifferent_except(hash, keys)
+    raise NoMethodError, "undefined method 'except' for nil" if hash.nil?
+    out = Params.copied(hash)
+    keys.each { |key| out.delete(Params.held_key(hash, key)) }
+    out
+  end
+
+  def self.indifferent_slice(hash, keys)
+    raise NoMethodError, "undefined method 'slice' for nil" if hash.nil?
+    out = {}
+    keys.each do |key|
+      held = Params.held_key(hash, key)
+      out[held] = hash[held] if hash.key?(held)
+    end
+    out
+  end
+
+  def self.indifferent_values_at(hash, keys)
+    raise NoMethodError, "undefined method 'values_at' for nil" if hash.nil?
+    keys.map { |key| hash[Params.held_key(hash, key)] }
+  end
+
+  def self.indifferent_dig(hash, keys)
+    raise NoMethodError, "undefined method 'dig' for nil" if hash.nil?
+    value = hash
+    keys.each do |key|
+      return nil if value.nil?
+      raise TypeError, "#{value.class} does not have #dig method" unless value.is_a?(Hash)
+      value = value[Params.held_key(value, key)]
+    end
+    value
   end
 
   # `params.permit(*names)` over names a program computes (Symbols or Strings): the scalars under them.

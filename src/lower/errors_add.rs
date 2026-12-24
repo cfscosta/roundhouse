@@ -68,8 +68,10 @@ fn error_tables_class(data: &LabelData) -> crate::dialect::LibraryClass {
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: vec![table_method("names", &data.names), table_method("overrides", &data.overrides)],
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -171,6 +173,10 @@ impl LabelData {
                 .iter()
                 .filter_map(|m| {
                     let mut rows = m.i18n.error_overrides();
+                    for (attr, fmt) in m.i18n.custom_full_message_formats() {
+                        let key = if attr.is_empty() { "__format".to_string() } else { format!("__format.{attr}") };
+                        rows.push((key, fmt));
+                    }
                     let scope = m.i18n.error_scope().to_string();
                     if rows.is_empty() && scope == "activerecord" {
                         return None;
@@ -208,6 +214,14 @@ impl Labels<'_> {
 }
 
 fn residue(expr: &Expr, reason: &str) -> Diagnostic {
+    let strict = |arg: &Expr| {
+        matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "strict") && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } })
+        }))
+    };
+    if matches!(&*expr.node, ExprNode::Send { args, .. } if args.iter().any(strict)) {
+        return Diagnostic::unsupported(expr.span, None, "errors.add", "`strict:` raises the error instead of adding it, which is not modeled".to_string());
+    }
     crate::lower::residue_diagnostic(
         "errors_add",
         "errors.add",
@@ -488,7 +502,35 @@ fn import_attribute(args: &[Expr]) -> Option<Option<&Expr>> {
 /// The record whose errors `errors.merge!` imports: an `errors` read, or a record.
 fn merged_owner(args: &[Expr], is_model: &dyn Fn(&crate::ident::ClassId) -> bool) -> Option<Option<Expr>> {
     let [other] = args else { return None };
-    copied_owner(args).or_else(|| matches!(&other.ty, Some(crate::ty::Ty::Class { id, .. }) if is_model(id)).then(|| Some(other.clone())))
+    copied_owner(args).or_else(|| {
+        (matches!(&other.ty, Some(crate::ty::Ty::Class { id, .. }) if is_model(id))
+            || is_record_exception_record(Some(other)))
+            .then(|| Some(other.clone()))
+    })
+}
+
+/// Whether `expr` reads `.record` on a rescued ActiveRecord exception whose
+/// `record` reader returns the failing model (`RecordInvalid`, `RecordNotSaved`,
+/// `RecordNotDestroyed`, `StaleObjectError`).
+fn is_record_exception_record(expr: Option<&Expr>) -> bool {
+    let Some(expr) = expr else { return false };
+    matches!(
+        &*expr.node,
+        ExprNode::Send { recv: Some(exc), method, args, block: None, .. }
+            if method.as_str() == "record"
+                && args.is_empty()
+                && matches!(
+                    &exc.ty,
+                    Some(crate::ty::Ty::Class { id, .. })
+                        if matches!(
+                            id.0.as_str(),
+                            "ActiveRecord::RecordInvalid"
+                                | "ActiveRecord::RecordNotSaved"
+                                | "ActiveRecord::RecordNotDestroyed"
+                                | "ActiveRecord::StaleObjectError"
+                        )
+                )
+    )
 }
 
 /// The record whose errors `errors.copy!` copies: an `errors` read only. Rails' `copy!` takes another
@@ -496,7 +538,11 @@ fn merged_owner(args: &[Expr], is_model: &dyn Fn(&crate::ident::ClassId) -> bool
 fn copied_owner(args: &[Expr]) -> Option<Option<Expr>> {
     let [other] = args else { return None };
     match &*other.node {
-        ExprNode::Send { recv, method, args, block: None, .. } if method.as_str() == "errors" && args.is_empty() && is_errors_ty(other) => {
+        ExprNode::Send { recv, method, args, block: None, .. }
+            if method.as_str() == "errors"
+                && args.is_empty()
+                && (is_errors_ty(other) || is_record_exception_record(recv.as_ref())) =>
+        {
             Some(recv.clone())
         }
         _ => None,
@@ -551,19 +597,53 @@ fn dynamic_add(expr: &mut Expr, labels: &Labels) -> bool {
         },
         _ => return false,
     };
-    // Options as a String-keyed Hash; `message:` (Rails' override) isn't taken.
+    // Options as a String-keyed Hash. `message:` stays among them, not an argument of its own that would run before them.
     let mut entries = Vec::new();
+    let (mut shows_value, mut literal, mut told_value) = (false, false, false);
     if let Some(opts) = options {
         let ExprNode::Hash { entries: given, .. } = &*opts.node else { unreachable!() };
         for (k, v) in given {
             let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return false };
-            if key.as_str() == "message" {
+            // It raises instead of adding, unless it is off.
+            if key.as_str() == "strict" {
+                if matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: false } }) {
+                    continue;
+                }
                 return false;
             }
+            // The name the attribute's own value goes under below.
+            if key.as_str() == "__value" {
+                return false;
+            }
+            if key.as_str() == "message" {
+                // Not a Symbol, which names another text to look up, nor a lambda.
+                if kind.is_none() || !matches!(v.ty, Some(crate::ty::Ty::Str)) && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } }) {
+                    return false;
+                }
+                // Of a computed one the text is not known here.
+                shows_value = !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value: text } } if !text.contains("%{value}"));
+                literal = matches!(&*v.node, ExprNode::Lit { .. });
+            }
+            told_value |= key.as_str() == "value";
             // Interpolated as text, as I18n does; `count:` also picks the plural form.
             let mut text = Expr::new(span, ExprNode::Send { recv: Some(v.clone()), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false });
             text.ty = Some(crate::ty::Ty::Str);
             entries.push((str_lit(span, key.as_str()), text));
+        }
+    }
+    // Rails fills in the attribute's own value, read after the options ran, under a name of its own: it is no option.
+    if shows_value && !told_value {
+        match &*args[0].node {
+            ExprNode::Lit { value: Literal::Sym { value: attribute } } if attribute.as_str() == "base" => entries.push((str_lit(span, "__value"), str_lit(span, ""))),
+            ExprNode::Lit { value: Literal::Sym { value: attribute } } => {
+                let record = owner.clone().unwrap_or_else(|| Expr::new(span, ExprNode::SelfRef));
+                let read = Expr::new(span, ExprNode::Send { recv: Some(record), method: attribute.clone(), args: vec![], block: None, parenthesized: false });
+                let mut shown = Expr::new(span, ExprNode::Send { recv: Some(read), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false });
+                shown.ty = Some(crate::ty::Ty::Str);
+                entries.push((str_lit(span, "__value"), shown));
+            }
+            _ if literal => return false,
+            _ => {}
         }
     }
     let Some((before, between, after)) = format_pieces(labels.model(reader).errors_format()) else { return false };
@@ -709,8 +789,12 @@ fn rewrite_import(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnostic>)
     }
     let span = expr.span;
     let (before, between, after) = pieces.expect("checked above");
-    let names: Vec<(Expr, Expr)> =
+    let mut names: Vec<(Expr, Expr)> =
         i18n.translated_attribute_names().into_iter().map(|(attr, name)| (str_lit(span, &attr), str_lit(span, &name))).collect();
+    for (attr, fmt) in i18n.custom_full_message_formats() {
+        let key = if attr.is_empty() { "__format".to_string() } else { format!("__format.{attr}") };
+        names.push((str_lit(span, &key), str_lit(span, &fmt)));
+    }
     let mut names = Expr::new(span, ExprNode::Hash { entries: names, kwargs: false });
     names.ty = Some(crate::ty::Ty::Hash { key: std::sync::Arc::new(crate::ty::Ty::Str), value: std::sync::Arc::new(crate::ty::Ty::Str) });
     let mut errors = reader.clone();
@@ -923,12 +1007,28 @@ fn baked_message(
     if let ExprNode::Lit { value: Literal::Str { value } } = &*msg.node {
         return lit(i18n.full_message(field, value));
     }
-    // A dynamic message splices into the format where `%{message}` stands.
-    let format = i18n.errors_format().replace("%{attribute}", &i18n.human_attribute_name(field));
-    let (before, after) = format.split_once("%{message}").unwrap_or((format.as_str(), ""));
-    let mut parts = vec![InterpPart::Text { value: before.to_string() }, InterpPart::Expr { expr: msg }];
-    if !after.is_empty() {
-        parts.push(InterpPart::Text { value: after.to_string() });
+    // A dynamic message splices into the active format where `%{message}` stands.
+    let fmt = i18n.errors_format_for(field);
+    let attr_name = i18n.full_message_attribute_name(field);
+    let parsed = crate::i18n::pieces(fmt).unwrap_or_else(|_| vec![crate::i18n::Piece::Text(fmt.to_string())]);
+    let msg_count = parsed.iter().filter(|p| matches!(p, crate::i18n::Piece::Name(n) if n == "message")).count();
+    if msg_count == 0 {
+        return lit(crate::i18n::format_full(fmt, &attr_name, ""));
+    }
+    let mut msg_opt = Some(msg);
+    let mut parts = Vec::new();
+    for piece in parsed {
+        match piece {
+            crate::i18n::Piece::Text(t) if !t.is_empty() => parts.push(InterpPart::Text { value: t }),
+            crate::i18n::Piece::Name(n) if n == "attribute" => parts.push(InterpPart::Text { value: attr_name.clone() }),
+            crate::i18n::Piece::Name(n) if n == "message" => {
+                if let Some(m) = msg_opt.take() {
+                    parts.push(InterpPart::Expr { expr: m });
+                }
+            }
+            crate::i18n::Piece::Name(n) => parts.push(InterpPart::Text { value: format!("%{{{n}}}") }),
+            crate::i18n::Piece::Text(_) => {}
+        }
     }
     Expr::new(span, ExprNode::StringInterp { parts })
 }

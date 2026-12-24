@@ -788,6 +788,69 @@ fn pool_sizes(text: &str) -> Vec<(String, u32)> {
     out
 }
 
+/// Each environment's primary `timeout:` setting in milliseconds, when a
+/// non-negative integer literal in `config/database.yml`.
+pub fn database_timeouts(vfs: &dyn Vfs, dir: &Path) -> Vec<(String, u32)> {
+    let path = dir.join("config/database.yml");
+    let Ok(bytes) = vfs.read(&path) else { return Vec::new() };
+    let Ok(text) = String::from_utf8(bytes) else { return Vec::new() };
+    timeouts(&text)
+}
+
+fn timeouts(text: &str) -> Vec<(String, u32)> {
+    use serde_yaml_ng::Value;
+    let mut out = Vec::new();
+    for (env, primary) in env_primaries(text) {
+        let Some(Value::Number(n)) = primary.get("timeout") else { continue };
+        let Some(ms) = n.as_u64().and_then(|n| u32::try_from(n).ok()) else { continue };
+        out.push((env, ms));
+    }
+    out.sort();
+    out
+}
+
+/// Each environment's primary `pragmas:` mapping with typed YAML scalar values
+/// for `HashConfig#configuration_hash[:pragmas]`.
+pub fn database_pragma_options(
+    vfs: &dyn Vfs,
+    dir: &Path,
+) -> Vec<(String, Vec<(String, crate::database::PragmaValue)>)> {
+    let path = dir.join("config/database.yml");
+    let Ok(bytes) = vfs.read(&path) else { return Vec::new() };
+    let Ok(text) = String::from_utf8(bytes) else { return Vec::new() };
+    pragma_options(&text)
+}
+
+fn pragma_options(text: &str) -> Vec<(String, Vec<(String, crate::database::PragmaValue)>)> {
+    use crate::database::PragmaValue;
+    use serde_yaml_ng::Value;
+    let mut out = Vec::new();
+    for (env, primary) in env_primaries(text) {
+        let Some(Value::Mapping(pragmas)) = primary.get("pragmas") else { continue };
+        let mut entries = Vec::new();
+        for (name, value) in pragmas {
+            let Value::String(name) = name else { continue };
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() || name.contains(ERB_VALUE) {
+                continue;
+            }
+            let typed = match value {
+                Value::Bool(b) => Some(PragmaValue::Bool(*b)),
+                Value::Number(n) => n.as_i64().map(PragmaValue::Int),
+                Value::String(s) if !s.is_empty() && !s.contains(ERB_VALUE) => Some(PragmaValue::Str(s.clone())),
+                _ => None,
+            };
+            if let Some(val) = typed {
+                entries.push((name.clone(), val));
+            }
+        }
+        if !entries.is_empty() {
+            out.push((env, entries));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 fn sql_value(value: &serde_yaml_ng::Value) -> Option<String> {
     use serde_yaml_ng::Value;
     match value {

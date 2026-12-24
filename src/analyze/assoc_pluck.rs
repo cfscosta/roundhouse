@@ -72,12 +72,24 @@ pub(crate) fn reader_columns(
     // `Enumerable#pluck` answers the Array; our Array has none. `map` is
     // right for both halves — only a stated Relation, returned above,
     // keeps its single-column SELECT.
+    let is_record_array = |ty: &crate::ty::Ty| -> bool {
+        let crate::ty::Ty::Array { elem } = ty else { return false };
+        if crate::analyze::indexed_pluck(method, elem, args).is_some() {
+            return false;
+        }
+        fn has_hash(t: &crate::ty::Ty) -> bool {
+            match t {
+                crate::ty::Ty::Hash { .. } => true,
+                crate::ty::Ty::Union { variants } => variants.iter().any(has_hash),
+                _ => false,
+            }
+        }
+        !has_hash(elem)
+    };
     let var_array = matches!(&*recv.node, ExprNode::Var { .. })
         && match &recv.ty {
-            Some(crate::ty::Ty::Array { .. }) => true,
-            Some(crate::ty::Ty::Union { variants }) => {
-                variants.iter().any(|v| matches!(v, crate::ty::Ty::Array { .. }))
-            }
+            Some(ty @ crate::ty::Ty::Array { .. }) => is_record_array(ty),
+            Some(crate::ty::Ty::Union { variants }) => variants.iter().any(is_record_array),
             _ => false,
         };
     if !var_array {

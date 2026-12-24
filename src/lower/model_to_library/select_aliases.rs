@@ -118,10 +118,28 @@ pub(super) fn push_select_alias_methods(methods: &mut Vec<MethodDef>, model: &Mo
         src.push_str(&format!("    self.{n} = row[{n:?}] if row.key?({n:?})\n"));
     }
     src.push_str("    nil\n  end\n");
+    if !readers.is_empty() {
+        let arms = readers
+            .iter()
+            .map(|n| format!("{:?}", n.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        src.push_str(&format!(
+            "  def self._rh_selected_alias_reader?(name)\n    case name\n    when {arms}\n      true\n    else\n      false\n    end\n  end\n"
+        ));
+    }
     for name in &readers {
         let n = name.as_str();
         src.push_str(&format!(
             "  def {n}\n    selected = @__selected_aliases\n    raise NoMethodError, \"undefined method '{n}' for an instance of {class}\" if selected.nil? || !selected.key?({n:?})\n    selected[{n:?}]\n  end\n"
+        ));
+    }
+    // Rails' `has_attribute?` answers for a selected value as for a column;
+    // which columns the row has is the inherited method's to say.
+    let has_attribute = Symbol::from("has_attribute?");
+    if !defined(methods, &has_attribute) {
+        src.push_str(&format!(
+            "  def has_attribute?(name)\n    return true if super\n    selected = @__selected_aliases\n    return false if selected.nil?\n    selected.key?(name.to_s)\n  end\n"
         ));
     }
     src.push_str("end\n");
@@ -130,6 +148,9 @@ pub(super) fn push_select_alias_methods(methods: &mut Vec<MethodDef>, model: &Mo
     for mut method in parsed {
         method.enclosing_class = Some(model.name.0.clone());
         method.body.inherit_span(span);
+        if method.name == has_attribute {
+            method.signature = Some(super::fn_sig(vec![(Symbol::from("name"), Ty::Sym)], Ty::Bool));
+        }
         if method.name.as_str() == KEEP {
             let row_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) };
             method.signature = Some(super::fn_sig(vec![(Symbol::from("row"), row_ty)], Ty::Nil));

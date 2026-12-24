@@ -1322,7 +1322,7 @@ class Widget < ApplicationRecord
   # A bound computed from neither a literal, a Symbol, a lambda nor a value constant.
   validates :stock, comparison: { less_than_or_equal_to: Time.now }
   validates :price, numericality: { greater_than: 0, odd: true }
-  validates :bounded, numericality: { equal_to: 1, other_than: 2 }
+  validates :bounded, numericality: { equal_to: :one, other_than: :two }
   # A two-parameter lambda would splice an unbound parameter into `def
   # validate`; a String condition names a method Rails resolves at
   # runtime that this build does not model. Both stay the reported gap
@@ -2179,7 +2179,7 @@ fn defined_extended_targets_ingest_and_round_trip() {
             "defined?(Widget)" => assert!(matches!(&*operand.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).collect::<Vec<_>>() == ["Widget"])),
             "defined?(Widget::Kind)" => assert!(matches!(&*operand.node, ExprNode::Const { path } if path.iter().map(|s| s.as_str()).collect::<Vec<_>>() == ["Widget", "Kind"])),
             "defined?(widget.kind)" => assert!(matches!(&*operand.node, ExprNode::Send { recv: Some(_), method, .. } if method.as_str() == "kind")),
-            _ => assert!(matches!(&*operand.node, ExprNode::Super { args: None })),
+            _ => assert!(matches!(&*operand.node, ExprNode::Super { args: None, .. })),
         }
         let emitted = emit_expr(&expr);
         assert_eq!(emit_expr(&parse(&emitted)), emitted);
@@ -2492,16 +2492,17 @@ fn class_method_classvar_writes_keep_shared_inheritance_storage() {
 }
 
 #[test]
-fn post_rest_nonliteral_rhs_remains_unsupported_without_coercion() {
+fn post_rest_nonliteral_rhs_coerces_via_array_try_convert() {
     for rhs in ["11", "nil", "Coercible.new", "values", "[11, 22].dup"] {
         let source = format!("a, *b, c = {rhs}");
         let result = ruby_prism::parse(source.as_bytes());
         assert_eq!(result.errors().count(), 0, "legal Ruby control: {source}");
         let program = result.node();
         let stmt = program.as_program_node().unwrap().statements().body().iter().next().unwrap();
-        let err = roundhouse::ingest::ingest_expr(&stmt, "<snippet>")
-            .expect_err("collection methods do not implement Ruby coercion");
-        assert!(err.to_string().contains("to_ary coercion"), "{err}");
+        let expr = roundhouse::ingest::ingest_expr(&stmt, "<snippet>")
+            .expect("post-rest non-literal RHS desugars via Array.try_convert");
+        let debug = format!("{expr:?}");
+        assert!(debug.contains("try_convert"), "expected Array.try_convert coercion for {source}: {debug}");
     }
 }
 

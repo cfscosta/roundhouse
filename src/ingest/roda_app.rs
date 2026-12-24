@@ -139,6 +139,7 @@ pub fn ingest_roda_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestR
         class_attr_defaults: indexmap::IndexMap::new(),
         lexical_shadows: Vec::new(),
         shares_attributes_with_clones: false,
+        imported_by_gem: false,
         commit_callbacks_reversed: false,
         singleton_coders: Vec::new(),
         sti_subclass_names: Vec::new(),
@@ -371,8 +372,10 @@ fn ingest_roda_class(source: &[u8], file: &str, app: &mut App) -> IngestResult<S
             includes: Vec::new(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods: helper_methods,
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: None,
             constants: Vec::new(),
             conditional_definitions: Vec::new(),
@@ -863,6 +866,7 @@ impl<'f> RouteWalker<'f> {
                 entries.push(RouteSpec::Root {
                     target: "root#index".to_string(),
                     as_name: None,
+                    constraints: indexmap::IndexMap::new(),
                 });
                 continue;
             }

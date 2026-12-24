@@ -205,7 +205,17 @@ module ActionView
     # `push_escaped_attr`); an inline `nil?` guard ran it twice. Same
     # shape as `to_query_value`, which the strict targets already compile.
     def self.tag_attr(key, value)
-      value.nil? ? "" : " #{key}=\"#{html_escape(value.to_s)}\""
+      value.nil? ? "" : " #{key}=\"#{attr_escape(attr_value_text(key, value))}\""
+    end
+
+    # The text side of `<%= text || tag %>`, escaped where there is one.
+    def self.escaped_or_nil(value)
+      value.nil? || value.is_a?(FalseClass) ? nil : html_escape(value.to_s)
+    end
+
+    # The same for a value inside a `data:` or `aria:` Hash.
+    def self.nested_tag_attr(key, value)
+      value.nil? ? "" : " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\""
     end
 
     # Percent-encoding for a QUERY-STRING VALUE — what Rails' `url_for`
@@ -417,6 +427,30 @@ module ActionView
       to_query_pairs(params, "")
     end
 
+    # Route helper query+fragment suffix (`?a=1#anchor`): extracts `:anchor`
+    # into a `#fragment` instead of encoding it as `?anchor=…`. The ruby family
+    # reopens this in `hash_to_query.rb` to also handle String `"anchor"` keys
+    # and `escape_segment`.
+    def self.route_query_suffix(params)
+      query = to_route_query(params)
+      return "" if query.empty?
+      anchor = ""
+      out = ""
+      # Not an Array of the parts joined at the end: Rust pushes a String where it typed the list `&str`, and Elixir has no `pop`.
+      query.split("&").each do |part|
+        if part.start_with?("anchor=")
+          anchor = part[7, part.length - 7].to_s
+        elsif part == "anchor"
+          anchor = ""
+        elsif out.empty?
+          out = "?" + part
+        else
+          out = out + "&" + part
+        end
+      end
+      anchor.empty? ? out : out + "#" + anchor
+    end
+
     # `NilClass#to_query` is the bare key, no `=`.
     def self.to_query_value(name, value)
       value.nil? ? url_encode(name) : "#{url_encode(name)}=#{url_encode(value.to_s)}"
@@ -432,10 +466,26 @@ module ActionView
     # an interpolation is a String to every one of them. The reopen
     # that renders nesting replaces this method whole.
     def self.to_query_pairs(params, namespace)
+      to_query_pairs_impl(params, namespace, false)
+    end
+
+    # Route-helper query rendering (`RouteHelpers.query_suffix`): like `to_query`
+    # except top-level `nil` entries are omitted, matching Rails' `url_for`
+    # (where `loops_path(filter: nil, modelo: "v360")` renders `"?modelo=v360"`
+    # rather than `"?filter&modelo=v360"`).
+    def self.to_route_query(params)
+      to_query_pairs_impl(params, "", true)
+    end
+
+    def self.to_query_pairs_impl(params, namespace, omit_nil)
       pairs = []
       params.each do |key, value|
         name = namespace.empty? ? key.to_s : "#{namespace}[#{key.to_s}]"
-        pairs << (value.nil? ? "#{url_encode(name)}" : "#{url_encode(name)}=#{url_encode(value.to_s)}")
+        if value.nil?
+          pairs << "#{url_encode(name)}" unless omit_nil
+        else
+          pairs << "#{url_encode(name)}=#{url_encode(value.to_s)}"
+        end
       end
       pairs.join("&")
     end
@@ -444,7 +494,17 @@ module ActionView
     # `html_escape` passes `SafeString` (`raw(...)`) through unchanged on CRuby,
     # so always escape double quotes afterwards to prevent attribute breakout.
     def self.button_to_attr_escape(s)
-      html_escape(s).gsub("\"", "&quot;")
+      attr_escape(s)
+    end
+
+    # Rails' `tag_option`: the value is escaped, then a double quote is encoded as well, whether or not the value is
+    # html-safe. `html_escape` leaves a `raw(...)` value as it is, and written between double quotes a `"` in it
+    # would close the attribute and let the rest open another (`title: raw('" onmouseover=alert(1) x="')`).
+    def self.attr_escape(s)
+      escaped = html_escape(s)
+      # Most values hold no quote: they come back as `html_escape` returned them, with no second copy.
+      return escaped unless escaped.include?("\"")
+      escaped.gsub("\"", "&quot;")
     end
 
     def self.button_to_params_opt(opts)
@@ -1389,7 +1449,7 @@ module ActionView
 
     # The src as `render_attrs` writes it inside `image_tag`.
     def self.image_tag_around(head, source, tail)
-      "#{head}#{html_escape(attr_value_text("src", image_path(source)))}#{tail}"
+      "#{head}#{attr_escape(attr_value_text("src", image_path(source)))}#{tail}"
     end
 
     # `content_tag :span, text, title: "..."` → `<span title="...">text</span>`.
@@ -1642,6 +1702,15 @@ module ActionView
       %(<input type="hidden" name="authenticity_token" value="#{html_escape(form_authenticity_token_for(action, method))}"#{hidden_autocomplete_attr} />)
     end
 
+    def self.csrf_token_hidden_input_with(token)
+      return "" if @broadcast_rendering == true
+      return "" if ActionController.forgery_switched_off
+      return "" if token_fields_omitted?
+      return "" if token.nil? || token.is_a?(FalseClass)
+      return csrf_token_hidden_input if token.is_a?(TrueClass)
+      %(<input type="hidden" name="authenticity_token" value="#{attr_escape(token.to_s)}"#{hidden_autocomplete_attr} />)
+    end
+
     # Rails' `autocomplete="off"` on a hidden input, which `load_defaults` 8.1 drops: a view of an app before it turns it
     # on (`keep_hidden_autocomplete`, the lowered render's first call).
     def self.hidden_autocomplete_attr
@@ -1820,6 +1889,26 @@ module ActionView
       name.bytes.map { |b| sanitize_id_byte(b) }.join("")
     end
 
+    # Rails' `sanitized_value`, a value's part of a radio button's or a
+    # check box's id. A character past ASCII is kept: Rails drops the
+    # ones that are no letter.
+    def self.sanitized_id_value(text)
+      # Not `chars`, which C# has no emit for.
+      out = ""
+      i = 0
+      while i < text.length
+        out = out + id_value_char(text[i, 1].to_s)
+        i += 1
+      end
+      out.downcase
+    end
+
+    def self.id_value_char(c)
+      return "_" if " .\t\n\r".include?(c)
+      return "" if "!\"\#$%&'()*+,/:;<=>?@[\\]^`{|}~".include?(c)
+      c
+    end
+
     # Rails' `tag` skips a nil name and writes any other, `""` included.
     def self.name_attr(name)
       if name.nil?
@@ -1904,6 +1993,51 @@ module ActionView
       end
     end
 
+    # Runtime-resolved `<input ... />` for `form.text_field :x, **opts` (and
+    # sibling single-field inputs whose options hash is computed at render time).
+    def self.form_input_tag(ty, name, id, value_attr, opts)
+      given = opts.to_h
+      if given.key?(:type) && attr_falsy?(given[:type])
+        given.delete(:type)
+      end
+      attrs = render_attrs(given)
+      # Not `nil?` on the Hash's value: the strict targets type it as a JSON value, and nil's `to_s` is empty anyway.
+      maxlength = given.key?(:maxlength) ? given[:maxlength].to_s : ""
+      if !given.key?(:size) && !maxlength.empty?
+        attrs = attrs + %( size="#{html_escape(maxlength)}")
+      end
+      attrs = attrs + %( type="#{html_escape(ty)}") unless given.key?(:type)
+      attrs = attrs + value_attr unless given.key?(:value)
+      attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
+      attrs = attrs + %( id="#{html_escape(id)}") unless given.key?(:id) || id.empty?
+      "<input#{attrs} />"
+    end
+
+    # Runtime-resolved `<textarea ...>...</textarea>` for `form.text_area :x, **opts`.
+    def self.form_text_area_tag(name, id, escaped_body, opts)
+      given = opts.to_h
+      body = escaped_body
+      # Not `delete` as a branch's last statement: the strict targets read that as the branch's value, with no else.
+      if given.key?(:value)
+        value = given[:value].to_s
+        given.delete(:value)
+        body = html_escape(value)
+      end
+      if given.key?(:size)
+        size = given[:size].to_s
+        given.delete(:size)
+        if !size.empty?
+          parts = size.split("x")
+          given[:cols] = parts[0] unless given.key?(:cols)
+          given[:rows] = parts[1] if parts.length > 1 && !given.key?(:rows)
+        end
+      end
+      attrs = render_attrs(given)
+      attrs = attrs + %( name="#{html_escape(name)}") unless given.key?(:name) || name.empty?
+      attrs = attrs + %( id="#{html_escape(id)}") unless given.key?(:id) || id.empty?
+      "<textarea#{attrs}>\n#{body}</textarea>"
+    end
+
     # ` value="…"` for a `form.color_field` with no `value:` (Rails
     # 8.1.4's `ColorField#render`): the record's value through
     # `validate_color_string`, so nil, or a value with no color, is
@@ -1963,7 +2097,7 @@ module ActionView
     # given (-1 when not), as Rails' `default_datetime` fills what `default:` leaves out.
     # `hidden_attrs` is the html options' `disabled`, which Rails' hidden
     # date fields carry too.
-    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs)
+    def self.time_select_html(name, id, value, now, hour, minute, attrs, hidden_attrs, separator)
       s = value
       if s.length == 8 && s[2, 1] == ":"
         s = "2000-01-01 " + s
@@ -1985,7 +2119,7 @@ module ActionView
       out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
       out = out + time_select_options(name, id, 4, h, 24, attrs)
-      out = out + " : "
+      out = out + separator
       out = out + time_select_options(name, id, 5, m, 60, attrs)
       out
     end
@@ -2000,6 +2134,61 @@ module ActionView
         i += 1
       end
       out + "</select>\n"
+    end
+
+    # One attribute of a date or time field, `kind` its input's type, in Rails 8.1.4's format of a date's or a time's
+    # text: `YYYY-MM-DD`, or that and `HH:MM:SS`, a fraction and a zone after it. Nothing for nil or an empty text.
+    def self.temporal_attr(name, kind, value)
+      return "" if value.nil?
+      text = temporal_text(kind, value.to_s)
+      text == "" ? "" : " #{name}=\"#{html_escape(text)}\""
+    end
+
+    def self.temporal_text(kind, s)
+      return s if s.length < 10
+      return s[0, 10].to_s if kind == "date"
+      return s[0, 7].to_s if kind == "month"
+      return iso_week_text(s[0, 4].to_s.to_i, s[5, 2].to_s.to_i, s[8, 2].to_s.to_i) if kind == "week"
+      clock = s.length >= 19 ? s[11, 8].to_s : "00:00:00"
+      return s[0, 10].to_s + "T" + clock if kind == "datetime-local"
+      fraction = ""
+      i = s.length > 20 && s[19, 1].to_s == "." ? 20 : s.length
+      while i < s.length && i < 23 && "0123456789".include?(s[i, 1].to_s)
+        fraction = fraction + s[i, 1].to_s
+        i += 1
+      end
+      clock + "." + (fraction + "000")[0, 3].to_s
+    end
+
+    # `%G-W%V`: the week of the year its Thursday is in.
+    # A local for each grouped sum: most strict emitters write `(n + 2) % 7` without its parentheses.
+    def self.iso_week_text(year, month, day)
+      n = day_number(year, month, day)
+      shifted = n + 2
+      weekday = shifted % 7
+      thursday = n - weekday + 3
+      in_year = year
+      in_year = year - 1 if thursday < day_number(year, 1, 1)
+      in_year = year + 1 if thursday >= day_number(year + 1, 1, 1)
+      days = thursday - day_number(in_year, 1, 1)
+      week = days / 7 + 1
+      zero_padded(in_year, 4) + "-W" + zero_padded(week, 2)
+    end
+
+    # Not `rjust`, which four targets have no emit for, nor a loop over the text, which Elixir has none for.
+    def self.zero_padded(number, width)
+      text = number.to_s
+      return text if text.length >= width
+      padded = "0000" + text
+      padded[padded.length - width, width].to_s
+    end
+
+    # Days since 0000-03-01, a Wednesday. Not since 1970: a remainder of a negative count is not every target's same one.
+    def self.day_number(year, month, day)
+      y = month <= 2 ? year - 1 : year
+      m = month <= 2 ? month + 9 : month - 3
+      fifths = 153 * m + 2
+      365 * y + y / 4 - y / 100 + y / 400 + fifths / 5 + day - 1
     end
 
     # ` value="…"` for a `form.datetime_local_field` on a datetime or
@@ -2248,7 +2437,7 @@ module ActionView
               out = out + " class=\""
               v.each do |class_k, class_v|
                 unless class_v.nil? || class_v.to_s == "false" || class_k.to_s == ""
-                  out = out + (out.end_with?(" class=\"") ? "" : " ") + html_escape(class_k.to_s)
+                  out = out + (out.end_with?(" class=\"") ? "" : " ") + attr_escape(class_k.to_s)
                 end
               end
               out = out + "\""
@@ -2258,12 +2447,7 @@ module ActionView
                 # included, after the dasherize.
                 inner_name = xml_name_escape(k.to_s + "-" + inner_k.to_s.tr("_", "-"))
                 unless inner_v.nil? || inner_name == ""
-                  # Coerce untyped Hash values to String before
-                  # html_escape; html_escape's contract is
-                  # `(String) -> String` and the untyped values flowing
-                  # through Hash[String, untyped] need explicit
-                  # stringification.
-                  out = out + " #{inner_name}=\"#{html_escape(inner_v.to_s)}\""
+                  out = out + " #{inner_name}=\"#{attr_escape(nested_attr_text(inner_name, inner_v))}\""
                 end
               end
             end
@@ -2275,7 +2459,7 @@ module ActionView
             # including the String `"false"` — renders `name="name"`.
             out = out + " #{name}=\"#{name}\"" unless attr_falsy?(v)
           else
-            out = out + " #{name}=\"#{html_escape(attr_value_text(name, v))}\""
+            out = out + " #{name}=\"#{attr_escape(attr_value_text(name, v))}\""
           end
         end
       end
@@ -2335,6 +2519,14 @@ module ActionView
     # reopen of THIS method required by both ruby-family boots — the
     # same split `to_query_value` makes for `Hash#to_query`.
     def self.attr_value_text(name, v)
+      v.to_s
+    end
+
+    # The same for a value under `data:` or `aria:`, named in full
+    # (`data-items`). Rails writes a list or a Hash there as JSON, or as
+    # an `aria:` one's tokens: the ruby families' reopen, beside the one
+    # above and for its reason.
+    def self.nested_attr_text(name, v)
       v.to_s
     end
 

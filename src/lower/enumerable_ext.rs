@@ -35,13 +35,17 @@ use crate::ty::Ty;
 /// Returns whether any site was rewritten so the caller can skip a
 /// follow-up type.
 pub(crate) fn rewrite_body(expr: &mut Expr) -> bool {
+    rewrite_body_opts(expr, false)
+}
+
+pub(crate) fn rewrite_body_opts(expr: &mut Expr, skip_string_access: bool) -> bool {
     let mut changed = false;
     expr.node.for_each_child_mut(&mut |c| {
-        if rewrite_body(c) {
+        if rewrite_body_opts(c, skip_string_access) {
             changed = true;
         }
     });
-    rewrite_node(expr) || changed
+    rewrite_node_opts(expr, skip_string_access) || changed
 }
 
 pub(crate) fn rewrite_squish_body(expr: &mut Expr) -> bool {
@@ -61,13 +65,26 @@ fn rewrite(expr: &mut Expr) {
 }
 
 pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
+    rewrite_node_opts(expr, false)
+}
+
+pub(crate) fn rewrite_node_opts(expr: &mut Expr, skip_string_access: bool) -> bool {
+    if super::core_ext_calls::rewrite_node(expr) {
+        return true;
+    }
     let span = expr.span;
     // AS `String#first` / `String#last`, before the counted-terminal arm
     // below, which answers every other `first(n)` / `last(n)` receiver.
-    let string_access = matches!(&*expr.node,
-        ExprNode::Send { method, block: None, .. } if matches!(method.as_str(), "first" | "last"));
-    if string_access && ground_string_access(expr) {
-        return true;
+    // On CRuby/JRuby (`skip_string_access`), the overlay reopens `String#first`
+    // and `String#last` directly, so leaving `.first` / `.last` as Ruby dispatch
+    // avoids mis-rewriting dynamic/JSON Array values whose inferred type fell
+    // back to String.
+    if !skip_string_access {
+        let string_access = matches!(&*expr.node,
+            ExprNode::Send { method, block: None, .. } if matches!(method.as_str(), "first" | "last"));
+        if string_access && ground_string_access(expr) {
+            return true;
+        }
     }
     let ExprNode::Send { recv, method, args, block, parenthesized } = &mut *expr.node else {
         return false;
@@ -243,6 +260,16 @@ pub(crate) fn rewrite_node(expr: &mut Expr) -> bool {
         return true;
     }
     if is_relation(receiver.ty.as_ref()) {
+        return false;
+    }
+    // `Model.sole` is `ActiveRecord::FinderMethods#sole` on the model class
+    // (`runtime/ruby/active_record/connection.rb`), not `Enumerable#sole` over
+    // a list. Rewriting a class constant receiver to `ActiveSupport.sole(Model)`
+    // crashes with `undefined method 'length' for class Model`.
+    if method.as_str() == "sole"
+        && (matches!(&*receiver.node, ExprNode::Const { .. })
+            || matches!(receiver.ty.as_ref(), Some(Ty::Class { id, .. }) if id.0.as_str() == "Class"))
+    {
         return false;
     }
     // `many?` names an `Array` parameter, so only an Array receiver
@@ -528,13 +555,17 @@ fn ground_untyped_pluck(expr: &mut Expr) -> bool {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, parenthesized, .. } = &mut *expr.node else { return false };
     let Some(receiver) = recv.as_ref() else { return false };
-    if args.is_empty() || !matches!(receiver.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) {
+    if args.is_empty()
+        || !(matches!(receiver.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) || receiver.ty.as_ref().is_some_and(crate::analyze::is_param_value))
+    {
         return false;
     }
+    // Not `pluck`: the request's Hashes are keyed by Strings here, where Rails' Parameters take a Symbol as well.
+    let helper = if receiver.ty.as_ref().is_some_and(crate::analyze::is_param_value) { "pluck_param" } else { "pluck" };
     let receiver = recv.take().expect("checked above");
     *recv = Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] }));
     args.insert(0, receiver);
-    *method = Symbol::from("pluck");
+    *method = Symbol::from(helper);
     *parenthesized = true;
     true
 }

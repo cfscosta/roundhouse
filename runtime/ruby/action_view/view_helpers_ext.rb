@@ -172,6 +172,23 @@ module ActionView
       tokens.uniq.join(" ")
     end
 
+    def self.token_list(*args)
+      class_names(*args)
+    end
+
+    # turbo-rails `Turbo::Frames::FrameRequest` helpers exposed to views and helpers.
+    def self.turbo_frame_request_id
+      request = ActionController::Current.request
+      return nil if request.nil?
+      request.headers["Turbo-Frame"]
+    end
+
+    def self.turbo_frame_request?
+      id = turbo_frame_request_id
+      return false if id.nil?
+      !id.to_s.strip.empty?
+    end
+
     def self.number_helper_for_template(method, value, options = {})
       ActionView::Helpers::NumberHelper.template_number_helper(method, value, options)
     end
@@ -266,6 +283,54 @@ module ActionView
       end
     end
 
+    def self.check_box_tag_build(name, value, is_checked, opts)
+      name_s = name.to_s
+      attrs = {}
+      attrs[:type] = "checkbox"
+      attrs[:name] = name_s unless name.nil?
+      attrs[:id] = sanitize_to_id(name_s)
+      attrs[:value] = value.to_s unless value.nil?
+      if opts.is_a?(Hash)
+        opts.each do |k, v|
+          attrs[k.to_sym] = v
+        end
+      end
+      attrs[:checked] = "checked" if is_checked
+      "<input#{render_attrs(attrs)}>"
+    end
+
+    # Bare `check_box_tag name[, value[, checked]][, opts]` — Rails'
+    # `FormTagHelper#check_box_tag` for helper bodies and dynamic calls.
+    def self.check_box_tag(name, *args)
+      if args.length > 3
+        raise ArgumentError, "wrong number of arguments (given #{args.length + 1}, expected 1..4)"
+      end
+      if args.length == 0
+        check_box_tag_build(name, "1", false, nil)
+      elsif args.length == 1
+        a0 = args[0]
+        if a0.is_a?(Hash)
+          check_box_tag_build(name, "1", false, a0)
+        else
+          check_box_tag_build(name, a0, false, nil)
+        end
+      elsif args.length == 2
+        a0 = args[0]
+        a1 = args[1]
+        if a1.is_a?(Hash)
+          check_box_tag_build(name, a0, false, a1)
+        else
+          check_box_tag_build(name, a0, !attr_falsy?(a1), nil)
+        end
+      else
+        a0 = args[0]
+        a1 = args[1]
+        a2 = args[2]
+        is_checked = !attr_falsy?(a1)
+        check_box_tag_build(name, a0, is_checked, a2.is_a?(Hash) ? a2 : nil)
+      end
+    end
+
     # `hidden_field_tag "boost[content]", "\u{1F389}"` →
     # `<input type="hidden" name="boost[content]" id="boost_content" value="\u{1F389}" />`
     #
@@ -303,6 +368,88 @@ module ActionView
       end
       attrs[:autocomplete] = "off" unless hidden_autocomplete_attr.empty? || attrs.key?(:autocomplete) || attrs.key?("autocomplete")
       "<input#{render_attrs(attrs)} />"
+    end
+
+    # Shared builder for the bare (builder-less) `<input type="…">` helpers
+    # (`text_field_tag`, `number_field_tag`, `search_field_tag`, `date_field_tag`,
+    # etc.), matching `hidden_field_tag`'s attribute order and id derivation.
+    def self.input_field_tag(type, name, value = nil, opts = {})
+      attrs = {}
+      attrs[:type] = type
+      unless name.nil?
+        name_s = name.to_s
+        attrs[:name] = name_s
+        attrs[:id] = sanitize_to_id(name_s)
+      end
+      attrs[:value] = value.to_s unless value.nil?
+      opts.to_h.each do |k, v|
+        attrs[k] = v
+      end
+      "<input#{render_attrs(attrs)} />"
+    end
+
+    def self.text_field_tag(name, value = nil, opts = {})
+      input_field_tag("text", name, value, opts)
+    end
+
+    def self.password_field_tag(name, value = nil, opts = {})
+      input_field_tag("password", name, value, opts)
+    end
+
+    def self.email_field_tag(name, value = nil, opts = {})
+      input_field_tag("email", name, value, opts)
+    end
+
+    def self.number_field_tag(name, value = nil, opts = {})
+      input_field_tag("number", name, value, opts)
+    end
+
+    def self.search_field_tag(name, value = nil, opts = {})
+      input_field_tag("search", name, value, opts)
+    end
+
+    def self.telephone_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.tel_field_tag(name, value = nil, opts = {})
+      input_field_tag("tel", name, value, opts)
+    end
+
+    def self.url_field_tag(name, value = nil, opts = {})
+      input_field_tag("url", name, value, opts)
+    end
+
+    def self.date_field_tag(name, value = nil, opts = {})
+      input_field_tag("date", name, value, opts)
+    end
+
+    def self.time_field_tag(name, value = nil, opts = {})
+      input_field_tag("time", name, value, opts)
+    end
+
+    def self.datetime_local_field_tag(name, value = nil, opts = {})
+      input_field_tag("datetime-local", name, value, opts)
+    end
+
+    def self.month_field_tag(name, value = nil, opts = {})
+      input_field_tag("month", name, value, opts)
+    end
+
+    def self.week_field_tag(name, value = nil, opts = {})
+      input_field_tag("week", name, value, opts)
+    end
+
+    def self.color_field_tag(name, value = nil, opts = {})
+      input_field_tag("color", name, value, opts)
+    end
+
+    def self.range_field_tag(name, value = nil, opts = {})
+      input_field_tag("range", name, value, opts)
+    end
+
+    def self.file_field_tag(name, opts = {})
+      input_field_tag("file", name, nil, opts)
     end
 
     # `text_area_tag(name, content, rows: 5)` — Rails' `content_tag
@@ -558,7 +705,19 @@ module ActionView
       time_ago_in_words(from_time, include_seconds: include_seconds)
     end
 
-    def self.distance_of_time_in_words(from_time, to_time, include_seconds: false)
+    # Rails' `normalize_distance_of_time_argument_to_time`: a number, a
+    # Duration (`15.minutes`) among them, is the time that long after the
+    # epoch. The second time is the epoch when left out, so
+    # `distance_of_time_in_words(95)` reads a duration.
+    def self.distance_as_time(value)
+      return value if value.is_a?(Time)
+      return Time.at(value.to_f) if value.is_a?(Numeric) || value.is_a?(ActiveSupport::Duration)
+      value
+    end
+
+    def self.distance_of_time_in_words(from_time, to_time = 0, include_seconds: false)
+      from = distance_as_time(from_time)
+      to = distance_as_time(to_time)
       # Rails writes this as `from_time, to_time = to_time, from_time if
       # from_time > to_time`, reassigning its own parameters through a
       # multiple assignment. Bound to fresh locals instead: with the
@@ -568,11 +727,11 @@ module ActionView
       # standalone, and with a call site, and with none). Two ordinary
       # assignments are clearer than the swap anyway, and not
       # reassigning a parameter is the better habit regardless.
-      earlier = from_time
-      later = to_time
-      if from_time > to_time
-        earlier = to_time
-        later = from_time
+      earlier = from
+      later = to
+      if from > to
+        earlier = to
+        later = from
       end
       # `to_f` rather than Rails' bare `later - earlier`: `Time#-`
       # already RETURNS float seconds, so the arithmetic is identical,
@@ -603,10 +762,10 @@ module ActionView
     # The same words for two NUMBERS of seconds, which Rails accepts in
     # either slot: the authentication generator's reset mailer writes
     # `distance_of_time_in_words(0, @user.password_reset_token_expires_in)`
-    # and means "15 minutes". A separate entry rather than a widened
-    # `from_time`: a Time-or-Integer parameter is a poly slot on spinel.
-    # The view lowering (`view_helpers_call`) routes a call here when both
-    # arguments are typed Integer.
+    # and means "15 minutes". `distance_of_time_in_words` answers them too,
+    # through a parameter that is a poly slot on spinel; the view lowering
+    # (`view_helpers_call`) routes a call here when both arguments are
+    # typed Integer, which needs none.
     def self.distance_of_seconds_in_words(from_seconds, to_seconds, include_seconds: false)
       elapsed = (to_seconds - from_seconds).abs.to_f
       distance_in_words(elapsed, 0, include_seconds)

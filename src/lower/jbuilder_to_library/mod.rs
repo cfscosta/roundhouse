@@ -220,8 +220,10 @@ pub fn jbuilder_signature_classes(views: &[View], app: &App) -> Vec<LibraryClass
                 includes: Vec::new(),
                 include_spans: Vec::new(),
                 include_statements: Vec::new(),
+                ran: Vec::new(),
                 methods: vec![method],
                 nullable_columns: Vec::new(),
+                unopened_name_segments: Vec::new(),
                 origin: None,
                 constants: Vec::new(),
                 conditional_definitions: Vec::new(),
@@ -420,8 +422,10 @@ fn build_library_class(
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: vec![method],
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -4894,7 +4898,10 @@ fn template_param_ty(name: &str, known_models: &[String]) -> crate::ty::Ty {
     if name == "params" {
         return crate::ty::Ty::Hash {
             key: std::sync::Arc::new(crate::ty::Ty::Str),
-            value: std::sync::Arc::new(crate::ty::Ty::Untyped),
+            value: std::sync::Arc::new(crate::ty::Ty::Class {
+                id: ClassId(Symbol::from(crate::analyze::PARAM_VALUE)),
+                args: vec![].into(),
+            }),
         };
     }
     crate::lower::view_to_library::ivar_ty(name, known_models)

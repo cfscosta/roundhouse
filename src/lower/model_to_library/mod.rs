@@ -21,7 +21,7 @@
 //! explicitly; the rich `Model` dialect remains the input for emitters
 //! that haven't migrated.
 
-mod adapter_emit;
+pub(crate) mod adapter_emit;
 pub(crate) mod primary_key_guard;
 mod clone_share;
 pub(crate) mod accessor_surface;
@@ -268,6 +268,9 @@ pub fn lower_models_with_registry_params_and_views(
         FinderInputs::Scalar, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &crate::lower::view_to_library::PartialStems::of(views),
         &Default::default(),
+        &Default::default(),
+        false,
+        false,
     )
 }
 
@@ -467,7 +470,161 @@ pub(crate) fn lower_models_inner(
         finder_inputs, false, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent,
         &Default::default(),
         &Default::default(),
+        &Default::default(),
+        false,
+        false,
     )
+}
+
+/// Column names this model (or an ancestor model) hides via
+/// `self.ignored_columns = [...]`, `self.ignored_columns += [...]`, or
+/// `self.ignored_columns << ...`. Walked from ancestor down to `model` so a
+/// subclass's assignment overrides or extends its parent's list the way Rails
+/// does.
+fn ignored_column_names(model: &Model, models: &[Model]) -> HashSet<String> {
+    fn lit_name(e: &Expr) -> Option<String> {
+        match &*e.node {
+            ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() => Some(value.clone()),
+            ExprNode::Lit { value: Literal::Sym { value } } if !value.as_str().is_empty() => {
+                Some(value.as_str().to_string())
+            }
+            _ => None,
+        }
+    }
+    fn collect_array_names(e: &Expr, out: &mut HashSet<String>) -> bool {
+        match &*e.node {
+            ExprNode::Array { elements, .. } => {
+                for el in elements {
+                    if let Some(name) = lit_name(el) {
+                        out.insert(name);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    fn is_self_or_none(recv: Option<&Expr>) -> bool {
+        recv.is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    }
+    fn is_ignored_columns_read(e: &Expr) -> bool {
+        matches!(
+            &*e.node,
+            ExprNode::Send { recv, method, args, block: None, .. }
+                if method.as_str() == "ignored_columns" && args.is_empty() && is_self_or_none(recv.as_ref())
+        )
+    }
+
+    let mut chain: Vec<&Model> = Vec::new();
+    let mut cur = Some(model);
+    let mut seen: HashSet<&ClassId> = HashSet::default();
+    while let Some(m) = cur {
+        if !seen.insert(&m.name) {
+            break;
+        }
+        chain.push(m);
+        cur = m.parent.as_ref().and_then(|p| models.iter().find(|cand| &cand.name == p));
+    }
+    chain.reverse();
+
+    let mut out: HashSet<String> = HashSet::default();
+    for m in chain {
+        for item in &m.body {
+            let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+            match &*expr.node {
+                ExprNode::OpAssign {
+                    target: crate::expr::LValue::Attr { recv, name },
+                    op: crate::expr::OpAssignOp::Add,
+                    value,
+                } if name.as_str() == "ignored_columns" && matches!(&*recv.node, ExprNode::SelfRef) => {
+                    collect_array_names(value, &mut out);
+                }
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Attr { recv, name },
+                    value,
+                } if name.as_str() == "ignored_columns" && matches!(&*recv.node, ExprNode::SelfRef) => {
+                    match &*value.node {
+                        ExprNode::Send { recv: Some(lhs), method, args, block: None, .. }
+                            if method.as_str() == "+" && args.len() == 1 && is_ignored_columns_read(lhs) =>
+                        {
+                            collect_array_names(&args[0], &mut out);
+                        }
+                        _ => {
+                            let mut replaced = HashSet::default();
+                            if collect_array_names(value, &mut replaced) {
+                                out = replaced;
+                            }
+                        }
+                    }
+                }
+                ExprNode::Send { recv, method, args, block: None, .. }
+                    if method.as_str() == "ignored_columns="
+                        && args.len() == 1
+                        && is_self_or_none(recv.as_ref()) =>
+                {
+                    match &*args[0].node {
+                        ExprNode::Send { recv: Some(lhs), method: plus, args: plus_args, block: None, .. }
+                            if plus.as_str() == "+" && plus_args.len() == 1 && is_ignored_columns_read(lhs) =>
+                        {
+                            collect_array_names(&plus_args[0], &mut out);
+                        }
+                        _ => {
+                            let mut replaced = HashSet::default();
+                            if collect_array_names(&args[0], &mut replaced) {
+                                out = replaced;
+                            }
+                        }
+                    }
+                }
+                ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                    if method.as_str() == "<<" && args.len() == 1 && is_ignored_columns_read(r) =>
+                {
+                    if let Some(name) = lit_name(&args[0]) {
+                        out.insert(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn synth_ignored_columns(owner: &ClassId, ignored: &[String]) -> MethodDef {
+    let elements: Vec<Expr> = ignored
+        .iter()
+        .map(|name| {
+            let mut e = Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: Literal::Str { value: name.clone() } },
+            );
+            e.ty = Some(Ty::Str);
+            e
+        })
+        .collect();
+    let arr_ty = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+    let mut body = Expr::new(
+        Span::synthetic(),
+        ExprNode::Array { elements, style: crate::expr::ArrayStyle::Brackets },
+    );
+    body.ty = Some(arr_ty.clone());
+    MethodDef {
+        visibility: crate::dialect::MethodVisibility::Public,
+        unsupported_formals: None,
+        has_anonymous_block: false,
+        name_span: Span::synthetic(),
+        name: Symbol::from("ignored_columns"),
+        receiver: MethodReceiver::Class,
+        params: Vec::new(),
+        body,
+        signature: Some(crate::lower::typing::fn_sig(Vec::new(), arr_ty)),
+        effects: crate::effect::EffectSet::default(),
+        enclosing_class: Some(owner.0.clone()),
+        kind: AccessorKind::Method,
+        is_async: false,
+        mutates_self: false,
+        block_param: None,
+    }
 }
 
 pub(crate) fn lower_models_inner_with_ruby_values(
@@ -484,6 +641,9 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
+    relation_arg_slots: &crate::lower::arel::RelationArgCalleeSlots,
+    has_many_relation: bool,
+    cruby_unset_defaults: bool,
 ) -> (Vec<LibraryClass>, HashMap<ClassId, crate::analyze::ClassInfo>) {
     // Every target's lowering holds a NOT NULL integer that `presence:`
     // checks unset until assigned, as Rails reads it nil until then.
@@ -492,16 +652,52 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     let mut unset_schema = crate::lower::validations::hold_unset_presence_columns(models, schema);
     crate::lower::encrypts::allow_unset_encrypted_columns(models, &mut unset_schema);
     let schema = &unset_schema;
+    // Per-model `self.ignored_columns = ...` / `+= ...`: omit those columns from
+    // that model's own Table view (methods, `column_names`, SQL, Row, ClassInfo)
+    // without disturbing STI siblings on the same table.
+    let model_ignored: HashMap<ClassId, Vec<String>> = models
+        .iter()
+        .filter_map(|model| {
+            let ignored = ignored_column_names(model, models);
+            if ignored.is_empty() {
+                return None;
+            }
+            let mut sorted: Vec<String> = ignored.into_iter().collect();
+            sorted.sort();
+            Some((model.name.clone(), sorted))
+        })
+        .collect();
+    let model_schemas: HashMap<ClassId, Schema> = models
+        .iter()
+        .filter_map(|model| {
+            let ignored = model_ignored.get(&model.name)?;
+            let mut filtered = schema.clone();
+            if let Some(table) = filtered.tables.get_mut(&model.table.0) {
+                table.columns.retain(|c| !ignored.iter().any(|n| n == c.name.as_str()));
+            }
+            Some((model.name.clone(), filtered))
+        })
+        .collect();
     let mut all_methods: Vec<(Vec<MethodDef>, ClassId, Option<&Table>, &Model)> = Vec::new();
     let string_enums = if ruby_read_values { crate::lower::arel::StringEnums::of_models(models, schema) } else { Default::default() };
     let mut classes: HashMap<ClassId, crate::analyze::ClassInfo> = HashMap::default();
     let _body_names = schema::share_model_body_names(models, &Default::default());
     for model in models {
-        let methods = build_methods_with_finder_inputs(model, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
-        let table = schema.tables.get(&model.table.0);
+        let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
+        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults);
+        if let Some(ignored) = model_ignored.get(&model.name) {
+            if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
+                methods.push(synth_ignored_columns(&model.name, ignored));
+            }
+        }
+        let table = model_schema.tables.get(&model.table.0);
         // Register actual production definitions, even for unselected
         // models and when source overrides hide framework ownership.
-        classes.insert(model.name.clone(), build_class_info_with_finder_inputs(model, &methods, table, finder_inputs));
+        let mut class_info = build_class_info_with_finder_inputs(model, &methods, table, finder_inputs);
+        if let Some(ignored) = model_ignored.get(&model.name) {
+            class_info.ignored_columns = ignored.iter().map(|c| Symbol::from(c.as_str())).collect();
+        }
+        classes.insert(model.name.clone(), class_info);
         if !materialization.retains(&model.name) {
             continue;
         }
@@ -516,7 +712,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -561,7 +757,8 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     // retaining every row's bodies would defeat bounded observation.
     let mut row_classes = Vec::new();
     for model in models {
-        for row_lc in self::row::synthesize_row_classes(std::slice::from_ref(model), schema) {
+        let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
+        for row_lc in self::row::synthesize_row_classes(std::slice::from_ref(model), model_schema) {
             classes.insert(row_lc.name.clone(), self::row::row_class_info(&row_lc));
             if materialization.retains(&model.name) {
                 row_classes.push(row_lc);
@@ -707,13 +904,82 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             // callers chain on the result as they chain on a scope's,
             // and the fold would answer an Array.
             let key = (model.name.clone(), method.name.clone());
-            let unfold = method.receiver == crate::dialect::MethodReceiver::Class
-                && (unfolded.contains(&key) || relation_returns.contains_key(&key));
+            // On CRuby (`has_many_relation`), direct `has_many` readers (and
+            // their `alias` copies) return an owner-bound `ActiveRecord::Relation`:
+            // - Unscoped direct `has_many` keeps its folded SQL (so bound
+            //   queries and `FROM <table>` expectations stay intact), then
+            //   wraps its returned rows in `ActiveRecord::Relation._association_proxy`
+            //   so iteration/size/empty? reuse the loaded rows while dynamic
+            //   chaining (`where`, `find_by`, scopes, `build`, `<<`) works as
+            //   in Rails.
+            // - Scoped direct `has_many` stays unfolded so the scope's live
+            //   `Relation` clauses survive further chaining, and still attaches
+            //   the owner proxy metadata.
+            let has_many_proxy = if has_many_relation
+                && method.receiver == crate::dialect::MethodReceiver::Instance
+                && method.name_span.is_synthetic()
+            {
+                let alias_orig = model_aliases(model, schema, &|n| {
+                    model.associations().any(|a| a.name() == n)
+                })
+                .into_iter()
+                .find(|al| !al.redefined_later && al.new == method.name)
+                .and_then(|al| match al.source {
+                    Some(AliasSource::Synthesized { name, .. }) => Some(name),
+                    _ => None,
+                });
+                let lookup_name = alias_orig.as_ref().unwrap_or(&method.name);
+                model.associations().find_map(|a| {
+                    if let crate::dialect::Association::HasMany {
+                        name,
+                        target,
+                        foreign_key,
+                        as_interface,
+                        scope,
+                        through: None,
+                        ..
+                    } = a
+                        && name == lookup_name
+                    {
+                        let unscope_fk = crate::lower::default_scope::reader_replaces_scope(models, a);
+                        Some((
+                            name.clone(),
+                            target.clone(),
+                            foreign_key.clone(),
+                            a.owner_key(),
+                            as_interface.clone(),
+                            scope.is_some(),
+                            unscope_fk,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let unfold = has_many_proxy.as_ref().is_some_and(|(_, _, _, _, _, has_scope, _)| *has_scope)
+                || (method.receiver == crate::dialect::MethodReceiver::Class
+                    && (unfolded.contains(&key) || relation_returns.contains_key(&key)));
             if !unfold {
-                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values(
+                crate::lower::arel::rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
                     &mut method.body, schema, &classes, &[], ruby_read_values.then_some(&string_enums),
                     &relation_class_methods,
+                    relation_arg_slots,
+                    Some((&model.name, method.receiver)),
                     crate::lower::arel::SqliteVisitor { param_binds },
+                );
+            }
+            if let Some((assoc_name, target, foreign_key, owner_key, as_interface, _has_scope, unscope_fk)) = has_many_proxy {
+                wrap_has_many_returns(
+                    &mut method.body,
+                    &model.name,
+                    &assoc_name,
+                    &target,
+                    &foreign_key,
+                    &owner_key,
+                    as_interface.as_ref(),
+                    unscope_fk,
                 );
             }
             // After the Arel pass, which inlines a finder over `@<col>`
@@ -735,7 +1001,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
         let table = models
             .iter()
             .find(|m| m.name.0.as_str() == model_name)
-            .and_then(|m| schema.tables.get(&m.table.0));
+            .and_then(|m| model_schemas.get(&m.name).unwrap_or(schema).tables.get(&m.table.0));
         for method in &mut row_lc.methods {
             // Row classes hold scalar schema fields only — no
             // associations, so no cache ivars to seed.
@@ -748,6 +1014,104 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     // `article_row.ts`, etc.).
     out.extend(row_classes);
     (out, classes)
+}
+
+/// Wrap the returned values (both early `return`s and final tail expression) of
+/// a synthesized CRuby `has_many` reader in
+/// `ActiveRecord::Relation._association_proxy(...)` so the reader keeps its
+/// folded SQL while answering a preloaded, owner-bound `ActiveRecord::Relation`.
+#[allow(clippy::too_many_arguments)]
+fn wrap_has_many_returns(
+    body: &mut Expr,
+    owner: &ClassId,
+    assoc_name: &Symbol,
+    target: &ClassId,
+    foreign_key: &Symbol,
+    owner_key: &Symbol,
+    as_interface: Option<&Symbol>,
+    unscope_fk: bool,
+) {
+    let make_proxy = |rows: Expr| -> Expr {
+        let mut args = vec![
+            class_const(target),
+            lit_sym(foreign_key.clone()),
+            Expr::new(Span::synthetic(), ExprNode::Ivar { name: owner_key.clone() }),
+            Expr::new(Span::synthetic(), ExprNode::SelfRef),
+            lit_sym(assoc_name.clone()),
+            rows,
+            lit_sym(Symbol::from(format!("@{assoc_name}_cache"))),
+        ];
+        if as_interface.is_some() || unscope_fk {
+            args.push(match as_interface {
+                Some(intf) => lit_sym(Symbol::from(format!("{intf}_type"))),
+                None => nil_lit(),
+            });
+            args.push(match as_interface {
+                Some(_) => lit_str(owner.0.as_str().to_string()),
+                None => nil_lit(),
+            });
+            if unscope_fk {
+                args.push(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }));
+            }
+        }
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Const {
+                        path: vec![Symbol::from("ActiveRecord"), Symbol::from("Relation")],
+                    },
+                )),
+                method: Symbol::from("_association_proxy"),
+                args,
+                block: None,
+                parenthesized: true,
+            },
+        )
+    };
+
+    fn wrap_early_returns(expr: &mut Expr, wrap: &impl Fn(Expr) -> Expr) {
+        match &mut *expr.node {
+            ExprNode::Return { value } => {
+                let inner = std::mem::replace(value, nil_lit());
+                *value = wrap(inner);
+            }
+            ExprNode::If { then_branch, else_branch, .. } => {
+                wrap_early_returns(then_branch, wrap);
+                wrap_early_returns(else_branch, wrap);
+            }
+            ExprNode::Seq { exprs } => {
+                for e in exprs {
+                    wrap_early_returns(e, wrap);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    match &mut *body.node {
+        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+            let last_idx = exprs.len() - 1;
+            for e in &mut exprs[..last_idx] {
+                wrap_early_returns(e, &make_proxy);
+            }
+            let last = &mut exprs[last_idx];
+            if matches!(&*last.node, ExprNode::Return { .. }) {
+                wrap_early_returns(last, &make_proxy);
+            } else {
+                wrap_early_returns(last, &make_proxy);
+                let inner = std::mem::replace(last, nil_lit());
+                *last = make_proxy(inner);
+            }
+        }
+        ExprNode::Return { .. } => wrap_early_returns(body, &make_proxy),
+        _ => {
+            wrap_early_returns(body, &make_proxy);
+            let inner = std::mem::replace(body, nil_lit());
+            *body = make_proxy(inner);
+        }
+    }
 }
 
 /// Build a `ClassInfo` for a lowered LibraryClass — used to feed
@@ -891,8 +1255,10 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         // not this projection), so this envelope needs none.
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: crate::class_body::of_model(model),
         methods,
         nullable_columns: nullable_column_names(table),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: {
             let mut constants = collect_model_constants(model);
@@ -1538,7 +1904,7 @@ pub(crate) fn build_methods(
     schema: &Schema,
     params_specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> Vec<MethodDef> {
-    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default())
+    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false)
 }
 
 /// Return the instance method surface synthesized for a model, for ingest
@@ -1568,6 +1934,7 @@ fn build_methods_with_finder_inputs(
     runtime_relation: RuntimeRelation,
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
+    cruby_unset_defaults: bool,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
@@ -1596,7 +1963,17 @@ fn build_methods_with_finder_inputs(
         let writable_fields =
             permitted_fields.map(|fields| writable_permit_fields(model, Some(table), fields, &ids_writers));
         let permitted_fields = writable_fields.as_deref();
-        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name));
+        let has_before_callbacks = model.callbacks().any(|cb| {
+            matches!(
+                cb.hook,
+                crate::dialect::CallbackHook::BeforeValidation
+                    | crate::dialect::CallbackHook::BeforeCreate
+                    | crate::dialect::CallbackHook::BeforeSave
+            )
+        });
+        let model_cruby_unset =
+            cruby_unset_defaults && !keeps_defaults.contains(&model.name) && has_before_callbacks;
+        push_schema_methods(&mut methods, model, models, table, &through_joins, runtime_relation, schema.expression_dialect, keeps_defaults.contains(&model.name), model_cruby_unset);
         // Per-model Level-3 adapter primitives (`_adapter_find_by_id`, etc.)
         // — typed methods that go directly from SQL composition to typed
         // model instances over the `Sqlite` primitive surface. See
@@ -1605,7 +1982,7 @@ fn build_methods_with_finder_inputs(
             methods.push(adapter_emit::synth_find_primary_key_input(&model.name, table));
             methods.push(adapter_emit::synth_exists_primary_key_input(&model.name, table));
         }
-        push_adapter_methods(&mut methods, model, table, schema, param_binds, runtime_relation == RuntimeRelation::Present);
+        push_adapter_methods(&mut methods, models, model, table, schema, param_binds, runtime_relation == RuntimeRelation::Present);
         match crate::lower::default_scope::default_scope(model) {
             Some(crate::lower::default_scope::DefaultScope::Static(scope)) => {
                 methods.push(crate::lower::default_scope::synth_default_scope_where(model, &scope));
@@ -1613,6 +1990,8 @@ fn build_methods_with_finder_inputs(
             Some(crate::lower::default_scope::DefaultScope::Dynamic(scope)) => {
                 methods.push(crate::lower::default_scope::synth_dynamic_default_scope_where(model, &scope));
             }
+            // Beside its scopes, once their bodies are rewritten (`emit::ruby::library`).
+            Some(crate::lower::default_scope::DefaultScope::Relation(_)) => {}
             None => {}
         }
         // `from_params(p: <Resource>Params)` — typed factory matching the
@@ -1722,7 +2101,7 @@ fn build_methods_with_finder_inputs(
     self::validations::push_active_model_constructor(&mut methods, model);
     // `attribute :name, :type` (Rails Attributes API) — typed virtual
     // readers + cast writers; same before-user-methods ordering.
-    self::markers::push_attribute_api_methods(&mut methods, model, runtime_relation);
+    self::markers::push_attribute_api_methods(&mut methods, model, models, runtime_relation, schema.tables.get(&model.table.0));
     // typed_store virtual attributes — reader/predicate/writer per
     // declared attr, routing through the `TypedStore` runtime (the
     // YAML seam). Before `push_user_methods` so a custom method in the
@@ -1801,7 +2180,7 @@ fn build_methods_with_finder_inputs(
     // runtime. After the user methods, so a model's own
     // `generate_token_for` wins.
     crate::lower::generates_token_for::push_token_for_methods(&mut methods, model);
-    push_callback_methods(&mut methods, model, partial_stems);
+    push_callback_methods(&mut methods, model, partial_stems, runtime_relation);
 
     // File-grain catch-all (mirrors view_to_library's
     // build_library_class): whatever the synthesizers left span-less —
@@ -2334,7 +2713,12 @@ fn includes_active_model_attributes(model: &Model) -> bool {
 /// redefinitions can't be checked here.
 fn inherited_forwarder(model: &Model, old: &Symbol) -> Option<MethodDef> {
     crate::catalog::lookup(old.as_str(), crate::catalog::ReceiverContext::Instance)?;
-    if model_defines_instance_method(model, old) {
+    // Not one that needs an argument or a block: the forwarder takes neither.
+    let needs_more = matches!(
+        old.as_str(),
+        "[]" | "[]=" | "increment!" | "decrement!" | "read_attribute" | "write_attribute" | "update" | "update!" | "slice" | "with_lock"
+    );
+    if needs_more || model_defines_instance_method(model, old) {
         return None;
     }
     Some(MethodDef {
@@ -2519,6 +2903,7 @@ pub(crate) fn push_scope_methods(
             models_set,
             assocs,
             unique_keys,
+            None,
         );
 
         // Rails relations are immutable, so every implicit-self root in
