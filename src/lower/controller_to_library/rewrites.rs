@@ -427,7 +427,7 @@ pub(super) fn rewrite_render_to_views(
     } else {
         expr
     };
-    map_expr(expr, &|e| match &*e.node {
+    let lower = |e: &Expr| match &*e.node {
         ExprNode::Send { recv: None, method, args, block, .. }
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty() =>
@@ -2098,7 +2098,8 @@ pub(super) fn rewrite_render_to_views(
             )))
         }
         _ => None,
-    })
+    };
+    lower_hoisted_renders(map_expr(expr, &lower), &lower)
 }
 
 std::thread_local! {
@@ -2120,6 +2121,18 @@ fn record_subclass_hook_target(stem: &str, template: &str, format: Option<String
             .entry(stem.to_string())
             .or_insert_with(|| (template.to_string(), format));
     });
+}
+
+/// `locals: { heading: render_to_string(:heading) }`: `map_expr` does not enter what it replaces, and the outer render's
+/// locals are bound to temporaries by then, so the renders in those are still as written.
+fn lower_hoisted_renders(expr: Expr, lower: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    map_expr(&expr, &|e| match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, id }, value } if name.as_str().starts_with("_rh_local_") => {
+            let value = lower_hoisted_renders(map_expr(value, &|inner| lower(inner)), lower);
+            Some(Expr { node: Box::new(ExprNode::Assign { target: LValue::Var { id: *id, name: name.clone() }, value }), ..e.clone() })
+        }
+        _ => None,
+    })
 }
 
 fn materialize_kwarg_splat(inner: Expr, span: Span) -> Expr {

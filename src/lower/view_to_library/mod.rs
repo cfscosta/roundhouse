@@ -865,7 +865,9 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                     .map(String::as_str),
                 _ => None,
             };
-            let presence_ident = if implicit_slot.is_some() && !strict_names.contains(raw.as_str()) {
+            let presence_ident = if (implicit_slot.is_some() && !strict_names.contains(raw.as_str()))
+                || strict_local_default(view, raw).is_some()
+            {
                 let mut pres = format!("__rh_has_{ident}");
                 while used_params.contains(&pres)
                     || template_bound_locals.contains(&pres)
@@ -938,6 +940,38 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 // resolve to the explicit local while `@title` stays `Var("title")`.
                 rewrite_colliding_template_local_reads(&mut rewritten, raw, ident, None);
             }
+        }
+        // `<%# locals: (title: "Untitled") %>`, in the order declared: a default may read a local before it. Not the
+        // parameter's own default: the controller passes every slot, and an explicit nil stays nil.
+        let mut defaults: Vec<Expr> = Vec::new();
+        for declared in view.strict_locals.iter().flatten() {
+            let raw = declared.name.as_str();
+            let Some(default) = strict_local_default(view, raw) else { continue };
+            let Some(at) = template_local_pairs.iter().position(|(r, _)| r == raw) else { continue };
+            let (ident, Some(given)) = &template_local_params[at] else { continue };
+            let var = |name: &str| Expr::new(default.span, ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+            let mut value = default.clone();
+            rewrite_local_assigns_to_locals_with_map(&mut value, &keyword_locals, &template_local_map);
+            for (other, renamed) in template_local_pairs.iter().filter(|(other, renamed)| other != renamed) {
+                rewrite_colliding_template_local_reads(&mut value, other, renamed, None);
+            }
+            let chosen = ExprNode::If { cond: var(given), then_branch: var(ident), else_branch: value };
+            defaults.push(Expr::new(
+                default.span,
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: Symbol::from(ident.as_str()) },
+                    value: Expr::new(default.span, chosen),
+                },
+            ));
+        }
+        if !defaults.is_empty() {
+            let body = std::mem::replace(&mut rewritten, nil_lit());
+            let span = body.span;
+            match *body.node {
+                ExprNode::Seq { exprs } => defaults.extend(exprs),
+                node => defaults.push(Expr { node: Box::new(node), ..body }),
+            }
+            rewritten = Expr::new(span, ExprNode::Seq { exprs: defaults });
         }
     }
     let false_default = Expr::new(
@@ -4098,6 +4132,12 @@ pub(crate) fn partial_call_contracts(
     out
 }
 
+/// The default a template's `locals:` header gives `name`, unless it is nil, which an omitted local already is.
+fn strict_local_default<'v>(view: &'v View, name: &str) -> Option<&'v Expr> {
+    let declared = view.strict_locals.iter().flatten().find(|p| p.name.as_str() == name)?;
+    declared.default.as_ref().filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }))
+}
+
 /// Collect sorted `locals:` keys for non-partial, non-layout templates from
 /// both `<%# locals: (...) %>` declarations on the template and controller
 /// `render` / `render_to_string` call sites (`render template: "dir/stem",
@@ -4670,7 +4710,8 @@ pub(crate) fn action_view_ivar_map(
                         }
                         _ => false,
                     };
-                    let needs_presence = collides_implicit && !strict_names.contains(k.as_str());
+                    let needs_presence =
+                        (collides_implicit && !strict_names.contains(k.as_str())) || strict_local_default(v, k).is_some();
                     (Symbol::from(k.as_str()), needs_presence)
                 })
                 .collect()
