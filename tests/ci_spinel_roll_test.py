@@ -573,7 +573,11 @@ class Campfire(unittest.TestCase):
         for name, code in (("candidate", candidate), ("baseline", baseline)):
             if code is not None:
                 (directory / f"{name}.status").write_text(f"{code}\n")
-                (directory / f"{name}.log").write_text(f"spin build\n{said}\nspinel: the generated C is kept at /tmp/x.c\nmake: *** [build] Error 1\n")
+                (directory / f"{name}.log").write_text(
+                    "spin build\n"
+                    "spinel: warning: --rbs ivar pin @id dropped on Account: ancestor ApplicationRecord holds it as poly\n"
+                    f"{said}\nspinel: 1 refusal, nothing written\nspinel: the generated C is kept at /tmp/x.c\nmake: *** [build] Error 1\n"
+                )
         (directory / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
         return roll.campfire_verdict(directory)
 
@@ -594,6 +598,17 @@ class Campfire(unittest.TestCase):
             key, note = self.built(directory, emit=1)
             self.assertEqual(key, "shared")
             self.assertIn("no such app", note)
+
+    def test_what_is_quoted_is_the_refusal_not_a_warning_before_it_nor_makes_last_word(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "build.log"
+            log.write_text("spinel: warning: a seed is ignored\nspinel: 2 refusals, nothing written\nmake: *** [build] Error 1\n")
+            self.assertEqual(roll.said(log), "spinel: 2 refusals, nothing written")
+            log.write_text("cc -c app.c\napp.c:12:3: error: use of undeclared identifier 'x'\nwarning: unused\nmake: *** [build] Error 1\n")
+            self.assertEqual(roll.said(log), "app.c:12:3: error: use of undeclared identifier 'x'")
+            log.write_text("Killed\n")
+            self.assertEqual(roll.said(log), "Killed")
+            self.assertEqual(roll.said(Path(directory) / "absent.log"), "no output")
 
     def test_a_build_without_an_answer_holds_the_pin(self):
         with tempfile.TemporaryDirectory() as directory:

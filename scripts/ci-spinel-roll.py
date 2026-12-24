@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -154,10 +155,13 @@ def said(log):
     path = Path(log)
     lines = path.read_text(errors="replace").splitlines() if path.is_file() else []
     # Not the last line: make's own "Error 1" follows the compiler's sentence, which is what says what to change.
-    for wanted in ("spinel: ", "error"):
-        for line in lines:
-            if wanted in line and "the generated C is kept at" not in line:
-                return line.strip()[:300]
+    # Not the first line Spinel wrote either: its warnings come before a refusal, and a build that passes prints them too.
+    told = [line.strip() for line in lines if "spinel: " in line and "spinel: warning:" not in line and "the generated C is kept at" not in line]
+    at_a_line = [line for line in told if re.search(r"spinel: \S+:\d+: ", line)]
+    errors = [line.strip() for line in lines if re.search(r"\berror\b", line, re.IGNORECASE) and "warning:" not in line]
+    for found in (at_a_line, told, errors):
+        if found:
+            return found[0][:300]
     return (lines[-1].strip()[:300] if lines else "no output")
 
 
