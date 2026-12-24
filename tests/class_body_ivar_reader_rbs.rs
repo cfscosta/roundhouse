@@ -40,7 +40,7 @@ fn a_class_body_hash_still_takes_the_writes() {
 fn the_class_bodys_ivar_does_not_type_an_instance_reader() {
     let rbs = rbs("class Store\n  @value = 1\n\n  def self.value\n    @value\n  end\n\n  def value\n    @value\n  end\nend\n");
     assert!(declares(&rbs, "def self.value: () -> Integer"), "{rbs}");
-    assert!(!declares(&rbs, "def value: () -> Integer"), "{rbs}");
+    assert!(!rbs.contains("def value: () -> Integer"), "{rbs}");
 }
 
 /// An instance write of the same type is the instance's own: `initialize`'s `@value = 2` still types the instance reader.
@@ -65,6 +65,16 @@ fn a_class_body_and_assignment_does_not_set_the_value() {
         let rbs = rbs(&format!("class Store\n  @value {op} 1\n\n  def self.value\n    @value\n  end\nend\n"));
         assert!(declares(&rbs, &format!("def self.value: () -> {returns}")), "{op}\n{rbs}");
     }
+}
+
+/// The class body may call the reader before it sets the variable: `EARLY` is nil.
+#[test]
+fn a_class_body_value_is_nilable_to_a_reader_the_body_calls_first() {
+    let store = |body: &str| rbs(&format!("class Store\n  def self.value\n    @value\n  end\n\n{body}end\n"));
+    let early = store("  EARLY = value\n  @value = 1\n");
+    assert!(declares(&early, "def self.value: () -> Integer?"), "{early}");
+    let late = store("  @value = 1\n  LATE = value\n");
+    assert!(declares(&late, "def self.value: () -> Integer"), "{late}");
 }
 
 /// A subclass inherits the reader and not the variable: `Child.value` is nil.
