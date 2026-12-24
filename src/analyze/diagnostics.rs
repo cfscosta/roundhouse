@@ -1150,6 +1150,13 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
         ExprNode::Lit { value: Literal::Str { value } } => Some(crate::ident::Symbol::from(value.as_str())),
         _ => None,
     };
+    // Not any name with a dot: the runtime takes `entries.amount` and raises on `entries.amount * 2`.
+    let qualified = |name: &str| {
+        let plain = |part: &str| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        name.split_once('.').is_some_and(|(table, column)| plain(table) && plain(column))
+    };
     let refusal = |expr: &Expr| -> Option<(&'static str, String)> {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return None };
         let name = match method.as_str() {
@@ -1168,7 +1175,13 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             },
             _ => return None,
         };
-        let group_args = crate::lower::group_count::group_in_relation_chain(recv)?.group_args;
+        let mut group = crate::lower::group_count::group_in_relation_chain(recv)?;
+        let mut group_args: Vec<&Expr> = group.group_args.iter().collect();
+        // Not the nearest `group` alone: Rails keys the Hash by each one's columns.
+        while let Some(outer) = group.base.and_then(crate::lower::group_count::group_in_relation_chain) {
+            group_args.extend(outer.group_args);
+            group = outer;
+        }
         if name == "average" {
             return Some((name, "no runtime computes a grouped average".to_string()));
         }
@@ -1177,7 +1190,7 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
         };
         if name != "sum"
             && let Some(column) = literal(arg)
-            && !column.as_str().contains('.')
+            && !qualified(column.as_str())
             && !model.attributes.fields.is_empty()
             && !model.attributes.fields.contains_key(&column)
             // Not an alias's accessor: the lowering reads its column.
@@ -1185,7 +1198,7 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
         {
             return Some((name, format!("`{column}` is not a column of `{}`", model.name.0)));
         }
-        let label = group_args.iter().filter_map(literal).find(|column| model.enums.contains_key(column))?;
+        let label = group_args.iter().filter_map(|e| literal(e)).find(|column| model.enums.contains_key(column))?;
         Some((name, format!("Rails keys the Hash by the labels of the enum `{label}`, and the runtime by its stored values")))
     };
     fn visit(expr: &Expr, refusal: &dyn Fn(&Expr) -> Option<(&'static str, String)>, out: &mut Vec<Diagnostic>) {
