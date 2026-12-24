@@ -16,6 +16,7 @@
 # `RouteTable` that `recognize_path` reads.
 require "uri"
 require "openssl"
+require_relative "active_support_ordered_options"
 
 module ActionController
   # Raised by `recognize_path` for a verb that Rails does not accept.
@@ -32,6 +33,18 @@ module Rails
 
     def routes
       RouteSet
+    end
+
+    def eager_load!
+      nil
+    end
+
+    def reload_routes!
+      nil
+    end
+
+    def self.dynamic_config_x
+      @dynamic_config_x ||= ActiveSupport::OrderedOptions.new
     end
 
     # Rails' `ActiveSupport::CachingKeyGenerator` over `secret_key_base`
@@ -130,6 +143,14 @@ module Rails
 
       def self.url_helpers
         UrlHelpers
+      end
+
+      def self.draw_paths
+        if defined?(::Rails) && ::Rails.respond_to?(:root)
+          [::Rails.root.join("config/routes")]
+        else
+          []
+        end
       end
 
       RoutePathSpec = Struct.new(:spec)
@@ -285,4 +306,99 @@ module Rails
       end
     end
   end
+
+  class ConfigXProxy < ActiveSupport::OrderedOptions
+    def initialize(app, raw_hash = nil)
+      super()
+      @__app = app
+      if raw_hash.is_a?(Hash)
+        raw_hash.each { |k, v| Hash.instance_method(:[]=).bind_call(self, k.to_sym, v) }
+      end
+      Rails::Application.dynamic_config_x.each do |k, v|
+        Hash.instance_method(:[]=).bind_call(self, k.to_sym, v) unless Hash.instance_method(:key?).bind_call(self, k.to_sym)
+      end
+    end
+
+    def [](key)
+      getter = :"x_#{key}"
+      return @__app.public_send(getter) if @__app.respond_to?(getter)
+      dyn = Rails::Application.dynamic_config_x
+      return dyn[key.to_sym] if dyn.key?(key.to_sym)
+      super(key.to_sym)
+    end
+
+    def []=(key, value)
+      setter = :"x_#{key}="
+      @__app.public_send(setter, value) if @__app.respond_to?(setter)
+      Rails::Application.dynamic_config_x[key.to_sym] = value
+      super(key.to_sym, value)
+    end
+
+    def method_missing(name, *args, &block)
+      str = name.to_s
+      if str.end_with?("=")
+        key = str.chomp("=")
+        self[key] = args.first
+      elsif str.end_with?("?") && args.empty? && block.nil?
+        key = str.chomp("?")
+        val = self[key]
+        !val.nil? && val != false && !(val.respond_to?(:empty?) && val.empty?)
+      elsif args.empty? && block.nil?
+        getter = :"x_#{str}"
+        return @__app.public_send(getter) if @__app.respond_to?(getter)
+        dyn = Rails::Application.dynamic_config_x
+        return dyn[str.to_sym] if dyn.key?(str.to_sym)
+        super
+      else
+        super
+      end
+    end
+
+    def respond_to_missing?(name, include_private = false)
+      key = name.to_s.chomp("=").chomp("?")
+      @__app.respond_to?(:"x_#{key}") || Rails::Application.dynamic_config_x.key?(key.to_sym) || super
+    end
+
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      getter = :"x_#{name}"
+      if @__app.respond_to?(getter)
+        app_class = @__app.class
+        seq = ($__minitest_stub_seq = ($__minitest_stub_seq || 0) + 1)
+        backup = :"__rh_config_x_stub_#{name}_#{seq}"
+        app_class.alias_method(backup, getter)
+        app_class.define_method(getter) do |*a, **kw, &blk|
+          if val_or_callable.respond_to?(:call)
+            kw.empty? ? val_or_callable.call(*a, &blk) : val_or_callable.call(*a, **kw, &blk)
+          else
+            if blk
+              block_kwargs.empty? ? blk.call(*block_args) : blk.call(*block_args, **block_kwargs)
+            end
+            val_or_callable
+          end
+        end
+        begin
+          return super(name, val_or_callable, *block_args, **block_kwargs, &block)
+        ensure
+          app_class.alias_method(getter, backup)
+          app_class.remove_method(backup)
+        end
+      end
+      super
+    end
+  end
+
+  module ConfigXOverlay
+    def x
+      raw = defined?(super) ? super : {}
+      ConfigXProxy.new(self, raw)
+    end
+  end
+
+  class FrameworkConfig
+    def x
+      Rails.application.x
+    end
+  end
+
+  Application.prepend(ConfigXOverlay)
 end

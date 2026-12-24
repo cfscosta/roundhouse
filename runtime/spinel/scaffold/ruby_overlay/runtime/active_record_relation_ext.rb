@@ -1778,6 +1778,10 @@ module ActiveRecord
         end
       end
 
+      def scope
+        _relation
+      end
+
       def reload
         _reset_owner_cache!
         _relation.unload_records
@@ -2296,6 +2300,10 @@ module ActiveRecord
   Base.prepend(AutoCachedAssocInvalidation)
 
   class Relation
+    def scope
+      self
+    end
+
     def create_with(value)
       rel = spawn
       if value.nil?

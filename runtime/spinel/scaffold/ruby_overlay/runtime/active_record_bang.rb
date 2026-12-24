@@ -2183,6 +2183,76 @@ module ActiveRecord
       select_all(sql).to_a.first
     end
   end
+
+  class Base
+    def self.logger
+      return @logger if defined?(@logger) && !@logger.nil?
+      return superclass.logger if superclass.respond_to?(:logger) && superclass != Object
+      defined?(::Rails) && ::Rails.respond_to?(:logger) ? ::Rails.logger : nil
+    end
+
+    def self.logger=(value)
+      @logger = value
+    end
+
+    def logger
+      self.class.logger
+    end
+  end
+
+  module DatabaseConfigurations
+    # Rails' `ActiveRecord::DatabaseConfigurations::ConnectionUrlResolver`:
+    # parses a `DATABASE_URL` string (`sqlite3:///path/to/db.sqlite3`,
+    # `sqlite3:storage/dev.sqlite3`, `postgres://user:pass@host:5432/db?k=v`)
+    # into a symbolized Hash matching `database.yml` configuration keys.
+    class ConnectionUrlResolver
+      def initialize(url)
+        @url = url.to_s
+      end
+
+      def to_hash
+        return {} if @url.empty?
+        if @url =~ /\A(sqlite3?):(?:\/*)(.*)\z/i
+          raw_path = Regexp.last_match(2)
+          path_part, query_part = raw_path.split("?", 2)
+          db = if @url.start_with?("sqlite3:///", "sqlite:///", "sqlite3://localhost/", "sqlite://localhost/")
+            path_part = path_part.sub(/\Alocalhost\//, "")
+            "/#{path_part}"
+          else
+            path_part
+          end
+          out = { adapter: "sqlite3", database: db }
+          parse_query_into(query_part, out) if query_part
+          return out
+        end
+        require "uri"
+        uri = URI.parse(@url)
+        adapter = uri.scheme.to_s.tr("-", "_")
+        adapter = "postgresql" if adapter == "postgres"
+        out = {}
+        out[:adapter] = adapter unless adapter.empty?
+        db = uri.path.to_s.sub(%r{\A/}, "")
+        out[:database] = db unless db.empty?
+        out[:host] = uri.host if uri.host && !uri.host.empty?
+        out[:port] = uri.port if uri.port
+        out[:username] = URI.decode_www_form_component(uri.user) if uri.user
+        out[:password] = URI.decode_www_form_component(uri.password) if uri.password
+        parse_query_into(uri.query, out) if uri.query
+        out
+      end
+
+      private
+
+      def parse_query_into(query, out)
+        query.to_s.split("&").each do |pair|
+          next if pair.empty?
+          k, v = pair.split("=", 2)
+          next if k.nil? || k.empty?
+          out[k.to_sym] = v.nil? ? "" : v
+        end
+      end
+    end
+  end
 end
 
 # Lazy dirty-tracking baseline for JSON / serialized columns on CRuby/JRuby:

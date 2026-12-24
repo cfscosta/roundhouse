@@ -20046,8 +20046,24 @@ fn carry_included_test_helpers(
             let already_carried = tm.inner_classes.iter().any(|c| c.name == *module);
             for lc in classes {
                 if !tm.inner_classes.iter().any(|c| c.name == lc.name) {
+                    if let Some(parent) = &lc.parent {
+                        let p = parent.0.as_str().trim_start_matches("::");
+                        if let Some(first) = p.split("::").next().filter(|s| !s.is_empty()) {
+                            referenced_consts.insert(Symbol::from(first));
+                        }
+                        referenced_consts.insert(Symbol::from(p));
+                    }
+                    for inc in &lc.includes {
+                        let inc_name = inc.0.as_str().trim_start_matches("::");
+                        referenced_consts.insert(Symbol::from(inc_name));
+                    }
                     for m in &lc.methods {
                         collect_referenced_names(&m.body, &mut ignored, &mut referenced_consts);
+                        for p in &m.params {
+                            if let Some(d) = &p.default {
+                                collect_referenced_names(d, &mut ignored, &mut referenced_consts);
+                            }
+                        }
                     }
                     for (_, v) in &lc.constants {
                         collect_referenced_names(v, &mut ignored, &mut referenced_consts);
@@ -20098,6 +20114,38 @@ fn carry_included_test_helpers(
             break;
         }
     }
+    // Emit superclasses before subclasses when transitively carried classes
+    // come from different helper files (e.g. `Child < Base` carried first,
+    // pulling in `Base` on the next iteration).
+    let mut final_order: Vec<LibraryClass> = Vec::with_capacity(tm.inner_classes.len());
+    let mut pending = std::mem::take(&mut tm.inner_classes);
+    while !pending.is_empty() {
+        let mut progressed = false;
+        let mut deferred = Vec::new();
+        let pending_names: crate::det::HashSet<String> = pending
+            .iter()
+            .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
+            .collect();
+        for lc in pending {
+            let wait = lc.parent.as_ref().is_some_and(|p| {
+                let pname = p.0.as_str().trim_start_matches("::");
+                pname != lc.name.0.as_str().trim_start_matches("::")
+                    && pending_names.contains(pname)
+            });
+            if wait {
+                deferred.push(lc);
+            } else {
+                final_order.push(lc);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            final_order.extend(deferred);
+            break;
+        }
+        pending = deferred;
+    }
+    tm.inner_classes = final_order;
 }
 
 /// Modules a file mixes into the test cases through a top-level
