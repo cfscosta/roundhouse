@@ -59,13 +59,15 @@ module ActiveSupport
   def self.format_db_date(value)
     return nil if value.nil?
     return nil if value.is_a?(String) && value == ""
+    # Cast in the input's offset before discarding the clock, as Time#to_date does.
+    return date_current(value).iso8601 if value.is_a?(Time)
     # Preserve Date formatting and DateTime's existing civil-day normalization.
     if value.is_a?(Date)
       date = value.is_a?(DateTime) ? Date.new(value.year, value.month, value.day) : value
       return date.strftime("%Y-%m-%d")
     end
     return Date.iso8601(value).iso8601 if value.is_a?(String)
-    raise TypeError, "expected Date, String, or nil"
+    raise TypeError, "expected Date, Time, String, or nil"
   end
 
   # Not `ActiveSupport.now` read here: the caller passes it, since this
