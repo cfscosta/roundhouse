@@ -63,7 +63,7 @@ enum Host<'a> {
 }
 
 /// A method outside the helpers whose body marks a String.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Site {
     Model(usize, usize),
     Class(usize, usize),
@@ -87,6 +87,11 @@ impl Site {
 /// The name of the copy of `name` a view calls, whose text returns are escaped.
 pub(crate) fn twin_name(name: &str) -> String {
     format!("rh_markup_{name}")
+}
+
+/// Whether `class` is itself one of those under `key`'s that get a copy.
+fn under_too(resolver: &HtmlSafeMarks, class: &str, key: &(String, String, bool)) -> bool {
+    resolver.overriders(&key.0, &key.1, key.2).iter().any(|(name, _)| name == class)
 }
 
 /// The method a copy was made of.
@@ -171,58 +176,128 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         }
         summaries = next;
     }
+    let key_of = |site: Site| {
+        let (owner, method, _) = site.method(app, &resolver);
+        (owner.0.as_str().to_string(), method.name.as_str().to_string(), method.receiver == MethodReceiver::Class)
+    };
+    let whole = |site: Site, markup: bool| {
+        let (owner, method, host) = site.method(app, &resolver);
+        let mut body = Body::of(app, &summaries, &none, owner, method, markup);
+        body.host = host;
+        let mut e = method.body.clone();
+        let kind = body.read_mixed(&mut e);
+        (kind, e)
+    };
+    // Not of one that calls `super`, which would look for the copy's name in the parent, nor over a method of the app's.
+    let copy_of = |site: Site| {
+        let (owner, method, _) = site.method(app, &resolver);
+        let name = method.name.as_str();
+        let copy = twin_name(name);
+        let (_, shown) = whole(site, true);
+        (name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.ends_with('=') && !calls_super(&shown) && !defines(app, owner, &copy))
+            .then(|| MethodDef { name: Symbol::from(copy), body: shown, ..method.clone() })
+    };
     let mut answers = Vec::new();
     let mut out = Vec::new();
     for &site in &sites {
-        let (owner, method, host) = site.method(app, &resolver);
-        let whole = |markup: bool| {
-            let mut body = Body::of(app, &summaries, &none, owner, method, markup);
-            body.host = host;
-            let mut e = method.body.clone();
-            let kind = body.read_mixed(&mut e);
-            (kind, e)
-        };
-        let (kind, plain) = whole(false);
+        let (kind, plain) = whole(site, false);
         // It calls a marked method and answers no markup: left as it was.
-        if !matches!(kind, Kind::Markup | Kind::Mixed) && !marks(&method.body) {
+        if !matches!(kind, Kind::Markup | Kind::Mixed) && !marks(&site.method(app, &resolver).1.body) {
             continue;
         }
-        let name = method.name.as_str();
-        let mut safe = kind == Kind::Markup;
-        let mut twin = None;
-        if kind == Kind::Mixed {
-            let (_, shown) = whole(true);
-            // Its text is a number, or a literal with nothing to escape.
-            safe = shown == plain;
-            let copy = twin_name(name);
-            // Not of one that calls `super`, which would look for the copy's name in the parent, nor over a method of the app's.
-            if !safe && name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.ends_with('=') && !calls_super(&shown) && !defines(app, owner, &copy) {
-                twin = Some(MethodDef { name: Symbol::from(copy), body: shown, ..method.clone() });
+        // Text that is a number, or a literal with nothing to escape, is as good as markup.
+        let safe = kind == Kind::Markup || kind == Kind::Mixed && whole(site, true).1 == plain;
+        let twin = if kind == Kind::Mixed && !safe { copy_of(site) } else { None };
+        answers.push((key_of(site), safe));
+        out.push((site, Some(plain), twin));
+    }
+    // A class under a marked one may answer the name with text: each then gets a copy, and the object's own is called.
+    let shared: &App = app;
+    let site_of = |key: &(String, String, bool)| {
+        let is = |m: &MethodDef| m.name.as_str() == key.1 && (m.receiver == MethodReceiver::Class) == key.2;
+        let model = shared.models.iter().enumerate().filter(|(_, m)| m.name.0.as_str() == key.0).find_map(|(m, model)| {
+            let at = model.body.iter().position(|item| matches!(item, ModelBodyItem::Method { method, .. } if is(method)))?;
+            Some(Site::Model(m, at))
+        });
+        model.or_else(|| {
+            shared.library_classes.iter().enumerate().filter(|(_, lc)| lc.name.0.as_str() == key.0).find_map(|(c, lc)| {
+                Some(Site::Class(c, lc.methods.iter().position(|m| is(m) && read(shared, lc, m))?))
+            })
+        })
+    };
+    let shown: Vec<((String, String, bool), bool, Site)> = out
+        .iter()
+        .zip(&answers)
+        .filter(|((_, _, twin), (_, safe))| *safe || twin.is_some())
+        .map(|((site, _, _), (key, safe))| (key.clone(), *safe, *site))
+        .collect();
+    let mut escaping: Vec<((String, String, bool), MethodDef)> = Vec::new();
+    for (key, safe, site) in shown {
+        let is_safe = |owner: &str| answers.iter().any(|(k, safe)| *safe && k.0 == owner && k.1 == key.1 && k.2 == key.2);
+        let under = resolver.overriders(&key.0, &key.1, key.2);
+        if under.iter().all(|(_, definer)| safe && definer.as_deref().is_some_and(is_safe)) {
+            continue;
+        }
+        let base = site.method(app, &resolver).1;
+        let Some(copy) = copy_of(site) else { continue };
+        if let Some((_, _, twin)) = out.iter_mut().find(|(s, _, _)| *s == site) {
+            *twin = Some(copy);
+        }
+        for (class, definer) in under {
+            // One further up than this class has its own turn.
+            if definer.as_ref().is_some_and(|d| *d != class && resolver.definer(d, &key.1, key.2).as_ref() == Some(d) && under_too(&resolver, d, &key)) {
+                continue;
+            }
+            let own = (class.clone(), key.1.clone(), key.2);
+            let site = definer.filter(|d| *d == class).and_then(|_| site_of(&own));
+            if let Some(copy) = site.and_then(&copy_of) {
+                match out.iter_mut().find(|(s, _, _)| Some(*s) == site) {
+                    Some((_, _, twin)) => *twin = Some(copy),
+                    None => out.push((site.expect("copied above"), None, Some(copy))),
+                }
+            } else if base.params.is_empty() && !defines(app, &ClassId(Symbol::from(class.as_str())), &twin_name(&key.1)) && !escaping.iter().any(|(k, _)| *k == own) {
+                // Whatever answers there (an `attr_reader`, a module's method): its answer, escaped.
+                let span = base.body.span;
+                let send = |recv: Option<Expr>, name: &str| {
+                    let mut e = Expr::new(span, ExprNode::Send { recv, method: Symbol::from(name), args: vec![], block: None, parenthesized: false });
+                    e.ty = Some(Ty::Str);
+                    e
+                };
+                let answer = send(Some(send(Some(Expr::new(span, ExprNode::SelfRef)), &key.1)), "to_s");
+                escaping.push((own, MethodDef { name: Symbol::from(twin_name(&key.1)), body: escaped(answer), ..base.clone() }));
             }
         }
-        let singleton = method.receiver == MethodReceiver::Class;
-        let key = (owner.0.as_str().to_string(), name.to_string(), singleton);
-        if twin.is_some() {
-            out.push((site, plain, twin, Some(key.clone())));
-        } else {
-            out.push((site, plain, twin, None));
-        }
-        answers.push((key, safe));
     }
-    for (site, plain, twin, key) in out {
+    let out: Vec<_> = out.into_iter().map(|(site, plain, twin)| (site, plain, twin.as_ref().map(|_| key_of(site)), twin)).collect();
+    for (key, method) in escaping {
+        let model = app.models.iter_mut().find(|m| m.name.0.as_str() == key.0);
+        if let Some(model) = model {
+            model.body.push(ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true });
+        } else if let Some(lc) = app.library_classes.iter_mut().find(|lc| lc.name.0.as_str() == key.0) {
+            lc.methods.push(method);
+        } else {
+            continue;
+        }
+        app.html_safe_twins.insert(key);
+    }
+    for (site, plain, key, twin) in out {
         app.html_safe_twins.extend(key);
         match site {
             Site::Model(m, i) => {
                 let body = &mut app.models[m].body;
                 if let ModelBodyItem::Method { method, .. } = &mut body[i] {
-                    method.body = plain;
+                    if let Some(plain) = plain {
+                        method.body = plain;
+                    }
                 }
                 // At the end: the other sites are held by position.
                 body.extend(twin.map(|method| ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: true }));
             }
             Site::Class(c, i) => {
                 let methods = &mut app.library_classes[c].methods;
-                methods[i].body = plain;
+                if let Some(plain) = plain {
+                    methods[i].body = plain;
+                }
                 methods.extend(twin);
             }
         }

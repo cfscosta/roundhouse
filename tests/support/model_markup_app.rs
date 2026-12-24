@@ -101,11 +101,13 @@ class FancyPresenter < BasePresenter
     tag.title
   end
 
+  def strong = "<b>s</b>".html_safe
   def swapped = article.body.blank? ? "<b>base</b>".html_safe : article.title
 end
 
 class PlainPresenter < FancyPresenter
   def swapped = "<plain>"
+  def strong = article.title
 end
 
 class HelpfulPresenter
@@ -117,7 +119,32 @@ class HelpfulPresenter
 
   def wrapped = "<i>".html_safe + content_tag(:b, @article.title) + @article.title
 
+  def self.any(article, name)
+    case name
+    when "reader" then ReaderPresenter.new(article)
+    when "loud" then LoudPresenter.new(article)
+    else FancyPresenter.new(article)
+    end
+  end
+
   def self.pick(article, plain) = plain ? PlainPresenter.new(article) : FancyPresenter.new(article)
+end
+
+class ReaderPresenter < FancyPresenter
+  attr_reader :strong
+
+  def initialize(article)
+    super
+    @strong = article.title
+  end
+end
+
+module Loudly
+  def strong = article.title
+end
+
+class LoudPresenter < FancyPresenter
+  include Loudly
 end
 "##;
 
@@ -174,6 +201,15 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [swapped]<%= PlainPresenter.new(@article).swapped %>
 [picked]<%= HelpfulPresenter.pick(@article, true).swapped %>
 [wrapped]<%= HelpfulPresenter.new(@article).wrapped %>
+[strong]<%= FancyPresenter.new(@article).strong %>
+[strong_plain]<%= PlainPresenter.new(@article).strong %>
+[strong_picked]<%= HelpfulPresenter.pick(@article, true).strong %>
+[strong_picked_fancy]<%= HelpfulPresenter.pick(@article, false).strong %>
+[swapped_fancy]<%= HelpfulPresenter.pick(@article, false).swapped %>
+[any_reader]<%= HelpfulPresenter.any(@article, "reader").strong %>
+[any_loud]<%= HelpfulPresenter.any(@article, "loud").strong %>
+[any_fancy]<%= HelpfulPresenter.any(@article, "").strong %>
+[loud]<%= LoudPresenter.new(@article).strong %>
 "##;
 
 const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
@@ -222,6 +258,15 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [swapped]&lt;plain&gt;
 [picked]&lt;plain&gt;
 [wrapped]<i><b>&lt;u&gt;t&lt;/u&gt;</b>&lt;u&gt;t&lt;/u&gt;
+[strong]<b>s</b>
+[strong_plain]&lt;u&gt;t&lt;/u&gt;
+[strong_picked]&lt;u&gt;t&lt;/u&gt;
+[strong_picked_fancy]<b>s</b>
+[swapped_fancy]<b>base</b>
+[any_reader]&lt;u&gt;t&lt;/u&gt;
+[any_loud]&lt;u&gt;t&lt;/u&gt;
+[any_fancy]<b>s</b>
+[loud]&lt;u&gt;t&lt;/u&gt;
 [plus]<b>x</b>&lt;a
 [shovel]<b>x</b>&lt;a
 [buffer]<i>&lt;a</i>
@@ -268,6 +313,15 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [swapped]&lt;plain&gt;
 [picked]&lt;plain&gt;
 [wrapped]<i><b>&lt;a</b>&lt;a
+[strong]<b>s</b>
+[strong_plain]&lt;a
+[strong_picked]&lt;a
+[strong_picked_fancy]<b>s</b>
+[swapped_fancy]<b>base</b>
+[any_reader]&lt;a
+[any_loud]&lt;a
+[any_fancy]<b>s</b>
+[loud]&lt;a
 "##;
 
 pub fn app() -> emit_and_run::Overlay {

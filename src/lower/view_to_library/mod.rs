@@ -8164,7 +8164,9 @@ impl HtmlSafeMarks {
 
     /// As `resolves_marked`, for a definition with a copy for the view.
     pub(super) fn resolves_to_twin(&self, class: &str, method: &str, singleton: bool) -> bool {
-        self.resolves_in(&self.twins, class, method, singleton)
+        // Its own copy, though what answers there is an `attr_reader` or a module's method.
+        let own = self.twins.contains(&(class.to_string(), method.to_string(), singleton));
+        own && !self.overridden_outside(&self.twins, class, class, method, singleton) || self.resolves_in(&self.twins, class, method, singleton)
     }
 
     /// Whether a bare `method` in `class` is Action View's helper: the class, or one it inherits from, includes a module of
@@ -8187,18 +8189,58 @@ impl HtmlSafeMarks {
         false
     }
 
-    /// Whether a class under `class` defines `method` itself, out of `set`: what an object typed `class` answers is then not known.
-    fn overridden_outside(&self, set: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {
-        let own = (method.to_string(), singleton);
-        self.classes.iter().any(|(name, k)| {
-            let (defined, shadowed) = (k.defines.contains(&own), k.shadows.contains(method));
-            if name == class || !(defined || shadowed) || !shadowed && set.contains(&(name.clone(), own.0.clone(), singleton)) {
-                return false;
+    /// Whether `class` inherits from, or mixes in, `above`.
+    fn is_under(&self, class: &str, above: &str, singleton: bool) -> bool {
+        let mut order = Vec::new();
+        self.lookup_order(class, singleton, Via::Class, &mut order);
+        class != above && order.iter().any(|(c, _)| c == above)
+    }
+
+    /// The class or module whose `def` answers `method` on `class`; `None` where something else may.
+    pub(crate) fn definer(&self, class: &str, method: &str, singleton: bool) -> Option<String> {
+        self.definer_past(class, method, singleton, false)
+    }
+
+    /// `opaque`: read past a class that evaluates code into itself.
+    fn definer_past(&self, class: &str, method: &str, singleton: bool, opaque: bool) -> Option<String> {
+        let mut order = Vec::new();
+        self.lookup_order(class, singleton, Via::Class, &mut order);
+        for (c, via) in &order {
+            let Some(k) = self.classes.get(c) else {
+                if *via == Via::Class {
+                    continue;
+                }
+                return None;
+            };
+            if k.opaque && !opaque || k.shadows.contains(method) || *via == Via::Extend && k.defines.contains(&(method.to_string(), false)) {
+                return None;
             }
-            let mut order = Vec::new();
-            self.lookup_order(name, singleton, Via::Class, &mut order);
-            order.iter().any(|(c, _)| c == class)
-        })
+            if *via != Via::Extend && k.defines.contains(&(method.to_string(), singleton)) {
+                return Some(c.clone());
+            }
+        }
+        None
+    }
+
+    /// The classes under `class` that may answer `method` with another definition than its own, each with that one where it is known.
+    pub(crate) fn overriders(&self, class: &str, method: &str, singleton: bool) -> Vec<(String, Option<String>)> {
+        let mut under: Vec<&String> = self.classes.keys().filter(|name| self.is_under(name, class, singleton)).collect();
+        under.sort_unstable();
+        under.into_iter()
+            // Not one for code it evaluates alone, as nothing says it is about this name.
+            .map(|name| (name.clone(), self.definer_past(name, method, singleton, true)))
+            .filter(|(_, d)| d.as_deref() != Some(class)).collect()
+    }
+
+    /// Whether what an object typed `class` answers is not known, a class under it answering `method` out of `set`.
+    fn overridden_outside(&self, set: &crate::det::HashSet<(String, String, bool)>, own: &str, class: &str, method: &str, singleton: bool) -> bool {
+        self.overriders(class, method, singleton)
+            .into_iter()
+            .filter(|(_, definer)| definer.as_deref() != Some(own))
+            .any(|(name, definer)| {
+                // The class's own entry too: a copy stands on it where a module's method answers.
+                [Some(name), definer].into_iter().flatten().all(|c| !set.contains(&(c, method.to_string(), singleton)))
+            })
     }
 
     fn resolves_in(&self, set: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {
@@ -8223,7 +8265,7 @@ impl HtmlSafeMarks {
                 continue;
             }
             if k.defines.contains(&(method.to_string(), singleton)) {
-                return set.contains(&(c.clone(), method.to_string(), singleton)) && !self.overridden_outside(set, class, method, singleton);
+                return set.contains(&(c.clone(), method.to_string(), singleton)) && !self.overridden_outside(set, c, class, method, singleton);
             }
         }
         false
