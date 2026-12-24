@@ -56,7 +56,8 @@ module Paperclip
         end
       end
       options[:metadata] = metadata unless metadata.empty?
-      _object(path(style).to_s).put(options)
+      # In the bucket picked for the record as it is now.
+      Aws::S3::Object.new(bucket_name.to_s, path(style).to_s.delete_prefix("/"), client: _s3_client).put(options)
       nil
     end
 
@@ -77,9 +78,10 @@ module Paperclip
       nil
     end
 
-    # The bucket is asked each time: a lambda may pick another for the record as it is now.
+    # In the bucket of the first look, kept: a deletion comes after the columns a lambda picks it by are empty.
     def _object(key)
-      Aws::S3::Object.new(bucket_name.to_s, key.delete_prefix("/"), client: _s3_client)
+      @s3_bucket_name ||= bucket_name.to_s
+      Aws::S3::Object.new(@s3_bucket_name, key.delete_prefix("/"), client: _s3_client)
     end
 
     def _s3_client
