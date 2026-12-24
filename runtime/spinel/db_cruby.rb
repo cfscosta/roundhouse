@@ -199,7 +199,10 @@ module Db
     # one process queue on the write permit (`exec`) and never reach
     # this; it is for a writer in ANOTHER process (a clustered Puma
     # sibling, a console, a migration).
-    db.busy_handler_timeout = 5000
+    busy_timeout = 5000
+    # >>> generated: database-timeout
+    # <<< generated: database-timeout
+    db.busy_handler_timeout = busy_timeout
     # The app's SQL functions (`create_function` / `create_aggregate`
     # in an initializer), per connection as Rails' adapter registers
     # them. Defined only when the app has some (runtime/sql_functions.rb
@@ -1500,20 +1503,26 @@ module Db
   end
 
   # A prepared write (a ROLLBACK too) first completes this fiber's partial
-  # replays and marks the ones reading on from an open statement stale, as
-  # `Db.write` does.
+  # replays and marks the ones reading on from an open statement stale, and
+  # empties the query cache, as `Db.write` does.
   def self.note_prepared_write(sql)
     is_write = write_sql?(sql)
     if is_write
       Fiber[:rh_exec_rowid] = nil
       Fiber[:rh_exec_changes] = nil
     end
+    return nil if !is_write
     partials = own_partials(false)
-    return nil if partials.nil? || partials.empty? || !is_write
-    # A ROLLBACK runs even when a completion fails, as through `Db.write`.
-    raw = sql.to_s
-    raw = raw.b unless raw.valid_encoding?
-    complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    if !partials.nil? && !partials.empty?
+      # A ROLLBACK runs even when a completion fails, as through `Db.write`.
+      raw = sql.to_s
+      raw = raw.b unless raw.valid_encoding?
+      complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    end
+    Fiber[:rh_qc_gen] = qc_generation + 1
+    qcache = Fiber[:rh_qcache]
+    qcache.clear unless qcache.nil?
+    nil
   end
 
 
@@ -1719,7 +1728,7 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn  = current_dbh
     begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
@@ -1738,7 +1747,7 @@ module Db
         stmt = conn.prepare(sql)
       rescue StandardError
         if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
         end
         raise
       end
@@ -1752,7 +1761,7 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
@@ -1762,7 +1771,7 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
@@ -1804,7 +1813,7 @@ module Db
       end
     end
     handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     open[stmt] = handle
     handle[:capture] = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation } if !qcache.nil? && !parameterized
     handle
@@ -1858,19 +1867,19 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn = current_dbh
     begin_snapshot(conn)
     begin
       stmt = conn.prepare(sql)
     rescue StandardError
       if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
       end
       raise
     end
     handle = statement_handle(open_statements(conn), stmt, sql, false, !qcache.nil? && !parameterized)
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     handle
   end
 
@@ -1928,12 +1937,14 @@ module Db
       note_prepared_write(entry[:sql])
     end
     if entry[:sql_spent]
-      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
       begin
         row = entry[:stmt].step
-      ensure
-        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      rescue Exception
+        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0
+        raise
       end
+      entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0
       flush_statement_timing(entry) if row.nil?
     else
       row = entry[:stmt].step
@@ -1971,6 +1982,89 @@ module Db
     end
     Db.raise_statement_error(error.message, error.is_a?(SQLite3::BusyException)) if error.is_a?(SQLite3::Exception)
     raise error
+  end
+
+  def self._current_row(handle)
+    handle[:row]
+  end
+
+  def self._stmt_columns(handle)
+    if (r = handle[:replay])
+      r[:names]
+    else
+      handle[:stmt].columns
+    end
+  end
+
+  def self._stmt_types(handle)
+    if (r = handle[:replay])
+      r[:types]
+    else
+      stmt = handle[:stmt]
+      stmt && stmt.respond_to?(:types) ? stmt.types : nil
+    end
+  end
+
+  def self._row_int(v)
+    v.to_i
+  end
+
+  def self._row_int_opt(v)
+    v.nil? ? nil : v.to_i
+  end
+
+  def self._row_float(v)
+    v.to_f
+  end
+
+  def self._row_float_opt(v)
+    v.nil? ? nil : v.to_f
+  end
+
+  def self._row_bool(v)
+    v.to_i != 0
+  end
+
+  def self._row_bool_opt(v)
+    v.nil? ? nil : v.to_i != 0
+  end
+
+  def self._row_text(v)
+    return "" if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_text_opt(v)
+    return nil if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_binary(v)
+    v.nil? ? "" : v.to_s
+  end
+
+  def self._row_binary_opt(v)
+    v.nil? ? nil : v.to_s
+  end
+
+  def self._row_value(v, col_type)
+    if v.is_a?(String) && v.encoding == Encoding::BINARY
+      unless col_type && col_type.to_s.casecmp?("blob")
+        utf8 = v.dup.force_encoding(Encoding::UTF_8)
+        return utf8 if utf8.valid_encoding?
+      end
+    end
+    v
   end
 
   def self.column_int(handle, i)
@@ -2241,9 +2335,10 @@ module Db
   end
 
   def self.flush_statement_timing(entry)
-    spent = entry[:sql_spent]
-    return if spent.nil?
+    spent_ns = entry[:sql_spent]
+    return if spent_ns.nil?
     entry[:sql_spent] = nil
+    spent = spent_ns / 1_000_000_000.0
     sql = entry[:sql]
     if write_sql?(sql)
       conn = current_dbh
@@ -2285,12 +2380,17 @@ module Db
   # wrong. Bytes = BINARY-encoded and not plain ASCII (lobsters'
   # `[a, b, c].pack("CCC")` confidence_order), or any string holding a
   # NUL. An ASCII-only BINARY string stays text, as it always was.
+  # One new String for a value without a quote: `gsub` copied every value
+  # whether or not it held one, and each `+` built another (three per value;
+  # a Campfire page quotes ~35). The closing quote is appended in place, which
+  # gives the answer the second `+` gave, its encoding included.
   def self.escape_string(s)
     str = s.to_s
     if str.include?("\0") || (str.encoding == Encoding::BINARY && !str.ascii_only?)
       return "X'" + str.unpack1("H*") + "'"
     end
-    "'" + str.gsub("'", "''") + "'"
+    quoted = str.include?("'") ? str.gsub("'", "''") : str
+    ("'" + quoted) << "'"
   end
 
   def self.escape_int(n)
@@ -2455,3 +2555,22 @@ module SQLite3
 end
 SQLite3::Database.prepend(SQLite3::FixedStatements)
 SQLite3::Database.prepend(SQLite3::DataVersionGeneration)
+
+# `SqliteAdapter.quote_column_name` in one String on CRuby. The shared body
+# (sqlite_adapter.rb, which Spinel compiles too) takes `to_s` (a new String
+# for a Symbol), `gsub` (a copy even with no quote to double) and the quoted
+# String: three per identifier, and a relation quotes its table and columns
+# on every statement it writes (a Campfire page ~30-60, a message POST 68).
+# Interpolation reads a Symbol's name without copying it, so an identifier
+# with no `"` inside is the quoted String alone; one with a `"` takes the
+# shared body, and so does anything but a plain String or Symbol: interpolation
+# skips the `to_s` a String subclass defines. The same text and encoding either way.
+module SqliteAdapterQuoteOnce
+  def quote_column_name(name)
+    return super unless name.instance_of?(Symbol) || name.instance_of?(String)
+    quoted = "\"#{name}\""
+    return quoted if quoted.index("\"", 1) == quoted.length - 1
+    super
+  end
+end
+SqliteAdapter.singleton_class.prepend(SqliteAdapterQuoteOnce) if defined?(SqliteAdapter)

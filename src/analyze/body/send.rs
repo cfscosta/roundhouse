@@ -421,8 +421,11 @@ impl<'a> BodyTyper<'a> {
         // A local variable or named scope may already represent a grouped
         // relation. Without retained grouping provenance, do not guess that
         // it is scalar; the catalog deliberately supplies no fallback type.
+        // The runtime reads the groups itself and answers a Hash or a value.
         if !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
-            return None;
+            let relation = matches!(recv_ty, Some(Ty::Relation { .. }))
+                || recv.is_some_and(|expr| self.relation_behind_scopes(expr, model, instance_self));
+            return relation.then_some(Ty::Untyped);
         }
         Some(union_of(value_ty, Ty::Nil))
     }
@@ -558,6 +561,17 @@ impl<'a> BodyTyper<'a> {
             }
             _ => false,
         }
+    }
+
+    /// A direct chain with the model's own scopes, or class methods that answer a relation, along it.
+    fn relation_behind_scopes(&self, expr: &Expr, model: &ClassId, instance_self: Option<&Ty>) -> bool {
+        let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else { return false };
+        let Some(cls) = self.classes().get(model) else { return false };
+        let scope = !cls.materializing_scopes.contains(method)
+            && cls.class_methods.get(method).is_some_and(|ty| matches!(unwrap_fn_ret(ty), Ty::Relation { of } if of == *model));
+        let builder = crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Relation)
+            .is_some_and(|entry| entry.chain == crate::catalog::ChainKind::Builder);
+        (scope || builder) && (self.direct_relation_chain(recv, model, instance_self) || self.relation_behind_scopes(recv, model, instance_self))
     }
 
     /// `owner.<assoc>` where `<assoc>` is a has_many of the owner's model
@@ -2105,6 +2119,21 @@ impl<'a> BodyTyper<'a> {
                 // Not typed as a String's: a parameter read by `&.` reaches the emitter untyped, where the rewrite to `Time.zone.parse` cannot see it.
                 if method.as_str() == "in_time_zone" {
                     return unknown();
+                }
+                if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() {
+                    return Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() };
+                }
+                // Each a value of the request again, whose own reads take a Symbol; a row of them for several keys.
+                if method.as_str() == "pluck" && !args.is_empty() {
+                    let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
+                    let splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
+                    let elem = match args.len() {
+                        // How many keys a splat holds is known when it runs.
+                        _ if splat => Ty::Untyped,
+                        1 => value,
+                        _ => Ty::Array { elem: std::sync::Arc::new(value) },
+                    };
+                    return Ty::Array { elem: std::sync::Arc::new(elem) };
                 }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
@@ -3717,6 +3746,10 @@ impl<'a> BodyTyper<'a> {
                     unknown()
                 }
             }
+            // nil for a blank one (`lower::time_calendar`).
+            Some(Ty::Str) if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() => self
+                .lookup_string_instance(method)
+                .unwrap_or_else(|| Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() }),
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
@@ -3758,7 +3791,7 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Int) if method.as_str() == "times" && block_ret.is_none() && args.is_empty() => {
                 Ty::Array { elem: std::sync::Arc::new(Ty::Int) }
             }
-            Some(Ty::Int) => int_method(method),
+            Some(Ty::Int) => int_arithmetic(method, args).unwrap_or_else(|| int_method(method)),
             Some(Ty::Float) => float_method(method, args),
             Some(Ty::Bool) => bool_method(method),
             // Union dispatch: try each concrete (non-Nil, non-Var) variant
@@ -4192,7 +4225,13 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
     let accepts = |actual: Option<&Ty>, expected: &Ty| match actual {
         None | Some(Ty::Var { .. } | Ty::Untyped) => true,
         // Not only an exact String: a request parameter's other arms (nil, an Array, nested params) raise in Rails too, as `Time.parse` accepts.
-        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.contains(&Ty::Str),
+        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.iter().any(|v| *v == Ty::Str || is_param_value(v)),
+        Some(actual) if *expected == Ty::Str && is_param_value(actual) => true,
+        // A nil part raises in Ruby too.
+        Some(Ty::Union { variants }) if matches!(expected, Ty::Union { .. }) && variants.iter().any(|v| !matches!(v, Ty::Nil)) => {
+            let Ty::Union { variants: parts } = expected else { unreachable!() };
+            variants.iter().all(|v| matches!(v, Ty::Nil) || parts.contains(v))
+        }
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
     Some(if args.len() <= expected.len()
@@ -5343,6 +5382,33 @@ pub(super) fn sym_method(method: &Symbol) -> Ty {
     }
 }
 
+/// An Integer's arithmetic with a number of another kind takes that kind, as Ruby coerces it.
+fn int_arithmetic(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
+    let [other] = args else { return None };
+    if !matches!(method.as_str(), "+" | "-" | "*" | "/" | "%" | "**") {
+        return None;
+    }
+    let decimal = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "BigDecimal" | "Rational"));
+    let rational = |t: &Ty| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "Rational");
+    match other.ty.as_ref()? {
+        // A Float or a Rational, by the exponent's value.
+        other if method.as_str() == "**" && (rational(other) || matches!(other, Ty::Union { variants } if variants.iter().any(rational))) => Some(Ty::Untyped),
+        Ty::Float => Some(Ty::Float),
+        other if decimal(other) => Some(other.clone()),
+        // nil raises, so only the numbers are left.
+        Ty::Union { variants } => {
+            let numbers: Vec<Ty> = variants.iter().filter(|v| !matches!(v, Ty::Nil)).cloned().collect();
+            let known = numbers.iter().all(|v| matches!(v, Ty::Int | Ty::Float) || decimal(v));
+            match numbers.as_slice() {
+                [one] if known => Some(one.clone()),
+                [_, _, ..] if known => Some(Ty::Union { variants: numbers.into() }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn int_method(method: &Symbol) -> Ty {
     match method.as_str() {
         "to_s" => Ty::Str,
@@ -5890,6 +5956,16 @@ pub(super) fn params_as_hash() -> Ty {
 /// The request-params value a nested read answers: a scalar, a hash or an array, whichever the request carried.
 pub(crate) const PARAM_VALUE: &str = "Roundhouse::ParamValue";
 
+pub(crate) fn is_param_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, .. } => id.0.as_str() == PARAM_VALUE,
+        Ty::Union { variants } => {
+            variants.iter().any(is_param_value) && variants.iter().all(|v| matches!(v, Ty::Nil) || is_param_value(v))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn param_value_ty() -> Ty {
     Ty::Class { id: crate::ident::ClassId(Symbol::from(PARAM_VALUE)), args: vec![].into() }
 }
@@ -5921,7 +5997,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_d" => Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() },
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
-        "tap" | "dup" | "freeze" => pv(),
+        "tap" | "dup" | "freeze" | "compact_blank" => pv(),
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,

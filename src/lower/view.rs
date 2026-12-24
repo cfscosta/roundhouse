@@ -63,8 +63,35 @@ pub(crate) fn pluralize_call_args_valid(args: &[Expr]) -> bool {
         && (args.len() == 2 || extract_pluralize_plural_arg(&args[2]).is_some())
 }
 
+/// `naming::pluralize`, with an irregular word's capitals as Rails writes them: the first letter kept and the table's own
+/// after it (`CHILD` is `Children`), where the shared one keeps as much of the word as the two forms share.
+fn plural_in_case(word: &str) -> String {
+    let many = crate::naming::pluralize(word);
+    let (lower, lower_many) = (word.to_lowercase(), many.to_lowercase());
+    let irregular = [("person", "people"), ("man", "men"), ("child", "children"), ("sex", "sexes"), ("move", "moves"), ("zombie", "zombies")];
+    match irregular.iter().find(|(one, more)| lower.ends_with(one) && lower_many.ends_with(more)) {
+        Some((one, more)) if word.is_ascii() => {
+            let first = word.len() - one.len() + 1;
+            format!("{}{}", &word[..first], &more[1..])
+        }
+        _ => many,
+    }
+}
+
 pub(crate) fn pluralize_helper_call(count: Expr, word: Expr, plural: Option<Expr>) -> Expr {
     let span = count.span;
+    // A word written out whose plural is more than an `s` is settled here: the strict targets' runtime only adds one.
+    let plural = plural.or_else(|| match &*word.node {
+        ExprNode::Lit { value: Literal::Str { value } } => {
+            let many = plural_in_case(value);
+            (many != format!("{value}s")).then(|| {
+                let mut e = Expr::new(word.span, ExprNode::Lit { value: Literal::Str { value: many } });
+                e.ty = Some(crate::ty::Ty::Str);
+                e
+            })
+        }
+        _ => None,
+    });
     let mut label = if plural.is_some() {
         match &*count.node {
             ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => {
@@ -1121,6 +1148,12 @@ pub enum FormBuilderMethod {
     /// is formatted; the calls whose value the lowering can't format are
     /// refused at analyze (`unlowered_form_builder_calls`).
     DatetimeLocalField,
+    /// `date_field`, `month_field`, `week_field`, `time_field`: the other `Tags::DatetimeField`s, each its own format of the
+    /// same values under the same refusals (`temporal_kind`).
+    DateField,
+    MonthField,
+    WeekField,
+    TimeField,
     /// `time_select`: `Tags::TimeSelect`, the date as three hidden fields, then the hour and minute selects
     /// (`ViewHelpers.time_select_html`). The forms it lowers are `time_select_refusal`'s.
     TimeSelect,
@@ -1405,6 +1438,10 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "telephone_field" | "phone_field" => Some(FormBuilderMethod::TelephoneField),
         "color_field" => Some(FormBuilderMethod::ColorField),
         "datetime_local_field" | "datetime_field" => Some(FormBuilderMethod::DatetimeLocalField),
+        "date_field" => Some(FormBuilderMethod::DateField),
+        "month_field" => Some(FormBuilderMethod::MonthField),
+        "week_field" => Some(FormBuilderMethod::WeekField),
+        "time_field" => Some(FormBuilderMethod::TimeField),
         "time_select" => Some(FormBuilderMethod::TimeSelect),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
@@ -1656,9 +1693,37 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::TelephoneField
                 | FormBuilderMethod::ColorField
                 | FormBuilderMethod::DatetimeLocalField
+                | FormBuilderMethod::DateField
+                | FormBuilderMethod::MonthField
+                | FormBuilderMethod::WeekField
+                | FormBuilderMethod::TimeField
                 | FormBuilderMethod::TimeSelect
                 | FormBuilderMethod::FileField
         )
+    }
+}
+
+/// The `type` of a date or time field's input, which names the format `ViewHelpers.temporal_attr` writes its values in.
+pub(crate) fn temporal_kind(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "datetime_local_field" | "datetime_field" => "datetime-local",
+        "date_field" => "date",
+        "month_field" => "month",
+        "week_field" => "week",
+        "time_field" => "time",
+        _ => return None,
+    })
+}
+
+/// A date or time, or nil: what `temporal_attr` formats. A String is written as given or, for `min:` and `max:`, reparsed.
+pub(crate) fn is_temporal(ty: Option<&crate::ty::Ty>) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Some(Ty::Date | Ty::Time) => true,
+        Some(Ty::Union { variants }) => {
+            variants.iter().any(|t| matches!(t, Ty::Date | Ty::Time)) && variants.iter().all(|t| matches!(t, Ty::Date | Ty::Time | Ty::Nil))
+        }
+        _ => false,
     }
 }
 

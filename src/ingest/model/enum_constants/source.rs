@@ -23,6 +23,7 @@ enum SourceKind {
 
 impl EnumConstants {
     pub(in crate::ingest) fn record(&mut self, source: &[u8], file: &str) {
+        self.column_exceptions.record(source);
         self.collect(source, file, SourceKind::Inputs, false);
     }
 
@@ -44,7 +45,37 @@ impl EnumConstants {
     /// ([`super::super::ConstTaint::scan_boot`]). Its own top-level
     /// `NAME = …` defines a top-level name and taints no other owner's.
     pub(in crate::ingest) fn record_boot(&mut self, source: &[u8], file: &str) {
+        self.column_exceptions.record(source);
         self.collect(source, file, SourceKind::Boot, true);
+    }
+
+    /// The list and Hash constants written without `.freeze`, whatever their owner: what a file read after the models may still change.
+    pub(in crate::ingest) fn unfrozen_list_names(&self) -> crate::det::HashSet<String> {
+        self.owner_consts
+            .values()
+            .flatten()
+            .flat_map(|table| {
+                let lists = table.lists.keys().filter(|name| !table.frozen_lists.contains(*name));
+                lists.chain(table.hash_keys.keys().filter(|name| !table.frozen_hash_keys.contains(*name)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Taints those of `names` this source changes, or lets a variable hold. Not every name it reads that way: a frozen
+    /// list a controller assigns to a local would stop folding for nothing.
+    pub(in crate::ingest) fn record_list_changes(&mut self, source: &[u8], names: &crate::det::HashSet<String>) {
+        let result = prism::parse_silent(source);
+        if result.errors().next().is_some() {
+            return;
+        }
+        let namespaces: crate::det::HashSet<String> =
+            self.values.iter().filter(|(_, value)| matches!(value, EnumConstant::Namespace)).map(|(name, _)| name.clone()).collect();
+        let (tainted, ..) = super::super::ConstTaint::scan_boot(&result.node(), Default::default(), namespaces);
+        for name in tainted.into_iter().filter(|name| names.contains(name)) {
+            self.foreign_key_taint.insert(name.clone());
+            self.foreign_taint.insert(name);
+        }
     }
 
     fn collect(&mut self, source: &[u8], file: &str, kind: SourceKind, silent: bool) {
@@ -328,6 +359,9 @@ impl EnumConstants {
                         (None, None) => "Object",
                     };
                     let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    if !super::super::dynamic_dispatch(&call) {
+                        self.constants.reopened.insert(last.clone());
+                    }
                     self.constants.reflected.insert(last);
                 }
                 let path = node
@@ -547,6 +581,7 @@ impl EnumConstants {
                     self.taint_aliases.extend(scan.aliases);
                     self.taint_derived.extend(scan.derived);
                     self.reflected.extend(scan.reflected);
+                    self.reopened.extend(scan.reopened);
                     self.snapshot_taint.extend(scan.snapshot_taint);
                     self.snapshot_aliases.extend(scan.snapshot_aliases);
                     self.snapshot_derived.extend(scan.snapshot_derived);
@@ -556,6 +591,7 @@ impl EnumConstants {
                 // (`ConstTaint::names_boot_namespace`).
                 SourceKind::Boot => {
                     let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+                    self.reopened.extend(scan.reopened);
                     self.snapshot_reflected.extend(scan.reflected);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
@@ -569,6 +605,7 @@ impl EnumConstants {
                     self.snapshot_aliases.extend(aliases.iter().cloned());
                     self.snapshot_derived.extend(derived.iter().cloned());
                     self.foreign_key_taint.extend(tainted.iter().cloned());
+                    self.boot_taint.extend(tainted.iter().cloned());
                     self.foreign_taint.extend(tainted);
                     self.foreign_rebinding_taint.extend(rebinding_tainted);
                     self.foreign_aliases.extend(aliases.iter().cloned());

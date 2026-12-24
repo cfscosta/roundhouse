@@ -176,7 +176,7 @@ fn class_method_through_an_association_takes_the_seeded_relation() {
     let create = controller();
     assert!(
         create.contains(
-            "Session.start!(ActiveRecord::Relation.new(Session).where_scope(user_id: user.id), \
+            "Session.start!(ActiveRecord::Relation.new(Session).where_scope(user_id: user.id)._null_without(:user_id), \
              user_agent: \"x\", ip_address: \"y\")"
         ),
         "user.sessions.start! threads the association's relation:\n{create}"
@@ -224,7 +224,7 @@ fn find_by_bang_through_a_read_owner_seeds_a_relation() {
     let create = controller();
     assert!(
         create.contains(
-            "ActiveRecord::Relation.new(Membership).where(user_id: Current.user.id)\
+            "ActiveRecord::Relation.new(Membership).where(user_id: Current.user.id)._null_without(:user_id)\
              .preloaded(Current.user.memberships_target, Current.user.memberships_loaded?)\
              .find_by!(room_id:"
         ),
@@ -292,7 +292,7 @@ fn the_scoped_count_is_not_inlined_as_a_whole_table_query() {
     let create = controller();
     assert!(
         create.contains(
-            "Note.paged?(ActiveRecord::Relation.new(Note).where_scope(room_id: @room.id))"
+            "Note.paged?(ActiveRecord::Relation.new(Note).where_scope(room_id: @room.id)._null_without(:room_id))"
         ),
         "and the call site passes the association's relation:\n{create}"
     );

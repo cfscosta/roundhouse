@@ -268,6 +268,30 @@ pub(super) fn console_only_node(node: &Node<'_>) -> bool {
     console_only(node)
 }
 
+/// `CONST = expr..\n\nprivate` (or `protected`/`public` with no args):
+/// because Ruby's `..`/`...` continues across newlines, Prism parses the
+/// following bare visibility keyword as the range's end expression. At run
+/// time `Module#private` / `protected` / `public` with no arguments returns
+/// `nil` (yielding an endless range) and updates the lexical default visibility.
+pub(super) fn endless_range_bare_marker<'pr>(
+    node: &Node<'pr>,
+) -> Option<(Option<Node<'pr>>, bool, MethodVisibility)> {
+    let cw = node.as_constant_write_node()?;
+    let range = cw.value().as_range_node()?;
+    let right = range.right()?;
+    let call = right.as_call_node()?;
+    if call.receiver().is_some() || call.arguments().is_some() || call.block().is_some() {
+        return None;
+    }
+    let visibility = match constant_id_str(&call.name()) {
+        "private" => MethodVisibility::Private,
+        "protected" => MethodVisibility::Protected,
+        "public" => MethodVisibility::Public,
+        _ => return None,
+    };
+    Some((range.left(), range.is_exclude_end(), visibility))
+}
+
 pub(super) fn marker(call: &CallNode<'_>) -> bool {
     matches!(
         constant_id_str(&call.name()),
@@ -1586,6 +1610,16 @@ impl Visibility {
                 continue;
             }
             let Some(call) = node.as_call_node() else {
+                if let Some((left, _, visibility)) = endless_range_bare_marker(node) {
+                    if let Some(left) = left {
+                        Self::reject_dynamic_declarations(&left, file)?;
+                    }
+                    default = visibility;
+                    if !class_side {
+                        module_function = false;
+                    }
+                    continue;
+                }
                 // `X = Data.define(:a) do def … end` defines X's methods,
                 // not this body's; `library_class::data_block_classes`
                 // gives them a class of their own.

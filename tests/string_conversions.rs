@@ -48,7 +48,9 @@ fn missing_string_conversion_runtimes_are_refused() {
     );
     // Not `to_d`: `lower::bigdecimal` spells it through the runtime's `loose_to_d` (tests/emit_and_run/string_to_d.rs).
     // Not `in_time_zone`: the Ruby family parses it in the app's zone, and strict targets report it at emit (tests/emit_and_run/string_in_time_zone.rs).
-    for name in ["to_date", "to_time", "as_json"] {
+    // Not `to_date`: `lower::time_calendar` spells it `value_to_date` (tests/emit_and_run/rails_nilable_receivers.rs).
+    assert!(!f.iter().any(|d| d.contains("to_date")), "{f:?}");
+    for name in ["to_time", "as_json"] {
         assert!(f.iter().any(|d| d.contains(name)), "missing {name}: {f:?}");
     }
 }
@@ -58,9 +60,11 @@ fn params_do_not_certify_missing_conversion_runtimes() {
     let f = failures(
         "  def index\n    a = params[:start_date]&.to_date\n    b = params[:percent].to_d / 100\n    c = params[:at].to_time\n    d = params[:time]&.in_time_zone\n    e = params[:tags].as_json\n    render plain: \"x\"\n  end",
     );
-    // `to_d` on a param answers through the runtime; the others still have none.
-    assert!(!f.iter().any(|d| d.ends_with("#to_d")), "{f:?}");
-    assert!(f.iter().any(|d| d.contains("to_date")), "{f:?}");
+    // `to_d` and `to_date` on a param answer through the runtime; the others still have none.
+    assert!(!f.iter().any(|d| d.ends_with("#to_d") || d.contains("to_date")), "{f:?}");
+    for name in ["to_time", "in_time_zone"] {
+        assert!(f.iter().any(|d| d.contains(name)), "missing {name}: {f:?}");
+    }
 }
 
 #[test]
@@ -69,4 +73,13 @@ fn a_collection_answers_as_json() {
         "  def index\n    a = [1, 2].as_json\n    b = { a: 1 }.as_json\n    render plain: \"x\"\n  end",
     );
     assert!(f.is_empty(), "as_json dispatch failures: {f:?}");
+}
+
+/// Asked of the lowered tree, as `--survey` does: the sum is a call of the runtime's `Duration.add` there.
+#[test]
+fn a_durations_sum_with_a_value_of_no_known_type_is_no_unknown_method() {
+    let f = failures(
+        "  def index\n    render plain: moved(Date.new(params[:year]&.to_i, 1, 1))\n  end\n\n  def moved(from)\n    (from + 1.year - 1.day).strftime('%Y')\n  end",
+    );
+    assert!(!f.iter().any(|d| d.contains("Duration") || d.contains("strftime")), "{f:?}");
 }

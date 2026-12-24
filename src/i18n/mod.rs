@@ -84,6 +84,13 @@ pub struct Catalog {
     /// `config.load_defaults` is 8.1 or later, or the app sets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub escape_js_separators: bool,
+    /// `config.active_model.i18n_customize_full_message` /
+    /// `ActiveModel::Error.i18n_customize_full_message`: when true,
+    /// `ActiveModel::Error.full_message` looks up per-attribute and per-model
+    /// `format` keys under `<scope>.errors.models.<model>...` before
+    /// falling back to `errors.format`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub customize_full_message: bool,
 }
 
 /// A non-String value as I18n answers it: an Array of Strings and
@@ -416,6 +423,7 @@ impl Catalog {
                 [
                     format!("{scope}.attributes.{k}."),
                     format!("{scope}.errors.models.{k}."),
+                    format!("{scope}.errors.models.{k}/"),
                     format!("{scope}.models.{k}"),
                 ]
             })
@@ -433,7 +441,12 @@ impl Catalog {
                 entries.insert(k.to_string(), v.to_string());
             }
         }
-        Catalog { locale: self.locale.clone(), entries: entries.into_iter().collect(), ..Default::default() }
+        Catalog {
+            locale: self.locale.clone(),
+            customize_full_message: self.customize_full_message,
+            entries: entries.into_iter().collect(),
+            ..Default::default()
+        }
     }
 
     /// `Model.human_attribute_name(attr)`: the first of
@@ -465,14 +478,63 @@ impl Catalog {
         self.lookup("errors.format").unwrap_or(DEFAULT_ERRORS_FORMAT)
     }
 
+    /// The full-message format for `attr` on a model in `scope` with `keys`,
+    /// honoring `config.active_model.i18n_customize_full_message` in Rails'
+    /// lookup order: per ancestor `<scope>.errors.models.<key>.attributes.<attr>.format`
+    /// then `<scope>.errors.models.<key>.format` (and nested `<key>/<ns>` for
+    /// dotted attributes after stripping `[digits]`), then `errors.format`.
+    pub fn errors_format_for(&self, scope: &str, keys: &[String], attr: &str) -> &str {
+        if self.customize_full_message {
+            let cleaned = strip_bracket_indices(attr);
+            let mut parts: Vec<&str> = cleaned.split('.').collect();
+            let attribute_name = parts.pop().unwrap_or("");
+            let namespace = if parts.is_empty() { None } else { Some(parts.join("/")) };
+            for k in keys {
+                let (attr_key, model_key) = match &namespace {
+                    Some(ns) => (
+                        format!("{scope}.errors.models.{k}/{ns}.attributes.{attribute_name}.format"),
+                        format!("{scope}.errors.models.{k}/{ns}.format"),
+                    ),
+                    None => (
+                        format!("{scope}.errors.models.{k}.attributes.{attribute_name}.format"),
+                        format!("{scope}.errors.models.{k}.format"),
+                    ),
+                };
+                if let Some(fmt) = self.lookup(&attr_key) {
+                    return fmt;
+                }
+                if let Some(fmt) = self.lookup(&model_key) {
+                    return fmt;
+                }
+            }
+        }
+        self.errors_format()
+    }
+
+    /// Attribute display name used by `ActiveModel::Error.full_message`:
+    /// strips `[digits]` segments first when `i18n_customize_full_message`
+    /// is enabled, matching Rails.
+    pub fn full_message_attribute_name(&self, scope: &str, keys: &[String], attr: &str) -> String {
+        if self.customize_full_message {
+            let cleaned = strip_bracket_indices(attr);
+            self.human_attribute_name(scope, keys, &cleaned)
+        } else {
+            self.human_attribute_name(scope, keys, attr)
+        }
+    }
+
     /// A full message as `ActiveModel::Error.full_message` builds it: the
-    /// bare message for `:base`, else `errors.format` over the attribute's
-    /// human name.
+    /// bare message for `:base`, else the active full-message format over the
+    /// attribute's human name.
     pub fn full_message(&self, scope: &str, keys: &[String], attr: &str, message: &str) -> String {
         if attr == "base" {
             return message.to_string();
         }
-        format_full(self.errors_format(), &self.human_attribute_name(scope, keys, attr), message)
+        format_full(
+            self.errors_format_for(scope, keys, attr),
+            &self.full_message_attribute_name(scope, keys, attr),
+            message,
+        )
     }
 
     /// The message `errors.add(attr, kind, **opts)` stores, as
@@ -578,6 +640,20 @@ pub struct Translate {
     pub values: Vec<String>,
 }
 
+/// Strip synthetic `__yield<digits>` specialization suffixes from a partial
+/// template path (`api_docs/_page__yield34` → `api_docs/_page`) so lazy
+/// `t(".title")` lookups resolve under the original partial's I18n scope.
+pub(crate) fn strip_yield_view_suffix(mut view: &str) -> &str {
+    while let Some((prefix, suffix)) = view.rsplit_once("__yield") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            view = prefix;
+        } else {
+            break;
+        }
+    }
+    view
+}
+
 impl Translate {
     /// `key` as I18n normalizes it for this call: a view's lazy `.key`
     /// expanded from the template's path, then `scope:` in front.
@@ -585,6 +661,7 @@ impl Translate {
         let key = match key.strip_prefix('.') {
             Some(rest) => {
                 let view = call.view.as_deref().ok_or("a lazy key outside a template")?;
+                let view = strip_yield_view_suffix(view);
                 format!("{}.{rest}", view.replace("/_", ".").replace('/', "."))
             }
             None => key.to_string(),
@@ -1022,6 +1099,77 @@ impl ModelI18n {
         self.catalog().errors_format()
     }
 
+    pub fn errors_format_for(&self, attr: &str) -> &str {
+        self.catalog().errors_format_for(self.scope(), &self.keys, attr)
+    }
+
+    pub fn full_message_attribute_name(&self, attr: &str) -> String {
+        self.catalog().full_message_attribute_name(self.scope(), &self.keys, attr)
+    }
+
+    pub fn customize_full_message(&self) -> bool {
+        self.catalog().customize_full_message
+    }
+
+    /// Per-attribute (`"<attr>"`), model-level (`""`), nested-attribute
+    /// (`"<ns>.<attr>"`), and nested-namespace (`"<ns>.*"`) custom
+    /// full-message formats for this model when `i18n_customize_full_message`
+    /// is enabled, in Rails' ancestor precedence order.
+    pub fn custom_full_message_formats(&self) -> Vec<(String, String)> {
+        if !self.catalog().customize_full_message {
+            return Vec::new();
+        }
+        let scope = self.scope();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen_model = false;
+        let mut seen_ns_model: crate::det::HashSet<String> = crate::det::HashSet::default();
+        for key in &self.keys {
+            if !seen_model {
+                let prefix = format!("{scope}.errors.models.{key}.");
+                for (entry, text) in self.catalog().entries.range_from(prefix.as_str()).take_while(|(k, _)| k.starts_with(prefix.as_str())) {
+                    let Some(rest) = entry.strip_prefix(prefix.as_str()) else { continue };
+                    if let Some(attr) = rest.strip_prefix("attributes.").and_then(|r| r.strip_suffix(".format")) {
+                        if !attr.contains('.') && !out.iter().any(|(k, _)| k == attr) {
+                            out.push((attr.to_string(), text.to_string()));
+                        }
+                    }
+                }
+                let model_key = format!("{prefix}format");
+                if let Some(text) = self.catalog().lookup(&model_key) {
+                    out.push((String::new(), text.to_string()));
+                    seen_model = true;
+                }
+            }
+            let ns_prefix = format!("{scope}.errors.models.{key}/");
+            let mut key_ns_models: Vec<String> = Vec::new();
+            for (entry, text) in self.catalog().entries.range_from(ns_prefix.as_str()).take_while(|(k, _)| k.starts_with(ns_prefix.as_str())) {
+                let Some(rest) = entry.strip_prefix(ns_prefix.as_str()) else { continue };
+                if let Some((ns, attr_rest)) = rest.rsplit_once(".attributes.") {
+                    if let Some(attr) = attr_rest.strip_suffix(".format") {
+                        if !attr.contains('.') && !ns.contains('.') && !seen_ns_model.contains(ns) {
+                            let dotted = format!("{}.{}", ns.replace('/', "."), attr);
+                            if !out.iter().any(|(k, _)| *k == dotted) {
+                                out.push((dotted, text.to_string()));
+                            }
+                        }
+                    }
+                } else if let Some(ns) = rest.strip_suffix(".format") {
+                    if !ns.contains('.') && !seen_ns_model.contains(ns) {
+                        let dotted = format!("{}.*", ns.replace('/', "."));
+                        if !out.iter().any(|(k, _)| *k == dotted) {
+                            out.push((dotted, text.to_string()));
+                        }
+                        key_ns_models.push(ns.to_string());
+                    }
+                }
+            }
+            for ns in key_ns_models {
+                seen_ns_model.insert(ns);
+            }
+        }
+        out
+    }
+
     /// Each attribute the locale names for this model, with that name.
     /// The model's own error messages, in Rails' lookup order: under each
     /// of its keys (its own, then its ancestors'), `<scope>.errors.models.
@@ -1088,14 +1236,43 @@ impl ModelI18n {
         if attr == "base" {
             return message;
         }
-        let name = self.human_attribute_name(attr);
-        let format = self.errors_format().replace("%{attribute}", &name);
-        let (before, after) = format.split_once("%{message}").unwrap_or((format.as_str(), ""));
-        let mut parts = vec![Part::Text(before.to_string())];
-        parts.extend(message);
-        parts.push(Part::Text(after.to_string()));
+        let name = self.full_message_attribute_name(attr);
+        let fmt = self.errors_format_for(attr);
+        let mut parts: Vec<Part> = Vec::new();
+        for piece in pieces(fmt).unwrap_or_else(|_| vec![Piece::Text(fmt.to_string())]) {
+            match piece {
+                Piece::Text(t) => parts.push(Part::Text(t)),
+                Piece::Name(n) if n == "attribute" => parts.push(Part::Text(name.clone())),
+                Piece::Name(n) if n == "message" => parts.extend(message.clone()),
+                Piece::Name(n) => parts.push(Part::Text(format!("%{{{n}}}"))),
+            }
+        }
         merge_text(parts)
     }
+}
+
+/// Remove `[digits]` index segments from an attribute path, matching Rails'
+/// `attribute.remove(/\[\d+\]/)` in `ActiveModel::Error.full_message`.
+fn strip_bracket_indices(attr: &str) -> String {
+    let bytes = attr.as_bytes();
+    let mut out = String::with_capacity(attr.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b']' {
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = attr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn merge_text(parts: Vec<Part>) -> Vec<Part> {

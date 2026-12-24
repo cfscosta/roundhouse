@@ -40,6 +40,15 @@ mod json_flash_contract;
 mod response_content_type_contract;
 #[path = "spinel_toolchain/response_content_type.rs"]
 mod response_content_type;
+#[path = "support/rack_escape_html.rs"]
+mod rack_escape_html;
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn rack_escape_html_runs_with_the_shared_port() {
+    rack_escape_html::app().run_spinel_slim(&[], rack_escape_html::ASSERTIONS).assert_passes();
+}
+
 #[path = "spinel_toolchain/rack_mounts.rs"]
 mod rack_mounts;
 #[path = "support/time_change_usec.rs"]
@@ -62,6 +71,10 @@ mod array_excluding_native;
 mod haml_class_shortcut_merge;
 #[path = "spinel_toolchain/haml_class_shortcut_merge.rs"]
 mod haml_class_shortcut_merge_native;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "spinel_toolchain/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
 #[path = "support/loaded_framework_branch_app.rs"]
@@ -198,10 +211,22 @@ mod core_ext_calendar;
 mod core_ext_calls_app;
 #[path = "spinel_toolchain/core_ext_calls.rs"]
 mod core_ext_calls;
+#[path = "support/form_choice_fields_app.rs"]
+mod form_choice_fields_app;
+#[path = "spinel_toolchain/form_choice_fields.rs"]
+mod form_choice_fields;
+#[path = "support/temporal_fields_app.rs"]
+mod temporal_fields_app;
+#[path = "spinel_toolchain/temporal_fields.rs"]
+mod temporal_fields;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
 mod to_json_escapes;
+#[path = "support/data_attribute_app.rs"]
+mod data_attribute_app;
+#[path = "spinel_toolchain/data_attribute_values.rs"]
+mod data_attribute_values;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
 #[path = "spinel_toolchain/helper_escaping.rs"]
@@ -550,6 +575,18 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "spinel_toolchain/relation_extremes.rs"]
+mod relation_extremes;
+#[path = "support/param_collections_app.rs"]
+mod param_collections_app;
+#[path = "spinel_toolchain/param_collections.rs"]
+mod param_collections;
+#[path = "support/rails_nilable_receivers_app.rs"]
+mod rails_nilable_receivers_app;
+#[path = "spinel_toolchain/rails_nilable_receivers.rs"]
+mod rails_nilable_receivers;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "spinel_toolchain/string_in_time_zone.rs"]
@@ -622,6 +659,14 @@ mod constant_only_files;
 mod concern_class_side_contract;
 #[path = "spinel_toolchain/concern_class_side.rs"]
 mod concern_class_side;
+#[path = "support/inclusion_live_list.rs"]
+mod inclusion_live_list_contract;
+#[path = "spinel_toolchain/inclusion_live_list.rs"]
+mod inclusion_live_list;
+#[path = "support/template_locals_values.rs"]
+mod template_locals_values_contract;
+#[path = "spinel_toolchain/template_locals_values.rs"]
+mod template_locals_values;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "spinel_toolchain/library_concern_included_include.rs"]
@@ -1335,6 +1380,10 @@ mod paperclip;
 mod aws_s3_app;
 #[path = "spinel_toolchain/aws_s3.rs"]
 mod aws_s3;
+#[path = "support/paperclip_s3_app.rs"]
+mod paperclip_s3_app;
+#[path = "spinel_toolchain/paperclip_s3.rs"]
+mod paperclip_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "spinel_toolchain/paperclip_store.rs"]

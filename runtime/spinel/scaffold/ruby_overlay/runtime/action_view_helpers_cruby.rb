@@ -122,7 +122,7 @@ module ActionView
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(nested_attr_text(inner_name, inner_v)) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
@@ -154,13 +154,18 @@ module ActionView
       multiple ? "#{base}[]" : base
     end
 
-    def self.form_field_id(id_prefix, model_name, field_str)
-      sanitized_obj = model_name.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
-      sanitized_field = field_str.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+    def self.form_field_id(id_prefix, model_name, field_str, *suffixes)
+      sanitized_obj = model_name.to_s.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+      sanitized_field = field_str.to_s.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
       parts = []
-      parts << id_prefix unless id_prefix.empty?
+      parts << id_prefix.to_s unless id_prefix.nil? || id_prefix.to_s.empty?
       parts << sanitized_obj unless sanitized_obj.empty?
       parts << sanitized_field unless sanitized_field.empty?
+      suffixes.each do |suffix|
+        next if suffix.nil?
+        text = suffix.to_s
+        parts << text unless text.empty?
+      end
       parts.join("_")
     end
 
@@ -920,7 +925,9 @@ module ActiveSupport
 
       def present_in_zone(t, zone)
         out = _rh_shared_present_in_zone(t, zone)
-        out.instance_variable_set(:@__rh_time_zone_name, zone.name) unless out.frozen?
+        unless out.frozen? || (out.instance_variable_defined?(:@__rh_time_zone_name) && out.instance_variable_get(:@__rh_time_zone_name) == zone.name)
+          out.instance_variable_set(:@__rh_time_zone_name, zone.name)
+        end
         out
       end
     end

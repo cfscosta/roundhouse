@@ -4588,7 +4588,8 @@ pub(crate) fn runtime_base_alias(qualified: &str) -> Option<String> {
 }
 
 fn const_name(path: &[Symbol]) -> String {
-    let segs: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+    let raw: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+    let segs: &[&str] = if raw.len() >= 2 && raw[0] == "Object" { &raw[1..] } else { &raw[..] };
     if let Some(alias) = runtime_base_alias(&segs.join("::")) {
         return alias.to_string();
     }

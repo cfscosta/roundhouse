@@ -736,6 +736,7 @@ module ActiveRecord
     end
 
     def create_or_find_by(conditions, &block)
+      refuse_unsaved_owner
       created = build(conditions)
       begin
         model.transaction(requires_new: true) do
@@ -750,6 +751,7 @@ module ActiveRecord
     end
 
     def create_or_find_by!(conditions, &block)
+      refuse_unsaved_owner
       created = build(conditions)
       begin
         model.transaction(requires_new: true) do
@@ -1682,6 +1684,12 @@ module ActiveRecord
         row.each { |name, value| one[name.to_s] = value }
         keyed.push(one)
       end
+      cols = keyed[0].keys
+      keyed.each do |row|
+        unless row.keys.sort == cols.sort
+          raise ArgumentError, "All objects being inserted must have the same keys"
+        end
+      end
       keyed
     end
 
@@ -1813,11 +1821,6 @@ module ActiveRecord
       return Result.new([], 0) if rows.length == 0
       keyed = _string_keyed_rows(rows)
       cols = keyed[0].keys
-      keyed.each do |row|
-        unless row.keys.sort == cols.sort
-          raise ArgumentError, "All objects being inserted must have the same keys"
-        end
-      end
 
       now = _database_now_sql
       stamps = _bulk_stamps(cols, record_timestamps)
@@ -1927,7 +1930,7 @@ module ActiveRecord
       ensure
         @__write_only = nil
       end
-      clear_attribute_change(key) unless @__last_saved_attributes.nil?
+      clear_attribute_change(key) unless _dirty_baseline.nil?
       _direct_write_landed?
     end
 
@@ -2042,7 +2045,7 @@ module ActiveRecord
       ensure
         @__write_only = nil
       end
-      names.each { |name| clear_attribute_change(name) } unless @__last_saved_attributes.nil?
+      names.each { |name| clear_attribute_change(name) } unless _dirty_baseline.nil?
       _direct_write_landed?
     end
 
@@ -2683,14 +2686,14 @@ module ActiveRecord
     # transaction the save joins it. The body is base.rb's `save`,
     # restated here rather than wrapped because `transaction` is a
     # ruby-family method the strict targets' base does not have.
-    def save
+    def save(validate: true, context: nil)
       status = false
       @_save_halted = false
       self.class.transaction do
         begin
           # Ahead of valid?, as base.rb's save explains.
           _autosave_belongs_to
-          ok = valid?
+          ok = validate ? (context.nil? ? valid? : valid?(context)) : true
           status = ok ? save_after_validation : false
         rescue ActiveRecord::RecordInvalid
           # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
@@ -2713,18 +2716,37 @@ module ActiveRecord
     # can: the validations and after_validation are skipped and the
     # record is invalid with no errors. Rails clears the errors ahead
     # of that hook, so a halt also drops the previous run's.
-    def valid?
-      @errors = []
-      @error_details = []
-      return false if _halted_by_abort { before_validation }
-      validate
-      ok = @errors.empty?
-      after_validation
-      ok
+    def validation_context
+      @validation_context
     end
 
-    def save!
-      return self if save
+    def valid?(context = nil)
+      current_context = @validation_context
+      begin
+        @validation_context = context || (new_record? ? :create : :update)
+        @errors = []
+        @error_details = []
+        return false if _halted_by_abort { before_validation }
+        validate
+        ok = @errors.empty?
+        after_validation
+        ok
+      ensure
+        @validation_context = current_context
+      end
+    end
+
+    def invalid?(context = nil)
+      !(context.nil? ? valid? : valid?(context))
+    end
+
+    def validate!(context = nil)
+      raise RecordInvalid, self unless (context.nil? ? valid? : valid?(context))
+      true
+    end
+
+    def save!(validate: true, context: nil)
+      return self if (validate && context.nil? ? save : save(validate: validate, context: context))
       raise RecordNotSaved.new("Failed to save the record", self) if @_save_halted
       raise RecordInvalid, self
     end
@@ -2784,7 +2806,7 @@ module ActiveRecord
       # as Rails' `restore_transaction_record_state` leaves them.
       unless @__rollback_saved
         @__rollback_saved = true
-        @__rollback_baseline = @__last_saved_attributes
+        @__rollback_baseline = _dirty_baseline
         @__rollback_unloaded_writes = @__unloaded_writes
       end
       _enlist_or_run(kind)
@@ -2804,7 +2826,7 @@ module ActiveRecord
       return nil if Db._txn_depth == 0
       unless @__rollback_saved
         @__rollback_saved = true
-        @__rollback_baseline = @__last_saved_attributes
+        @__rollback_baseline = _dirty_baseline
         @__rollback_unloaded_writes = @__unloaded_writes
       end
       Db._txn_records << ActiveRecord::EnlistedRecord.new(self, 4)
@@ -2891,10 +2913,11 @@ module ActiveRecord
         _enlist_direct_write
         fill_timestamps(false)
         _adapter_update
-        if @__last_saved_attributes.nil?
+        if _dirty_baseline.nil?
           _note_touched
         else
           @__last_saved_attributes = _attributes_snapshot
+          _clear_lazy_dirty
           @__touched_updated_at = nil
           @__unloaded_writes = nil
           @__forced_changes = nil
@@ -3154,6 +3177,7 @@ module ActiveRecord
       _forget_before_last_save unless kind == 3 || kind == 4
       if @__rollback_saved
         @__last_saved_attributes = @__rollback_baseline
+        _clear_lazy_dirty
         # A partial row's assigned left-out columns are pending again too.
         @__unloaded_writes = @__rollback_unloaded_writes
         @__forced_changes = nil
@@ -3173,7 +3197,7 @@ module ActiveRecord
     # no baseline yet, so its FIRST update over-reports;
     # baseline-at-hydration is future work.
     def __track_saved_changes(was_new)
-      previous = @__last_saved_attributes
+      previous = _dirty_baseline
       current = attributes
       forced = @__forced_changes
       changes = {}
@@ -3183,6 +3207,7 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       @__forced_changes = nil
@@ -3271,6 +3296,14 @@ module ActiveRecord
       nil
     end
 
+    def _dirty_baseline
+      @__last_saved_attributes
+    end
+
+    def _clear_lazy_dirty
+      nil
+    end
+
     def _note_hydrated
       # (the text a typed_store column was loaded with, which the snapshot's settled value is not)
       # Read before the snapshot: `attributes` settles a typed_store column.
@@ -3278,6 +3311,7 @@ module ActiveRecord
       snap = _attributes_snapshot
       # A model with no typed_store column hands back one frozen empty Hash: nothing to merge, no third Hash per row.
       @__last_saved_attributes = stored.empty? ? snap : snap.merge(stored)
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       nil
@@ -3298,6 +3332,7 @@ module ActiveRecord
       @destroyed = false
       # Not the last save's changes: Rails' copy keeps them (`saved_changes`, `attribute_previously_was`).
       @__last_saved_attributes = nil
+      _clear_lazy_dirty
       @__touched_updated_at = nil
       # Not the original's rollback snapshot: a rollback of the copy's first save would put the original's state back.
       @__rollback_saved = false
@@ -3395,7 +3430,7 @@ module ActiveRecord
     # here; nil-default columns, which is what validations guard on,
     # agree.
     def changes_to_save
-      previous = @__last_saved_attributes
+      previous = _dirty_baseline
       touched = @__touched_updated_at
       forced = @__forced_changes
       changes = {}
@@ -3491,7 +3526,7 @@ module ActiveRecord
     def _columns_to_write
       only = @__write_only
       return only unless only.nil?
-      return attributes.keys if @__last_saved_attributes.nil?
+      return attributes.keys if _dirty_baseline.nil?
       columns = changes_to_save.keys
       wrote = @__unloaded_writes
       return columns if wrote.nil?
@@ -3541,10 +3576,11 @@ module ActiveRecord
     # Rails' `clear_<col>_change`: the column's current value becomes its
     # baseline, so it is no longer pending. Other columns stay as they were.
     def clear_attribute_change(name)
-      baseline = @__last_saved_attributes
+      baseline = _dirty_baseline
       baseline = baseline.nil? ? {} : baseline.dup
       baseline[name] = _attributes_snapshot[name]
       @__last_saved_attributes = baseline
+      _clear_lazy_dirty
       @__touched_updated_at = nil if name == "updated_at"
       wrote = @__unloaded_writes
       wrote.delete(name) unless wrote.nil?

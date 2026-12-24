@@ -47,7 +47,7 @@ use crate::expr::{Expr, ExprNode, LValue, Literal};
 /// `Module` / `Class` methods every Ruby class answers, plus `delegate`,
 /// which the Ruby family's runtime defines on `Module`
 /// (`runtime/spinel/module_delegate.rb`).
-const MODULE_METHODS: &[&str] = &[
+pub(super) const MODULE_METHODS: &[&str] = &[
     "class_eval",
     "module_eval",
     "class_exec",

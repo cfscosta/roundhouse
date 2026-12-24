@@ -40,8 +40,33 @@ use crate::ty::Ty;
 pub fn apply_update_kwargs_inline(app: &mut App) -> Vec<Diagnostic> {
     let models: HashSet<ClassId> = app.models.iter().map(|m| m.name.clone()).collect();
     let mut diags = Vec::new();
-    super::for_each_hook_body(app, &mut |body| rewrite(body, &models, &mut diags));
+    let computed = computed_readers(app);
+    super::for_each_hook_body(app, &mut |body| rewrite(body, &models, &computed, &mut diags));
     diags
+}
+
+/// The names the app's own methods without parameters have. One may load a new record on each call
+/// (`def current_round = rounds.last`), which its effects do not say.
+fn computed_readers(app: &App) -> HashSet<Symbol> {
+    let mut names = HashSet::default();
+    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|lc| lc.methods.iter()));
+    names.extend(
+        methods.filter(|m| m.params.is_empty() && m.kind == crate::dialect::AccessorKind::Method).map(|m| m.name.clone()),
+    );
+    for controller in &app.controllers {
+        names.extend(controller.actions().filter(|a| a.formal_params().is_empty()).map(|a| a.name.clone()));
+    }
+    names
+}
+
+/// Whether the reader chain `e` calls one of `computed`.
+fn reads_computed(e: &Expr, computed: &HashSet<Symbol>) -> bool {
+    match &*e.node {
+        ExprNode::Send { recv, method, args, .. } => {
+            (args.is_empty() && computed.contains(method)) || recv.as_ref().is_some_and(|r| reads_computed(r, computed))
+        }
+        _ => false,
+    }
 }
 
 fn residue(expr: &Expr, reason: &str) -> Diagnostic {
@@ -131,7 +156,22 @@ fn now(span: crate::span::Span) -> Expr {
     now
 }
 
-fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, diags: &mut Vec<Diagnostic>) {
+/// The local an update's receiver is bound to, apart from those of the updates written inside its values: they share
+/// the method's scope, and an inner one's binding would leave the outer writing and saving the inner record.
+fn receiver_local(update: &Expr) -> Symbol {
+    fn count(e: &Expr) -> usize {
+        let mut n = usize::from(recognized_update(e));
+        e.node.for_each_child(&mut |c| n += count(c));
+        n
+    }
+    let ExprNode::Send { args, .. } = &*update.node else { return Symbol::from("__update_rcv") };
+    match args.iter().map(count).sum::<usize>() {
+        0 => Symbol::from("__update_rcv"),
+        n => Symbol::from(format!("__update_rcv_{n}").as_str()),
+    }
+}
+
+fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, computed: &HashSet<Symbol>, diags: &mut Vec<Diagnostic>) {
     // The `try(:update!, …)`-desugared guarded form — `recv &&
     // recv.update!(…)` — rewrites as a UNIT, before child recursion
     // would turn the right operand into a Seq: a BoolOp operand is a
@@ -159,10 +199,10 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, diags: &mut Vec<Diagnosti
             let span = expr.span;
             let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
             let ExprNode::BoolOp { left, right, .. } = node else { unreachable!() };
+            let local = receiver_local(&right);
             let (entries, finish) = inline_parts(&right).expect("recognized above");
             let ExprNode::Send { recv: Some(r), .. } = *right.node else { unreachable!() };
             let recv_ty = r.ty.clone();
-            let local = Symbol::from("__update_rcv");
             let bind = Expr::new(
                 span,
                 ExprNode::Assign {
@@ -227,7 +267,9 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, diags: &mut Vec<Diagnosti
             };
         }
     }
-    expr.node.for_each_child_mut(&mut |c| rewrite(c, models, diags));
+    // Not after the children: they no longer read as updates then.
+    let local = receiver_local(expr);
+    expr.node.for_each_child_mut(&mut |c| rewrite(c, models, computed, diags));
     if !recognized_update(expr) {
         return;
     }
@@ -250,10 +292,9 @@ fn rewrite(expr: &mut Expr, models: &HashSet<ClassId>, diags: &mut Vec<Diagnosti
     // may query) is bound ONCE first, as the guarded form above does:
     // writing through two reads would set one instance and save
     // another.
-    let r = if pure {
+    let r = if pure && !reads_computed(&r, computed) {
         r
     } else {
-        let local = Symbol::from("__update_rcv");
         let ty = r.ty.clone();
         exprs.push(Expr::new(
             span,

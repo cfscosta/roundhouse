@@ -1338,6 +1338,24 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             enum_constants.record_boot(&text, &file.display().to_string());
         }
     }
+    // Controllers and helpers are read after the models, too late for a list one of them appends to: a validation has copied it by then.
+    let changeable = enum_constants.unfrozen_list_names();
+    if !changeable.is_empty() {
+        for root in &roots {
+            for sub in ["controllers", "helpers"] {
+                let tree = dir.join(root).join(sub);
+                if !vfs.is_dir(&tree) {
+                    continue;
+                }
+                for entry in read_rb_files(vfs, &tree)? {
+                    let Ok(source) = vfs.read(&entry) else { continue };
+                    if changeable.iter().any(|name| source.windows(name.len()).any(|at| at == name.as_bytes())) {
+                        enum_constants.record_list_changes(&source, &changeable);
+                    }
+                }
+            }
+        }
+    }
     enum_constants.finish();
     model_bases.resolve_abstract_bases(&enum_constants, &mut base_pairs);
     let base_prefixes = super::model::inherited_table_prefixes(&class_prefixes, &base_pairs);
@@ -1547,7 +1565,11 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
     for (_, _, entries) in &support_batches {
         app_files.extend(entries.iter().filter(|entry| !ignored_lib_file(entry)).cloned());
     }
+    if let Ok(boot_sources) = boot_source_files(vfs, dir, &crate::det::HashSet::default()) {
+        app_files.extend(boot_sources);
+    }
     let required_lib_files = required_ignored_lib_files(vfs, dir, app_files, &ignored_lib_file);
+    let required_lib_set: crate::det::HashSet<PathBuf> = required_lib_files.iter().cloned().collect();
     // Last, so a file a support root already reached is ingested once.
     support_batches.push((
         String::new(),
@@ -1734,7 +1756,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                 && sub != "extras"
                 && !gem_libs.iter().any(|lib| support_dir.starts_with(lib));
             let (ingested, mut aliases) = super::inherited_alias::capturing(|| {
-                if autoloaded {
+                if autoloaded || required_lib_set.contains(&entry) {
                     super::library_class::ingest_app_library_classes(&source, &path_str)
                 } else {
                     ingest_library_classes(&source, &path_str)
@@ -2382,30 +2404,76 @@ end
                 }
             }
         }
-        // App-defined config keys — `config.app_version = …` in
-        // application.rb or an initializer, read back as
-        // `Rails.application.config.app_version`. Rails' config object
-        // takes arbitrary keys, so the assignment IS the definition;
-        // each becomes a reader on this reopen and `lower::config_reader`
-        // rewrites the reads. Framework keys are skipped: they either
-        // already have a synthesized reader above (`time_zone`) or are
-        // the railtie noise ingest deliberately does not model.
+        // App-defined config keys — `config.app_version = …` / `config.x.* = …`
+        // in application.rb, config/environments/<env>.rb, or an initializer,
+        // read back as `Rails.application.config.<key>`. Rails' config object
+        // takes arbitrary keys, so the assignment IS the definition; each
+        // becomes a reader on this reopen and `lower::config_reader` rewrites
+        // the reads. Framework keys are skipped: they either already have a
+        // synthesized reader above (`time_zone`) or are the railtie noise
+        // ingest deliberately does not model.
         {
-            let mut sources: Vec<(String, Vec<u8>)> = vec![(
-                dir.join("config/application.rb").display().to_string(),
-                source.clone(),
-            )];
+            let app_path = dir.join("config/application.rb").display().to_string();
+            let mut initializers: Vec<(String, Vec<u8>)> = Vec::new();
             let init_dir = dir.join("config/initializers");
             if vfs.is_dir(&init_dir) {
                 for entry in read_rb_files(vfs, &init_dir)? {
                     if let Ok(bytes) = vfs.read(&entry) {
-                        sources.push((entry.display().to_string(), bytes));
+                        initializers.push((entry.display().to_string(), bytes));
                     }
                 }
             }
-            let mut assignments: Vec<(Vec<String>, String)> = Vec::new();
-            for (path, bytes) in &sources {
-                assignments.extend(extract_config_assignments(bytes, path));
+            let env_dir = dir.join("config/environments");
+            let mut environments: Vec<(String, String, Vec<u8>)> = Vec::new();
+            if vfs.is_dir(&env_dir) {
+                let mut paths = read_rb_files(vfs, &env_dir)?;
+                paths.sort();
+                for entry in paths {
+                    if let Some(env) = entry.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                        && let Ok(bytes) = vfs.read(&entry)
+                    {
+                        environments.push((env, entry.display().to_string(), bytes));
+                    }
+                }
+            }
+            fn prog_contains_def(prog: &str) -> bool {
+                struct HasDef(bool);
+                impl<'pr> ruby_prism::Visit<'pr> for HasDef {
+                    fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {
+                        self.0 = true;
+                    }
+                }
+                let parsed = ruby_prism::parse(prog.as_bytes());
+                let mut v = HasDef(false);
+                ruby_prism::Visit::visit(&mut v, &parsed.node());
+                v.0
+            }
+            // Collect all distinct keys across application.rb, environments/*.rb,
+            // and initializers/*.rb in discovery order. Skip environment-only
+            // entries whose program contains a nested `def` (test-only mocks
+            // that cannot be represented in method IR on any target).
+            let mut all_assignments: Vec<(Vec<String>, String)> = Vec::new();
+            let app_assignments = extract_config_assignments(&source, &app_path);
+            all_assignments.extend(app_assignments.iter().cloned());
+            for (_, path, bytes) in &environments {
+                for (segments, value) in extract_config_assignments(bytes, path) {
+                    if setting_program(bytes, path, &segments)
+                        .is_some_and(|p| !prog_contains_def(&p))
+                    {
+                        all_assignments.push((segments, value));
+                    }
+                }
+            }
+            for (path, bytes) in &initializers {
+                all_assignments.extend(extract_config_assignments(bytes, path));
+            }
+            let mut unique_keys: Vec<(Vec<String>, String)> = Vec::new();
+            let mut seen_names: crate::det::HashSet<String> = crate::det::HashSet::default();
+            for (segments, value) in &all_assignments {
+                let name = segments.join("_");
+                if seen_names.insert(name) {
+                    unique_keys.push((segments.clone(), value.clone()));
+                }
             }
             // ONCE PER PROCESS. An initializer runs at boot, so the
             // value an assignment writes is built one time and every
@@ -2419,29 +2487,72 @@ end
             // pool it could see, never saw the tasks.
             //
             // Three methods per leaf. `<key>__build` is the expression
-            // verbatim (app code; the analyzer types it, and
-            // `lower::config_reader` reads the reader's type off it).
+            // (or per-environment program in Rails boot order: application ->
+            // environment -> initializers), typed by the analyzer so
+            // `lower::config_reader` reads the reader's type off it.
             // `<key>` builds once under the lock into a per-key slot and
-            // answers it. `<key>=` is the write a test makes
-            // (campfire's `test_helper` replaces the pool before every
-            // test). The slot is a one-element Array constant, not an
-            // ivar: `Rails.application` constructs its object per call,
-            // so instance state would not survive two reads — and the
-            // single-element-Array holder is the shape every stub slot
-            // in the runtime already uses, typed by its push on spinel.
+            // answers it. `<key>=` is the write a test makes.
             let mut slots: Vec<(String, String)> = Vec::new();
-            for (segments, value) in &assignments {
+            for (segments, raw_value) in &unique_keys {
                 let name = segments.join("_");
                 if FRAMEWORK_CONFIG_KEYS.contains(&name.as_str())
                     || methods.iter().any(|m| m.name.as_str() == name)
                 {
                     continue;
                 }
+                let app_prog = setting_program(&source, &app_path, segments);
+                let env_progs: Vec<(&str, String)> = environments
+                    .iter()
+                    .filter_map(|(env, path, bytes)| {
+                        setting_program(bytes, path, segments)
+                            .filter(|p| !prog_contains_def(p))
+                            .map(|p| (env.as_str(), p))
+                    })
+                    .collect();
+                let init_progs: Vec<String> = initializers
+                    .iter()
+                    .filter_map(|(path, bytes)| setting_program(bytes, path, segments))
+                    .collect();
+                // Keep single-source application/initializer assignments in their
+                // direct expression form when no environment file overrides them,
+                // so type inference stays exact (no `| nil` widening).
+                let single_non_env = env_progs.is_empty()
+                    && ((app_prog.is_some() && init_progs.is_empty())
+                        || (app_prog.is_none() && init_progs.len() == 1));
+                let (helpers, build_body) = if single_non_env {
+                    (String::new(), format!("  {raw_value}"))
+                } else {
+                    let mut helpers = String::new();
+                    let mut source_call = |program: String| {
+                        let index = helpers.matches("\ndef ").count() + usize::from(helpers.starts_with("def "));
+                        helpers.push_str(&format!("def {name}__from_{index}(__value)\n{program}__value\nend\n"));
+                        format!("{name}__from_{index}")
+                    };
+                    let from_app = app_prog.map(&mut source_call);
+                    let mut arms = String::new();
+                    for (env, prog) in env_progs {
+                        let helper = source_call(prog);
+                        arms.push_str(&format!("  when {env:?}\n    __value = {helper}(__value)\n"));
+                    }
+                    let from_inits: Vec<String> = init_progs.into_iter().map(&mut source_call).collect();
+                    let mut body = match from_app {
+                        Some(helper) => format!("  __value = {helper}(nil)\n"),
+                        None => String::from("  __value = nil\n"),
+                    };
+                    if !arms.is_empty() {
+                        body.push_str(&format!("  case Rails.env.to_s\n{arms}  end\n"));
+                    }
+                    for helper in from_inits {
+                        body.push_str(&format!("  __value = {helper}(__value)\n"));
+                    }
+                    body.push_str("  __value");
+                    (helpers, body)
+                };
                 let slot = format!("{}_SLOT", name.to_uppercase());
                 if let Ok(mut synth) = crate::runtime_src::parse_methods(&format!(
-                    "def {name}__build\n  {value}\nend\n\
-                     def {name}\n  slot = {slot}\n  CONFIG_LOCK.synchronize do\n    slot.push({name}__build) if slot.empty?\n  end\n  slot[0]\nend\n\
-                     def {name}=(value)\n  CONFIG_LOCK.synchronize do\n    {slot}.clear\n    {slot}.push(value)\n  end\n  value\nend\n"
+                    "{helpers}def {name}__build\n{build_body}\nend\n\
+                     def {name}\n  slot = {slot}\n  if slot.empty?\n    if CONFIG_LOCK.owned?\n      slot.push({name}__build)\n    else\n      CONFIG_LOCK.synchronize do\n        slot.push({name}__build) if slot.empty?\n      end\n    end\n  end\n  slot[0]\nend\n\
+                     def {name}=(value)\n  if CONFIG_LOCK.owned?\n    {slot}.clear\n    {slot}.push(value)\n  else\n    CONFIG_LOCK.synchronize do\n      {slot}.clear\n      {slot}.push(value)\n    end\n  end\n  value\nend\n"
                 )) {
                     methods.append(&mut synth);
                     slots.push((name, slot));
@@ -2473,12 +2584,15 @@ end
             {
                 use std::collections::BTreeMap;
                 let mut groups: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
-                for (segments, _) in &assignments {
+                for (segments, _) in &unique_keys {
                     if segments.len() >= 2 {
-                        groups
+                        let entry = groups
                             .entry(segments[..segments.len() - 1].to_vec())
-                            .or_default()
-                            .push(segments[segments.len() - 1].clone());
+                            .or_default();
+                        let leaf = &segments[segments.len() - 1];
+                        if !entry.contains(leaf) {
+                            entry.push(leaf.clone());
+                        }
                     }
                 }
                 let prefixes: Vec<Vec<String>> = groups.keys().cloned().collect();
@@ -2635,6 +2749,8 @@ end
     // `config/database.yml`'s `pragmas:`, run on each connection after
     // the Db shim's own (see `database_yml`).
     app.database_pragmas = super::database_yml::database_pragmas(vfs, dir);
+    app.database_pragma_options = super::database_yml::database_pragma_options(vfs, dir);
+    app.database_timeouts = super::database_yml::database_timeouts(vfs, dir);
     // Its pool size, the connections a test's threads can hold at once.
     app.database_pool_sizes = super::database_yml::database_pool_sizes(vfs, dir);
     // Its configurations, resolved at build time; registered as a source
@@ -3101,7 +3217,7 @@ end
     // The rest of `test/test_helpers/` and `test/support/`: modules one test
     // class includes itself (or calls directly by constant name), plus any
     // top-level helper module defined directly in `test/test_helper.rb`.
-    let included_test_helpers = ingest_included_test_helper_files(vfs, dir, &shared_test_helpers, &test_files)?;
+    let included_test_helpers = ingest_included_test_helper_files(vfs, dir, &shared_test_helpers.modules, &test_files)?;
     // The app-wide `setup` and `teardown` the same file declares — see
     // `ingest_test_case_setup` / `ingest_test_case_teardown`.
     let (test_case_setup, test_case_teardown): (Option<crate::expr::Expr>, Option<crate::expr::Expr>) = {
@@ -3167,15 +3283,16 @@ end
                         continue;
                     }
                     let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
-                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
+                    let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                     splice_test_helpers(&mut tm, &helpers);
                     carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
+                    carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
                     // The helper's other classes ride along, the reopened
                     // Rails bases among them: a module they include for
                     // every test case is spliced, not emitted, so the
                     // `include` would name nothing.
                     for ic in &mut tm.inner_classes {
-                        let keep: Vec<bool> = ic.includes.iter().map(|i| !shared_test_helpers.iter().any(|lc| &lc.name == i)).collect();
+                        let keep: Vec<bool> = ic.includes.iter().map(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i)).collect();
                         let mut k = keep.iter();
                         ic.includes.retain(|_| *k.next().unwrap_or(&true));
                         if ic.include_spans.len() == keep.len() {
@@ -3324,7 +3441,7 @@ end
                 // A module every test case already includes, included
                 // again: a no-op in Ruby, and spliced rather than
                 // carried here, so the `include` would name nothing.
-                tm.includes.retain(|i| !shared_test_helpers.iter().any(|lc| &lc.name == i));
+                tm.includes.retain(|i| !shared_test_helpers.modules.iter().any(|lc| &lc.name == i));
                 // The app-wide setup and teardown first: what they call is
                 // reached, so the helper splice below copies it.
                 if let Some(case_setup) = &test_case_setup {
@@ -3339,10 +3456,11 @@ end
                 // a name they define is not copied over from those.
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
                 let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
-                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers, &modules);
+                let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                 splice_test_helpers(&mut tm, &helpers);
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
                 carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
+                carry_shared_helper_nested_classes(&mut tm, &shared_test_helpers.nested);
                 app.test_modules.push(tm);
             }
         }
@@ -3380,6 +3498,11 @@ end
             if let Some(expr) =
                 unwrap_or_record(ingest_ruby_program(&source, &seeds_path.display().to_string()))?
             {
+                let mut expr = expr;
+                if let Some(helpers) = super::seed_helpers::hoist(&mut expr) {
+                    app.seed_helper_spans = helpers.methods.iter().map(|m| if m.name_span.is_synthetic() { m.body.span } else { m.name_span }).collect();
+                    app.library_classes.push(helpers);
+                }
                 app.seeds = Some(expr);
             }
         }
@@ -3593,6 +3716,11 @@ end
     catalog.available_unknown = available_unknown;
     catalog.field_error_proc = field_error_proc_file(vfs, dir);
     catalog.escape_js_separators = read_escape_js_separators(vfs, dir);
+    let customize_full = read_i18n_customize_full_message(vfs, dir);
+    catalog.customize_full_message = customize_full;
+    for other in &mut catalog.others {
+        other.customize_full_message = customize_full;
+    }
     catalog.plurals = plural_rules(vfs, dir, app.gem_lock.as_ref(), &catalog);
     catalog.freeze();
     // Shared, not copied, by the analyzer and the lowerings that read it:
@@ -3939,6 +4067,8 @@ end
         &concerns,
         &concern_deps,
     );
+    let mut carried_blocks = super::included_blocks::Carried::default();
+    super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     super::thread_mattr::lower_thread_mattr(&mut app);
     // Alba declarations become ordinary property-reading methods before
     // inference; validate complete original resource bodies, not just IR.
@@ -4020,6 +4150,8 @@ end
     super::channel_callbacks::lower_channel_callbacks(&mut app);
     super::channel_callbacks::lower_channel_names(&mut app);
     super::on_load_reopen::apply_pending(&mut app);
+    // The blocks of what an `on_load` hook or another class's body included since.
+    super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     class_methods_includes(&mut app, &mut concern_class_method_spans);
     splice_concerns_into_models(&mut app, &concern_class_method_spans, &hook_include_hops);
     splice_concern_class_methods_into_includers(&mut app, &concern_class_method_spans);
@@ -4288,6 +4420,7 @@ end
     crate::lower::controller_test_case::prepare(&mut app);
     // Before the body statements, which ask whether a class-side writer
     // the class body writes through is defined.
+    super::included_blocks::finish(&mut app, &carried_blocks);
     super::hook_class_attribute::expand(&mut app);
     super::aliased_includes::resolve(&mut app);
     // Between the two: a class body's `respond_to?(:status=)` asks for the writers just made, and the settled branch's writes join the body statements.
@@ -5334,6 +5467,7 @@ fn splice_concerns_into_models_named(
 
     let dependencies = concern_dependencies(app, carriers);
     let facts = super::gem_hooks::Facts::of(app);
+    let mut model_blocks: Vec<(crate::ident::ClassId, crate::app::IncludedBlock)> = Vec::new();
 
     let known_modules: crate::det::HashSet<String> = app
         .library_classes
@@ -5604,6 +5738,7 @@ fn splice_concerns_into_models_named(
                 _ => None,
             };
             let mut items: Vec<ModelBodyItem> = Vec::new();
+            let mut run_order: Vec<crate::ident::ClassId> = Vec::new();
             if prepended {
                 // Ruby runs a multi-argument `prepend A, B` from the last
                 // argument back (B's `prepend_features`, then A's), so their
@@ -5615,6 +5750,7 @@ fn splice_concerns_into_models_named(
                         continue;
                     }
                     spliced.insert(id.clone());
+                    run_order.push(id.clone());
                     let plain: &[ModelBodyItem] =
                         app.concern_prepended_items.get(id).map_or(&[], Vec::as_slice);
                     for item in plain {
@@ -5755,6 +5891,7 @@ fn splice_concerns_into_models_named(
                     defined: &crate::det::HashSet<String>,
                     literals: &crate::det::HashMap<crate::ident::ClassId, Vec<(crate::ident::Symbol, crate::expr::Expr)>>,
                     spliced: &mut crate::det::HashSet<crate::ident::ClassId>,
+                    run_order: &mut Vec<crate::ident::ClassId>,
                     concern_seeded: &mut crate::det::HashSet<crate::ident::Symbol>,
                     model_class_attr_defaults: &mut indexmap::IndexMap<crate::ident::Symbol, crate::expr::Expr>,
                     out: &mut Vec<ModelBodyItem>,
@@ -5780,12 +5917,14 @@ fn splice_concerns_into_models_named(
                                 defined,
                                 literals,
                                 spliced,
+                                run_order,
                                 concern_seeded,
                                 model_class_attr_defaults,
                                 out,
                             );
                         }
                     }
+                    run_order.push(id.clone());
                     // Ordinary (non-deferred) module-body ancestors enter this
                     // model's ancestry via `append_features` without replaying
                     // their hooks onto the model.
@@ -6001,6 +6140,7 @@ fn splice_concerns_into_models_named(
                                 defined,
                                 literals,
                                 spliced,
+                                run_order,
                                 concern_seeded,
                                 model_class_attr_defaults,
                                 out,
@@ -6044,6 +6184,7 @@ fn splice_concerns_into_models_named(
                                 defined,
                                 literals,
                                 spliced,
+                                run_order,
                                 concern_seeded,
                                 model_class_attr_defaults,
                                 out,
@@ -6068,10 +6209,39 @@ fn splice_concerns_into_models_named(
                         &defined,
                         &literals,
                         &mut spliced,
+                        &mut run_order,
                         &mut concern_seeded,
                         &mut model.class_attr_defaults,
                         &mut items,
                     );
+                }
+            }
+            let written = |at: &crate::span::Span| {
+                let path = super::sources::path_of(at.file);
+                let text = path.and_then(|path| super::sources::with_text(&path, |text| text.get(at.start as usize..at.end as usize).map(str::to_string)));
+                text.flatten().is_some_and(|text| text.starts_with("include") || text.starts_with("prepend"))
+            };
+            if let Some(at) = seed_at.filter(|at| !at.is_synthetic() && written(at)) {
+                let outer = model_blocks.iter().position(|(m, block)| *m == model_name && block.part.contains(at));
+                let place = match outer {
+                    Some(k) => {
+                        let (model, block) = model_blocks[k].clone();
+                        let below = crate::span::Span { start: at.start, ..block.part };
+                        model_blocks[k].1.part.end = at.start;
+                        model_blocks.insert(k + 1, (model, crate::app::IncludedBlock { part: below, ..block }));
+                        Some((k + 1, block.at))
+                    }
+                    None if at.file == model.span.file => Some((model_blocks.len(), at)),
+                    None => None,
+                };
+                if let Some((k, at)) = place {
+                    let hook = if prepended { "prepended" } else { "included" };
+                    let ran: Vec<_> = run_order
+                        .iter()
+                        .flat_map(|id| super::included_blocks::block_spans(&app.library_classes, id, hook))
+                        .map(|part| (model_name.clone(), crate::app::IncludedBlock { part, at }))
+                        .collect();
+                    model_blocks.splice(k..k, ran);
                 }
             }
             if items.is_empty() {
@@ -6080,6 +6250,12 @@ fn splice_concerns_into_models_named(
             }
             model.body.splice(i + 1..i + 1, items);
             i += 1;
+        }
+    }
+    for (model, block) in model_blocks {
+        let blocks = app.included_blocks.entry(model).or_default();
+        if !blocks.contains(&block) {
+            blocks.push(block);
         }
     }
 }
@@ -13704,7 +13880,7 @@ pub(super) fn append_concern_items(
     keep: impl Fn(&crate::ident::ClassId) -> bool,
 ) -> Vec<(crate::ident::ClassId, Vec<super::library_class::ConcernEnumDecl>)> {
     use super::library_class::ConcernModelScan;
-    let ConcernModelScan { items, enums, guarded, class_attrs, prepended, hook_aliases, hook_definers } = scan;
+    let ConcernModelScan { items, enums, guarded, class_attrs, prepended, hook_aliases, hook_definers, dropped } = scan;
     // A guarded item's `at` counts the unconditional items before it in
     // its own file; offset it by what earlier files already hold.
     for (id, items) in guarded.into_iter().filter(|(id, _)| keep(id)) {
@@ -13721,6 +13897,9 @@ pub(super) fn append_concern_items(
     }
     for (id, calls) in hook_aliases.into_iter().filter(|(id, _)| keep(id)) {
         app.concern_hook_aliases.entry(id).or_default().extend(calls);
+    }
+    for (id, spans) in dropped.into_iter().filter(|(id, _)| keep(id)) {
+        app.concern_dropped.entry(id).or_default().extend(spans);
     }
     for (id, definers) in hook_definers.into_iter().filter(|(id, _)| keep(id)) {
         app.concern_hook_definers.entry(id).or_default().extend(definers);
@@ -14067,19 +14246,79 @@ fn boot_required_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Files in a directory `config.autoload_lib(ignore:)` names that the
-/// app's own Ruby loads with a literal top-level `require_relative`, or
-/// with `require` through `lib/`, which Rails puts on the load path, and
-/// the files those load in turn, sorted.
+/// Extract a literal app-relative path from a top-level
+/// `require Rails.root.join("a", "b.rb")(.to_s)` call.
+fn literal_rails_root_require(call: &ruby_prism::CallNode<'_>) -> Option<String> {
+    if call.receiver().is_some()
+        || call.block().is_some()
+        || super::util::constant_id_str(&call.name()) != "require"
+    {
+        return None;
+    }
+    let args: Vec<_> = call.arguments().map(|a| a.arguments().iter().collect()).unwrap_or_default();
+    let [one] = args.as_slice() else { return None };
+    let join_call = match one.as_call_node() {
+        Some(c)
+            if super::util::constant_id_str(&c.name()) == "to_s"
+                && c.arguments().is_none()
+                && c.block().is_none() =>
+        {
+            c.receiver()?.as_call_node()?
+        }
+        Some(c) => c,
+        None => return None,
+    };
+    if super::util::constant_id_str(&join_call.name()) != "join" || join_call.block().is_some() {
+        return None;
+    }
+    let root_call = join_call.receiver()?.as_call_node()?;
+    if super::util::constant_id_str(&root_call.name()) != "root"
+        || root_call.arguments().is_some()
+        || root_call.block().is_some()
+    {
+        return None;
+    }
+    let recv = root_call.receiver()?;
+    let is_rails = recv
+        .as_constant_read_node()
+        .is_some_and(|c| super::util::constant_id_str(&c.name()) == "Rails")
+        || recv.as_constant_path_node().is_some_and(|p| {
+            p.parent().is_none() && p.name().is_some_and(|n| super::util::constant_id_str(&n) == "Rails")
+        });
+    if !is_rails {
+        return None;
+    }
+    let raw_segs: Vec<String> = join_call
+        .arguments()?
+        .arguments()
+        .iter()
+        .map(|arg| super::util::string_value(&arg))
+        .collect::<Option<Vec<_>>>()?;
+    if raw_segs.iter().any(|s| s.starts_with('/')) {
+        return None;
+    }
+    let segs: Vec<String> = raw_segs.into_iter().filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return None;
+    }
+    Some(segs.join("/"))
+}
+
+/// Files outside the autoloaded roots — either in a directory
+/// `config.autoload_lib(ignore:)` names or in another in-app directory — that
+/// the app's own Ruby loads with a literal top-level `require_relative`,
+/// `require` through `lib/`, or `require Rails.root.join(...)(.to_s)`, and the
+/// files those load in turn, sorted.
 ///
-/// Zeitwerk neither autoloads nor eager loads an ignored file, but Ruby
-/// still loads it when a model requires it, so its constants are defined
-/// for the whole process once the model is. A file nothing requires stays
-/// out of the app.
+/// Zeitwerk neither autoloads nor eager loads such files, but Ruby still loads
+/// them when a model or service requires them, so their constants are defined
+/// for the whole process once the requiring file loads. A file nothing requires
+/// stays out of the app.
 ///
-/// A target must be an existing `.rb` file inside the app, reached
-/// without a symbolic link. A required file outside the ignored
-/// directories is left to the walk that already reads it.
+/// A target must be an existing `.rb` file inside the app, reached without a
+/// symbolic link. Files under already-walked or non-library roots (`app/`,
+/// non-ignored `lib/`, `config/`, `db/`, `test/`, `spec/`, `vendor/`) are left
+/// to the walks that handle them.
 fn required_ignored_lib_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
@@ -14087,10 +14326,12 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
     ignored_lib_file: &dyn Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
     let lib = dir.join("lib");
+    let excluded_roots = ["app", "lib", "config", "db", "test", "spec", "vendor"].map(|name| dir.join(name));
     let mut out: Vec<PathBuf> = Vec::new();
     let mut pending = app_files;
     pending.sort();
     pending.dedup();
+    let initial_files: crate::det::HashSet<PathBuf> = pending.iter().cloned().collect();
     while let Some(file) = pending.pop() {
         let Ok(source) = vfs.read(&file) else { continue };
         if !source.windows(7).any(|w| w == b"require") {
@@ -14099,18 +14340,26 @@ fn required_ignored_lib_files<V: Vfs + ?Sized>(
         let parsed = super::prism::parse_silent(&source);
         let Some(program) = parsed.node().as_program_node() else { continue };
         for statement in program.statements().body().iter() {
-            let Some((request, relative)) =
-                statement.as_call_node().and_then(|call| super::file_program::literal_require(&call))
-            else {
-                continue;
-            };
-            let base = if relative { file.parent().unwrap_or(dir) } else { lib.as_path() };
+            let Some(call) = statement.as_call_node() else { continue };
+            let (base, request, allow_outside_lib) =
+                if let Some((request, relative)) = super::file_program::literal_require(&call) {
+                    let base = if relative { file.parent().unwrap_or(dir) } else { lib.as_path() };
+                    (base, request, relative)
+                } else if let Some(request) = literal_rails_root_require(&call) {
+                    (dir, request, true)
+                } else {
+                    continue;
+                };
             let Some(mut target) = normalize_engine_library_require(dir, base, &request) else { continue };
             if target.extension().is_none() {
                 target.set_extension("rb");
             }
+            let eligible = ignored_lib_file(&target)
+                || (allow_outside_lib
+                    && !initial_files.contains(&target)
+                    && !excluded_roots.iter().any(|root| target.starts_with(root)));
             if target.extension().is_some_and(|e| e == "rb")
-                && ignored_lib_file(&target)
+                && eligible
                 && !out.contains(&target)
                 && vfs.exists(&target)
                 && !vfs.is_dir(&target)
@@ -19696,8 +19945,12 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
     }
     // A reopened method whose `super` reaches a farther reopened base's
     // definition of the name (`IntegrationTest#value` calling
-    // `ActiveSupport::TestCase#value`): the splice copies the nearer one
-    // alone onto the test, so its `super` would have no target.
+    // `ActiveSupport::TestCase#value`): `splice_test_helpers` chains the
+    // call through a private `__super_<name>` copy whenever every calling
+    // definition in the chain has forwardable parameters and the farthest
+    // reopened base terminates without calling `super` again. Anything
+    // outside that (e.g., `super` in a parameter default, forwarding `...`,
+    // anonymous `&`, or a non-terminating chain) stays refused.
     let base = |lc: &LibraryClass| lc.name.0.as_str().trim_start_matches("::").to_string();
     // Only the definition the splice keeps: a base's last `def` of a name,
     // across its openings (`reopened` is in source order). A default runs
@@ -19714,27 +19967,75 @@ fn reopened_test_base_methods<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestRes
             if redefined {
                 continue;
             }
+            let mut chain: Vec<(String, &crate::dialect::MethodDef)> = Vec::new();
             let mut current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == base(lc)).map(|(_, parent)| parent.to_string());
             while let Some(name) = current.filter(|n| !n.is_empty()) {
-                if reopened.iter().any(|far| base(far) == name && far.methods.iter().any(|f| f.receiver == MethodReceiver::Instance && f.name == m.name)) {
+                if let Some(far_m) = reopened
+                    .iter()
+                    .rev()
+                    .filter(|far| base(far) == name)
+                    .find_map(|far| {
+                        far.methods
+                            .iter()
+                            .rev()
+                            .find(|f| f.receiver == MethodReceiver::Instance && f.name == m.name)
+                    })
+                {
+                    chain.push((name.clone(), far_m));
+                }
+                current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == name).map(|(_, parent)| parent.to_string());
+            }
+            if let Some((first_far_name, _)) = chain.first() {
+                let mut chainable = can_redirect_test_helper_super(m);
+                if chainable {
+                    let mut terminated = false;
+                    for (_, far_m) in &chain {
+                        if !reaches_super(far_m) {
+                            terminated = true;
+                            break;
+                        }
+                        if !can_redirect_test_helper_super(far_m) {
+                            chainable = false;
+                            break;
+                        }
+                    }
+                    chainable &= terminated;
+                }
+                if !chainable {
                     super::prism::push(crate::diagnostic::Diagnostic::unsupported(
                         m.name_span,
                         None,
                         "test helper super",
                         format!(
-                            "`{}#{}` calls `super` into `{name}#{}`, which test_helper.rb also reopens: each test gets the nearer method alone, so its `super` would reach nothing",
+                            "`{}#{}` calls `super` into `{first_far_name}#{}`, which test_helper.rb also reopens: each test gets the nearer method alone, so its `super` would reach nothing",
                             base(lc),
                             m.name.as_str(),
                             m.name.as_str()
                         ),
                     ));
-                    break;
                 }
-                current = RAILS_TEST_BASES.iter().find(|(b, _)| *b == name).map(|(_, parent)| parent.to_string());
             }
         }
     }
     Ok(ReopenedTestBases { bases: reopened, nested })
+}
+
+fn carry_shared_helper_nested_classes(
+    tm: &mut TestModule,
+    nested: &[(String, LibraryClass)],
+) {
+    if nested.is_empty() {
+        return;
+    }
+    let candidates: Vec<(&str, &LibraryClass)> = nested
+        .iter()
+        .filter(|(_, lc)| {
+            !tm.inner_classes.iter().any(|c| c.name == lc.name)
+                && !tm.constants.iter().any(|(n, _)| *n == lc.name.0)
+        })
+        .map(|(owner, lc)| (owner.as_str(), lc))
+        .collect();
+    carry_nested_classes_from_candidates(tm, &candidates);
 }
 
 /// Carry nested classes/structs defined inside reopened Rails test bases
@@ -19769,6 +20070,13 @@ fn carry_reopened_base_nested_classes(
         .filter(|(base, _)| ancestors.iter().any(|a| a == base))
         .map(|(base, lc)| (base.as_str(), lc))
         .collect();
+    carry_nested_classes_from_candidates(tm, &candidates);
+}
+
+fn carry_nested_classes_from_candidates(
+    tm: &mut TestModule,
+    candidates: &[(&str, &LibraryClass)],
+) {
     if candidates.is_empty() {
         return;
     }
@@ -20010,21 +20318,27 @@ fn is_context_free_helper_default(e: &crate::expr::Expr) -> bool {
     }
 }
 
+struct SharedTestHelpers {
+    modules: Vec<LibraryClass>,
+    nested: Vec<(String, LibraryClass)>,
+}
+
 fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
-) -> IngestResult<Vec<LibraryClass>> {
+) -> IngestResult<SharedTestHelpers> {
     let helper_files = test_helper_dir_files(vfs, dir)?;
     if helper_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
     }
 
     let wanted = test_case_wide_includes(vfs, dir)?;
     if wanted.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SharedTestHelpers { modules: Vec::new(), nested: Vec::new() });
     }
 
     let mut out: Vec<LibraryClass> = Vec::new();
+    let mut nested: Vec<(String, LibraryClass)> = Vec::new();
     for entry in helper_files {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         let Some(classes) =
@@ -20033,13 +20347,35 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
             continue;
         };
         for mut lc in classes {
-            if wanted.iter().any(|w| w == &lc.name.0) {
+            let name = lc.name.0.as_str().trim_start_matches("::").to_string();
+            if wanted.iter().any(|w| w.as_str().trim_start_matches("::") == name) {
                 for m in &mut lc.methods {
                     if m.params.iter().any(|p| p.from_kwrest || p.rest) {
                         restore_source_keywords(&mut m.params);
                     }
                 }
                 out.push(lc);
+                continue;
+            }
+            if let Some(owner) = wanted.iter().find(|w| {
+                let owner = w.as_str().trim_start_matches("::");
+                name.starts_with(owner) && name[owner.len()..].starts_with("::")
+            }) {
+                let owner_str = owner.as_str().trim_start_matches("::");
+                let prefix = format!("{owner_str}::");
+                let short = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+                let mut inner = lc;
+                inner.name = crate::ident::ClassId(Symbol::from(short.as_str()));
+                if let Some(parent) = &inner.parent {
+                    let p = parent.0.as_str().trim_start_matches("::");
+                    if let Some(rest) = p.strip_prefix(&prefix) {
+                        inner.parent = Some(crate::ident::ClassId(Symbol::from(rest)));
+                    }
+                }
+                for m in &mut inner.methods {
+                    restore_source_keywords(&mut m.params);
+                }
+                nested.push((owner_str.to_string(), inner));
             }
         }
     }
@@ -20051,7 +20387,7 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
             .position(|w| w == &lc.name.0)
             .unwrap_or(usize::MAX)
     });
-    Ok(out)
+    Ok(SharedTestHelpers { modules: out, nested })
 }
 
 /// Each `test/test_helpers/` or `test/support/` file that is not spliced into
@@ -20527,12 +20863,188 @@ fn splice_test_case_setup(tm: &mut TestModule, case_setup: &crate::expr::Expr) {
 /// The qualified one is rewritten to the bare one here rather than by
 /// keeping the module around, so there is exactly one definition of the
 /// value in the emitted file.
+fn calls_bare_super_expr(e: &crate::expr::Expr) -> bool {
+    let mut found = false;
+    fn walk(e: &crate::expr::Expr, found: &mut bool) {
+        if *found {
+            return;
+        }
+        if matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. }) {
+            *found = true;
+            return;
+        }
+        e.node.for_each_child(&mut |c| walk(c, found));
+    }
+    walk(e, &mut found);
+    found
+}
+
+fn can_redirect_test_helper_super(m: &crate::dialect::MethodDef) -> bool {
+    if m.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super) {
+        return false;
+    }
+    if m.has_anonymous_block || m.params.iter().any(|p| p.forwarding) {
+        return false;
+    }
+    if calls_bare_super_expr(&m.body)
+        && (m.unsupported_formals.is_some()
+            || m.params.iter().any(|p| p.name.as_str().is_empty()))
+    {
+        return false;
+    }
+    true
+}
+
+fn collect_test_helper_var_names(e: &crate::expr::Expr, out: &mut crate::det::HashSet<Symbol>) {
+    match &*e.node {
+        crate::expr::ExprNode::Var { name, .. }
+        | crate::expr::ExprNode::Let { name, .. } => {
+            out.insert(name.clone());
+        }
+        crate::expr::ExprNode::Assign { target, .. }
+        | crate::expr::ExprNode::OpAssign { target, .. } => {
+            if let crate::expr::LValue::Var { name, .. } = target {
+                out.insert(name.clone());
+            }
+        }
+        crate::expr::ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                if let crate::expr::LValue::Var { name, .. } = t {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        crate::expr::ExprNode::Lambda {
+            params,
+            rest_param,
+            extra_params,
+            block_param,
+            block_locals,
+            ..
+        } => {
+            for p in params {
+                out.insert(p.clone());
+            }
+            if let Some(r) = rest_param {
+                out.insert(r.clone());
+            }
+            for p in extra_params {
+                out.insert(p.name.clone());
+            }
+            if let Some(b) = block_param {
+                out.insert(b.clone());
+            }
+            for l in block_locals {
+                out.insert(l.clone());
+            }
+        }
+        crate::expr::ExprNode::BeginRescue { rescues, .. } => {
+            for c in rescues {
+                if let Some(v) = &c.binding {
+                    out.insert(v.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    e.node.for_each_child(&mut |c| collect_test_helper_var_names(c, out));
+}
+
+fn build_test_helper_super_forward(
+    winner: &crate::dialect::MethodDef,
+) -> Option<(Vec<crate::expr::Expr>, Option<crate::expr::Expr>, Option<Symbol>)> {
+    if !can_redirect_test_helper_super(winner) {
+        return None;
+    }
+    let span = winner.body.span;
+    let var = |n: &Symbol| {
+        crate::expr::Expr::new(
+            span,
+            crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() },
+        )
+    };
+    let mut forwarded = Vec::new();
+    let mut keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = Vec::new();
+    for p in &winner.params {
+        if p.name.as_str().is_empty() {
+            continue;
+        }
+        if (p.keyword && p.rest) || p.from_kwrest {
+            keywords.push((
+                crate::expr::Expr::new(span, crate::expr::ExprNode::KeywordSplat { value: var(&p.name) }),
+                crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil }),
+            ));
+        } else if p.keyword || p.from_keyword {
+            keywords.push((
+                crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: p.name.clone() } }),
+                var(&p.name),
+            ));
+        } else if p.rest {
+            forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Splat { value: var(&p.name) }));
+        } else {
+            forwarded.push(var(&p.name));
+        }
+    }
+    if !keywords.is_empty() {
+        forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: true }));
+    }
+    let (block, synth_block_param) = if let Some(bp) = winner.block_param.as_ref() {
+        (Some(var(&bp.name)), None)
+    } else {
+        let mut used: crate::det::HashSet<Symbol> = winner.params.iter().map(|p| p.name.clone()).collect();
+        collect_test_helper_var_names(&winner.body, &mut used);
+        for d in winner.params.iter().filter_map(|p| p.default.as_ref()) {
+            collect_test_helper_var_names(d, &mut used);
+        }
+        let bname = (1..64)
+            .map(|i| {
+                Symbol::from(if i == 1 {
+                    "__rh_super_block".to_string()
+                } else {
+                    format!("__rh_super_block{i}")
+                })
+            })
+            .find(|candidate| !used.contains(candidate))?;
+        (Some(var(&bname)), Some(bname))
+    };
+    Some((forwarded, block, synth_block_param))
+}
+
+fn redirect_test_helper_super(
+    e: &mut crate::expr::Expr,
+    target: &Symbol,
+    forwarded: &[crate::expr::Expr],
+    forwarded_block: Option<&crate::expr::Expr>,
+) {
+    e.node.for_each_child_mut(&mut |c| redirect_test_helper_super(c, target, forwarded, forwarded_block));
+    if let crate::expr::ExprNode::Super { args, block } = &mut *e.node {
+        let call_args = match args.take() {
+            Some(explicit) => explicit,
+            None => forwarded.to_vec(),
+        };
+        let call_block = block.take().or_else(|| forwarded_block.cloned());
+        *e.node = crate::expr::ExprNode::Send {
+            recv: None,
+            method: target.clone(),
+            args: call_args,
+            block: call_block,
+            parenthesized: true,
+        };
+    }
+}
+
 pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass]) {
     // Candidate pool: every shared instance method the class does not
     // already define itself (its own definition wins, as Ruby's class
-    // body beats an included module).
+    // body beats an included module). Farther definitions from distinct
+    // ancestors/modules are kept in `shadowed` so a nearer spliced helper
+    // calling `super` can chain to them via a private synthetic method.
     let mut pool: Vec<(&LibraryClass, &crate::dialect::MethodDef)> = Vec::new();
+    let mut shadowed: crate::det::HashMap<Symbol, Vec<(&LibraryClass, &crate::dialect::MethodDef)>> =
+        crate::det::HashMap::default();
+    let mut seen_owners: crate::det::HashMap<Symbol, Vec<String>> = crate::det::HashMap::default();
     for lc in helpers {
+        let owner_key = lc.name.0.as_str().trim_start_matches("::").to_string();
         for (i, m) in lc.methods.iter().enumerate() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
@@ -20547,14 +21059,41 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
             if tm.tests.iter().any(|t| t.name == m.name.as_str()) {
                 continue;
             }
-            // Not every module's definition of a name: the one that answers first (`helpers` is in lookup order)
-            // is the method, so a call reached through another helper cannot take a later module's.
+            // Multiple openings of the same class/module replace each other (never a `super` chain).
+            let owners = seen_owners.entry(m.name.clone()).or_default();
+            if owners.contains(&owner_key) {
+                continue;
+            }
+            owners.push(owner_key.clone());
+            // The first module/base in lookup order answers the name directly;
+            // farther distinct owners stay available for `super` chaining.
             if pool.iter().any(|(_, p)| p.name == m.name) {
+                shadowed.entry(m.name.clone()).or_default().push((lc, m));
                 continue;
             }
             pool.push((lc, m));
         }
     }
+
+    // Constants and nested classes defined directly on `tm` (before splicing):
+    // bare top-level constant reads inside a spliced helper (e.g. `Project.create!`
+    // spliced into a test class that defines `Project = Struct.new(...)`) must be
+    // rooted to `::Project` so `tm`'s local constant cannot shadow them.
+    let tm_local_consts: crate::det::HashSet<Symbol> = tm
+        .constants
+        .iter()
+        .map(|(n, _)| n.clone())
+        .chain(tm.inner_classes.iter().filter_map(|ic| {
+            ic.name
+                .0
+                .as_str()
+                .trim_start_matches("::")
+                .split("::")
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from)
+        }))
+        .collect();
 
     // Every name the class's OWN code mentions, as reachability roots.
     let mut wanted: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
@@ -20630,6 +21169,53 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
         }
         e.node.for_each_child_mut(&mut |c| rename_consts(c, renames));
     }
+    fn root_shadowed_consts(
+        e: &mut crate::expr::Expr,
+        tm_local: &crate::det::HashSet<Symbol>,
+        lc: &LibraryClass,
+        own_renames: &[(Symbol, Symbol)],
+    ) {
+        if let crate::expr::ExprNode::Const { path } = &mut *e.node
+            && let Some(first) = path.first()
+            && !first.as_str().is_empty()
+            && tm_local.contains(first)
+            && *first != lc.name.0
+            && !lc.constants.iter().any(|(c, _)| c == first)
+            && !own_renames.iter().any(|(from, to)| from == first || to == first)
+        {
+            path.insert(0, Symbol::from(""));
+            e.span = crate::span::Span::synthetic();
+        }
+        e.node.for_each_child_mut(&mut |c| root_shadowed_consts(c, tm_local, lc, own_renames));
+    }
+    let prepare_copy = |lc: &LibraryClass, src: &crate::dialect::MethodDef| -> crate::dialect::MethodDef {
+        let mut copy = src.clone();
+        copy.enclosing_class = Some(tm.name.0.clone());
+        let own = &renames[helpers.iter().position(|h| std::ptr::eq(h, lc)).unwrap_or(0)];
+        if !own.is_empty() {
+            rename_consts(&mut copy.body, own);
+            for p in &mut copy.params {
+                if let Some(d) = p.default.as_mut() {
+                    rename_consts(d, own);
+                }
+            }
+        }
+        if !tm_local_consts.is_empty() {
+            root_shadowed_consts(&mut copy.body, &tm_local_consts, lc, own);
+            for p in &mut copy.params {
+                if let Some(d) = p.default.as_mut() {
+                    root_shadowed_consts(d, &tm_local_consts, lc, own);
+                }
+            }
+        }
+        copy
+    };
+    let mut used_method_names: crate::det::HashSet<Symbol> = tm
+        .helpers
+        .iter()
+        .map(|h| h.name.clone())
+        .chain(pool.iter().map(|(_, m)| m.name.clone()))
+        .collect();
     let mut taken: Vec<crate::dialect::MethodDef> = Vec::new();
     loop {
         let mut grew = false;
@@ -20638,18 +21224,89 @@ pub(super) fn splice_test_helpers(tm: &mut TestModule, helpers: &[LibraryClass])
                 continue;
             }
             collect_method(m, &mut wanted, &mut consts);
-            let mut m = (*m).clone();
-            m.enclosing_class = Some(tm.name.0.clone());
-            let own = &renames[helpers.iter().position(|h| std::ptr::eq(h, *lc)).unwrap_or(0)];
-            if !own.is_empty() {
-                rename_consts(&mut m.body, own);
-                for p in &mut m.params {
-                    if let Some(d) = p.default.as_mut() {
-                        rename_consts(d, own);
+            let mut copy = prepare_copy(lc, m);
+            let mut chained_copies: Vec<crate::dialect::MethodDef> = Vec::new();
+            if calls_super(&copy.body)
+                && let Some(far_chain) = shadowed.get(&m.name)
+                && !far_chain.is_empty()
+                && can_redirect_test_helper_super(&copy)
+            {
+                // Verify the farther chain terminates cleanly before rewriting `super`.
+                let mut usable = 0usize;
+                let mut terminated = false;
+                for (_, far_m) in far_chain {
+                    usable += 1;
+                    let far_has_super = calls_super(&far_m.body)
+                        || far_m.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super);
+                    if !far_has_super {
+                        terminated = true;
+                        break;
+                    }
+                    if !can_redirect_test_helper_super(far_m) {
+                        break;
+                    }
+                }
+                if terminated {
+                    let mut links: Vec<crate::dialect::MethodDef> = Vec::with_capacity(usable + 1);
+                    links.push(copy);
+                    for (far_lc, far_m) in &far_chain[..usable] {
+                        collect_method(far_m, &mut wanted, &mut consts);
+                        links.push(prepare_copy(far_lc, far_m));
+                    }
+                    let mut targets: Vec<Symbol> = Vec::with_capacity(usable);
+                    let mut ok = true;
+                    for _ in 0..usable {
+                        let Some(target) = (1..64)
+                            .map(|depth| {
+                                Symbol::from(format!(
+                                    "__super{}_{}",
+                                    if depth == 1 { String::new() } else { depth.to_string() },
+                                    m.name.as_str()
+                                ))
+                            })
+                            .find(|t| !used_method_names.contains(t))
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        used_method_names.insert(target.clone());
+                        targets.push(target);
+                    }
+                    if ok {
+                        for idx in 0..usable {
+                            if let Some((forwarded, block, synth_block_param)) =
+                                build_test_helper_super_forward(&links[idx])
+                            {
+                                if let Some(bname) = synth_block_param {
+                                    links[idx].block_param =
+                                        Some(crate::dialect::Param::positional(bname));
+                                }
+                                redirect_test_helper_super(
+                                    &mut links[idx].body,
+                                    &targets[idx],
+                                    &forwarded,
+                                    block.as_ref(),
+                                );
+                                links[idx + 1].name = targets[idx].clone();
+                                links[idx + 1].visibility =
+                                    crate::dialect::MethodVisibility::Private;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        let mut iter = links.into_iter();
+                        copy = iter.next().unwrap();
+                        chained_copies.extend(iter);
+                    } else {
+                        copy = prepare_copy(lc, m);
                     }
                 }
             }
-            taken.push(m);
+            taken.push(copy);
+            taken.extend(chained_copies);
             grew = true;
         }
         if !grew {
@@ -21657,6 +22314,52 @@ fn read_escape_js_separators<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
         }
     }
     escape
+}
+
+/// `config.active_model.i18n_customize_full_message = true` / `false` or
+/// `ActiveModel::Error.i18n_customize_full_message = true` / `false`.
+pub(super) fn i18n_customize_full_message_line(line: &str) -> Option<bool> {
+    let rest = line
+        .strip_prefix("Rails.application.config.active_model.i18n_customize_full_message")
+        .or_else(|| line.strip_prefix("config.active_model.i18n_customize_full_message"))
+        .or_else(|| line.strip_prefix("::ActiveModel::Error.i18n_customize_full_message"))
+        .or_else(|| line.strip_prefix("ActiveModel::Error.i18n_customize_full_message"))?;
+    let rest = rest.split('#').next().unwrap_or("");
+    let value = rest.trim().strip_prefix('=')?.trim();
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn read_i18n_customize_full_message<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> bool {
+    let code_lines = |bytes: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.starts_with('#'))
+            .collect()
+    };
+    let mut files: Vec<Vec<String>> = Vec::new();
+    if let Ok(source) = vfs.read(&dir.join("config/application.rb")) {
+        files.push(code_lines(&source));
+    }
+    let init_dir = dir.join("config/initializers");
+    if vfs.is_dir(&init_dir) {
+        for path in read_rb_files(vfs, &init_dir).unwrap_or_default() {
+            if let Ok(source) = vfs.read(&path) {
+                files.push(code_lines(&source));
+            }
+        }
+    }
+    let mut customize = false;
+    for line in files.iter().flatten() {
+        if let Some(v) = i18n_customize_full_message_line(line) {
+            customize = v;
+        }
+    }
+    customize
 }
 
 #[cfg(all(test, unix))]

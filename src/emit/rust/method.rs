@@ -1095,6 +1095,7 @@ mod tests {
             includes: vec![],
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods: vec![callee, forwarder],
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
