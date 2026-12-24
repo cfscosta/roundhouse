@@ -3186,6 +3186,12 @@ fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<S
         requires.extend(nested_names_in_paths(outer, &header, &names).into_iter()
             .filter(|name| name.as_str() != kid.name.0.as_str()));
     }
+    // Not so for a namespace that assigns a segment of this kid's name: the kid's header looks that constant up.
+    let name = kid.name.0.as_str();
+    requires.extend(name.match_indices("::").filter_map(|(end, _)| {
+        let (owner, _) = name[..end].rsplit_once("::")?;
+        (names.contains(owner) && program_writes_constant(&name[..end], kids.iter().copied())).then(|| owner.to_string())
+    }));
     requires
 }
 
@@ -3481,6 +3487,31 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
     if between.is_empty() || opens("module") || opens("class") {
         return block;
     }
+    // Not `module Parts` for a segment the program assigns (`Parts = Gizmo`): Ruby finds the class it holds there, a TypeError.
+    let alias = (0..between.len())
+        .find(|&i| program_writes_constant(&format!("{parent}::{}", between[..=i].join("::")), classes))
+        .unwrap_or(between.len());
+    let (between, path) = between.split_at(alias);
+    let block = if path.is_empty() {
+        block
+    } else {
+        let simple = segments[segments.len() - 1];
+        let names_it = |rest: &str| rest.strip_prefix(simple).is_some_and(|after| after.is_empty() || after.starts_with([' ', ';']));
+        let path = path.join("::");
+        // Not the first line alone: a `Data.define` class is assigned, then reopened.
+        block
+            .lines()
+            .map(|line| match line.split_once(' ') {
+                Some((keyword @ ("class" | "module"), rest)) if names_it(rest) => format!("{keyword} {path}::{rest}"),
+                _ if line.starts_with(&format!("{simple} = ")) => format!("{path}::{line}"),
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if between.is_empty() {
+        return block;
+    }
     let mut out = String::new();
     let mut name = parent.to_string();
     for (i, seg) in between.iter().enumerate() {
@@ -3497,6 +3528,16 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
         }
     }
     out
+}
+
+fn program_writes_constant<'a>(name: &str, classes: impl IntoIterator<Item = &'a LibraryClass>) -> bool {
+    let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
+    classes.into_iter().any(|class| {
+        class.constants.iter().any(|(constant, _)| {
+            (class.name.0.as_str() == owner && constant.as_str() == last)
+                || (class.is_file_constants() && constant.as_str() == name)
+        })
+    })
 }
 
 /// Every constant the shipped Ruby runtime defines, qualified: each
@@ -14990,15 +15031,7 @@ fn emit_library_class_decl_inner(
         // A segment the program assigns (`Parts = Gizmo` in `module
         // Net::Widget`) is whatever that constant holds, often a class:
         // neither it nor anything below it is a namespace to declare.
-        let written = |name: &str| {
-            let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
-            classes.iter().chain(&app.library_classes).any(|class| {
-                class.constants.iter().any(|(constant, _)| {
-                    (class.name.0.as_str() == owner && constant.as_str() == last)
-                        || (class.is_file_constants() && constant.as_str() == name)
-                })
-            })
-        };
+        let written = |name: &str| program_writes_constant(name, classes.iter().chain(&app.library_classes));
         for end in 2..outer_segments.len() {
             let prefix = outer_segments[..end].join("::");
             if written(&prefix) {

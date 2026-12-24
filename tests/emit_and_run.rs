@@ -23473,6 +23473,8 @@ mod loaded_begin;
 mod class_eval_definer_call;
 #[path = "emit_and_run/defined_syntax_operand.rs"]
 mod defined_syntax_operand;
+#[path = "emit_and_run/class_owner_constant_alias.rs"]
+mod class_owner_constant_alias;
 #[path = "emit_and_run/migration_repeated_options.rs"]
 mod migration_repeated_options;
 #[path = "emit_and_run/custom_form_builder.rs"]
