@@ -22,6 +22,16 @@ use crate::dialect::{LibraryClass, Model, ModelBodyItem};
 use crate::expr::{Expr, ExprNode, LValue, MacroStep};
 use crate::span::{FileId, Span};
 
+/// A class's list, as what orders the class reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassBody<'a> {
+    /// The file of a model's own statements. What another file wrote, and no
+    /// block ran, is ahead of them.
+    pub file: Option<FileId>,
+    /// In run order.
+    pub statements: &'a [BodyStatement],
+}
+
 /// One statement that ran on the class, or one item of it: a constant is its
 /// value, a method its name.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,6 +98,54 @@ pub fn of_model(model: &Model) -> Vec<BodyStatement> {
     });
     insert(&mut ran, seeds.collect());
     ran
+}
+
+/// Where an item of a class body runs. Compares within one class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BodyPlace {
+    index: usize,
+    /// Whether the list has it; if not, it is ahead of the statement at `index`.
+    listed: bool,
+    /// Its own start, among those of one `index`.
+    start: u32,
+}
+
+impl ClassBody<'_> {
+    /// Where the item `span` names runs.
+    pub fn place(&self, span: Span) -> BodyPlace {
+        self.find(span, None).unwrap_or_else(|| {
+            let foreign = self.file.is_some_and(|file| span.file != file);
+            self.place_at(if foreign { 0 } else { span.start })
+        })
+    }
+
+    /// The same for a statement, which a macro's call may have run.
+    pub fn place_of(&self, statement: &Expr) -> BodyPlace {
+        match statement.cold().macro_step {
+            Some(step) => self.find(statement.span, Some(step)).unwrap_or_else(|| self.place(step.at)),
+            None => self.place(statement.span),
+        }
+    }
+
+    /// Where the class's own statement at `offset` runs; with none there,
+    /// after those ahead of it.
+    pub fn place_at(&self, offset: u32) -> BodyPlace {
+        let own = self.statements.iter().position(|s| s.step.is_none() && s.at == offset && s.span.start == offset);
+        let index = own.unwrap_or_else(|| self.statements.iter().rposition(|s| s.at < offset).map_or(0, |i| i + 1));
+        BodyPlace { index, listed: own.is_some(), start: offset }
+    }
+
+    /// The statement that is, or most closely holds, `span`.
+    fn find(&self, span: Span, step: Option<MacroStep>) -> Option<BodyPlace> {
+        let index = self
+            .statements
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.step == step && s.span.contains(span))
+            .min_by_key(|(_, s)| s.span.end - s.span.start)?
+            .0;
+        Some(BodyPlace { index, listed: true, start: span.start })
+    }
 }
 
 /// Records what a pass has just given `lc`, each where it is written in the

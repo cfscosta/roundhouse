@@ -5616,7 +5616,7 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
             // already is; a `prepend`'s are `ordered` from the start.
             let run_order: &[crate::ident::ClassId] = if prepended { &fresh } else { &seed_order };
             // Where each block runs, for the emitter: its statements keep the
-            // Concern's spans (`App::block_position`). Only for an `include`
+            // Concern's spans (`App::included_blocks`). Only for an `include`
             // the model's file writes: one a macro's body writes (devise's
             // `devise :…`) stands where the macro call does, beside the
             // macro's own statements, so its place among them is not read.

@@ -15240,53 +15240,38 @@ fn emit_library_class_decl_inner(
         .find(|m| m.name == lc.name && !m.span.is_synthetic())
         .map(|m| m.span.file);
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
-    let in_block = |span: &crate::span::Span| app.block_position(&lc.name, *span);
-    // The one order of the body. What a Concern's block gave the class keeps
-    // the Concern's spans, and runs at the `include`, ahead of the next
-    // statement, in the block's own order (`App::block_position`). Any other
-    // item of a model written in another file (the seed of a Concern a gem's
-    // macro includes, devise's `devise_modules`) has an offset that says
-    // nothing here: it runs ahead of the model's own statements, in the order
-    // ingest gave it. The rest stand where they are written.
-    let own = crate::app::BodyPosition::own;
-    let position = |span: &crate::span::Span| {
-        let foreign = model_file.is_some_and(|file| span.file != file);
-        in_block(span).unwrap_or(own(if foreign { 0 } else { span.start }))
-    };
-    // A statement a macro's call ran has the call's place, and its own among what that call ran.
-    let statement = |e: &Expr| match e.cold().macro_step {
-        Some(step) => crate::app::BodyPosition { step: step.index, ..position(&step.at) },
-        None => position(&e.span),
-    };
+    let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
+    // The one order of the body, whichever file or list has the item (`crate::class_body`).
+    let ran = crate::class_body::ClassBody { file: model_file, statements: &lc.ran };
     let mut body: Vec<_> = eager.iter().map(|&i| {
-        (statement(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
+        (ran.place_of(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
     body.extend(lc.class_ivar_initializers.iter().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
     }).map(|init| {
-        (statement(init), BodyItem::Initializer(init))
+        (ran.place_of(init), BodyItem::Initializer(init))
     }));
     // Where the source has them: a method defined before the call is the macro's to override, one after it overrides the macro's.
     if ordered_body {
-        body.extend(replayed_in_place.iter().map(|call| (statement(call), BodyItem::Initializer(call))));
+        body.extend(replayed_in_place.iter().map(|call| (ran.place_of(call), BodyItem::Initializer(call))));
     }
     body.extend(constant_calls.iter().filter(|call| {
         !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, **call)))
-    }).map(|call| (statement(call), BodyItem::Call(call))));
+    }).map(|call| (ran.place_of(call), BodyItem::Call(call))));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
     let body_file = model_file.or_else(|| lc.class_ivar_initializers.iter().find_map(|init| {
         (!init.span.is_synthetic()
-            && in_block(&init.span).is_none()
+            && !in_block(&init.span)
             && matches!(
                 &*init.node,
                 ExprNode::Assign { target: LValue::Ivar { .. }, .. }
                     | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
             ))
         .then_some(init.span.file)
-    })).or_else(|| replayed_in_place.iter().find(|call| in_block(&call.span).is_none()).map(|call| call.span.file))
+    })).or_else(|| replayed_in_place.iter().find(|call| !in_block(&call.span)).map(|call| call.span.file))
         // Only a Concern's block runs statements here: the file is the `include`'s.
         .or_else(|| blocks.iter().find(|b| !b.at.is_synthetic()).map(|b| b.at.file))
         .or_else(|| constant_calls.first().map(|call| call.span.file))
@@ -15329,16 +15314,16 @@ fn emit_library_class_decl_inner(
             lc.methods
                 .iter()
                 .filter(|m| method_in_ordered_body(m))
-                .map(|m| (position(&m.name_span), BodyItem::Method(m))),
+                .map(|m| (ran.place(m.name_span), BodyItem::Method(m))),
         );
     }
     for (slot, start) in &moved_includes {
-        body.push((own(*start), BodyItem::Include(positioned[*slot].1)));
+        body.push((ran.place_at(*start), BodyItem::Include(positioned[*slot].1)));
     }
-    body.extend(ordered_includes.iter().map(|(start, inc)| (own(*start), BodyItem::Include(inc))));
+    body.extend(ordered_includes.iter().map(|(start, inc)| (ran.place_at(*start), BodyItem::Include(inc))));
     for index in &moved_methods {
         let method = &lc.methods[*index];
-        body.push((position(&method.name_span), BodyItem::Method(method)));
+        body.push((ran.place(method.name_span), BodyItem::Method(method)));
     }
     body.sort_by_key(|(at, _)| *at);
     // Every require the file needs at its TOP: the class-body calls and
@@ -15518,7 +15503,7 @@ fn emit_library_class_decl_inner(
         }
         let reads_earlier = body.iter().any(|(at, item)| match item {
             BodyItem::Constant(c, value) => {
-                at.offset < span.start
+                *at < ran.place_at(span.start)
                     && value.span.file == span.file
                     && readers.get(lc.constants[*c].0.as_str()).is_some_and(|r| r.contains(require))
             }
@@ -15565,12 +15550,12 @@ fn emit_library_class_decl_inner(
             if positioned.iter().any(|(_, p)| *p == inc) {
                 // Its hook needs the methods above it: only its file loads here.
                 if late_includes.iter().any(|(late, _)| *late == inc) {
-                    body.push((own(at), BodyItem::Load(inc)));
+                    body.push((ran.place_at(at), BodyItem::Load(inc)));
                 }
                 continue;
             }
             moved_to_body.push(inc);
-            body.push((own(at), BodyItem::Include(inc)));
+            body.push((ran.place_at(at), BodyItem::Include(inc)));
         }
         body.sort_by_key(|(at, _)| *at);
     }
@@ -16269,7 +16254,7 @@ fn emit_library_class_decl_inner(
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
         }
     };
-    let render_body = |s: &mut String, items: &[(crate::app::BodyPosition, BodyItem<'_>)]| {
+    let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {
         for (_, item) in items {
             match item {
                 BodyItem::Constant(i, _) => render_constants(s, &[*i]),

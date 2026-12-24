@@ -550,7 +550,7 @@ impl<'a> Merge<'a> {
 
     /// Whether a block gave the class `span`: this one so far, or one before it.
     fn from_a_block(&self, span: Span) -> bool {
-        self.app.block_position(&self.class().name, span).is_some()
+        self.app.in_included_block(&self.class().name, span)
     }
 
     /// Whether the class itself writes `span` below the `include`.
@@ -768,7 +768,7 @@ fn aliased(app: &App, i: usize, line: &Line, at: Span, from: &Symbol, constants:
     let lc = &app.library_classes[i];
     let named = |m: &&MethodDef| m.name == *from && m.receiver == MethodReceiver::Instance;
     let there = |m: &&MethodDef| {
-        m.name_span.file != at.file || m.name_span.start < at.start || app.block_position(&lc.name, m.name_span).is_some()
+        m.name_span.file != at.file || m.name_span.start < at.start || app.in_included_block(&lc.name, m.name_span)
     };
     let own = lc.methods.iter().rev().find(|m| named(m) && there(m)).map(|m| (&lc.name, m));
     let found = own.or_else(|| {
