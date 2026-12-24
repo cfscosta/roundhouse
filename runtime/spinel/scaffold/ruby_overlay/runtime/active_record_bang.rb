@@ -8,8 +8,29 @@
 # to call (elixir CI: `undefined function find_by/1` in every model).
 # Class-method inheritance makes this reach every model on CRuby. When
 # lobsters comes up on another target, that target grows its own variant.
+module ActiveModel
+  class ForbiddenAttributesError < StandardError
+  end unless const_defined?(:ForbiddenAttributesError, false)
+end
+
 module ActiveRecord
   class Base
+    alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
+
+    def _assign_attributes_hash(attributes)
+      if !attributes.is_a?(Hash) && !attributes.is_a?(Array)
+        if attributes.instance_variable_defined?(:@__rh_permitted_values)
+          attributes = attributes.to_h
+        elsif attributes.respond_to?(:permitted?)
+          raise ActiveModel::ForbiddenAttributesError unless attributes.permitted?
+          attributes = attributes.to_h
+        elsif attributes.respond_to?(:to_hash)
+          attributes = attributes.to_hash
+        end
+      end
+      _shared_assign_attributes_hash(attributes)
+    end
+
     class << self
       alias_method :_shared_find_by, :find_by
     end

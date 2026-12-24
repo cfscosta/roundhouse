@@ -116,7 +116,7 @@ pub fn lower_broadcasts(model: &Model) -> LoweredBroadcasts {
             continue;
         };
         match method.as_str() {
-            "broadcasts_to" => collect_broadcasts_to(&mut out, args),
+            "broadcasts_to" => collect_broadcasts_to(&mut out, model, args),
             // Both `after_create_commit` and `after_save_commit`
             // fire at persist time. We register them on the save
             // bucket; Rails' create-vs-update distinction isn't
@@ -274,88 +274,228 @@ fn collect_belongs_to(model: &Model) -> Vec<LoweredAssocRef> {
     out
 }
 
-/// Whether `broadcasts_to` with these arguments lowers in full: a lambda
-/// or String stream, and options this pass reads (`inserts_by:` one of
-/// the three actions it knows, `target:`). Any other form is not lowered,
-/// so the unclaimed-statement report names it instead of it vanishing.
-pub(crate) fn claims_broadcasts_to(args: &[Expr]) -> bool {
-    let stream_ok = match args.first().map(|a| &*a.node) {
-        Some(ExprNode::Lambda { extra_params, rest_param, .. }) => extra_params.is_empty() && rest_param.is_none(),
-        Some(ExprNode::Lit { value: Literal::Str { .. } }) => true,
-        _ => false,
-    };
-    let options_ok = match args.get(1).map(|a| &*a.node) {
-        None => true,
-        Some(ExprNode::Hash { entries, .. }) => entries.iter().all(|(k, v)| match hash_sym_key(k).as_ref().map(|k| k.as_str()) {
-            Some("target") => true,
-            Some("inserts_by") => matches!(&*v.node,
-                ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "append" | "prepend" | "replace")),
-            _ => false,
-        }),
-        Some(_) => false,
-    };
-    stream_ok && options_ok && args.len() <= 2
+#[derive(Debug)]
+pub(crate) struct BroadcastsTo {
+    pub stream: BroadcastsToStream,
+    pub inserts_by: BroadcastAction,
+    pub target: Expr,
 }
 
-fn collect_broadcasts_to(out: &mut LoweredBroadcasts, args: &[Expr]) {
-    let Some(stream_arg) = args.first() else {
-        return;
-    };
-    // Accept both lambda and bare-string forms for the channel.
-    let (channel, self_param) = match &*stream_arg.node {
-        ExprNode::Lambda { body, params, extra_params, .. } if extra_params.is_empty() => {
-            (body.clone(), params.first().cloned())
-        }
-        ExprNode::Lit { value: Literal::Str { .. } } => (stream_arg.clone(), None),
-        _ => return,
-    };
+#[derive(Debug)]
+pub(crate) enum BroadcastsToStream {
+    Text(Expr),
+    Record { record: Expr, optional: bool },
+}
 
-    // Options hash: `inserts_by:` controls the save-time action;
-    // `target:` overrides the default DOM target string. Anything
-    // else is quietly ignored — future options land as needed.
-    //
-    // `inserts_by` defaults to `:append` — matches Rails' turbo-rails
-    // `broadcasts_to(stream, inserts_by: :append, …)` signature.
-    // Explicit `:replace` stays replace; anything unrecognized falls
-    // back to append so unknown-option typos don't silently change
-    // semantics in a visible way.
-    let mut action = BroadcastAction::Append;
-    let mut target: Option<Expr> = None;
-    if let Some(opts) = args.get(1) {
-        if let ExprNode::Hash { entries, .. } = &*opts.node {
-            for (k, v) in entries {
-                let Some(key) = hash_sym_key(k) else { continue };
-                match key.as_str() {
-                    "inserts_by" => {
-                        if let ExprNode::Lit {
-                            value: Literal::Sym { value },
-                        } = &*v.node
-                        {
-                            action = match value.as_str() {
-                                "prepend" => BroadcastAction::Prepend,
-                                "replace" => BroadcastAction::Replace,
-                                _ => BroadcastAction::Append,
-                            };
-                        }
-                    }
-                    "target" => target = Some(v.clone()),
-                    _ => {}
+/// Not read again by each consumer: a form one of them declined and the report claimed would vanish.
+pub(crate) fn broadcasts_to(model: &Model, args: &[Expr]) -> Result<BroadcastsTo, String> {
+    let (stream_arg, options) = match args {
+        [stream] => (stream, None),
+        [stream, options] => (stream, Some(options)),
+        _ => return Err("it takes a stream and options".to_string()),
+    };
+    let stream = match &*stream_arg.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => {
+            stream_of(model, record_read(model, value, stream_arg.span, None))
+        }
+        // Not the stream's name: turbo-rails `send`s a String as it does a Symbol.
+        ExprNode::Lit { value: Literal::Str { value } } => {
+            stream_of(model, record_read(model, &Symbol::from(value.as_str()), stream_arg.span, None))
+        }
+        ExprNode::Lambda { .. } => stream_of(model, lambda_value(model, stream_arg)?),
+        _ => None,
+    }
+    .ok_or("its stream is not known to be a String, an attribute, the record, or a `belongs_to` / `has_one` of it")?;
+
+    let mut inserts_by = BroadcastAction::Append;
+    let mut target = str_expr(&target_default(model));
+    let entries = match options.map(|o| &*o.node) {
+        None => &[][..],
+        Some(ExprNode::Hash { entries, .. }) => entries,
+        Some(_) => return Err("its options are not written out".to_string()),
+    };
+    for (key, value) in entries {
+        match hash_sym_key(key).as_ref().map(|k| k.as_str()) {
+            Some("inserts_by") => {
+                inserts_by = match &*value.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => match value.as_str() {
+                        "append" => BroadcastAction::Append,
+                        "prepend" => BroadcastAction::Prepend,
+                        "replace" => BroadcastAction::Replace,
+                        other => return Err(format!("`inserts_by: :{other}`")),
+                    },
+                    _ => return Err("`inserts_by:` is not a literal".to_string()),
                 }
             }
+            Some("target") => {
+                let value = match &*value.node {
+                    ExprNode::Lambda { .. } => lambda_value(model, value)?,
+                    _ if reads_class_self(value) => return Err("its `target:` calls the class".to_string()),
+                    _ => value.clone(),
+                };
+                target = text_of(value).ok_or("its `target:` is not known to be a String")?;
+            }
+            Some(other) => return Err(format!("option `{other}:`")),
+            None => return Err("its options are not written out".to_string()),
         }
     }
+    Ok(BroadcastsTo { stream, inserts_by, target })
+}
 
+pub(crate) fn broadcasts_to_args(item: &ModelBodyItem) -> Option<(&Expr, &[Expr])> {
+    let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+    match &*expr.node {
+        ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "broadcasts_to" => Some((expr, args)),
+        _ => None,
+    }
+}
+
+/// Not `pluralize_snake` of the name: `model_name.plural` writes a namespace as `admin_cars`.
+fn target_default(model: &Model) -> String {
+    pluralize_snake(&crate::naming::underscore(model.name.0.as_str()).replace('/', "_"))
+}
+
+fn str_expr(value: &str) -> Expr {
+    let mut e = Expr::new(
+        crate::span::Span::synthetic(),
+        ExprNode::Lit { value: Literal::Str { value: value.to_string() } },
+    );
+    e.ty = Some(crate::ty::Ty::Str);
+    e
+}
+
+fn lambda_value(model: &Model, lambda: &Expr) -> Result<Expr, String> {
+    let ExprNode::Lambda { params, extra_params, rest_param, body, .. } = &*lambda.node else { unreachable!() };
+    let ([param], true, None) = (params.as_slice(), extra_params.is_empty(), rest_param) else {
+        return Err("its lambda does not take the record alone".to_string());
+    };
+    let mut value = body;
+    while let ExprNode::Seq { exprs } = &*value.node {
+        let [only] = exprs.as_slice() else {
+            return Err("its lambda is more than one expression".to_string());
+        };
+        value = only;
+    }
+    if reads_class_self(value) {
+        return Err("its lambda calls a method of the class".to_string());
+    }
+    let mut value = value.clone();
+    bind_param(&mut value, param, model);
+    Ok(value)
+}
+
+/// Not left in the value: the lambda's `self` is the class, and the callback it moves to is the record's.
+fn reads_class_self(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::SelfRef | ExprNode::Ivar { .. } => return true,
+        ExprNode::Send { recv: None, method, .. } if !matches!(method.as_str(), "format" | "sprintf") => return true,
+        _ => {}
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || reads_class_self(c));
+    found
+}
+
+fn bind_param(e: &mut Expr, param: &Symbol, model: &Model) {
+    match &*e.node {
+        ExprNode::Var { name, .. } if name == param => {
+            *e.node = ExprNode::SelfRef;
+            return;
+        }
+        ExprNode::Lambda { params, .. } if params.contains(param) => return,
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.is_empty() && matches!(&*r.node, ExprNode::Var { name, .. } if name == param) =>
+        {
+            *e = record_read(model, method, e.span, e.ty.take());
+            return;
+        }
+        _ => {}
+    }
+    e.node.for_each_child_mut(&mut |c| bind_param(c, param, model));
+}
+
+/// Not always the ivar: an association, an enum label or an app's own reader has none that answers it.
+fn record_read(model: &Model, name: &Symbol, span: crate::span::Span, ty: Option<crate::ty::Ty>) -> Expr {
+    use crate::ty::Ty;
+    let column = model.attributes.fields.get(name);
+    let stored = matches!(column.map(Ty::peel_nilable), Some(Ty::Str | Ty::Int))
+        && !model.enums.contains_key(name)
+        && !model.methods().any(|m| m.name == *name);
+    let node = if stored {
+        ExprNode::Ivar { name: name.clone() }
+    } else {
+        ExprNode::Send {
+            recv: Some(Expr::new(span, ExprNode::SelfRef)),
+            method: name.clone(),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        }
+    };
+    let mut read = Expr::new(span, node);
+    read.ty = if stored { column.cloned() } else { ty.or_else(|| column.cloned()) };
+    read
+}
+
+fn stream_of(model: &Model, value: Expr) -> Option<BroadcastsToStream> {
+    let record = match &*value.node {
+        ExprNode::SelfRef => Some(false),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if args.is_empty() && matches!(&*r.node, ExprNode::SelfRef) =>
+        {
+            let found = model.associations().filter(|a| a.name() == method).last();
+            matches!(found, Some(Association::BelongsTo { .. } | Association::HasOne { .. })).then_some(true)
+        }
+        _ => None,
+    };
+    match record {
+        Some(optional) => Some(BroadcastsToStream::Record { record: value, optional }),
+        None => text_of(value).map(BroadcastsToStream::Text),
+    }
+}
+
+fn text_of(value: Expr) -> Option<Expr> {
+    use crate::ty::Ty;
+    if let ExprNode::Lit { value: Literal::Sym { value } } = &*value.node {
+        return Some(str_expr(value.as_str()));
+    }
+    if matches!(&*value.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. }) {
+        return Some(value);
+    }
+    match value.ty.as_ref().map(Ty::peel_nilable) {
+        Some(Ty::Str) if !matches!(value.ty, Some(Ty::Union { .. })) => Some(value),
+        Some(Ty::Str | Ty::Sym | Ty::Int) => {
+            let mut text = Expr::new(
+                value.span,
+                ExprNode::StringInterp { parts: vec![crate::expr::InterpPart::Expr { expr: value }] },
+            );
+            text.ty = Some(Ty::Str);
+            // Not the bare interpolation: `broadcast_job` sends only a String the app wrote through the job.
+            let mut text = Expr::new(text.span, ExprNode::Cast { value: text, target_ty: Ty::Str });
+            text.ty = Some(Ty::Str);
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+fn collect_broadcasts_to(out: &mut LoweredBroadcasts, model: &Model, args: &[Expr]) {
+    let Ok(decl) = broadcasts_to(model, args) else { return };
+    let (channel, self_param) = match args.first().map(|a| &*a.node) {
+        Some(ExprNode::Lambda { body, params, .. }) => (body.clone(), params.first().cloned()),
+        _ => (args[0].clone(), None),
+    };
     out.save.push(LoweredBroadcast {
-        action,
+        action: decl.inserts_by,
         channel: channel.clone(),
-        target: target.clone(),
+        target: Some(decl.target),
         self_param: self_param.clone(),
         on_association: None,
     });
     out.destroy.push(LoweredBroadcast {
         action: BroadcastAction::Remove,
         channel,
-        target,
+        target: None,
         self_param,
         on_association: None,
     });
@@ -626,7 +766,7 @@ pub(crate) fn gid_model_name(model: &Model) -> Expr {
 /// Ask the record for its GlobalID parameter. Besides matching Rails'
 /// `try(:to_gid_param) || to_param`, this preserves the concrete class
 /// name for STI records instead of guessing it from the base singular.
-fn gid_param_call(record: &Expr) -> Expr {
+pub(crate) fn gid_param_call(record: &Expr) -> Expr {
     Expr::new(
         crate::span::Span::synthetic(),
         ExprNode::Send {

@@ -2286,6 +2286,7 @@ pub(crate) fn insert_framework_stubs(
         "dom_id",
         "dom_class",
         "image_tag",
+        "favicon_link_tag",
         "stylesheet_link_tag",
         "javascript_include_tag",
         "javascript_importmap_tags",
@@ -2342,6 +2343,7 @@ pub(crate) fn insert_framework_stubs(
         ("button_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("button_to_raw", &[("text", &Ty::Str), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("stylesheet_link_tag", &[("name", &Ty::Str), ("opts", &any_hash)]),
+        ("favicon_link_tag", &[("source", &Ty::Str), ("opts", &any_hash)]),
         ("tag", &[("name", &untyped), ("opts", &any_hash), ("open", &Ty::Bool)]),
         ("content_tag_html", &[("name", &Ty::Sym), ("html", &Ty::Str), ("opts", &any_hash)]),
         ("simple_format", &[("text", &Ty::Str), ("wrapper_tag", &Ty::Sym), ("opts", &any_hash)]),
@@ -4190,25 +4192,98 @@ fn strict_local_default<'v>(view: &'v View, name: &str) -> Option<&'v Expr> {
     })
 }
 
-/// Whether `expr` is settled by literals and `locals`. Not an instance variable, a helper, `local_assigns` or a render:
+/// Whether `expr` is settled by literals, constants, folded `I18n` expressions
+/// (which introduce local temps, `case`, `begin`, and `raw(...)`), and `locals`.
+/// Not an instance variable, a helper, `local_assigns` or a render:
 /// what a view needs from its controller is collected from its body, where a default does not stand.
 fn reads_only_locals(expr: &Expr, locals: &[Param]) -> bool {
-    let local = |name: &Symbol| locals.iter().any(|p| p.name == *name);
-    let settled = match &*expr.node {
-        ExprNode::Var { name, .. } => local(name),
-        ExprNode::Send { recv: None, method, args, block: None, .. } => args.is_empty() && local(method),
+    let mut assigned: crate::det::HashSet<Symbol> = Default::default();
+    reads_only_locals_inner(expr, locals, &mut assigned)
+}
+
+fn reads_only_locals_inner(
+    expr: &Expr,
+    locals: &[Param],
+    assigned: &mut crate::det::HashSet<Symbol>,
+) -> bool {
+    let is_known = |name: &Symbol| locals.iter().any(|p| p.name == *name) || assigned.contains(name);
+    match &*expr.node {
+        ExprNode::Var { name, .. } => is_known(name),
+        ExprNode::Send { recv: None, method, args, block: None, .. } => {
+            if args.is_empty() && is_known(method) {
+                true
+            } else if method.as_str() == "raw" && args.len() == 1 {
+                reads_only_locals_inner(&args[0], locals, assigned)
+            } else {
+                false
+            }
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            if !reads_only_locals_inner(value, locals, assigned) {
+                return false;
+            }
+            assigned.insert(name.clone());
+            true
+        }
+        ExprNode::Seq { exprs } => {
+            exprs.iter().all(|e| reads_only_locals_inner(e, locals, assigned))
+        }
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. }
+            if rescues.is_empty() && else_branch.is_none() && ensure.is_none() =>
+        {
+            reads_only_locals_inner(body, locals, assigned)
+        }
+        ExprNode::Case { scrutinee, arms } => {
+            reads_only_locals_inner(scrutinee, locals, assigned)
+                && arms.iter().all(|arm| {
+                    pattern_reads_only_locals(&arm.pattern, locals, assigned)
+                        && arm.guard.as_ref().is_none_or(|g| reads_only_locals_inner(g, locals, assigned))
+                        && reads_only_locals_inner(&arm.body, locals, assigned)
+                })
+        }
         ExprNode::Send { recv: Some(_), block: None, .. }
+        | ExprNode::Const { .. }
         | ExprNode::Lit { .. }
         | ExprNode::StringInterp { .. }
         | ExprNode::Array { .. }
         | ExprNode::Hash { .. }
         | ExprNode::BoolOp { .. }
-        | ExprNode::If { .. } => true,
+        | ExprNode::If { .. } => {
+            let mut all = true;
+            expr.node.for_each_child(&mut |c| {
+                all = all && reads_only_locals_inner(c, locals, assigned);
+            });
+            all
+        }
         _ => false,
-    };
-    let mut all = settled;
-    expr.node.for_each_child(&mut |c| all = all && reads_only_locals(c, locals));
-    all
+    }
+}
+
+fn pattern_reads_only_locals(
+    pattern: &crate::expr::Pattern,
+    locals: &[Param],
+    assigned: &mut crate::det::HashSet<Symbol>,
+) -> bool {
+    match pattern {
+        crate::expr::Pattern::Wildcard | crate::expr::Pattern::Lit { .. } => true,
+        crate::expr::Pattern::Bind { name } => {
+            assigned.insert(name.clone());
+            true
+        }
+        crate::expr::Pattern::Array { elems, rest } => {
+            if !elems.iter().all(|p| pattern_reads_only_locals(p, locals, assigned)) {
+                return false;
+            }
+            if let Some(r) = rest {
+                assigned.insert(r.clone());
+            }
+            true
+        }
+        crate::expr::Pattern::Record { fields, .. } => {
+            fields.iter().all(|(_, p)| pattern_reads_only_locals(p, locals, assigned))
+        }
+        crate::expr::Pattern::Expr { expr } => reads_only_locals_inner(expr, locals, assigned),
+    }
 }
 
 /// Reported, not dropped: an omitted local read nil where Rails shows the default.
@@ -4427,7 +4502,15 @@ fn action_template_locals_keys(
                     // Outer `locals:` is last-wins in Ruby kwargs / `.merge`:
                     // a later `locals:` replaces an earlier one completely.
                     keys.clear();
-                    if let ExprNode::Hash { entries: le, .. } = &*v.node {
+                    let target = match &*v.node {
+                        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                            if method.as_str() == "compact" && args.is_empty() =>
+                        {
+                            inner
+                        }
+                        _ => v,
+                    };
+                    if let ExprNode::Hash { entries: le, .. } = &*target.node {
                         for (lk, _) in le {
                             match &*lk.node {
                                 ExprNode::Lit { value: Literal::Sym { value } } => {

@@ -742,7 +742,7 @@ module ActiveRecord
         model.transaction(requires_new: true) do
           yield created if block_given?
           # Not left to `save`'s own answer: a record that is not saved takes back what the block wrote.
-          raise ActiveRecord::Rollback unless created.save
+          raise ActiveRecord::Rollback unless save_in_list(created, false)
         end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
@@ -756,7 +756,7 @@ module ActiveRecord
       begin
         model.transaction(requires_new: true) do
           yield created if block_given?
-          created.save!
+          save_in_list(created, true)
         end
       rescue ActiveRecord::RecordNotUnique
         return find_by!(conditions)
@@ -2874,6 +2874,14 @@ module ActiveRecord
       @__rollback_baseline = nil
       @__rollback_unloaded_writes = nil
       nil
+    end
+
+    # Save `record`, created through this record's has_many `name`, and
+    # answer whether it was. A model with a has_many `through:` a join
+    # answers it (generated): that list saves the join's row too.
+    def _save_in_list(name, record, bang)
+      record.save! if bang
+      bang || record.save
     end
 
     # `destroy` in a transaction too, for the same reason: a dependent

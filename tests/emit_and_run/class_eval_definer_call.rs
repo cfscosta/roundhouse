@@ -81,6 +81,18 @@ fn a_load_time_definer_defines_on_the_class_it_is_handed() {
     assert!(run.stdout.contains("load-time definer passed"), "{}", run.stdout);
 }
 
+/// `class_methods do` opens the Concern's `ClassMethods`, so the call in its block defines the same methods.
+#[test]
+fn a_load_time_definer_in_a_class_methods_block_defines_on_the_includer() {
+    let block = TUNABLE.replace("  module ClassMethods\n", "  class_methods do\n");
+    assert_ne!(block, TUNABLE);
+    let run = app().write("app/models/concerns/tunable.rb", &block).run_ruby(&format!(
+        "{SCRIPT}raise \"on the concern\" if Tunable.instance_methods.include?(:pepper) || Tunable.respond_to?(:available_configs)\n"
+    ));
+    run.assert_passes();
+    assert!(run.stdout.contains("load-time definer passed"), "{}", run.stdout);
+}
+
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn a_load_time_definer_defines_on_the_class_it_is_handed_natively() {

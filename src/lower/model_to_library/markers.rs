@@ -501,9 +501,7 @@ pub(crate) fn readonly_attr_types(model: &Model) -> crate::det::HashMap<Symbol, 
 }
 
 pub(super) fn push_attr_accessor_methods(methods: &mut Vec<MethodDef>, model: &Model) {
-    if is_primary_abstract_class(model) {
-        return;
-    }
+    // Not skipped for a primary abstract base, as column methods are: an accessor reads no table, and its children inherit it.
     let reader_types = readonly_attr_types(model);
     for item in &model.body {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
@@ -636,6 +634,7 @@ pub(crate) fn attribute_matches_column(ty: &str, col: &crate::schema::Column) ->
             | ("float", ColumnType::Float)
             | ("decimal", ColumnType::Decimal { .. })
             | ("boolean", ColumnType::Boolean)
+            | ("date", ColumnType::Date)
             | ("datetime", ColumnType::DateTime)
     )
 }

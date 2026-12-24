@@ -35,7 +35,7 @@ use crate::span::Span;
 
 /// The `attribute` types whose writer casts as ActiveModel's: `:boolean` inline on every target, the others in the
 /// Ruby family's writers (`emit::ruby::library`); `project::report_attribute_casts` refuses those elsewhere.
-pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "integer", "float", "decimal", "datetime"];
+pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "integer", "float", "decimal", "date", "datetime"];
 
 /// One unclaimed class-body statement.
 pub(crate) struct Unclaimed {
@@ -226,7 +226,7 @@ fn calls(
             continue;
         }
         // `broadcasts_to` — claimed by lower::broadcasts.
-        if recv.is_none() && name == "broadcasts_to" && crate::lower::broadcasts::claims_broadcasts_to(args) {
+        if recv.is_none() && name == "broadcasts_to" && crate::lower::broadcasts::broadcasts_to(model, args).is_ok() {
             continue;
         }
         // `typed_store` — claimed by lower::typed_store's shared
@@ -450,6 +450,7 @@ fn calls(
         }
         let reason = match name {
             "friendly_id" => crate::lower::friendly_id::decline_reason(model),
+            "broadcasts_to" if recv.is_none() => crate::lower::broadcasts::broadcasts_to(model, args).err(),
             _ => None,
         };
         out.push(Unclaimed { span: expr.span, name: name.to_string(), reason });

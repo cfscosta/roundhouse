@@ -222,14 +222,6 @@ pub(super) fn find_all_classes_with_scope<'pr>(
 /// `Catalog::Item::Detail` a plain nested class with no table. A
 /// class with no superclass whose body holds nothing but class and module
 /// declarations is such a wrapper; its first nested class is meant.
-pub(super) fn primary_class_with_scope<'pr>(
-    node: &Node<'pr>,
-) -> Option<(Vec<String>, ruby_prism::ClassNode<'pr>)> {
-    primary_class_with_nesting(node).map(|(scope, _, class)| (scope, class))
-}
-
-/// [`primary_class_with_scope`], plus the class's lexical nesting (see
-/// [`find_all_classes_with_nesting`]).
 pub(super) fn primary_class_with_nesting<'pr>(
     node: &Node<'pr>,
 ) -> Option<(Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> {
@@ -538,6 +530,14 @@ fn body_hands_itself_out(body: Option<Node<'_>>) -> bool {
             && module_name_path(&m).as_deref() == Some(&["ClassMethods".to_string()])
         {
             return body_hands_itself_out(m.body());
+        }
+        // Not only the `module ClassMethods` spelling: `class_methods do` opens that same module.
+        if let Some(call) = stmt.as_call_node()
+            && call.receiver().is_none_or(|r| r.as_self_node().is_some())
+            && constant_id_str(&call.name()) == "class_methods"
+            && let Some(block) = call.block().and_then(|b| b.as_block_node())
+        {
+            return body_hands_itself_out(block.body());
         }
         stmt.as_call_node().is_some_and(|call| {
             call.receiver().is_some_and(|r| constant_path_of(&r).is_some())

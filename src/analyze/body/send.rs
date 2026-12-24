@@ -284,7 +284,8 @@ impl<'a> BodyTyper<'a> {
     /// walking the same refiners (`having`, `distinct`, `select`, …) —
     /// so the type this reports and the method the lowering actually
     /// emits cannot disagree. `average` switches to a grouped Hash in
-    /// Rails too, but no runtime method answers it.
+    /// Rails too, but no runtime method answers it, so
+    /// `analyze::diagnostics` refuses it.
     ///
     /// The key type is the grouped COLUMN's, read off the schema the
     /// same way `column_projection` does — `group(:feed_id).count.keys`
@@ -2801,6 +2802,14 @@ impl<'a> BodyTyper<'a> {
                     };
                     return answer.unwrap_or_else(unknown);
                 }
+                // Not the catalog's `untyped`: a Symbol read of a filtered indifferent Hash is lowered to its String key by this type.
+                if instance_receiver && id.0.as_str() == "ActiveSupport::ParameterFilter" && method.as_str() == "filter"
+                    && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
+                    && let [given] = call_args
+                    && given.ty.as_ref().and_then(crate::analyze::indifferent::value_of).is_some()
+                {
+                    return crate::analyze::indifferent::of(Ty::Untyped);
+                }
                 // Not Rails' numeric or TZInfo lookups: only a zone NAME reaches the runtime port's `lookup`.
                 if id.0.as_str() == "ActiveSupport::TimeZone" && method.as_str() == "[]" {
                     return match call_args {
@@ -3519,13 +3528,43 @@ impl<'a> BodyTyper<'a> {
                 }
                 // `[] + [h]` is an Array of `h`: when the receiver's
                 // element is empty or not yet known, `+`, `|` and
-                // `concat` take the argument's. A known receiver element
-                // keeps answering for the result, as before.
+                // `concat` take the argument's. When concatenating arrays of
+                // unrelated classes (`[ModelA] + [WrapperB]`), keep the union
+                // so downstream calls do not assume every element is `ModelA`.
                 if let ("+" | "|" | "concat", [other]) = (method.as_str(), args) {
-                    if let (Ty::Var { .. } | Ty::Bottom, Some(Ty::Array { elem: other })) =
-                        (elem, &other.ty)
-                    {
-                        return Ty::Array { elem: other.clone() };
+                    if let Some(Ty::Array { elem: other_elem }) = &other.ty {
+                        if matches!(elem, Ty::Var { .. } | Ty::Bottom) {
+                            return Ty::Array { elem: other_elem.clone() };
+                        }
+                        if let (
+                            Ty::Class { id: left_id, .. },
+                            Ty::Class { id: right_id, .. },
+                        ) = (elem, other_elem.as_ref())
+                            && left_id != right_id
+                        {
+                            let mut cur = self.classes().get(right_id).and_then(|c| c.parent.as_ref());
+                            let mut right_inherits_left = false;
+                            let mut depth = 0;
+                            while let Some(pid) = cur {
+                                if pid == left_id {
+                                    right_inherits_left = true;
+                                    break;
+                                }
+                                depth += 1;
+                                if depth > 16 {
+                                    break;
+                                }
+                                cur = self.classes().get(pid).and_then(|c| c.parent.as_ref());
+                            }
+                            if !right_inherits_left {
+                                return Ty::Array {
+                                    elem: std::sync::Arc::new(union_of(
+                                        elem.clone(),
+                                        other_elem.as_ref().clone(),
+                                    )),
+                                };
+                            }
+                        }
                     }
                 }
                 // `Model.where(..).friendly` (friendly_id): only on a

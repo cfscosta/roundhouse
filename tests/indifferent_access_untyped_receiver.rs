@@ -125,6 +125,8 @@ puts "ALL OK"
 #[test]
 fn an_app_method_of_that_name_is_called_on_an_untyped_receiver() {
     let (emitted, _errors) = safe_navigation_app()
+        // Not `widget: @widget`, whose type the partial now has.
+        .write("app/views/widgets/show.json.jbuilder", "json.partial! \"widgets/widget\", widget: @widget.public_send(params[:reader])\n")
         .write(
             "app/models/widget.rb",
             "class Widget < ApplicationRecord\n  def settings\n    JSON.parse(name || \"{}\")\n  end\n\n  def with_indifferent_access\n    name\n  end\nend\n",

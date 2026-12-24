@@ -17,7 +17,7 @@
 //! what the old pass did.
 
 use crate::app::App;
-use crate::expr::{Expr, ExprNode};
+use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 use crate::ty::Ty;
 
@@ -325,9 +325,9 @@ pub(crate) fn rewrite_fused_node(expr: &mut Expr) -> bool {
 }
 
 /// ActiveSupport's underscore-style aliases of a String's own predicates.
-/// Analysis types them as the predicates they alias, and no runtime
-/// defines them, so they become the core method on the same receiver.
-const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
+/// Known Strings use the core method directly. Spinel also installs these
+/// aliases on String for calls that retain the original method name.
+pub(crate) const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
 
 fn rewrite_alias(expr: &mut Expr) -> bool {
     let ExprNode::Send { recv: Some(receiver), method, block: None, .. } = &mut *expr.node else {
@@ -343,8 +343,57 @@ fn rewrite_alias(expr: &mut Expr) -> bool {
     true
 }
 
+/// `"Name".camelize(:lower)`, `foreign_key(false)` and `remove(a, b)`: the forms past a row's one arity.
+fn rewrite_with_options(expr: &mut Expr) -> bool {
+    let span = expr.span;
+    let ExprNode::Send { recv: Some(receiver), method, args, block: None, .. } = &mut *expr.node else {
+        return false;
+    };
+    // Not a nilable receiver: these runtime bodies would answer "" where Rails raises.
+    if !ReceiverShape::String.matches(receiver.ty.as_ref()) {
+        return false;
+    }
+    let lit = |value: bool| Expr::new(span, ExprNode::Lit { value: Literal::Bool { value } });
+    let (name, option) = match (method.as_str(), args.as_slice()) {
+        ("camelize" | "camelcase", [a]) => match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "lower" => ("camelize", lit(false)),
+            ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "upper" => ("camelize", lit(true)),
+            _ => return false,
+        },
+        ("foreign_key", [a]) if matches!(a.ty, Some(Ty::Bool)) => ("foreign_key", a.clone()),
+        ("remove", [_, _, ..])
+            // Patterns written out: nested, a later argument would be read after the first removal.
+            if args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { .. }))
+                && args.iter().all(|a| matches!(&a.ty, Some(Ty::Str)) || matches!(&a.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Regexp")) =>
+        {
+            let mut removed = receiver.clone();
+            for pattern in args.drain(..) {
+                removed = Expr::new(
+                    span,
+                    ExprNode::Send { recv: Some(removed), method: method.clone(), args: vec![pattern], block: None, parenthesized: true },
+                );
+                rewrite_node(&mut removed, Site::Fused);
+            }
+            *expr = removed;
+            return true;
+        }
+        _ => return false,
+    };
+    let path = ["ActiveSupport", "Inflector"].into_iter().map(Symbol::from).collect();
+    let args = vec![receiver.clone(), option];
+    *expr.node = ExprNode::Send {
+        recv: Some(Expr::new(span, ExprNode::Const { path })),
+        method: Symbol::from(name),
+        args,
+        block: None,
+        parenthesized: true,
+    };
+    expr.ty = Some(Ty::Str);
+    true
+}
+
 fn rewrite_node(expr: &mut Expr, site: Site) -> bool {
-    if site == Site::Fused && rewrite_alias(expr) {
+    if site == Site::Fused && (rewrite_alias(expr) || rewrite_with_options(expr)) {
         return true;
     }
     let Some(matched) = match_rule(expr, site) else {

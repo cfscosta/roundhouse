@@ -326,7 +326,7 @@ pub fn lower_for_target(app: &App, target: crate::build_target::BuildTarget) -> 
 /// view context call reaches them, so Spinel can't compile a call to either. Nor `button_to`: the runtime writes its `method:` value into a hidden input's attribute unescaped. Add one
 /// here together with the runtime that makes it true.
 const SAFE_BUFFER_HELPERS: &[&str] = &[
-    "link_to", "link_to_if", "mail_to", "image_tag", "content_tag", "javascript_include_tag", "javascript_tag",
+    "link_to", "link_to_if", "mail_to", "image_tag", "favicon_link_tag", "content_tag", "javascript_include_tag", "javascript_tag",
     "stylesheet_link_tag",
 ];
 

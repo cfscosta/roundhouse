@@ -343,6 +343,10 @@ mod built_predicate_send;
 mod built_accessor_send_app;
 #[path = "spinel_toolchain/built_accessor_send.rs"]
 mod built_accessor_send;
+#[path = "support/built_send_subclass_app.rs"]
+mod built_send_subclass_app;
+#[path = "spinel_toolchain/built_send_subclass.rs"]
+mod built_send_subclass;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
 #[path = "support/redirect_back_host_app.rs"]

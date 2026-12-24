@@ -7656,8 +7656,8 @@ pub struct ModelBases {
     /// Tableless models a subclass extends on the model path (see
     /// `record_tableless`).
     tableless: crate::det::HashSet<String>,
-    /// Every `class X < Y` under `app/models`: the child, its lexical
-    /// scope, the parent as written, and whether the child writes its
+    /// Every `class X < Y` under `app/models`: the child, the modules its
+    /// parent is looked up through, the parent as written, and whether the child writes its
     /// own `initialize`.
     tableless_pairs: Vec<(String, Vec<String>, Vec<String>, bool)>,
     /// Every concrete model under `app/models`, with the table its body declares (`concrete_model_table`).
@@ -7734,11 +7734,11 @@ impl ModelBases {
                 full.join("::")
             });
             let bare = &parent_path[0];
-            for outer in superclass_enclosing(scope, nesting, class) {
+            for outer in superclass_enclosing(nesting, class) {
                 let candidate = format!("{outer}::{bare}");
-                // A concrete model too (`class Local < Base` in `module RailsSettings`), which the bases set does not hold: the
+                // A concrete or tableless model too (`class Local < Base` in `module RailsSettings`), which the bases set does not hold: the
                 // nearest class of the name, the app's or a gem's, as Ruby looks it up.
-                if own.as_deref() != Some(candidate.as_str()) && (self.contains(&candidate) || self.concrete.contains_key(&candidate)) {
+                if own.as_deref() != Some(candidate.as_str()) && (self.contains(&candidate) || self.concrete.contains_key(&candidate) || self.tableless.contains(&candidate)) {
                     return Some(candidate);
                 }
             }
@@ -7758,7 +7758,7 @@ impl ModelBases {
             let owner = full.join("::");
             let writes = abstract_class_writes(&class);
             if let Some(parent) = self.resolve_class_superclass(&scope, &nesting, &class) {
-                let pair = (owner.clone(), parent, superclass_enclosing(&scope, &nesting, &class));
+                let pair = (owner.clone(), parent, superclass_enclosing(&nesting, &class));
                 if abstract_on_self(&writes) {
                     pairs.push(pair);
                 } else {
@@ -7812,7 +7812,7 @@ impl ModelBases {
             let Some(parent) = self.resolve_class_superclass(&scope, &nesting, &class) else { continue };
             let table = super::model::table_name_decl(&class, file);
             // A bare parent is kept with the modules it is looked up through ([`superclass_enclosing`]): a concrete `Admin::Base` is found from `module Admin`, and from `module Ledger; class ::Special < Item` its `Ledger::Item`.
-            let lexical = if class.superclass().and_then(|n| constant_path_of(&n)).is_some_and(|p| p.len() == 1) { superclass_enclosing(&scope, &nesting, &class) } else { Vec::new() };
+            let lexical = if class.superclass().and_then(|n| constant_path_of(&n)).is_some_and(|p| p.len() == 1) { superclass_enclosing(&nesting, &class) } else { Vec::new() };
             if file.contains(super::source_gems::MOUNT) {
                 self.gem_concrete.insert(owner.clone());
             }
@@ -7911,7 +7911,7 @@ impl ModelBases {
         let root = result.node();
         // The file's primary class only: it is the one `classify_class_file`
         // routes to the model path.
-        let Some((scope, class)) = super::util::primary_class_with_scope(&root) else { return };
+        let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(&root) else { return };
         let Some(path) = class_name_path(&class) else { return };
         let mut full = scope.clone();
         full.extend(path);
@@ -7922,8 +7922,7 @@ impl ModelBases {
             }
             None => {}
             Some(parent) => {
-                let lookup = superclass_lookup_scope(&scope, &class).to_vec();
-                self.tableless_pairs.push((full.join("::"), lookup, parent, own_initialize))
+                self.tableless_pairs.push((full.join("::"), superclass_enclosing(&nesting, &class), parent, own_initialize))
             }
         }
     }
@@ -7948,19 +7947,12 @@ impl ModelBases {
         }
     }
 
-    /// The tableless model `parent_path` names from `scope`, resolved the
-    /// way Ruby's constant lookup walks the enclosing modules.
-    pub fn resolve_tableless(&self, scope: &[String], parent_path: &[String]) -> Option<String> {
+    pub fn resolve_tableless(&self, enclosing: &[String], parent_path: &[String]) -> Option<String> {
         let joined = parent_path.join("::");
-        if parent_path.len() == 1 {
-            let mut segs = scope.to_vec();
-            while !segs.is_empty() {
-                let candidate = format!("{}::{}", segs.join("::"), joined);
-                if self.tableless.contains(&candidate) {
-                    return Some(candidate);
-                }
-                segs.pop();
-            }
+        if parent_path.len() == 1
+            && let Some(found) = enclosing.iter().map(|outer| format!("{outer}::{joined}")).find(|c| self.tableless.contains(c))
+        {
+            return Some(found);
         }
         self.tableless.contains(&joined).then_some(joined)
     }
@@ -7990,36 +7982,11 @@ impl ModelBases {
 /// through ([`superclass_enclosing`]).
 pub type BasePair = (String, String, Vec<String>);
 
-/// The modules a bare superclass name is looked up through, innermost
-/// first: none for a rooted superclass (`< ::Record`), which names the
-/// top level. A class with no rooted declaration around it looks through
-/// its scope, longest first, as it always has here (`class Admin::User <
-/// Base` finds `Admin::Base`). Under a rooted declaration (`class
-/// ::Entry`, or `module ::Export::Inner` in `module Ledger`), Ruby reads
-/// the name where the `class` line is written: its lexical nesting
-/// alone (`[Export::Inner, Ledger]`, without `Export`). A rooted
-/// declaration is there exactly when the nesting names a module the
-/// scope doesn't.
-pub(super) fn superclass_enclosing(scope: &[String], nesting: &[String], class: &ruby_prism::ClassNode<'_>) -> Vec<String> {
-    if class.superclass().is_some_and(|node| node.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p))) {
-        return Vec::new();
-    }
-    let prefixes: Vec<String> = (1..=scope.len()).rev().map(|n| scope[..n].join("::")).collect();
-    if super::util::is_rooted(&class.constant_path()) || nesting.iter().any(|outer| !prefixes.contains(outer)) {
-        return nesting.to_vec();
-    }
-    prefixes
-}
-
-/// The modules a class's superclass is looked up through: none for
-/// `::Foo`, which is rooted at the top level.
-fn superclass_lookup_scope<'a>(
-    scope: &'a [String],
-    class: &ruby_prism::ClassNode<'_>,
-) -> &'a [String] {
+// Not every prefix of the class's scope: Ruby opens `Export::Inner` alone for `module Export::Inner`, never `Export`.
+pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::ClassNode<'_>) -> Vec<String> {
     match class.superclass() {
-        Some(node) if node.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p)) => &[],
-        _ => scope,
+        Some(node) if node.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p)) => Vec::new(),
+        _ => nesting.to_vec(),
     }
 }
 
@@ -8086,7 +8053,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
                 .and_then(|n| constant_path_of(&n))
                 .is_some_and(|p| {
                     bases
-                        .resolve_tableless(superclass_lookup_scope(&scope, &class), &p)
+                        .resolve_tableless(&superclass_enclosing(&nesting, &class), &p)
                         .is_some()
                 }) =>
         {

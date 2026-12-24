@@ -2023,7 +2023,13 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     let own = |needle: &dyn Fn(&str) -> bool| {
         files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && needle(text))
     };
-    let mut requires = String::new();
+    // A mixed receiver may implement its own predicate. Keep the original
+    // call and let String answer both ActiveSupport aliases, even via send.
+    let mut requires = String::from("class String\n");
+    for (alias, method) in crate::lower::string_core_ext::STRING_ALIASES {
+        requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
+    }
+    requires.push_str("end\n");
     let mut sigs = Vec::new();
     if own(&|text| text.contains("OrderedOptions")) {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
@@ -2054,17 +2060,12 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     if safe {
         sigs.push("safe_string_spinel");
     }
-    if requires.is_empty() && !safe {
-        return Ok(());
-    }
     let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
         return Err("boot.rb missing for the ActiveSupport requires".into());
     };
-    if !requires.is_empty() {
-        let anchor = "require_relative \"runtime/rails\"\n";
-        let at = boot.find(anchor).ok_or("boot.rb missing the rails require (ActiveSupport anchor)")?;
-        boot.insert_str(at + anchor.len(), &requires);
-    }
+    let anchor = "require_relative \"runtime/rails\"\n";
+    let at = boot.find(anchor).ok_or("boot.rb missing the rails require (ActiveSupport anchor)")?;
+    boot.insert_str(at + anchor.len(), &requires);
     if safe {
         let anchor = "require_relative \"runtime/action_controller\"\n";
         let at = boot.find(anchor).ok_or("boot.rb missing the action_controller require (safe String anchor)")?;
@@ -2959,13 +2960,13 @@ fn report_json_store(app: &App, target: BuildTarget) {
     }
 }
 
-/// `attribute :x, :integer` (and `:string`, `:float`, `:decimal`, `:datetime`) casts in the Ruby family's writers
-/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`, and would keep the value as
-/// assigned.
+/// `attribute :x, :integer` (and `:string`, `:float`, `:decimal`, `:date`, `:datetime`) casts in the Ruby family's writers
+/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`, and Spinel does not cast `:date`.
 fn report_attribute_casts(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog) {
         return;
     }
+    let spinel = matches!(target, BuildTarget::Spinel);
     for model in &app.models {
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
@@ -2975,7 +2976,11 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
             }
             let Some(decl) = crate::lower::model_to_library::markers::attribute_api_decl(args) else { continue };
             let Some(ty) = decl.ty else { continue };
-            let over_column = app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
+            if spinel && ty.as_str() != "date" {
+                continue;
+            }
+            let over_column = !spinel
+                && app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
             if over_column || ty.as_str() == "boolean" || !crate::lower::model_to_library::unclaimed::ATTRIBUTE_CASTS.contains(&ty.as_str()) {
                 continue;
             }
@@ -2985,6 +2990,52 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
                 "attribute",
                 &format!("this target's writer for `attribute :{}, :{ty}` does not cast, so it keeps the value as assigned", decl.name),
             );
+        }
+    }
+}
+
+/// Not a call of a method these targets' controllers lack: it would raise when the action runs.
+fn report_render_modes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    fn visit(expr: &crate::expr::Expr, target: BuildTarget) {
+        if let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && method.as_str() == "render"
+            && let [only] = args.as_slice()
+            && let crate::expr::ExprNode::Hash { entries, kwargs: true } = &*only.node
+            && crate::lower::controller_to_library::rewrites::render_picked_at_run_time(entries)
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span, target.as_str(), "render with several modes",
+                "which one Rails sends, or its content type, turns on a value only the running program has",
+            );
+        }
+        expr.node.for_each_child(&mut |child| visit(child, target));
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            visit(&action.body, target);
+        }
+    }
+}
+
+/// Not lowered elsewhere: only the Ruby family's models have `to_gid_param` (`lower::broadcasts::push_to_gid_param`).
+fn report_record_broadcast_streams(app: &App, target: BuildTarget) {
+    use crate::lower::broadcasts::{broadcasts_to, broadcasts_to_args, BroadcastsToStream};
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+        return;
+    }
+    for model in &app.models {
+        for (expr, args) in model.body.iter().filter_map(broadcasts_to_args) {
+            if matches!(broadcasts_to(model, args), Ok(decl) if matches!(decl.stream, BroadcastsToStream::Record { .. })) {
+                crate::emit::diagnostics::report_unsupported(
+                    expr.span,
+                    target.as_str(),
+                    "broadcasts_to",
+                    "its stream is a record, and this target's models have no `to_gid_param` to name it with",
+                );
+            }
         }
     }
 }
@@ -4705,8 +4756,16 @@ fn target_files_inner(
             emit::diagnostics::push(diagnostic);
         }
     }
+    // Not in `check`: the CRuby and JRuby trees reopen `Hash`, so the call they are given runs.
+    if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
+        for diagnostic in crate::lower::deep_merge::diagnose(app) {
+            emit::diagnostics::push(diagnostic);
+        }
+    }
     report_json_store(app, target);
     report_attribute_casts(app, target);
+    report_render_modes(app, target);
+    report_record_broadcast_streams(app, target);
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
@@ -6589,6 +6648,14 @@ fn ruby_family_runtime_files(
         walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
     }
 
+    // Carry raw `config/routes/*.rb` fragments for the Ruby target so code
+    // that inspects drawn route files via `ActionDispatch::Routing::RouteSet#draw`
+    // (`draw :name` against `Rails.application.routes.draw_paths`) finds them.
+    let routes_dir = fixture.join("config/routes");
+    if routes_dir.is_dir() {
+        walk_dir_into(&routes_dir, "config/routes/", &mut files)?;
+    }
+
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
     // real gems (markly / nokogiri / mail) ARE available — main.rb
@@ -6720,6 +6787,7 @@ fn ruby_family_runtime_files(
         &mut files,
     )?;
     apply_database_config_options(&mut files, app);
+    apply_named_routes(&mut files, app);
     apply_seeds_boot_require(&mut files);
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
@@ -6741,7 +6809,7 @@ fn ruby_family_runtime_files(
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
         let body = format!(
-            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    Main.run_endpoint(controller, action, env)\n  end\nend\n"
+            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
         );
         for (path, content) in files.iter_mut() {
             if path == "runtime/gem_middleware.rb" {
@@ -7864,11 +7932,16 @@ fn apply_app_initializers(files: &mut [(String, String)], app: &App, target: Req
     // above it, at its indentation.
     let sites: &[(&str, &str, bool)] = match target {
         // Both lines are in `Main.start`, the body of the server's entry.
-        RequireTarget::Spinel => &[("main.rb", "      SidekiqWorker.cli(argv)", false), ("main.rb", "    Thread.new do", true)],
+        RequireTarget::Spinel => &[
+            ("main.rb", "      SidekiqWorker.cli(argv)", false),
+            ("main.rb", "    Thread.new do", true),
+            ("test/test_helper.rb", "class TestSkipped < Exception", false),
+        ],
         RequireTarget::RubyFamily => &[
             ("main.rb", "  env = {", false),
             ("config.ru", "use ThrusterCache::Middleware", true),
             ("sidekiq.rb", "SidekiqWorker.cli(ARGV)", false),
+            ("test/test_helper.rb", "class TestSkipped < Exception", false),
         ],
     };
     let runner = crate::app::AFTER_INITIALIZE_RUNNER;
@@ -10921,6 +10994,63 @@ fn apply_controller_paths(files: &mut [(String, String)], flat: &[crate::lower::
     }
 }
 
+/// Add `RouteTable::NAMED_ROUTES` to `config/routes.rb` for CRuby/JRuby trees.
+/// Maps each named route helper stem (`"projects"`, `"edit_project"`, `"root"`)
+/// to `[verb, path_spec, controller_path, action]` so
+/// `Rails.application.routes.named_routes[:name]` exposes real route metadata.
+fn apply_named_routes(files: &mut [(String, String)], app: &App) {
+    let flat = crate::lower::flatten_routes(app);
+    let mut rows = std::collections::BTreeMap::new();
+    for r in &flat {
+        if !r.named || !r.helpers_enabled || r.as_name.is_empty() {
+            continue;
+        }
+        let class = r.controller.0.as_str();
+        let base = class.strip_suffix("Controller").unwrap_or(class);
+        let ctrl_path = if class == "RoundhouseRedirects" || class.is_empty() {
+            String::new()
+        } else {
+            crate::naming::underscore(base)
+        };
+        let verb = match r.method {
+            crate::dialect::HttpMethod::Get => "GET",
+            crate::dialect::HttpMethod::Post => "POST",
+            crate::dialect::HttpMethod::Put => "PUT",
+            crate::dialect::HttpMethod::Patch => "PATCH",
+            crate::dialect::HttpMethod::Delete => "DELETE",
+            crate::dialect::HttpMethod::Head => "HEAD",
+            crate::dialect::HttpMethod::Options => "OPTIONS",
+            crate::dialect::HttpMethod::Any => "ANY",
+        };
+        let spec = if r.source_path.contains("(.:format)") {
+            r.source_path.clone()
+        } else {
+            format!("{}(.:format)", r.source_path)
+        };
+        rows.entry(r.as_name.clone()).or_insert((
+            verb,
+            spec,
+            ctrl_path,
+            r.action.as_str().to_string(),
+        ));
+    }
+    let entries: Vec<String> = rows
+        .iter()
+        .map(|(name, (verb, spec, ctrl, act))| {
+            format!("{name:?} => [{verb:?}, {spec:?}, {ctrl:?}, {act:?}]")
+        })
+        .collect();
+    let header = format!(
+        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n\n",
+        entries.join(", ")
+    );
+    for (path, content) in files.iter_mut() {
+        if path == "config/routes.rb" && !content.contains("NAMED_ROUTES") {
+            *content = content.replacen("module RouteTable\n", &header, 1);
+        }
+    }
+}
+
 /// Leave `RouteTable.root` out of the dispatch table when the app
 /// declares no root.
 ///
@@ -11427,6 +11557,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),
     ("ActiveSupport", "cast_boolean"),
+    ("ActiveSupport", "cast_date"),
     ("ActiveSupport", "cast_datetime"),
     ("ActiveSupport", "change_time_usec"),
     ("ActiveSupport", "change_time"),

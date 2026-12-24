@@ -1128,7 +1128,7 @@ end
 # context guards do not hide `perform_later`'s captured arguments) and trailing
 # default `nil` optional-argument trimming.
 module ActiveJob
-  PERFORMED_CRUBY = []
+  PERFORMED_CRUBY = [] unless const_defined?(:PERFORMED_CRUBY)
 
   class << self
     def __rh_unwrap_held_binding(work)
@@ -1369,6 +1369,18 @@ if defined?(RequestDispatch)
           end
         end
       end
+      if %w[POST PATCH PUT DELETE].include?(method) && rest[0].is_a?(Hash) && !rest[0].empty? && rest[2] != :json
+        headers = rest[1].is_a?(Hash) ? rest[1] : {}
+        raw_env = rest[3].is_a?(Hash) ? rest[3] : {}
+        has_ct = headers.keys.any? { |k| k.to_s.downcase.tr("_", "-") == "content-type" } ||
+                 raw_env.keys.any? { |k| k.to_s.downcase.tr("_", "-") == "content-type" }
+        unless has_ct
+          rest = rest.dup
+          rest[1] = headers if rest.length < 2
+          rest[2] = nil if rest.length < 3
+          rest[3] = raw_env.merge("CONTENT_TYPE" => "application/x-www-form-urlencoded")
+        end
+      end
       super
     end
 
@@ -1395,6 +1407,9 @@ if defined?(RequestDispatch)
             session_after = ActionDispatch::CookieStore.payload(controller.session)
             if session_after != session_before || has_flash
               temp = ActionDispatch::Session.new
+              if temp.respond_to?(:_rh_set_session_id) && controller.session.respond_to?(:id)
+                temp._rh_set_session_id(controller.session.id)
+              end
               controller.session.to_hash.each { |sk, sv| temp[sk] = sv }
               ActionDispatch::CookieStore.commit_flash(temp, controller.flash) if has_flash
               encoded = ActionDispatch::CookieStore.cookie_value(temp, session_key)
@@ -1506,6 +1521,17 @@ end
 
 if defined?(RequestDispatch)
   module RequestDispatch
+    def process(method, path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
+      dispatch_request(
+        method.to_s.upcase,
+        path,
+        params.nil? ? {} : params,
+        xhr_headers(headers.nil? ? {} : headers, xhr),
+        as,
+        env.nil? ? {} : env
+      )
+    end
+
     def bad_json_params(merged)
       RoundhouseBadJsonParams.new(merged)
     end
