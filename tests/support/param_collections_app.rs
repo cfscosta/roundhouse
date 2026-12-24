@@ -16,6 +16,8 @@ pub fn app() -> Overlay {
     keys = [:id, "name"]
     raise "splat" unless params[:q][:rows].pluck(*keys) == pairs
     raise "index" unless params[:q][:ids].compact_blank.pluck(0) == ["1", "3"]
+    one = [:name]
+    raise "one key" unless params[:q][:rows].pluck(*one).map { |name| name.upcase } == ["A", "B"]
     cities = params[:q][:rows].pluck(:at).map { |at| at[:city] }
     raise "nested #{cities.inspect}" unless cities == ["x", "y"]
     kept = params[:q][:h].compact_blank

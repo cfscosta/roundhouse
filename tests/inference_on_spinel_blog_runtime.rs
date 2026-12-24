@@ -860,7 +860,10 @@ fn untyped_subexpressions_baseline() {
     // +3 with `restore_attributes` over a declared default (active_record/).
     // +1 on the list of an owner with no id (`_null_without` in active_record/relation.rb): its `key` is unseeded here;
     // relation.rbs types it.
-    const CEILING: usize = 1741;
+    // +9 on validation context options (`save(validate:, context:)`, `save!(validate:, context:)`,
+    // `valid?(context = nil)`, `invalid?(context = nil)`, `validate!(context = nil)`, `validation_context`)
+    // in `active_record/connection.rb`; `connection.rbs` types them for the RBS-paired gate.
+    const CEILING: usize = 1750;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

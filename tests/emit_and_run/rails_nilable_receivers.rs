@@ -36,6 +36,8 @@ fn a_request_parameter_is_read_as_a_day() {
             r#"class DaysController < ApplicationController
   def show
     from = params[:from]&.to_date || Date.new(2000, 1, 1)
+    year = params[:year]&.to_i
+    from = Date.new(year, 1, 1) if year
     till = params[:till].present? ? params[:till].to_date.end_of_month : nil
     at = params[:q] ? Date.parse(params[:q][:at]) : nil
     render plain: [from, till, at].map(&:to_s).join(",")
@@ -53,6 +55,8 @@ class DaysControllerTest < ActionDispatch::IntegrationTest
     assert_equal "2000-01-01,,", response.body
     get "/day", params: { from: "2020-02-03", till: "2020-02-03", q: { at: "2021-05-06" } }
     assert_equal "2020-02-03,2020-02-29,2021-05-06", response.body
+    get "/day", params: { year: "2024" }
+    assert_equal "2024-01-01,,", response.body
     get "/day", params: { from: "" }
     assert_equal "2000-01-01,,", response.body
   end

@@ -1,17 +1,17 @@
-//! A literal String `message:` in a validator's own hash. Rails uses it in
-//! place of the default message (after a model-specific translation, if
-//! the app defines one), interpolating `%{value}`, `%{attribute}`,
-//! `%{model}` and, where the error supplies one, `%{count}`. It was a
-//! reported gap ("format: message: not supported") that refused the call.
+//! A literal String or Symbol `message:` in a validator's own hash. Rails uses
+//! a String in place of the default message (after a model-specific
+//! translation, if the app defines one), interpolating `%{value}`,
+//! `%{attribute}`, `%{model}` and, where the error supplies one, `%{count}`;
+//! a Symbol overrides the I18n lookup key while keeping the validator's error
+//! type in `errors.details`.
 //!
-//! A Symbol message (an i18n key), a Proc, and a String that names an
-//! interpolation the rule cannot always supply (`%{count}` on
-//! numericality, whose "is not a number" error has no count: Rails raises
-//! `I18n::MissingInterpolationArgument`; an unknown `%{name}`) stay the
-//! gap, and the rule runs with its default message: it accepts and rejects
-//! the records Rails does. `%%` is I18n's literal `%`, so `%%{shape}` names nothing and
-//! lowers. A call-level `message:` is not a Rails option at all (`validates`
-//! raises "Unknown validator: 'MessageValidator'").
+//! A Proc and a String that names an interpolation the rule cannot always
+//! supply (`%{count}` on numericality, whose "is not a number" error has no
+//! count: Rails raises `I18n::MissingInterpolationArgument`; an unknown
+//! `%{name}`) stay the gap, and the rule runs with its default message: it
+//! accepts and rejects the records Rails does. `%%` is I18n's literal `%`, so
+//! `%%{shape}` names nothing and lowers. A call-level `message:` is not a
+//! Rails option at all (`validates` raises "Unknown validator: 'MessageValidator'").
 
 const MODEL: &str = r#"class Widget < ApplicationRecord
   validates :code, format: { with: /\A[A-Z0-9]+\z/, message: "is not a valid code (%{value})" }
@@ -56,16 +56,21 @@ fn lowered(model: &roundhouse::Model, attr: &str) -> bool {
 #[test]
 fn a_string_message_lowers_on_every_rule_kind() {
     let (model, warnings) = ingest();
-    for attr in ["code", "name", "kind", "score", "title", "slug", "escaped", "bounded"] {
+    for attr in ["code", "name", "kind", "score", "title", "slug", "escaped", "bounded", "keyed"] {
         assert!(lowered(&model, attr), "{attr} lowers: {warnings:?}");
         assert!(!warnings.iter().any(|w| w.contains(&format!("validates :{attr},"))), "{attr}: {warnings:?}");
     }
+    assert!(model.body.iter().any(|item| matches!(item,
+        roundhouse::dialect::ModelBodyItem::Validation { validation, .. }
+            if validation.attribute.as_str() == "keyed"
+                && validation.message.is_none()
+                && validation.message_key.as_ref().map(|s| s.as_str()) == Some("custom_key"))));
 }
 
 #[test]
 fn other_messages_stay_the_gap_with_the_default_message() {
     let (model, warnings) = ingest();
-    for attr in ["keyed", "called", "counted", "unknown", "formatted"] {
+    for attr in ["called", "counted", "unknown", "formatted"] {
         assert!(lowered(&model, attr), "{attr} keeps its rule");
         assert!(
             !model.body.iter().any(|item| matches!(item,
