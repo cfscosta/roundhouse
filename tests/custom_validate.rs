@@ -94,12 +94,10 @@ end
     assert!(src.contains("def validate"), "{src}");
 }
 
-/// `on:` narrows a validation to one persistence context, so the call
-/// runs only behind that context's `persisted?` test — never
-/// unconditionally, which would reject records Rails accepts. campfire's
-/// `Room` writes `validate :direct_rooms_keep_their_type, on: :update`,
-/// and its `Session` the `on: :create` twin. A context Rails does not
-/// infer from persistence (`on: :publish`) still keeps the call out.
+/// `on:` narrows a validation to the matching validation context —
+/// falling back to `persisted?` when `validation_context` is nil on
+/// strict targets, and honoring explicit custom contexts such as
+/// `on: :publish` when `valid?(:publish)` / `save(context: :publish)` runs.
 #[test]
 fn a_validate_carrying_on_runs_only_in_that_context() {
     let src = emitted(
@@ -124,7 +122,13 @@ end
     );
     let synthesized = src.split("def validate\n").nth(1).unwrap_or("");
     let synthesized = synthesized.split("\n  end\n").next().unwrap_or("");
-    assert!(synthesized.contains("type_is_unchanged if self.persisted?"), "{src}");
-    assert!(synthesized.contains("fresh_only if !(self.persisted?)"), "{src}");
-    assert!(!synthesized.contains("at_publish"), "{src}");
+    assert!(
+        synthesized.contains("type_is_unchanged if self.validation_context.nil? && self.persisted? || self.validation_context == :update"),
+        "{src}"
+    );
+    assert!(
+        synthesized.contains("fresh_only if self.validation_context.nil? && !(self.persisted?) || self.validation_context == :create"),
+        "{src}"
+    );
+    assert!(synthesized.contains("at_publish if self.validation_context == :publish"), "{src}");
 }

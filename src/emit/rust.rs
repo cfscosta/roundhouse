@@ -900,6 +900,9 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
                          }}\n"
                     ));
                 }
+                if !has_method("validation_context") {
+                    extras.push_str("pub fn validation_context(&self) -> Option<String> { None }\n");
+                }
                 extras
             };
             // Active Record equality: the same model and the same saved
