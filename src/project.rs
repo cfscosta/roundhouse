@@ -17458,6 +17458,7 @@ fn spin_shape(files: Vec<(String, String)>) -> Result<Vec<(String, String)>, Str
         }
     }
 
+    crate::spinel_signatures::loosen(&mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files)
 }
