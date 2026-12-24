@@ -24801,3 +24801,7 @@ mod params_named_multiparameter;
 mod typed_store_dates_app;
 #[path = "emit_and_run/typed_store_dates.rs"]
 mod typed_store_dates;
+#[path = "support/tableless_named_for_table_app.rs"]
+mod tableless_named_for_table_app;
+#[path = "emit_and_run/tableless_named_for_table.rs"]
+mod tableless_named_for_table;

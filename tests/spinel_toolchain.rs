@@ -1447,3 +1447,7 @@ mod params_named_multiparameter;
 mod typed_store_dates_app;
 #[path = "spinel_toolchain/typed_store_dates.rs"]
 mod typed_store_dates;
+#[path = "support/tableless_named_for_table_app.rs"]
+mod tableless_named_for_table_app;
+#[path = "spinel_toolchain/tableless_named_for_table.rs"]
+mod tableless_named_for_table;

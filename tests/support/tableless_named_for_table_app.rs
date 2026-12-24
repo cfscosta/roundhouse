@@ -1,0 +1,53 @@
+//! The expected values are Ruby 4.0.9's with ActiveModel 8.1.4.
+
+use super::emit_and_run;
+
+const ENTRY: &str = r#"class Entry
+  include ActiveModel::Model
+
+  def initialize
+    @h = {}
+  end
+
+  def []=(k, v)
+    @h[k] = [v]
+  end
+
+  def [](k)
+    @h[k] || []
+  end
+
+  def distinguished
+    self[:dn].first.to_s
+  end
+end
+"#;
+
+const NOTE: &str = r#"class Note
+  include ActiveModel::Model
+
+  attr_accessor :subject
+
+  validates :subject, presence: true
+end
+"#;
+
+pub const SCRIPT: &str = r#"entry = Entry.new
+entry[:dn] = "cn=x"
+got = [entry.distinguished, Entry.new.distinguished]
+raise got.inspect unless got == ["cn=x", ""]
+note = Note.new(subject: "s")
+raise "note" unless note.subject == "s" && note.valid? && !Note.new.valid? && !note.persisted?
+raise "note answers the table's column" if note.respond_to?(:pinned)
+"#;
+
+pub fn app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "  create_table \"comments\"",
+            "  create_table \"entries\", force: :cascade do |t|\n    t.string \"dn\"\n  end\n\n  create_table \"notes\", force: :cascade do |t|\n    t.boolean \"pinned\"\n  end\n\n  create_table \"comments\"",
+        )
+        .write("app/models/entry.rb", ENTRY)
+        .write("app/models/note.rb", NOTE)
+}

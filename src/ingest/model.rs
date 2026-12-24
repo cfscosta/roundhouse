@@ -169,6 +169,14 @@ fn ingest_registered_model(
         return_table.unwrap_or_else(|| nested_table(class_name.as_str(), &prefix, schema, model_bases).unwrap_or_else(|| format!("{prefix}{}", crate::naming::rails_table_name(class_name.as_str()))))
     };
 
+    let tableless = match class.superclass() {
+        None => super::library_class::includes_active_model(&class),
+        Some(parent) => super::util::constant_path_of(&parent).is_some_and(|parent| {
+            model_bases.resolve_tableless(&super::library_class::superclass_enclosing(&nesting, &class), &parent).is_some()
+        }),
+    };
+    // Not the name the class would map to: every pass looks a model's table up by it.
+    let table_name = if tableless && schema.tables.contains_key(&Symbol::from(table_name.as_str())) { String::new() } else { table_name };
     let attributes = if let Some(table) = schema.tables.get(&Symbol::from(table_name.as_str())) {
         if let Some(settled) = class.body().and_then(|body| super::schema_conditions::settled(source, body, table, table_decl.as_ref().map(|(_, at)| *at), class_name.as_str(), enum_constants)) {
             return ingest_registered_model(&settled, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
