@@ -271,14 +271,83 @@ fn a_block_run_on_a_plain_module_defines_an_ancestors_method() {
 }
 
 /// One the model reaches through another Concern runs its block on the model too.
+/// The model defines `title`: Rails has no method yet for a column, and `undef_method` would raise.
 #[test]
 fn a_dropped_statement_of_a_concerns_concern_is_an_error_on_the_model() {
     for include in ["Inner", "Outer"] {
         let errors = emit_and_run::real_blog()
             .write("app/models/concerns/inner.rb", &concern("Inner", "  included do\n    undef_method :title\n  end\n"))
             .write("app/models/concerns/outer.rb", &concern("Outer", "  include Inner\n"))
-            .write("app/models/story.rb", &format!("class Story < ApplicationRecord\n  self.table_name = \"articles\"\n  include {include}\nend\n"))
+            .write("app/models/story.rb", &format!("class Story < ApplicationRecord\n  self.table_name = \"articles\"\n\n  def title\n    \"own\"\n  end\n\n  include {include}\nend\n"))
             .check_errors();
         assert!(errors.iter().any(|e| e.contains("`undef_method :title`") && e.contains("Story")), "{include}: {errors:#?}");
     }
+}
+
+/// Two plain modules that each include a Concern: Ruby's lookup takes the later one, behind what a block runs on the
+/// class itself and the class's own method. The values are Ruby's.
+#[test]
+fn the_later_of_two_plain_modules_wins() {
+    let flag = |name: &str, value: &str| concern(name, &format!("  included do\n    alias_method :flag, :{value}\n  end\n\n  def {value}\n    :{value}\n  end\n"));
+    let mut app = emit_and_run::empty_app()
+        .write("app/models/concerns/first.rb", &flag("First", "one"))
+        .write("app/models/concerns/second.rb", &flag("Second", "two"))
+        .write("app/models/concerns/wrap_first.rb", "module WrapFirst\n  include First\nend\n")
+        .write("app/models/concerns/wrap_second.rb", "module WrapSecond\n  include Second\nend\n")
+        .write("app/models/concerns/plain.rb", "module Plain\n  def flag\n    :plain\n  end\nend\n");
+    let mut script = String::new();
+    for (name, own, includes, want) in [
+        ("LaterWrapper", "", "WrapFirst WrapSecond", "two"),
+        ("EarlierWrapper", "", "WrapSecond WrapFirst", "one"),
+        ("LaterPlain", "", "WrapFirst Plain", "plain"),
+        ("DirectFirst", "", "First WrapSecond", "one"),
+        ("DirectLast", "", "WrapFirst Second", "two"),
+        ("OwnMethod", "  def flag\n    :own\n  end\n", "WrapFirst WrapSecond", "own"),
+    ] {
+        let includes: String = includes.split(' ').map(|m| format!("  include {m}\n")).collect();
+        app = app.write(&format!("app/models/{}.rb", name.chars().flat_map(|c| if c.is_uppercase() { vec!['_', c.to_ascii_lowercase()] } else { vec![c] }).collect::<String>().trim_start_matches('_')), &format!("class {name}\n{own}{includes}end\n"));
+        script += &format!("raise [{name}, {name}.new.flag].inspect unless {name}.new.flag == :{want}\n");
+    }
+    app.run_ruby(&format!("{script}puts \"ok\"\n")).assert_passes();
+}
+
+/// An alias copies the method its name has where the alias stands, above or below the block's accessor of the name.
+#[test]
+fn an_alias_reads_the_method_its_name_has_there() {
+    let reader = "    attr_reader :value\n";
+    let alias = "    alias_method :saved, :value\n    alias_method :again, :saved\n";
+    for (block, want) in [(format!("{alias}{reader}"), "[:original, :original, nil]"), (format!("{reader}{alias}"), "[nil, nil, nil]")] {
+        emit_and_run::empty_app()
+            .write("app/models/concerns/kept.rb", &concern("Kept", &format!("  included do\n{block}  end\n")))
+            .write("app/models/host.rb", "class Host\n  def value\n    :original\n  end\n\n  include Kept\nend\n")
+            .run_ruby(&format!("host = Host.new\ngot = [host.saved, host.again, host.value]\nraise got.inspect unless got == {want}\nputs \"ok\"\n"))
+            .assert_passes();
+    }
+}
+
+/// A plain module answers no `before_action`, so the guarded call runs nothing there; it answers `include`, whose
+/// statement is one the output lacks.
+#[test]
+fn a_guard_a_plain_module_does_not_pass_leaves_nothing_out() {
+    for (guarded, dropped) in [("before_action :check if respond_to?(:before_action)", false), ("include Rest.new if respond_to?(:include)", true)] {
+        let errors = emit_and_run::empty_app()
+            .write("app/models/rest.rb", "class Rest < Module\nend\n")
+            .write("app/models/concerns/guarded.rb", &concern("Guarded", &format!("  included do\n    {guarded}\n  end\n")))
+            .write("app/models/concerns/wrapper.rb", "module Wrapper\n  include Guarded\nend\n")
+            .write("app/models/host.rb", "class Host\n  include Wrapper\nend\n")
+            .check_errors();
+        assert_eq!(errors.iter().any(|e| e.contains("Wrapper")), dropped, "{guarded}: {errors:#?}");
+    }
+}
+
+/// Each statement of a block sees the class as those before it left it: an alias between two definitions of its name
+/// copies the first, and a call reaches a class-side writer the block has made by then. The values are Ruby's.
+#[test]
+fn a_block_takes_its_steps_in_order() {
+    let block = "  included do\n    alias_method :before, :value\n    attr_reader :value\n    alias_method :between, :value\n    alias_method :value, :other\n    alias_method :after, :value\n\n    class << self\n      attr_accessor :unit\n    end\n    self.unit = 7\n  end\n";
+    emit_and_run::empty_app()
+        .write("app/models/concerns/stepped.rb", &concern("Stepped", block))
+        .write("app/models/host.rb", "class Host\n  def value\n    :original\n  end\n\n  def other\n    :other\n  end\n\n  include Stepped\nend\n")
+        .run_ruby("host = Host.new\ngot = [host.before, host.between, host.after, host.value, Host.unit]\nraise got.inspect unless got == [:original, nil, :other, :other, 7]\nputs \"ok\"\n")
+        .assert_passes();
 }

@@ -469,6 +469,24 @@ fn compile_and_run_contract_env(emitted: PathBuf, errors: Vec<String>, flags: &[
     Run::new(format!("{command} && ./contract"), emitted, errors, output)
 }
 
+/// Every constant, class variable, call and `include` a pass gave a class is
+/// in the class's run order (`roundhouse::class_body`). One that is not is
+/// placed by its source offset, which can be another file's.
+fn assert_statements_recorded(app: &roundhouse::App) {
+    let missing: Vec<String> = app
+        .library_classes
+        .iter()
+        .filter(|class| !class.ran.is_empty())
+        .flat_map(|class| roundhouse::class_body::unrecorded(class).map(move |(kind, statement)| (class, kind, statement.span)))
+        .map(|(class, kind, span)| {
+            let source = (span.file.0 as usize).checked_sub(1).and_then(|at| app.sources.get(at));
+            let (path, text) = source.map_or(("?", ""), |f| (f.path.as_str(), f.text.get(span.start as usize..span.end as usize).unwrap_or("")));
+            format!("{} of {}: `{}` ({path})", kind, class.name.0.as_str(), text.lines().next().unwrap_or(""))
+        })
+        .collect();
+    assert!(missing.is_empty(), "added to a class but not to its run order; call `class_body::record` or `record_at` where it is added:\n{}", missing.join("\n"));
+}
+
 impl Overlay {
     /// Copy the fixture, apply the edits, analyze, and write the Ruby
     /// target. Returns the emitted tree, removed with its scratch when
@@ -684,6 +702,7 @@ impl Overlay {
         // As the CLI does: an error ingest reports gates the emit too.
         let (app, ingest_diags) = roundhouse::ingest::prism::scope(|| ingest_app(&source));
         let mut app = app.expect("ingest the overlaid fixture");
+        assert_statements_recorded(&app);
         let lower_diags = if target_aware {
             roundhouse::session::analyze_and_lower_for(&mut app, target)
         } else {
