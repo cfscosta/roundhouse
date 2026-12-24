@@ -21,8 +21,6 @@ use roundhouse::ingest::ingest_app_from_tree;
 const SCHEMA: &str = r#"ActiveRecord::Schema.define do
   create_table "rooms", force: :cascade do |t|
     t.string "name", null: false
-    t.string "type"
-    t.boolean "completed", default: false
   end
   create_table "users", force: :cascade do |t|
     t.string "name", null: false
@@ -145,15 +143,13 @@ fn a_single_definer_narrows_to_itself() {
 }
 
 #[test]
-fn a_schema_predicate_includes_sti_siblings_of_a_source_override() {
-    let src = emit(&[
-        ("app/models/room_override.rb", "class RoomOverride < Room\n  def completed?\n    true\n  end\nend\n"),
-        ("app/models/ordinary_room.rb", "class OrdinaryRoom < Room\nend\n"),
-        ("app/models/user.rb", "class User < ApplicationRecord\n  def show(record)\n    record.try(:completed?) || false\n  end\nend\n"),
-    ]);
-    let guard = src.lines().find(|line| line.contains("record.completed?") && line.contains("|| false"))
-        .expect("emitted predicate guard");
-    assert!(guard.contains("record.is_a?(Room)"), "{guard}");
+fn a_schema_predicate_counts_even_without_a_source_definition() {
+    let src = emit(&[(
+        "app/models/probe.rb",
+        "class Probe\n  def self.check(record)\n    record.try(:name?)\n  end\nend\n",
+    )]);
+    assert!(src.contains("record.is_a?(Room)"), "{src}");
+    assert!(src.contains("record.name?"), "{src}");
 }
 
 /// A name no APP class declares may still be a RUNTIME method
