@@ -17,6 +17,20 @@ class UniqueValues
   def combined
     (numbers + Set.new([1, 3])).to_a
   end
+  def memo
+    @memo ||= Set.new([1]) | Set.new([2])
+  end
+  def after_mutation
+    memo.add("other")
+    memo.to_a
+  end
+  def cached_numbers
+    @saved ||= numbers
+  end
+  def changed_numbers
+    cached_numbers.add("other")
+    cached_numbers.to_a
+  end
   def list
     Set.new([2, 1, 2]).to_a
   end
@@ -92,6 +106,8 @@ end
         ("combined", Ty::Int),
         ("keys", Ty::Sym),
         ("changed", Ty::Untyped),
+        ("after_mutation", Ty::Untyped),
+        ("changed_numbers", Ty::Untyped),
         ("incompatible", Ty::Untyped),
         ("from_variable", Ty::Untyped),
     ] {
@@ -120,6 +136,9 @@ raise unless values.forwarded == [2, 1]
 raise unless values.combined == [2, 1, 3]
 raise unless values.numbers.to_a == [2, 1]
 raise unless values.keys == [:a, :b]
+raise unless values.after_mutation == [1, 2, "other"]
+raise unless values.changed_numbers == [2, 1, "other"]
+raise unless values.forwarded == [2, 1]
 "#,
         )
         .assert_passes();

@@ -1504,6 +1504,7 @@ impl Analyzer {
             .chain(app.library_classes.iter()
                 .flat_map(|class| class.methods.iter().map(move |method| (&class.name, method))))
         {
+            classes.entry(id.clone()).or_default().record_set_factory(method);
             if method.receiver == crate::dialect::MethodReceiver::Class {
                 classes.entry(id.clone()).or_default().source_class_methods.insert(method.name.clone());
                 // A source finder delegate owns even an unresolved return.

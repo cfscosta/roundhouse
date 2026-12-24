@@ -337,6 +337,8 @@ pub struct ClassInfo {
     /// Instance methods a model, library class or controller defines in
     /// source, known before the first harvest registers their returns.
     pub source_instance_methods: crate::det::HashSet<Symbol>,
+    /// Methods whose entire body constructs a Set from an array literal.
+    pub fresh_set_factories: crate::det::HashSet<(crate::dialect::MethodReceiver, Symbol)>,
     /// The `private` / `protected` ones among `source_instance_methods`:
     /// what `respond_to?` (public only, by default) answers `false` for
     /// although the class defines it (`lower::respond_to`).
@@ -1250,8 +1252,8 @@ impl<'a> BodyTyper<'a> {
     pub fn analyze_method_body(&self, body: &mut Expr, ctx: &Ctx) -> Ty {
         if !matches!(&*body.node, ExprNode::OpAssign { target: LValue::Var { .. }, op: crate::expr::OpAssignOp::OrOr, .. }) {
             let ty = self.analyze_expr(body, ctx);
-            // Only a direct constructor result is known not to have escaped.
-            if let Some(set) = self.fresh_set_type(body) {
+            // Keep the evidence at the method boundary, out of mutable storage.
+            if let Some(set) = self.fresh_set_type(body, ctx) {
                 body.ty = Some(set.clone());
                 return set;
             }
@@ -4174,10 +4176,12 @@ impl<'a> BodyTyper<'a> {
                 {
                     dispatched = answer;
                 }
-                if block.is_none() && let Some(receiver) = recv.as_ref() {
-                    if let Some(refined) = self.fresh_set_result(receiver, method.as_str(), args, &dispatched) {
-                        dispatched = refined;
-                    }
+                if method.as_str() == "to_a" && args.is_empty() && block.is_none()
+                    && matches!(&dispatched, Ty::Array { elem } if matches!(**elem, Ty::Untyped))
+                    && let Some(receiver) = recv.as_ref()
+                    && let Some(item) = self.fresh_set_element(receiver, ctx)
+                {
+                    dispatched = Ty::Array { elem: item.into() };
                 }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
