@@ -87,3 +87,30 @@ fn a_nested_concerns_block_runs_at_the_include() {
     let app = ingest(&[("app/models/post.rb", &format!("class Post < ApplicationRecord\n{nested}  @above = 1\n  include Counted\n  @below = 2\nend\n"))]);
     assert_eq!(ran(&app, "Post"), ["@above = 1", "include Counted", "@inside = 10", "@below = 2"]);
 }
+
+/// A method a macro defines stands among its statements where the macro defines it.
+#[test]
+fn a_macros_methods_run_where_it_defines_them() {
+    let labels = "module Labels\n  def label = 1\nend\n";
+    for (parent, path, define) in [
+        ("", "app/services", "class_eval { def label = 1 }"),
+        ("", "app/services", "define_method(:label, Labels.instance_method(:label))"),
+        (" < ApplicationRecord", "app/models", "define_method(:label, Labels.instance_method(:label))"),
+    ] {
+        let install = format!("  def self.install(given)\n    @first = given.to_s\n    {define}\n    @second = given.to_s\n    define_method(:held) {{ given }}\n  end\n");
+        let app = if parent.is_empty() {
+            ingest(&[("app/services/labels.rb", labels), (&format!("{path}/gauge.rb"), &format!("class Gauge\n{install}\n  install 1\nend\n"))])
+        } else {
+            // A model expands the macros it inherits.
+            ingest(&[
+                ("app/services/labels.rb", labels),
+                (&format!("{path}/base.rb"), &format!("class Base{parent}\n  self.abstract_class = true\n{install}end\n")),
+                (&format!("{path}/gauge.rb"), "class Gauge < Base\n  install 1\nend\n"),
+            ])
+        };
+        let ran = ran(&app, "Gauge");
+        let label = ran.iter().position(|s| s == "label").unwrap_or_else(|| panic!("{path} {define}: {ran:?}"));
+        // A write a macro ran has the place of its call, with no text.
+        assert_eq!((ran.get(label.wrapping_sub(1)).map(String::as_str), ran.get(label + 1).map(String::as_str)), (Some(""), Some("")), "{path} {define}: {ran:?}");
+    }
+}
