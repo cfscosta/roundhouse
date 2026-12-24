@@ -205,9 +205,12 @@ module ActionView
     # `push_escaped_attr`); an inline `nil?` guard ran it twice. Same
     # shape as `to_query_value`, which the strict targets already compile.
     def self.tag_attr(key, value)
-      return "" if value.nil?
-      text = key.start_with?("data-") || key.start_with?("aria-") ? nested_attr_text(key, value) : attr_value_text(key, value)
-      " #{key}=\"#{html_escape(text)}\""
+      value.nil? ? "" : " #{key}=\"#{html_escape(attr_value_text(key, value))}\""
+    end
+
+    # The same for a value inside a `data:` or `aria:` Hash.
+    def self.nested_tag_attr(key, value)
+      value.nil? ? "" : " #{key}=\"#{html_escape(nested_attr_text(key, value))}\""
     end
 
     # Percent-encoding for a QUERY-STRING VALUE — what Rails' `url_for`

@@ -1049,6 +1049,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "void_tag"
             | "content_tag"
             | "tag_attr"
+            | "nested_tag_attr"
             | "link_to"
             | "link_to_if"
             | "link_to_unless"

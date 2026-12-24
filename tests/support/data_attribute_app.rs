@@ -3,6 +3,13 @@
 
 use super::emit_and_run;
 
+const CONTROLLER: &str = r##"class DataAttributesController < ApplicationController
+  def show
+    @article = Article.find(params[:id])
+  end
+end
+"##;
+
 const VIEW: &str = r##"[0]<%= tag.div data: { c: [1, 2] } %>
 [1]<%= tag.div data: { d: { e: 1 } } %>
 [2]<%= tag.div data: { c: ["a", "<b>"] } %>
@@ -41,10 +48,18 @@ const VIEW: &str = r##"[0]<%= tag.div data: { c: [1, 2] } %>
 [35]<%= tag.div { "a" "b" } %>
 [36]<%= tag.div { "#{@article.title}?" } %>
 [37]<%= tag.div(data: { a: [1] }) { @article.title.upcase } %>
+[38]<%= tag.div "data-items": [1, 2], "aria-x": ["a", "b"] %>
+[39]<%= link_to "x", "/", "data-items": [1, 2] %>
+[40]<%= tag.p { 5 } %>
+[41]<%= content_tag(:p) { false } %>
+[42]<%= tag.p { @article.title.length } %>
+[43]<%= tag.p { "5" } %>
+[44]<%= link_to("/", { class: "c" }) { "<i>" } %>
 <%= form_with(url: "/x") do |f| %>
-[38]<%= f.button(type: "button") { "<x>" } %>
-[39]<%= f.label(:title, class: "k") { "<L>" } %>
-[40]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
+[45]<%= f.button(type: "button") { "<x>" } %>
+[46]<%= f.label(:title, class: "k") { "<L>" } %>
+[47]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
+[48]<%= f.text_field :q, data: { optional: nil, off: false }, aria: { label: nil } %>
 <% end %>
 "##;
 
@@ -87,19 +102,30 @@ x</textarea>
 [35]<div>ab</div>
 [36]<div>&lt;i&gt;abc&lt;/i&gt;?</div>
 [37]<div data-a="[1]">&lt;I&gt;ABC&lt;/I&gt;</div>
-[38]<button name="button" type="button">&lt;x&gt;</button>
-[39]<label class="k" for="title">&lt;L&gt;</label>
-[40]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
+[38]<div data-items="1 2" aria-x="a b"></div>
+[39]<a data-items="1 2" href="/">x</a>
+[40]<p></p>
+[41]<p></p>
+[42]<p></p>
+[43]<p>5</p>
+[44]<a class="c" href="/">&lt;i&gt;</a>
+[45]<button name="button" type="button">&lt;x&gt;</button>
+[46]<label class="k" for="title">&lt;L&gt;</label>
+[47]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
+[48]<input data-off="false" type="text" name="q" id="q" />
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
-    emit_and_run::real_blog().write("app/views/articles/show.html.erb", VIEW)
+    emit_and_run::real_blog()
+        .write("app/controllers/data_attributes_controller.rb", CONTROLLER)
+        .write("app/views/data_attributes/show.html.erb", VIEW)
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"/data_attributes/:id\", to: \"data_attributes#show\"\n")
 }
 
 pub fn script() -> String {
     format!(
-        "page = Views::Articles.show(Article.new(title: \"<i>abc</i>\", body: \"A body long enough.\"))\nwant = {WANT:?}\n\
-         page = page[0...page.index(\"<form\")] + page[page.index(\"[38]\")...page.index(\"</form>\")]\n\
+        "page = Views::DataAttributes.show(Article.new(title: \"<i>abc</i>\", body: \"A body long enough.\"))\nwant = {WANT:?}\n\
+         page = page[0...page.index(\"<form\")] + page[page.index(\"[45]\")...page.index(\"</form>\")]\n\
          page.lines.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }}\n\
          raise \"size\" unless page.lines.size == want.lines.size\nputs \"data attributes passed\"\n"
     )

@@ -388,7 +388,6 @@ module ActionView
     # and coerce array/token values with `attr_value_text`.
     def self.tag_attr(key, value)
       return "" if value.nil?
-      return " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\"" if key.start_with?("data-", "aria-")
       return render_attrs({ key => value }) if value.is_a?(Hash)
       name = attribute_name(key)
       return "" if name.empty?

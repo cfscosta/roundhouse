@@ -73,7 +73,7 @@ pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr
                     continue;
                 }
                 let kebab = inner_key.replace('_', "-");
-                push_escaped_attr(parts, &format!("{}-{}", key_str, kebab), iv);
+                push_nested_attr(parts, &format!("{}-{}", key_str, kebab), iv);
             }
             continue;
         }
@@ -132,6 +132,16 @@ pub(crate) fn append_attr_parts(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr
 /// `Current.account` (`Account.first`) and formats its `updated_at`, and
 /// the page called it four times for Rails' two.
 pub(crate) fn push_escaped_attr(parts: &mut Vec<InterpPart>, key: &str, value: &Expr) {
+    push_attr_by(parts, key, value, "tag_attr");
+}
+
+/// The same for a value inside a `data:` or `aria:` Hash, which Rails writes by another rule than one keyed
+/// `"data-items"` in full.
+pub(crate) fn push_nested_attr(parts: &mut Vec<InterpPart>, key: &str, value: &Expr) {
+    push_attr_by(parts, key, value, "nested_tag_attr");
+}
+
+fn push_attr_by(parts: &mut Vec<InterpPart>, key: &str, value: &Expr, at_run_time: &str) {
     let open = InterpPart::Text { value: format!(" {key}=\"") };
     let escaped = InterpPart::Expr {
         expr: view_helpers_call("html_escape", vec![lit_str_coerce(value.clone())]),
@@ -149,7 +159,7 @@ pub(crate) fn push_escaped_attr(parts: &mut Vec<InterpPart>, key: &str, value: &
         return;
     }
     parts.push(InterpPart::Expr {
-        expr: view_helpers_call("tag_attr", vec![lit_str(key.to_string()), value.clone()]),
+        expr: view_helpers_call(at_run_time, vec![lit_str(key.to_string()), value.clone()]),
     });
 }
 

@@ -3124,15 +3124,15 @@ pub(super) fn reads_name(e: &Expr, name: &str) -> bool {
 
 /// `<%= content_tag(:p, class: "x") { title } %>` as `<%= content_tag(:p, class: "x") do %><%= title %><% end %>`: a tag
 /// helper's block that answers its content, not one that writes it, is read as the other form, which the walk expands.
-/// Not `link_to`, whose own arm reads such a block, nor a name the app defines.
+/// Not a name the app defines.
 fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     let ExprNode::Send { recv, method, args, block: Some(block), .. } = &*unwrap_to_s(shown).node else { return None };
     let builder = matches!(recv.as_ref().map(|r| &*r.node),
         Some(ExprNode::Send { recv: None, method, args, block: None, .. }) if method.as_str() == "tag" && args.is_empty() && !ctx.is_local("tag"));
     let name = if builder { "tag" } else { method.as_str() };
     let form = matches!(method.as_str(), "button" | "label")
-        && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Var { name, .. }) if ctx.form_records.iter().any(|b| b.form_param == name.as_str()));
-    let helper = builder || form || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag");
+        && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Var { name, .. }) if ctx.form_records.iter().any(|b| b.form_param == name.as_str() && !b.overridden.contains(method.as_str())));
+    let helper = builder || form || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to");
     if !helper || !form && ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
         return None;
     }
@@ -3153,6 +3153,10 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     };
     let span = last.span;
     let content = std::mem::replace(last, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+    // `capture` keeps a String only: `tag.p { 5 }` is an empty paragraph.
+    let no_text = matches!(&*content.node, ExprNode::Lit { value } if !matches!(value, Literal::Str { .. }))
+        || matches!(&content.ty, Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool | crate::ty::Ty::Sym | crate::ty::Ty::Nil));
+    let content = if no_text { Expr::new(span, ExprNode::Lit { value: Literal::Str { value: String::new() } }) } else { content };
     let buf = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
     let text = Expr::new(
         span,

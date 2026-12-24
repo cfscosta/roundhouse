@@ -1620,8 +1620,8 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1360 with `pick`, `indent`, `advance_time` and the quarter and weekday readers (active_support_ext.rb).
     // MEASURED 1378 with `Params.indifferent_merge` and its siblings (+18, in params.rb): Parameters hold values of any
     // class, under a String or a Symbol, as `indifferent_read` beside them reads. The ceiling is the measure.
-    // MEASURED 1380 with `nested_attr_text` (+2, view_helpers.rb): a `data:` value is of any class, as an attribute's is.
-    const CEILING: usize = 1380;
+    // MEASURED 1381 with `nested_attr_text` and its caller (+3, view_helpers.rb): a `data:` value is of any class, as an attribute's is.
+    const CEILING: usize = 1381;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
