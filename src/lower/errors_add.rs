@@ -501,7 +501,35 @@ fn import_attribute(args: &[Expr]) -> Option<Option<&Expr>> {
 /// The record whose errors `errors.merge!` imports: an `errors` read, or a record.
 fn merged_owner(args: &[Expr], is_model: &dyn Fn(&crate::ident::ClassId) -> bool) -> Option<Option<Expr>> {
     let [other] = args else { return None };
-    copied_owner(args).or_else(|| matches!(&other.ty, Some(crate::ty::Ty::Class { id, .. }) if is_model(id)).then(|| Some(other.clone())))
+    copied_owner(args).or_else(|| {
+        (matches!(&other.ty, Some(crate::ty::Ty::Class { id, .. }) if is_model(id))
+            || is_record_exception_record(Some(other)))
+            .then(|| Some(other.clone()))
+    })
+}
+
+/// Whether `expr` reads `.record` on a rescued ActiveRecord exception whose
+/// `record` reader returns the failing model (`RecordInvalid`, `RecordNotSaved`,
+/// `RecordNotDestroyed`, `StaleObjectError`).
+fn is_record_exception_record(expr: Option<&Expr>) -> bool {
+    let Some(expr) = expr else { return false };
+    matches!(
+        &*expr.node,
+        ExprNode::Send { recv: Some(exc), method, args, block: None, .. }
+            if method.as_str() == "record"
+                && args.is_empty()
+                && matches!(
+                    &exc.ty,
+                    Some(crate::ty::Ty::Class { id, .. })
+                        if matches!(
+                            id.0.as_str(),
+                            "ActiveRecord::RecordInvalid"
+                                | "ActiveRecord::RecordNotSaved"
+                                | "ActiveRecord::RecordNotDestroyed"
+                                | "ActiveRecord::StaleObjectError"
+                        )
+                )
+    )
 }
 
 /// The record whose errors `errors.copy!` copies: an `errors` read only. Rails' `copy!` takes another
@@ -509,7 +537,11 @@ fn merged_owner(args: &[Expr], is_model: &dyn Fn(&crate::ident::ClassId) -> bool
 fn copied_owner(args: &[Expr]) -> Option<Option<Expr>> {
     let [other] = args else { return None };
     match &*other.node {
-        ExprNode::Send { recv, method, args, block: None, .. } if method.as_str() == "errors" && args.is_empty() && is_errors_ty(other) => {
+        ExprNode::Send { recv, method, args, block: None, .. }
+            if method.as_str() == "errors"
+                && args.is_empty()
+                && (is_errors_ty(other) || is_record_exception_record(recv.as_ref())) =>
+        {
             Some(recv.clone())
         }
         _ => None,

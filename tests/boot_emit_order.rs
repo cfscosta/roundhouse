@@ -82,7 +82,11 @@ fn a_nested_class_loads_after_the_parent_constants_above_it() {
     assert_eq!(run.stdout, expected, "{}", run.stderr);
 }
 
-fn gem_same_as_native(name: &str, files: &[(&str, &str)], entry: &str, script: &str, expected: &str) -> emit_and_run::Run {
+fn gem_same_as_native(name: &str, files: &[(&str, &str)], entry: &str, script: &str, expected: &str) {
+    let _ = checked_gem_run(name, files, entry, script, expected);
+}
+
+fn checked_gem_run(name: &str, files: &[(&str, &str)], entry: &str, script: &str, expected: &str) -> emit_and_run::Run {
     let lib: Vec<(String, &str)> = files.iter().map(|(path, text)| (format!("lib/{path}"), *text)).collect();
     let lib: Vec<(&str, &str)> = lib.iter().map(|(path, text)| (path.as_str(), *text)).collect();
     assert_eq!(native(&lib, &format!("require {entry:?}\n{script}")), expected, "native control");
@@ -257,7 +261,7 @@ const PLAIN_DECLARATIONS: &[(&str, &str)] = &[(
 
 #[test]
 fn a_gem_file_of_declarations_only_required_by_boot_is_loaded() {
-    let run = gem_same_as_native(
+    let run = checked_gem_run(
         "gqlc",
         PLAIN_DECLARATIONS,
         "gqlc/plain",

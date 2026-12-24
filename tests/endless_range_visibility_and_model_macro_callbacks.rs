@@ -85,7 +85,8 @@ raise "failed?(200)" unless checker.failed?(200) == false
 raise "failure_status? must be private" if checker.respond_to?(:failure_status?)
 puts "ok"
 "#,
-        );
+        )
+        .assert_passes();
 }
 
 #[test]

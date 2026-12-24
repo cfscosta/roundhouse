@@ -246,6 +246,10 @@ module Rails
     Application.new
   end
 
+  def self.backtrace_cleaner
+    BacktraceCleaner.new
+  end
+
   # Rails' `Rails.configuration`, the application's config.
   def self.configuration
     Rails.application.config

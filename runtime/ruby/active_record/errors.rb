@@ -234,4 +234,7 @@ module ActiveRecord
       super("Validation failed: #{record.errors.join(', ')}")
     end
   end
+
+  class IrreversibleMigration < ActiveRecordError
+  end
 end
