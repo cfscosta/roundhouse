@@ -139,7 +139,8 @@ pub(crate) fn push_escaped_attr(parts: &mut Vec<InterpPart>, key: &str, value: &
 /// `"data-items"` in full.
 pub(crate) fn push_nested_attr(parts: &mut Vec<InterpPart>, key: &str, value: &Expr) {
     // Rails' `xml_name_escape` of the whole name, which starts with a letter here; settled now, as the key is written out.
-    let name: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '@') { c } else { '_' }).collect();
+    let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '@') || c >= '\u{C0}' && !matches!(c, '\u{D7}' | '\u{F7}');
+    let name: String = key.chars().map(|c| if named(c) { c } else { '_' }).collect();
     push_attr_by(parts, &name, value, "nested_tag_attr");
 }
 

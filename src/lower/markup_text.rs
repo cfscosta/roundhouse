@@ -835,6 +835,10 @@ fn text_or_markup(e: &mut Expr, kind: &dyn Fn(&Expr) -> Kind) {
         text_or_markup(else_branch, kind);
         return;
     }
+    // The inner one first, which makes the right side markup whole: `a || (b || tag)`.
+    if let ExprNode::BoolOp { right, .. } = &mut *e.node {
+        text_or_markup(right, kind);
+    }
     if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &mut *e.node
         && !matches!(kind(left), Kind::Markup | Kind::Empty | Kind::Mixed)
         && kind(right) == Kind::Markup
