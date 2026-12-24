@@ -114,7 +114,7 @@ fn the_render_sites_serve_the_writer_text() {
     let show = &controller[controller.find("def show").expect("show")..controller.find("def index").expect("index")];
     assert!(show.contains(".as_json_str") && !show.contains("JsonRender"), "{show}");
     let index = &controller[controller.find("def index").expect("index")..controller.find("def price").expect("price")];
-    assert!(index.contains("as_json_str") && index.contains(".join(\",\")"), "{index}");
+    assert!(index.contains("as_json_str") && index.contains(".join(\",\".freeze)"), "{index}");
 }
 
 #[test]

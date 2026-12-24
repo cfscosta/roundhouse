@@ -91,6 +91,7 @@ module Aws
       PLACE: Array[Symbol]
       WRITE: Array[Symbol]
       LIST: Array[Symbol]
+      ANSWER: Array[Symbol]
       SIGN: Array[Symbol]
 
       def self.check: (String operation, Hash[Symbol, untyped] options, Array[Symbol] known) -> void
@@ -113,6 +114,7 @@ module Aws
       def _check: () -> void
       def _place: (untyped bucket, untyped key) -> Array[String]
       def _headers: (Hash[Symbol, untyped] options) -> Hash[String, String]
+      def _http_time: (untyped given) -> String
       def _body: (untyped body) -> untyped
       def _call: (String http_method, Hash[Symbol, untyped] options, String query, Hash[String, String] headers, untyped body) -> Aws::S3::Output
       def _send: (String http_method, Hash[Symbol, untyped] options, String query, Hash[String, String] headers, untyped body) -> untyped

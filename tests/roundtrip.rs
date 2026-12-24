@@ -236,6 +236,7 @@ fn tiny_blog_round_trips() {
         sitemap_gaps: Vec::new(),
         paperclip_attachments: Vec::new(),
         paperclip_stores: false,
+        paperclip_bucket: false,
         paperclip_sources: Vec::new(),
         generated_route_helpers: Vec::new(),
         importmap: None,

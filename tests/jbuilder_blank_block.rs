@@ -140,7 +140,7 @@ fn only_a_block_that_may_set_nothing_is_checked() {
     let files = emitted();
     let src = view(&files, "widgets/blank_json.rb");
     assert!(
-        src.contains("io_key0 = io.length") && src.contains("io.slice!(io_key0, io.length) if io.end_with?(\"{}\")"),
+        src.contains("io_key0 = io.length") && src.contains("io.slice!(io_key0, io.length) if io.end_with?(\"{}\".freeze)"),
         "the key is taken back when its object is empty:\n{src}"
     );
     let src = view(&files, "widgets/filled_json.rb");
