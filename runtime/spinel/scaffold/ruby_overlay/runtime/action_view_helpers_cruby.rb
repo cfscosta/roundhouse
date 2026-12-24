@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# CRuby-only spellings of five shared ViewHelpers hot paths.
+# CRuby-only spellings of shared ViewHelpers hot paths.
 #
 # The shared bodies are written in the one shape every target emitter
 # lowers (see the comments on `boolean_attr?` and `needs_url_escape?`
@@ -8,6 +8,7 @@
 # per attribute, 32 scans per URL value, and a new String per attribute
 # appended; every sidebar room link goes through them all. Same output.
 require "cgi/escape"
+require "date"
 
 module ActionView
   module ViewHelpers
@@ -1148,6 +1149,13 @@ module ActionView
       else
         key.to_s
       end
+    end
+
+    # Rails' own reader, where the shared body raises for a form it does not read.
+    def self.temporal_bound_text(_kind, value)
+      DateTime.parse(value).strftime("%Y-%m-%d %H:%M:%S.%L")
+    rescue StandardError
+      ""
     end
   end
 end

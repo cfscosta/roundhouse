@@ -62,7 +62,7 @@ mod ivar_set;
 pub(crate) use ivar_set::controller_name_of;
 mod effects;
 pub(crate) mod diagnostics;
-pub(crate) use diagnostics::datetime_local_time_reads;
+pub(crate) use diagnostics::{datetime_local_time_reads, reparsed_bound};
 pub mod open_classes;
 pub(crate) mod forwarding;
 mod private_calls;

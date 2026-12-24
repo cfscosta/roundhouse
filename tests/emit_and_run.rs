@@ -24805,3 +24805,7 @@ mod typed_store_dates;
 mod tableless_named_for_table_app;
 #[path = "emit_and_run/tableless_named_for_table.rs"]
 mod tableless_named_for_table;
+#[path = "support/temporal_bounds_app.rs"]
+mod temporal_bounds_app;
+#[path = "emit_and_run/temporal_bounds.rs"]
+mod temporal_bounds;

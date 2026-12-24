@@ -2172,6 +2172,74 @@ module ActionView
       text == "" ? "" : " #{name}=\"#{html_escape(text)}\""
     end
 
+    def self.temporal_bound_attr(name, kind, value)
+      return "" if value.nil?
+      text = temporal_bound_text(kind, value)
+      text == "" ? "" : temporal_attr(name, kind, text)
+    end
+
+    # Not a guess at the forms only `DateTime.parse` reads ("Jan 5", "24:00"): those raise, but for CRuby, which has it.
+    def self.temporal_bound_text(kind, value)
+      return "" if value == ""
+      s = kind == "time" && value.length < 9 ? "2000-01-01T" + value : value
+      raise("a date or time field's bound #{value} is not ISO 8601") unless digit_shape?(s, "0000-00-00")
+      return "" unless calendar_day?(s[0, 4].to_s.to_i, s[5, 2].to_s.to_i, s[8, 2].to_s.to_i)
+      day = s[0, 10].to_s
+      return day if s.length == 10
+      mark = s[10, 1].to_s
+      clock = s[11, 5].to_s
+      seconds = digit_shape?(s[16, 3].to_s, ":00") ? s[16, 3].to_s : ""
+      from = seconds == "" ? 16 : 19
+      fraction = ""
+      if seconds != "" && s[from, 1].to_s == "."
+        fraction = leading_digits(s[20, s.length - 20].to_s)
+        from = 20 + fraction.length
+      end
+      zone = from < s.length ? s[from, s.length - from].to_s : ""
+      read = (mark == "T" || mark == " ") && digit_shape?(clock, "00:00") && zone_suffix?(zone)
+      read = false if clock[0, 2].to_s.to_i > 23 || clock[3, 2].to_s.to_i > 59 || seconds[1, 2].to_s.to_i > 59
+      raise("a date or time field's bound #{value} is not ISO 8601") unless read
+      out = day + " " + clock + (seconds == "" ? ":00" : seconds)
+      fraction == "" ? out : out + "." + fraction
+    end
+
+    def self.digit_shape?(s, shape)
+      return false if s.length < shape.length
+      i = 0
+      while i < shape.length
+        want = shape[i, 1].to_s
+        got = s[i, 1].to_s
+        return false if want == "0" && !"0123456789".include?(got)
+        return false if want != "0" && want != got
+        i += 1
+      end
+      true
+    end
+
+    def self.leading_digits(s)
+      out = ""
+      i = 0
+      while i < s.length && "0123456789".include?(s[i, 1].to_s)
+        out = out + s[i, 1].to_s
+        i += 1
+      end
+      out
+    end
+
+    def self.zone_suffix?(s)
+      return true if s == "" || s == "Z" || s == " UTC"
+      zone = s[0, 1].to_s == " " ? s[1, s.length - 1].to_s : s
+      return true if zone.length == 5 && (digit_shape?(zone, "+0000") || digit_shape?(zone, "-0000"))
+      zone.length == 6 && (digit_shape?(zone, "+00:00") || digit_shape?(zone, "-00:00"))
+    end
+
+    def self.calendar_day?(year, month, day)
+      return false if month < 1 || month > 12 || day < 1
+      next_year = month == 12 ? year + 1 : year
+      next_month = month == 12 ? 1 : month + 1
+      day <= day_number(next_year, next_month, 1) - day_number(year, month, 1)
+    end
+
     def self.temporal_text(kind, s)
       return s if s.length < 10
       return s[0, 10].to_s if kind == "date"

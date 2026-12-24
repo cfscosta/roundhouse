@@ -1451,3 +1451,7 @@ mod typed_store_dates;
 mod tableless_named_for_table_app;
 #[path = "spinel_toolchain/tableless_named_for_table.rs"]
 mod tableless_named_for_table;
+#[path = "support/temporal_bounds_app.rs"]
+mod temporal_bounds_app;
+#[path = "spinel_toolchain/temporal_bounds.rs"]
+mod temporal_bounds;

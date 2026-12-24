@@ -1561,7 +1561,7 @@ fn report_datetime_local_reads(app: &App, target: BuildTarget) {
             span,
             Some(crate::ident::Symbol::from(target.as_str())),
             "form builder field",
-            format!("`form.{method}` on a datetime or date column: this target's record doesn't read the column as the text the lowering formats into Rails' value"),
+            format!("`form.{method}` with a date or time to write (a datetime or date column, or its `value:`, `min:` or `max:`): this target's record doesn't read the column as the text the lowering formats into Rails' value"),
         ));
     }
 }
