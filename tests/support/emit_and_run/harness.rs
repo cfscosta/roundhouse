@@ -1227,9 +1227,10 @@ pub mod bundle {
             return Ok(());
         }
         Err(format!(
-            "=== stdout ===\n{}\n=== stderr ===\n{}",
+            "=== stdout ===\n{}\n=== stderr ===\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stderr),
+            output.status
         ))
     }
 
@@ -1300,7 +1301,7 @@ pub mod bundle {
         let _ = std::fs::write(emitted.join("spin-test.out"), &output.stdout);
         let _ = std::fs::write(emitted.join("spin-test.err"), &output.stderr);
         if !finish(&emitted, output.status.success()) {
-            return Built::Refused(format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+            return Built::Refused(format!("{}\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr), output.status));
         }
         Built::Tree(emitted)
     }
@@ -1668,7 +1669,8 @@ pub mod bundle {
     /// The end of what a refused build printed, its warnings aside, on one line.
     pub fn last_lines(output: &str) -> String {
         let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("warning:")).collect();
-        lines[lines.len().saturating_sub(3)..].join(" | ").chars().take(400).collect()
+        // Not the joined text cut at its end: that is where the status stands.
+        lines[lines.len().saturating_sub(3)..].iter().map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join(" | ")
     }
 
     /// Whether a refusal names a file the case writes or the test it runs.

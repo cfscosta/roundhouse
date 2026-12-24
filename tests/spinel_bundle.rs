@@ -509,5 +509,7 @@ mod objects {
 fn a_build_that_does_not_combine_says_how_it_ended() {
     let killed = "a.rb:1: warning: --rbs: ignored\n\nspinel: compiling\nsignal: 9 (SIGKILL)";
     assert_eq!(emit_and_run::bundle::last_lines(killed), "spinel: compiling | signal: 9 (SIGKILL)");
+    let long = format!("{}\nsignal: 9 (SIGKILL)", "x".repeat(900));
+    assert!(emit_and_run::bundle::last_lines(&long).ends_with(" | signal: 9 (SIGKILL)"));
     assert_eq!(emit_and_run::bundle::last_lines(""), "");
 }
