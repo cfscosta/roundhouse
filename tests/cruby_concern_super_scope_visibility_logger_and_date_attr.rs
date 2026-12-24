@@ -202,14 +202,46 @@ const RATING_RB: &str = r#"class Rating < ApplicationRecord
       filtered_rows.count
     end
 
-    def matching(filtered)
+    def filtered_ratings(filtered)
       filtered ? filtered_rows : all
+    end
+
+    def self_matching(filtered)
+      filtered ? self.filtered_rows : all
+    end
+
+    def forwarded_count
+      forward_step
+    end
+
+    def scoped_summary(score)
+      where(score: score).summary_count
+    end
+
+    def scoped_matching(score, filtered)
+      where(score: score).filtered_ratings(filtered).count
+    end
+
+    def scoped_self_matching(score, filtered)
+      where(score: score).self_matching(filtered).count
+    end
+
+    def scoped_forwarded(score)
+      where(score: score).forwarded_count
     end
 
     private
 
     def filtered_rows
       where(kind: "csat")
+    end
+
+    def forward_step
+      leaf_count
+    end
+
+    def leaf_count
+      where(kind: "csat").count
     end
   end
 end
@@ -282,10 +314,25 @@ class ConcernSuperScopeLoggerTest < ActionDispatch::IntegrationTest
     assert_equal 1, Rating.summary_count
     assert_equal 1, Rating.where(score: 5).summary_count
     assert_equal 0, Rating.where(score: 99).summary_count
-    assert_equal 1, Rating.where(score: 5).matching(true).count
-    assert_equal 0, Rating.where(score: 99).matching(true).count
-    assert_equal 1, Rating.where(score: 10).matching(false).count
+    assert_equal 1, Rating.where(score: 5).filtered_ratings(true).count
+    assert_equal 0, Rating.where(score: 99).filtered_ratings(true).count
+    assert_equal 1, Rating.where(score: 10).filtered_ratings(false).count
+    assert_equal 1, Rating.scoped_summary(5)
+    assert_equal 0, Rating.scoped_summary(99)
+    assert_equal 1, Rating.scoped_matching(5, true)
+    assert_equal 0, Rating.scoped_matching(99, true)
+    assert_equal 1, Rating.scoped_matching(10, false)
+    assert_equal 1, Rating.scoped_self_matching(5, true)
+    assert_equal 0, Rating.scoped_self_matching(99, true)
+    assert_equal 1, Rating.scoped_forwarded(5)
+    assert_equal 0, Rating.scoped_forwarded(99)
+    assert_equal 1, Rating.where(score: 5).self_matching(true).count
+    assert_equal 0, Rating.where(score: 99).self_matching(true).count
+    assert_equal 1, Rating.where(score: 5).forwarded_count
+    assert_equal 0, Rating.where(score: 99).forwarded_count
     refute Rating.where(score: 5).respond_to?(:filtered_rows)
+    refute Rating.where(score: 5).respond_to?(:forward_step)
+    refute Rating.where(score: 5).respond_to?(:leaf_count)
 
     # 3. Union receiver (Group | Roster::UnassignedGroup) + relation threading across concern super
     g = Group.create!(name: "Core")

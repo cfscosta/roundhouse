@@ -6376,6 +6376,14 @@ fn splice_concern_class_methods_into_includers(
         let mut added: Vec<crate::dialect::MethodDef> = Vec::new();
         let mut provenance: HashMap<Symbol, ClassId> = HashMap::default();
         let mut chain_origin: HashMap<Symbol, Symbol> = HashMap::default();
+        let mut reserved: HashSet<Symbol> = taken.clone();
+        for concern in &order {
+            if let Some((methods, _)) = class_side.get(concern) {
+                for m in methods {
+                    reserved.insert(m.name.clone());
+                }
+            }
+        }
         for (idx, concern) in order.iter().enumerate() {
             let Some((methods, consts)) = class_side.get(concern) else { continue };
             for m in methods {
@@ -6425,11 +6433,12 @@ fn splice_concern_class_methods_into_includers(
                             m.name.as_str()
                         ))
                     })
-                    .find(|t| !taken.contains(t))
+                    .find(|t| !taken.contains(t) && !reserved.contains(t))
                 else {
                     continue;
                 };
                 taken.insert(target.clone());
+                reserved.insert(target.clone());
                 chain_origin.insert(target.clone(), m.name.clone());
                 if let Some(bname) = synth_block_param {
                     winner.block_param = Some(crate::dialect::Param::positional(bname));
@@ -6475,42 +6484,45 @@ fn splice_concern_class_methods_into_includers(
         .filter(|lc| !lc.is_module)
         .filter_map(|lc| lc.parent.as_ref().map(|p| (lc.name.clone(), p.clone())))
         .collect();
-    let lc_own_groups: HashMap<ClassId, Vec<Vec<ClassId>>> = app
+    let lc_groups_by_index: Vec<Vec<Vec<ClassId>>> = app
         .library_classes
         .iter()
-        .filter(|lc| !lc.is_module)
         .map(|lc| {
+            if lc.is_module {
+                return Vec::new();
+            }
             let stmts = include_statements(lc);
-            let groups = if stmts.is_empty() && !lc.includes.is_empty() {
+            if stmts.is_empty() && !lc.includes.is_empty() {
                 lc.includes.iter().map(|id| vec![id.clone()]).collect()
             } else {
                 stmts
-            };
-            (lc.name.clone(), groups)
-        })
-        .collect();
-    let lc_own_modules: HashMap<ClassId, Vec<ClassId>> = app
-        .library_classes
-        .iter()
-        .filter(|lc| !lc.is_module)
-        .map(|lc| {
-            let empty: HashSet<ClassId> = HashSet::default();
-            let groups = lc_own_groups.get(&lc.name).cloned().unwrap_or_default();
-            let mut mods = crate::app::include_ancestors(groups, &empty, &app.library_classes);
-            let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !mods.contains(id)).cloned().collect();
-            while !extra.is_empty() {
-                let id = extra.remove(0);
-                if mods.contains(&id) {
-                    continue;
-                }
-                mods.push(id.clone());
-                if let Some(nested) = module_includes.get(&id) {
-                    extra.extend(nested.iter().cloned());
-                }
             }
-            (lc.name.clone(), mods)
         })
         .collect();
+    let mut lc_own_modules: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
+    for (lc, groups) in app.library_classes.iter().zip(&lc_groups_by_index) {
+        if lc.is_module {
+            continue;
+        }
+        let empty: HashSet<ClassId> = HashSet::default();
+        let entry = lc_own_modules.entry(lc.name.clone()).or_default();
+        for id in crate::app::include_ancestors(groups.clone(), &empty, &app.library_classes) {
+            if !entry.contains(&id) {
+                entry.push(id);
+            }
+        }
+        let mut extra: Vec<ClassId> = lc.includes.iter().filter(|id| !entry.contains(id)).cloned().collect();
+        while !extra.is_empty() {
+            let id = extra.remove(0);
+            if entry.contains(&id) {
+                continue;
+            }
+            entry.push(id.clone());
+            if let Some(nested) = module_includes.get(&id) {
+                extra.extend(nested.iter().cloned());
+            }
+        }
+    }
     let inherited_for_class = |start_parent: Option<&ClassId>,
                                parents: &HashMap<ClassId, ClassId>,
                                own_mods: &HashMap<ClassId, Vec<ClassId>>|
@@ -6593,12 +6605,12 @@ fn splice_concern_class_methods_into_includers(
     let lc_orders: Vec<Vec<ClassId>> = app
         .library_classes
         .iter()
-        .map(|lc| {
+        .zip(lc_groups_by_index)
+        .map(|(lc, groups)| {
             if lc.is_module {
                 return Vec::new();
             }
             let inherited = inherited_for_class(lc.parent.as_ref(), &lc_parent_map, &lc_own_modules);
-            let groups = lc_own_groups.get(&lc.name).cloned().unwrap_or_default();
             let mut order = crate::app::include_ancestors(groups, &inherited, &app.library_classes);
             // Append any synthetic `lc.includes` entries absent from `unknown_calls`.
             let mut extra: Vec<ClassId> = lc
@@ -6620,23 +6632,36 @@ fn splice_concern_class_methods_into_includers(
             order
         })
         .collect();
+    let mut lc_taken_by_class: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    for lc in &app.library_classes {
+        if lc.is_module {
+            continue;
+        }
+        let entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
+        for m in lc.methods.iter().filter(|m| m.receiver == MethodReceiver::Class) {
+            entry.insert(m.name.clone());
+        }
+    }
     for (lc, order) in app.library_classes.iter_mut().zip(lc_orders) {
         if lc.is_module {
             continue;
         }
-        let taken = lc.methods.iter()
-            .filter(|m| m.receiver == MethodReceiver::Class)
-            .map(|m| m.name.clone())
-            .collect();
+        let taken = lc_taken_by_class.get(&lc.name).cloned().unwrap_or_default();
         let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
             .methods
             .iter_mut()
             .filter(|m| m.receiver == MethodReceiver::Class)
             .collect();
         let (added, provenance) = copies(order, taken, &mut own_class_methods, &no_prepends);
+        {
+            let taken_entry = lc_taken_by_class.entry(lc.name.clone()).or_default();
+            for m in &added {
+                taken_entry.insert(m.name.clone());
+            }
+        }
         lc.methods.extend(added);
         if !provenance.is_empty() {
-            spliced.insert(lc.name.clone(), provenance);
+            spliced.entry(lc.name.clone()).or_default().extend(provenance);
         }
     }
     app.concern_spliced_class_methods = spliced;

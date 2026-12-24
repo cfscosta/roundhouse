@@ -978,46 +978,90 @@ pub fn survey_assoc_class_methods(
             }
         }
     }
-    loop {
-        let (mut reg, declined) = build_assoc_class_methods_with_implicit(
-            &app.models,
-            assocs,
-            scopes,
-            &demand,
-            &model_demand,
-            &implicit_demand,
-        );
-        // A callee found only at implicit self needs the relation only
-        // when its body uses it. A helper that neither queries nor
-        // creates (campfire's `match_terms`, which quotes search words)
-        // keeps its own signature: no call site reaches it through a
-        // relation, so there is nothing to answer.
-        for (model, per_model) in reg.iter_mut() {
-            per_model.retain(|name, entry| {
-                entry.creates
-                    || entry.queries
-                    || (!entry.is_private
-                        && explicit_demand.contains(&(model.clone(), name.clone())))
-            });
+    // Seed implicit_demand from explicit public model_demand callees as well so
+    // forwarding helpers (e.g. `summary_count` -> private `A` -> private `B`
+    // querying `count`) are discovered transitively before pruning.
+    for (target, name) in &model_demand {
+        if let Some((owner, method)) = class_method_owner(&app.models, target, name)
+            && method.visibility != crate::dialect::MethodVisibility::Private
+        {
+            collect_implicit_self_sends(&method.body, &owner.name, &mut implicit_demand);
         }
-        reg.retain(|_, per_model| !per_model.is_empty());
+    }
+    loop {
         let before = implicit_demand.len();
-        for model in &app.models {
-            let Some(per_model) = reg.get(&model.name) else { continue };
-            for item in &model.body {
-                if let ModelBodyItem::Method { method, .. } = item {
-                    if method.receiver == crate::dialect::MethodReceiver::Class
-                        && per_model.contains_key(&method.name)
-                    {
-                        collect_implicit_self_sends(&method.body, &model.name, &mut implicit_demand);
-                    }
-                }
+        let snapshot: Vec<(ClassId, Symbol)> = implicit_demand.iter().cloned().collect();
+        for (target, name) in snapshot {
+            if is_relation_chain_method(name.as_str())
+                || crate::catalog::is_relation_context_builder(name.as_str())
+                || scopes.get(&target).is_some_and(|s| s.contains_key(&name))
+            {
+                continue;
+            }
+            if let Some((owner, method)) = class_method_owner(&app.models, &target, &name) {
+                collect_implicit_self_sends(&method.body, &owner.name, &mut implicit_demand);
             }
         }
         if implicit_demand.len() == before {
-            return (inherit_down(&app.models, reg), declined);
+            break;
         }
     }
+    let (mut reg, declined) = build_assoc_class_methods_with_implicit(
+        &app.models,
+        assocs,
+        scopes,
+        &demand,
+        &model_demand,
+        &implicit_demand,
+    );
+    // Keep any registered method that directly creates/queries, is publicly
+    // demanded on a relation, OR transitively calls another kept method at
+    // implicit/explicit `self` (so private forwarding helpers thread `__rel`
+    // down to the private helper that queries/creates). Pure helpers like
+    // `match_terms` that never reach a relation keep their original signature.
+    let mut needed: HashSet<(ClassId, Symbol)> = HashSet::default();
+    for (model, per_model) in &reg {
+        for (name, entry) in per_model {
+            if entry.creates
+                || entry.queries
+                || (!entry.is_private
+                    && explicit_demand.contains(&(model.clone(), name.clone())))
+            {
+                needed.insert((model.clone(), name.clone()));
+            }
+        }
+    }
+    loop {
+        let before = needed.len();
+        for (model, per_model) in &reg {
+            for name in per_model.keys() {
+                if needed.contains(&(model.clone(), name.clone())) {
+                    continue;
+                }
+                let Some((owner, method)) = class_method_owner(&app.models, model, name) else {
+                    continue;
+                };
+                let mut callees = HashSet::default();
+                collect_implicit_self_sends(&method.body, &owner.name, &mut callees);
+                let forwards = callees.into_iter().any(|(t, n)| {
+                    let resolved_owner = class_method_owner(&app.models, &t, &n)
+                        .map_or(t, |(o, _)| o.name.clone());
+                    needed.contains(&(resolved_owner, n))
+                });
+                if forwards {
+                    needed.insert((model.clone(), name.clone()));
+                }
+            }
+        }
+        if needed.len() == before {
+            break;
+        }
+    }
+    for (model, per_model) in reg.iter_mut() {
+        per_model.retain(|name, _| needed.contains(&(model.clone(), name.clone())));
+    }
+    reg.retain(|_, per_model| !per_model.is_empty());
+    (inherit_down(&app.models, reg), declined)
 }
 
 /// Each entry also under every model that inherits it without defining the
@@ -1065,7 +1109,23 @@ fn inherit_down(models: &[Model], mut reg: AssocClassMethods) -> AssocClassMetho
 /// which `build_assoc_class_methods` passes over; what it keeps are the
 /// model's own class methods.
 fn collect_implicit_self_sends(expr: &Expr, model: &ClassId, out: &mut HashSet<(ClassId, Symbol)>) {
-    if let ExprNode::Send { recv: None, method, .. } = &*expr.node {
+    if let ExprNode::Send { recv, method, args, block: Some(_), .. } = &*expr.node
+        && matches!(
+            method.as_str(),
+            "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec"
+        )
+    {
+        if let Some(r) = recv {
+            collect_implicit_self_sends(r, model, out);
+        }
+        for a in args {
+            collect_implicit_self_sends(a, model, out);
+        }
+        return;
+    }
+    if let ExprNode::Send { recv, method, .. } = &*expr.node
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+    {
         out.insert((model.clone(), method.clone()));
     }
     expr.node.for_each_child(&mut |c| collect_implicit_self_sends(c, model, out));
@@ -1345,7 +1405,20 @@ fn build_assoc_class_methods_with_implicit(
         }
         let is_private = method.visibility == crate::dialect::MethodVisibility::Private;
         match assoc_scope_shape(method, target, scopes) {
-            AssocScopeShape::None => {}
+            AssocScopeShape::None => {
+                // Keep forwarding-only helpers available for backward
+                // reachability in `survey_assoc_class_methods`; helpers that do
+                // not reach any relation-using callee are pruned there.
+                reg.entry(target.clone()).or_default().insert(
+                    mname.clone(),
+                    AssocScopedMethod {
+                        params: method.params.clone(),
+                        creates: false,
+                        queries: false,
+                        is_private,
+                    },
+                );
+            }
             AssocScopeShape::Takes { creates, queries } => {
                 reg.entry(target.clone()).or_default().insert(
                     mname.clone(),
