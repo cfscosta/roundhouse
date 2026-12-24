@@ -4,6 +4,22 @@ use roundhouse::{App, ClassId, Ty, analyze::Analyzer, ingest::ingest_app_from_tr
 
 const SERVICE: &str = r#"
 class Labels
+  def heading(value = Formatter.class_eval { heading_for(:top) })
+    heading_for(1)
+  end
+
+  def heading_for(n)
+    n
+  end
+
+  def preview(value = Formatter.new.instance_eval { decorate("draft") })
+    decorate(1)
+  end
+
+  def decorate(n)
+    n + 1
+  end
+
   def render(id, value = label(id), fallback: label("unknown"))
     value
   end
@@ -29,6 +45,14 @@ end
 
 const MODEL: &str = r#"
 class Article < ApplicationRecord
+  def preview(value: Formatter.new.instance_exec { decorate("title") })
+    decorate(2)
+  end
+
+  def decorate(n)
+    n + 1
+  end
+
   def example
     summary("draft")
   end
@@ -68,6 +92,37 @@ fn analyzed() -> App {
         ),
         ("app/models/article.rb", MODEL),
         ("app/services/labels.rb", SERVICE),
+        ("app/services/formatter.rb", r#"
+class Formatter
+  def decorate(text)
+    text
+  end
+
+  def self.heading_for(key)
+    key
+  end
+end
+"#),
+        ("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n"),
+        ("app/controllers/articles_controller.rb", r#"
+class ArticlesController < ApplicationController
+  def self.example
+    summary("draft")
+  end
+
+  def self.summary(title, label = format_title(title), fallback: caption(title))
+    label
+  end
+
+  def self.format_title(text)
+    text
+  end
+
+  def self.caption(text)
+    text
+  end
+end
+"#),
     ];
     let mut app = ingest_app_from_tree(
         source
@@ -101,4 +156,22 @@ fn model_defaults_contribute_on_both_sides_of_self() {
     let app = analyzed();
     assert_eq!(param(&app, "Article", "format_value"), &Ty::Str);
     assert_eq!(param(&app, "Article", "number"), &Ty::Int);
+}
+
+#[test]
+fn defaults_respect_rebound_self() {
+    let app = analyzed();
+    assert_eq!(param(&app, "Labels", "decorate"), &Ty::Int);
+    assert_eq!(param(&app, "Article", "decorate"), &Ty::Int);
+    assert_eq!(param(&app, "Formatter", "decorate"), &Ty::Str);
+    assert_eq!(param(&app, "Labels", "heading_for"), &Ty::Int);
+    assert_eq!(param(&app, "Formatter", "heading_for"), &Ty::Sym);
+}
+
+#[test]
+fn controller_class_defaults_forward_earlier_arguments() {
+    let app = analyzed();
+    assert_eq!(param(&app, "ArticlesController", "summary"), &Ty::Str);
+    assert_eq!(param(&app, "ArticlesController", "format_title"), &Ty::Str);
+    assert_eq!(param(&app, "ArticlesController", "caption"), &Ty::Str);
 }

@@ -3241,17 +3241,7 @@ impl Analyzer {
             }
             let model_name = model.name.clone();
             for method in model.methods_mut() {
-                // Defaults run on the method's self and can read earlier
-                // arguments (`id, label = format(id)`). Seed again afterwards
-                // so the body sees any newly inferred default values.
-                if method.params.iter().any(|p| p.default.is_some()) {
-                    let defaults = self.seed_method_params(&class_ctx, &model_name, method, true);
-                    for default in method.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                        self.body_typer().analyze_expr(default, &defaults);
-                    }
-                }
-                let mctx = self.seed_method_params(&class_ctx, &model_name, method, true);
-                self.body_typer().analyze_method_body(&mut method.body, &mctx);
+                self.analyze_method_with_defaults(&class_ctx, &model_name, method, true);
             }
 
             // Pass B: gather every ivar assignment across the model's
@@ -3446,13 +3436,7 @@ impl Analyzer {
                     }
                     _ => None,
                 }) {
-                    for p in &mut method.params {
-                        if let Some(default) = &mut p.default {
-                            self.body_typer().analyze_expr(default, &ctx);
-                        }
-                    }
-                    let mctx = self.seed_method_params(&ctx, &ctrl_id, method, false);
-                    self.body_typer().analyze_method_body(&mut method.body, &mctx);
+                    self.analyze_method_with_defaults(&ctx, &ctrl_id, method, false);
                 }
             }
 
@@ -5865,6 +5849,25 @@ impl Analyzer {
             let owner = lookup.get(&id).cloned().unwrap_or_else(|| id.clone());
             (id, (owner, body::union_many(values)))
         }).collect()
+    }
+
+    fn analyze_method_with_defaults(
+        &self,
+        base: &Ctx,
+        owner: &ClassId,
+        method: &mut crate::dialect::MethodDef,
+        dsl_macro_host: bool,
+    ) {
+        // Defaults run on the method's self and can read earlier arguments.
+        // Seed again so the body sees the inferred types of omitted arguments.
+        let mut ctx = self.seed_method_params(base, owner, method, dsl_macro_host);
+        if method.params.iter().any(|p| p.default.is_some()) {
+            for default in method.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                self.body_typer().analyze_expr(default, &ctx);
+            }
+            ctx = self.seed_method_params(base, owner, method, dsl_macro_host);
+        }
+        self.body_typer().analyze_method_body(&mut method.body, &ctx);
     }
 
     fn seed_method_params(
@@ -8633,7 +8636,26 @@ impl Analyzer {
                 }
                 if let Some(r) = recv { self.collect_send_sites(r, self_class, class_body, helpers, fwd, caller, out); }
                 for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
-                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(b) = block {
+                    // An eval block's bare sends use its receiver, not the
+                    // enclosing method's self. Arguments above still use the caller.
+                    if let Some(r) = recv
+                        && !matches!(&*r.node, ExprNode::SelfRef)
+                        && !matches!(r.ty, Some(Ty::SelfInstance))
+                        && self.body_typer().rebinds_block_self(r.ty.as_ref(), method, r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0)
+                    {
+                        let class_side = r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 || singleton_of(r.ty.as_ref()).is_some();
+                        let owners = r.ty.as_ref().map(direct_class_ids).unwrap_or_default();
+                        if owners.is_empty() {
+                            self.collect_send_sites(b, None, class_side, &HashMap::default(), fwd, None, out);
+                        }
+                        for owner in &owners {
+                            self.collect_send_sites(b, Some(owner), class_side, helpers, fwd, None, out);
+                        }
+                    } else {
+                        self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out);
+                    }
+                }
             }
             ExprNode::Seq { exprs } | ExprNode::Array { elements: exprs, .. } => {
                 for e in exprs { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
