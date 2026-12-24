@@ -636,6 +636,7 @@ pub(crate) fn attribute_matches_column(ty: &str, col: &crate::schema::Column) ->
             | ("float", ColumnType::Float)
             | ("decimal", ColumnType::Decimal { .. })
             | ("boolean", ColumnType::Boolean)
+            | ("date", ColumnType::Date)
             | ("datetime", ColumnType::DateTime)
     )
 }

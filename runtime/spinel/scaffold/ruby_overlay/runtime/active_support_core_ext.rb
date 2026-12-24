@@ -2552,6 +2552,38 @@ module ActiveSupport
     nil
   end
 
+  unless const_defined?(:StringInquirer, false)
+    class StringInquirer < String
+      def method_missing(method_name, *args, &block)
+        name = method_name.to_s
+        if name.end_with?("?") && args.empty? && block.nil?
+          self == name.delete_suffix("?")
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(method_name, include_private = false)
+        method_name.to_s.end_with?("?") || super
+      end
+    end
+  end
+
+  unless const_defined?(:EnvironmentInquirer, false)
+    class EnvironmentInquirer < StringInquirer
+      LOCAL_ENVIRONMENTS = %w[development test].freeze
+
+      def initialize(env)
+        raise ArgumentError, "'local' is a reserved environment name" if env.to_s == "local"
+        super(env.to_s)
+      end
+
+      def local?
+        LOCAL_ENVIRONMENTS.include?(self)
+      end
+    end
+  end
+
   # Extend `ActiveSupport::TimeZoneInfo` on CRuby with TZInfo period/offset
   # conversion methods used by scheduling gems (e.g. `et-orbi` / `fugit`).
   class TimeZoneInfo

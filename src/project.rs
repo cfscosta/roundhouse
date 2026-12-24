@@ -2926,13 +2926,13 @@ fn report_json_store(app: &App, target: BuildTarget) {
     }
 }
 
-/// `attribute :x, :integer` (and `:string`, `:float`, `:decimal`, `:datetime`) casts in the Ruby family's writers
-/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`, and would keep the value as
-/// assigned.
+/// `attribute :x, :integer` (and `:string`, `:float`, `:decimal`, `:date`, `:datetime`) casts in the Ruby family's writers
+/// (`emit::ruby::library`); a strict target's synthesized writer casts only `:boolean`, and Spinel does not cast `:date`.
 fn report_attribute_casts(app: &App, target: BuildTarget) {
-    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog) {
         return;
     }
+    let spinel = matches!(target, BuildTarget::Spinel);
     for model in &app.models {
         for item in &model.body {
             let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
@@ -2942,7 +2942,11 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
             }
             let Some(decl) = crate::lower::model_to_library::markers::attribute_api_decl(args) else { continue };
             let Some(ty) = decl.ty else { continue };
-            let over_column = app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
+            if spinel && ty.as_str() != "date" {
+                continue;
+            }
+            let over_column = !spinel
+                && app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
             if over_column || ty.as_str() == "boolean" || !crate::lower::model_to_library::unclaimed::ATTRIBUTE_CASTS.contains(&ty.as_str()) {
                 continue;
             }
@@ -11420,6 +11424,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),
     ("ActiveSupport", "cast_boolean"),
+    ("ActiveSupport", "cast_date"),
     ("ActiveSupport", "cast_datetime"),
     ("ActiveSupport", "change_time_usec"),
     ("ActiveSupport", "change_time"),
