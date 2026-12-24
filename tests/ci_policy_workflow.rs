@@ -614,6 +614,7 @@ fn routing_and_required_results_reject_false_green() {
         "tests/ci_site_test.py",
         "tests/ci_spinel_roll_test.py",
         "tests/ci_spinel_objects_test.py",
+        "tests/ci_cache_trim_test.py",
     ] {
         let result = std::process::Command::new("python3")
             .args(["-B", test, "-v"])
