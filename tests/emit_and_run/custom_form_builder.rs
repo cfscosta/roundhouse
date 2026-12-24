@@ -430,8 +430,12 @@ puts "nested partial passed"
 }
 
 #[test]
-fn a_fields_for_builder_handed_to_a_partial_is_reported_off_the_ruby_family() {
+fn a_fields_for_builder_a_partial_asks_more_of_is_reported_off_the_ruby_family() {
     let (_, errors) = nested_partial_app().emit(roundhouse::build_target::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let (_, errors) = nested_partial_app()
+        .write("app/views/articles/_fields.html.erb", "<%= f.public_send(:text_field, :title) %>\n")
+        .emit(roundhouse::build_target::BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("custom form builder method") && e.contains("fields_for")), "{errors:#?}");
 }
 

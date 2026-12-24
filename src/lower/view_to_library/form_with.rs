@@ -1903,17 +1903,18 @@ fn record_model_name(model: &Expr, ctx: &ViewCtx, fallback: &str) -> String {
             }
         }
     }
+    // A view's own local (`<% comment = article.comments.first %>`) is in no ivar map: its type names the model too.
+    let typed = match model.ty.as_ref().map(|t| t.peel_nilable()) {
+        Some(crate::ty::Ty::Class { id, .. }) => ctx.model_param_keys.get(id.0.as_str()).cloned(),
+        _ => None,
+    };
     let name = match &*model.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
             method.as_str()
         }
-        _ => return fallback.to_string(),
-    };
-    // A view's own local (`<% comment = article.comments.first %>`) is in no ivar map: its type names the model too.
-    let typed = match model.ty.as_ref().map(|t| t.peel_nilable()) {
-        Some(crate::ty::Ty::Class { id, .. }) => ctx.model_param_keys.get(id.0.as_str()).cloned(),
-        _ => None,
+        // `model: @owner.things.first`: a wrong name here posts the fields under another model's.
+        _ => return typed.unwrap_or_else(|| fallback.to_string()),
     };
     ctx.ivar_models
         .get(name)

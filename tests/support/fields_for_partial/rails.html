@@ -46,18 +46,18 @@ C &lt;1&gt;</textarea>
 <i>article[comments_attributes][NEW] ann</i>
 
 <input type="hidden" value="1" name="article[comments_attributes][NEW][id]" id="article_comments_attributes_NEW_id" />=====
-<label>Commenter</label>
-<input class="c" type="text" value="ann" name="comment[commenter]" />
-<label>Text</label>
-<textarea rows="2" name="comment[body]">
+<label for="comment_commenter">Commenter</label>
+<input class="c" type="text" value="ann" name="comment[commenter]" id="comment_commenter" />
+<label for="comment_body">Text</label>
+<textarea rows="2" name="comment[body]" id="comment_body">
 C &lt;1&gt;</textarea>
 <b>n</b>
-<input type="hidden" value="ann" name="comment[commenter]" />
-<select name="comment[commenter]"><option selected="selected" value="ann">Ann</option>
+<input type="hidden" value="ann" name="comment[commenter]" id="comment_commenter" />
+<select name="comment[commenter]" id="comment_commenter"><option selected="selected" value="ann">Ann</option>
 <option value="bo">Bo &amp; co</option></select>
-<input type="radio" value="ann" checked="checked" name="comment[commenter]" />
-<input name="comment[commenter]" type="hidden" value="" /><input type="checkbox" value="ann" checked="checked" name="comment[commenter]" />
-<input min="1" type="number" value="1" name="comment[article_id]" />
+<input type="radio" value="ann" checked="checked" name="comment[commenter]" id="comment_commenter_ann" />
+<input name="comment[commenter]" type="hidden" value="" /><input type="checkbox" value="ann" checked="checked" name="comment[commenter]" id="comment_commenter" />
+<input min="1" type="number" value="1" name="comment[article_id]" id="comment_article_id" />
 
 <i>comment ann</i>
 

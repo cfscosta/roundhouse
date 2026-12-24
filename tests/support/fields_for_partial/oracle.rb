@@ -12,6 +12,7 @@ require "action_view"
 require "tmpdir"
 # real-blog's `load_defaults 8.1`: a hidden field writes no autocomplete.
 ActionView::Base.remove_hidden_field_autocomplete = true
+ActionView::Helpers::FormHelper.form_with_generates_ids = true
 ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
 ActiveRecord::Schema.verbose = false
 ActiveRecord::Schema.define do

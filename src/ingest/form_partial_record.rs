@@ -100,17 +100,31 @@ fn reads(e: &Expr, name: &Symbol) -> bool {
     }
 }
 
+/// Whether a `form_with` chooses its builder: a nested builder is then that class's object, which its partials call.
+fn own_builder(args: &[Expr]) -> bool {
+    args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, _)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "builder")
+    })))
+}
+
 /// The partials some `fields_for` hands its builder, and those they hand it on to, where the lowering answers all they ask.
 fn named_partials(app: &App) -> Vec<(String, Symbol)> {
-    fn nested(e: &Expr, own_dir: &str, out: &mut Vec<(String, Symbol)>) {
+    fn nested(e: &Expr, own_dir: &str, chosen: bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<String>) {
+        let chosen = chosen || matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "form_with" | "form_for") && own_builder(args));
         if let ExprNode::Send { recv: Some(_), method, block: Some(block), .. } = &*e.node
             && method.as_str() == "fields_for"
             && let ExprNode::Lambda { params, body, .. } = &*block.node
             && let Some(param) = params.first()
         {
-            handed(body, param, own_dir, out);
+            if chosen {
+                let mut on = Vec::new();
+                handed(body, param, own_dir, &mut on);
+                refused.extend(on.into_iter().map(|(name, _)| name));
+            } else {
+                handed(body, param, own_dir, out);
+            }
         }
-        e.node.for_each_child(&mut |c| nested(c, own_dir, out));
+        e.node.for_each_child(&mut |c| nested(c, own_dir, chosen, out, refused));
     }
     fn handed(e: &Expr, param: &Symbol, own_dir: &str, out: &mut Vec<(String, Symbol)>) {
         if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(param)) {
@@ -152,8 +166,9 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
     }
     let dir_of = |name: &str| name.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
     let mut found = Vec::new();
+    let mut refused = Vec::new();
     for view in &app.views {
-        nested(&view.body, &dir_of(view.name.as_str()), &mut found);
+        nested(&view.body, &dir_of(view.name.as_str()), false, &mut found, &mut refused);
     }
     let mut at = 0;
     while at < found.len() {
@@ -173,7 +188,7 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
     found.dedup();
     // Not one handed under two names: it is bound under one.
     let several: Vec<String> = found.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| w[0].0.clone()).collect();
-    found.retain(|(name, _)| !several.contains(name) && app.views.iter().any(|v| v.name.as_str() == *name));
+    found.retain(|(name, _)| !several.contains(name) && !refused.contains(name) && app.views.iter().any(|v| v.name.as_str() == *name));
     loop {
         let kept: Vec<(String, Symbol)> = found
             .iter()
