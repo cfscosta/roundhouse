@@ -40,8 +40,10 @@ end
 end
 "##)
         .write("app/models/article.rb", r##"class Article < ApplicationRecord
-  has_many :taggings
+  has_many :taggings, autosave: true
   has_many :tags, through: :taggings
+  has_many :links
+  has_many :topics, through: :links
 
   def make(form)
     case form
@@ -52,11 +54,58 @@ end
     else tags.create_or_find_by(name: "x")
     end
   end
+
+  def tag_names
+    tags.map(&:name)
+  end
+
+  def add_named(name)
+    tags.create(name: name)
+  end
+
+  def add_named!(name)
+    tags.create!(name: name)
+  end
+
+  def add_topic(title, live)
+    topics.create!(title: title, live: live)
+  end
+
+  def places
+    taggings.map(&:place)
+  end
+end
+"##)
+        .write("app/models/link.rb", r##"class Link < ApplicationRecord
+  belongs_to :article
+  belongs_to :topic
+end
+"##)
+        .write("app/models/topic.rb", r##"class Topic < ApplicationRecord
+  default_scope { where(live: true) }
+end
+"##)
+        .write("app/models/memo.rb", r##"class Memo < Note
+end
+"##)
+        .write("app/models/note.rb", r##"class Note < ApplicationRecord
+  has_many :taggings, as: :subject
+  has_many :tags, through: :taggings
+
+  def add_named(name)
+    tags.create(name: name)
+  end
 end
 "##)
         .write("app/models/tagging.rb", r##"class Tagging < ApplicationRecord
-  belongs_to :article
+  belongs_to :article, optional: true
+  belongs_to :subject, polymorphic: true, optional: true
   belongs_to :tag
+  validate :a_tag_it_takes
+
+  def a_tag_it_takes
+    errors.add(:tag, "is refused") if tag&.name == "refused"
+  end
 end
 "##)
         .write("app/models/tray.rb", r##"class Tray < ApplicationRecord
@@ -69,6 +118,12 @@ end
 "##)
         .write("app/models/tag.rb", r##"class Tag < ApplicationRecord
   belongs_to :tray, optional: true
+  validates :name, presence: true
+  after_create :undo_some
+
+  def undo_some
+    raise ActiveRecord::Rollback if name == "undone"
+  end
 
   def self.add(name)
     create!(name: name)
@@ -83,7 +138,8 @@ end
   FORMS = ["create", "create!", "where", "find_or_create_by", "create_or_find_by"]
 
   def self.clean
-    [Book, Tagging, Tag, Shelf, Crate, Article, Tray].each(&:delete_all)
+    [Book, Tagging, Tag, Link, Shelf, Crate, Article, Note, Tray].each(&:delete_all)
+    Topic.unscoped.delete_all
   end
 
   # How many trays there are once the call has run, and whether the tag it made is the tray's.
@@ -179,6 +235,76 @@ end
     got
   end
 
+  # The article's tags before and after, both read off the same article, and the rows that are its own.
+  def self.joined_by(form)
+    article = Article.create!
+    got = [article.tag_names, article.taggings.size]
+    article.make(form)
+    got += [article.tag_names, article.taggings.size, Tag.count]
+    row = Tagging.find_by(article_id: article.id)
+    got << (row.nil? ? "no row" : Tag.find(row.tag_id).name)
+    clean
+    got
+  end
+
+  def self.joined_once
+    article = Article.create!
+    2.times { article.make("find_or_create_by") }
+    got = [Tag.count, Tagging.count]
+    clean
+    got
+  end
+
+  # A tag that is not valid, and a tag whose join is not.
+  def self.joined_or_nothing
+    article = Article.create!
+    got = [article.add_named("").new_record?, Tag.count, Tagging.count]
+    begin
+      article.add_named!("refused")
+      got << "saved"
+    rescue ActiveRecord::RecordInvalid
+      got << "refused"
+    end
+    got += [Tag.count, Tagging.count, article.add_named("undone").new_record?, Tag.count, Tagging.count]
+    clean
+    got
+  end
+
+  # A topic its model's default scope leaves out is the article's too.
+  def self.joined_out_of_scope
+    article = Article.create!
+    article.add_topic("in", true)
+    article.add_topic("out", false)
+    got = [Topic.unscoped.count, Link.where(article_id: article.id).count]
+    clean
+    got
+  end
+
+  # Lists loaded before the call have the new record and its row after it, and a row changed meanwhile keeps its change.
+  def self.joined_once_loaded
+    id = Article.create!.id
+    Article.find(id).add_named("a")
+    article = Article.includes(:tags, :taggings).find(id)
+    article.add_named("b")
+    got = [article.tag_names, article.places]
+    article = Article.includes(:taggings).find(id)
+    article.taggings.first.place = "kept"
+    article.add_named("c")
+    got << article.places
+    article.save!
+    got << Tagging.order(:id).map(&:place)
+    clean
+    got
+  end
+
+  def self.joined_to(note)
+    note.add_named("x")
+    row = Tagging.order(:id).last
+    got = row.nil? ? ["no row"] : [row.subject_type, row.subject_id == note.id, row.article_id.nil?, Note.find(note.id).tags.count]
+    clean
+    got
+  end
+
   # An owner that is a call, and a through list kept in a local.
   def self.on_other_owners
     refused = 0
@@ -218,6 +344,18 @@ end
   create_table "articles", force: :cascade do |t|
     t.string "name"
   end
+  create_table "notes", force: :cascade do |t|
+    t.string "label"
+    t.string "type"
+  end
+  create_table "links", force: :cascade do |t|
+    t.integer "article_id"
+    t.integer "topic_id"
+  end
+  create_table "topics", force: :cascade do |t|
+    t.string "title"
+    t.boolean "live", default: true
+  end
   create_table "books", force: :cascade do |t|
     t.string "title"
     t.integer "pages"
@@ -226,7 +364,10 @@ end
   end
   create_table "taggings", force: :cascade do |t|
     t.integer "article_id"
+    t.string "subject_type"
+    t.integer "subject_id"
     t.integer "tag_id"
+    t.string "place", default: "none"
   end
   create_table "tags", force: :cascade do |t|
     t.string "name"
@@ -298,6 +439,40 @@ fn nothing_is_created_through_the_list_of_an_owner_that_is_not_saved() {
 #[ignore = "requires the Spinel toolchain"]
 fn nothing_is_created_through_the_list_of_an_owner_that_is_not_saved_on_spinel() {
     let run = app().run_spinel_with_db(REFUSED);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+const JOINED: &str = r##"Probe.clean
+Probe::FORMS.each do |form|
+  got = Probe.joined_by(form)
+  raise "#{form}: #{got.inspect}, Rails [[], 0, [x], 1, 1, x]" unless got == [[], 0, ["x"], 1, 1, "x"]
+end
+got = Probe.joined_once
+raise "found the second time: #{got.inspect}, Rails [1, 1]" unless got == [1, 1]
+got = Probe.joined_or_nothing
+raise "a tag or a join not valid, a tag undone: #{got.inspect}, Rails [true, 0, 0, refused, 0, 0, true, 0, 0]" unless got == [true, 0, 0, "refused", 0, 0, true, 0, 0]
+got = Probe.joined_out_of_scope
+raise "out of the default scope: #{got.inspect}, Rails [2, 2]" unless got == [2, 2]
+got = Probe.joined_once_loaded
+raise "loaded before: #{got.inspect}, Rails [[a, b], [none, none], [kept, none, none], [kept, none, none]]" unless got == [["a", "b"], ["none", "none"], ["kept", "none", "none"], ["kept", "none", "none"]]
+got = [Probe.joined_to(Note.create!), Probe.joined_to(Memo.create!)]
+raise "a polymorphic join: #{got.inspect}, Rails [Note, true, true, 1] twice" unless got == [["Note", true, true, 1]] * 2
+puts "probe passed"
+"##;
+
+/// A record created through a has_many `through:` is its owner's by the join's row: both are saved, or neither is.
+#[test]
+fn a_record_created_through_a_join_is_saved_with_its_row() {
+    let run = app().run_ruby(JOINED);
+    run.assert_passes();
+    assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_record_created_through_a_join_is_saved_with_its_row_on_spinel() {
+    let run = app().run_spinel_with_db(JOINED);
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }

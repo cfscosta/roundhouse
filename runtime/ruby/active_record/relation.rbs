@@ -332,6 +332,8 @@ module ActiveRecord
     def _null_without: (Symbol key) -> Relation
     def refuse_unsaved_owner: () -> void
     def list_owner: () -> Base?
+    def list_name: () -> Symbol?
+    def save_in_list: (Base record, bool bang) -> bool
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def klass: () -> Class
     def model: () -> Class

@@ -2317,6 +2317,20 @@ module ActiveRecord
       @inverse_owner
     end
 
+    def list_name
+      @inverse_name
+    end
+
+    # Save a record created through this relation, and answer whether it was: the list it was built off knows what to
+    # save with it.
+    def save_in_list(record, bang)
+      owner = list_owner
+      name = list_name
+      return owner._save_in_list(name, record, bang) if !owner.nil? && !name.nil?
+      record.save! if bang
+      bang || record.save
+    end
+
     # A relation built off `owner`'s has_many `name` (`owner.items.where(…)`)
     # seats `owner` on each row it loads, through the association's inverse,
     # and leaves the owner's own target alone, as Rails' `AssociationRelation`
@@ -4636,21 +4650,21 @@ module ActiveRecord
       created = @model.new(scope_attributes.merge(conditions))
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
-      created.save
+      save_in_list(created, false)
       created
     end
 
     def create(conditions = {})
       refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
-      created.save
+      save_in_list(created, false)
       created
     end
 
     def create!(conditions = {})
       refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
-      created.save!
+      save_in_list(created, true)
       created
     end
 
@@ -4664,7 +4678,7 @@ module ActiveRecord
       created = @model.new(scope_attributes.merge(conditions))
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
-      created.save!
+      save_in_list(created, true)
       created
     end
 
