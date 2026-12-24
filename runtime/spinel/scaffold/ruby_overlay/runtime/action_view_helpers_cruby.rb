@@ -154,13 +154,18 @@ module ActionView
       multiple ? "#{base}[]" : base
     end
 
-    def self.form_field_id(id_prefix, model_name, field_str)
-      sanitized_obj = model_name.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
-      sanitized_field = field_str.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+    def self.form_field_id(id_prefix, model_name, field_str, *suffixes)
+      sanitized_obj = model_name.to_s.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+      sanitized_field = field_str.to_s.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
       parts = []
-      parts << id_prefix unless id_prefix.empty?
+      parts << id_prefix.to_s unless id_prefix.nil? || id_prefix.to_s.empty?
       parts << sanitized_obj unless sanitized_obj.empty?
       parts << sanitized_field unless sanitized_field.empty?
+      suffixes.each do |suffix|
+        next if suffix.nil?
+        text = suffix.to_s
+        parts << text unless text.empty?
+      end
       parts.join("_")
     end
 
