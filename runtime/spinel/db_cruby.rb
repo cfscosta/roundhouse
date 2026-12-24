@@ -1500,20 +1500,26 @@ module Db
   end
 
   # A prepared write (a ROLLBACK too) first completes this fiber's partial
-  # replays and marks the ones reading on from an open statement stale, as
-  # `Db.write` does.
+  # replays and marks the ones reading on from an open statement stale, and
+  # empties the query cache, as `Db.write` does.
   def self.note_prepared_write(sql)
     is_write = write_sql?(sql)
     if is_write
       Fiber[:rh_exec_rowid] = nil
       Fiber[:rh_exec_changes] = nil
     end
+    return nil if !is_write
     partials = own_partials(false)
-    return nil if partials.nil? || partials.empty? || !is_write
-    # A ROLLBACK runs even when a completion fails, as through `Db.write`.
-    raw = sql.to_s
-    raw = raw.b unless raw.valid_encoding?
-    complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    if !partials.nil? && !partials.empty?
+      # A ROLLBACK runs even when a completion fails, as through `Db.write`.
+      raw = sql.to_s
+      raw = raw.b unless raw.valid_encoding?
+      complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    end
+    Fiber[:rh_qc_gen] = qc_generation + 1
+    qcache = Fiber[:rh_qcache]
+    qcache.clear unless qcache.nil?
+    nil
   end
 
 
@@ -2371,12 +2377,17 @@ module Db
   # wrong. Bytes = BINARY-encoded and not plain ASCII (lobsters'
   # `[a, b, c].pack("CCC")` confidence_order), or any string holding a
   # NUL. An ASCII-only BINARY string stays text, as it always was.
+  # One new String for a value without a quote: `gsub` copied every value
+  # whether or not it held one, and each `+` built another (three per value;
+  # a Campfire page quotes ~35). The closing quote is appended in place, which
+  # gives the answer the second `+` gave, its encoding included.
   def self.escape_string(s)
     str = s.to_s
     if str.include?("\0") || (str.encoding == Encoding::BINARY && !str.ascii_only?)
       return "X'" + str.unpack1("H*") + "'"
     end
-    "'" + str.gsub("'", "''") + "'"
+    quoted = str.include?("'") ? str.gsub("'", "''") : str
+    ("'" + quoted) << "'"
   end
 
   def self.escape_int(n)
@@ -2541,3 +2552,22 @@ module SQLite3
 end
 SQLite3::Database.prepend(SQLite3::FixedStatements)
 SQLite3::Database.prepend(SQLite3::DataVersionGeneration)
+
+# `SqliteAdapter.quote_column_name` in one String on CRuby. The shared body
+# (sqlite_adapter.rb, which Spinel compiles too) takes `to_s` (a new String
+# for a Symbol), `gsub` (a copy even with no quote to double) and the quoted
+# String: three per identifier, and a relation quotes its table and columns
+# on every statement it writes (a Campfire page ~30-60, a message POST 68).
+# Interpolation reads a Symbol's name without copying it, so an identifier
+# with no `"` inside is the quoted String alone; one with a `"` takes the
+# shared body, and so does anything but a plain String or Symbol: interpolation
+# skips the `to_s` a String subclass defines. The same text and encoding either way.
+module SqliteAdapterQuoteOnce
+  def quote_column_name(name)
+    return super unless name.instance_of?(Symbol) || name.instance_of?(String)
+    quoted = "\"#{name}\""
+    return quoted if quoted.index("\"", 1) == quoted.length - 1
+    super
+  end
+end
+SqliteAdapter.singleton_class.prepend(SqliteAdapterQuoteOnce) if defined?(SqliteAdapter)

@@ -153,11 +153,11 @@ fn shown() -> String {
 fn ambiguous_assoc_name_resolves_through_the_owner_ivar_name() {
     let show = shown();
     assert!(
-        show.contains("Message.with_creator(ActiveRecord::Relation.new(Message).where(room_id: @room.id).preloaded(@room.messages_target, @room.messages_loaded?))"),
+        show.contains("Message.with_creator(ActiveRecord::Relation.new(Message).where(room_id: @room.id)._null_without(:room_id).preloaded(@room.messages_target, @room.messages_loaded?))"),
         "@room.messages seeds room_id:\n{show}"
     );
     assert!(
-        show.contains("Message.with_creator(ActiveRecord::Relation.new(Message).where(creator_id: @user.id).preloaded(@user.messages_target, @user.messages_loaded?))"),
+        show.contains("Message.with_creator(ActiveRecord::Relation.new(Message).where(creator_id: @user.id)._null_without(:creator_id).preloaded(@user.messages_target, @user.messages_loaded?))"),
         "@user.messages seeds creator_id, not room_id:\n{show}"
     );
 }
@@ -179,7 +179,7 @@ fn polymorphic_has_many_seeds_both_halves_of_the_key() {
 fn row_changing_association_scope_declines() {
     let show = shown();
     assert!(
-        !show.contains("Relation.new(Tag).where(room_id: @room.id))"),
+        !show.contains("Relation.new(Tag).where(room_id: @room.id)"),
         "no unscoped seed for a where-scoped association:\n{show}"
     );
     assert!(show.contains("@room.tags.alphabetical"), "chain keeps its source shape:\n{show}");
@@ -193,7 +193,7 @@ fn row_changing_association_scope_declines() {
 fn preload_only_association_scope_still_seeds() {
     let show = shown();
     assert!(
-        show.contains("Tag.alphabetical(ActiveRecord::Relation.new(Tag).where(recent_room_id: @room.id).preloaded(@room.recent_tags_target, @room.recent_tags_loaded?))"),
+        show.contains("Tag.alphabetical(ActiveRecord::Relation.new(Tag).where(recent_room_id: @room.id)._null_without(:recent_room_id).preloaded(@room.recent_tags_target, @room.recent_tags_loaded?))"),
         "includes-only scope does not block the seed:\n{show}"
     );
 }
@@ -214,7 +214,7 @@ fn preload_only_association_scope_still_seeds() {
 fn a_where_on_an_association_read_opens_the_gate() {
     let show = shown();
     assert!(
-        show.contains("ActiveRecord::Relation.new(Message).where(room_id: @room.id).preloaded(@room.messages_target, @room.messages_loaded?).where(body:"),
+        show.contains("ActiveRecord::Relation.new(Message).where(room_id: @room.id)._null_without(:room_id).preloaded(@room.messages_target, @room.messages_loaded?).where(body:"),
         "a `where` on an assoc read must seed:\n{show}"
     );
 }

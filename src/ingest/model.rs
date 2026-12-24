@@ -434,72 +434,6 @@ pub(super) fn ingest_model_with_enum_constants(
             // Ruby's alias reaches the original name's super method and a
             // renamed copy would reach its own. Anything else stays an
             // unknown item.
-            if let Some(methods) = super::define_method_loop::unroll(
-                stmt,
-                &owner,
-                file,
-                crate::dialect::MethodReceiver::Instance,
-                &loop_visibility,
-                true,
-            ) {
-                let mut leading = Some((leading, leading_blank));
-                for mut method in methods {
-                    if !spliced {
-                        visibility.apply(&statement, &mut method);
-                    }
-                    let (comments, blank) = leading.take().unwrap_or_default();
-                    body.push(ModelBodyItem::Method { method, leading_comments: comments, leading_blank_line: blank });
-                }
-                note_end(&mut prev_end, spliced, stmt);
-                continue;
-            }
-            if let Some(mut copy) = stmt.as_call_node().and_then(|call| model_alias_method_copy(&call, &body)) {
-                if !spliced {
-                    visibility.apply(&statement, &mut copy);
-                }
-                body.push(ModelBodyItem::Method {
-                    method: copy,
-                    leading_comments: leading,
-                    leading_blank_line: leading_blank,
-                });
-                note_end(&mut prev_end, spliced, stmt);
-                continue;
-            }
-            // `alias new old` (keyword form). Columns, associations,
-            // `attr_accessor` and `attribute` are synthesized later, in
-            // `lower::model_to_library` — this walk only sees
-            // hand-written `def`s and enum-generated methods, so
-            // resolving here would wrongly refuse an alias naming any
-            // of those (#481: an enum alias failed even though the
-            // model itself emitted fine). Record it as a typed body
-            // item, in order, and let `lower_model_to_library_class`
-            // resolve it after synthesis, with snapshot semantics.
-            if let Some(alias) = stmt.as_alias_method_node() {
-                let to = super::library_class::alias_keyword_name(&alias.new_name());
-                let from = super::library_class::alias_keyword_name(&alias.old_name());
-                if let Some((to, from)) = to.zip(from) {
-                    let span = Span {
-                        file: super::sources::file_id(file),
-                        start: stmt.location().start_offset() as u32,
-                        end: stmt.location().end_offset() as u32,
-                    };
-                    body.push(ModelBodyItem::Alias {
-                        new: crate::ident::Symbol::from(to.as_str()),
-                        old: crate::ident::Symbol::from(from.as_str()),
-                        leading_comments: leading,
-                        leading_blank_line: leading_blank,
-                        span,
-                    });
-                    note_end(&mut prev_end, spliced, stmt);
-                    continue;
-                }
-                // Neither side is a plain name (e.g. a global variable
-                // alias, `alias $a $b`) — not a method alias at all.
-                return Err(IngestError::Unsupported {
-                    file: file.into(),
-                    message: "alias names a method this body has not defined".into(),
-                });
-            }
             if let Some(sc) = stmt.as_singleton_class_node() {
                 // A hook's `class << self` is outside what the model's `Visibility` read.
                 if spliced && sc.body().is_some_and(|b| flatten_statements(b).iter().any(|s| s.as_call_node().is_some_and(|c| visibility::marker(&c)))) {
@@ -508,29 +442,12 @@ pub(super) fn ingest_model_with_enum_constants(
                     note_end(&mut prev_end, spliced, stmt);
                     continue;
                 }
-                match ingest_singleton_class_body(&sc, &owner, file, (!spliced).then_some(&visibility)) {
-                    Ok(singleton) => {
+            }
+            if let Some(read) = read_body_form(&statement, stmt, &owner, file, &body, (!spliced).then_some(&visibility), &loop_visibility) {
+                match read {
+                    Ok(items) => {
                         let mut leading = leading;
                         let mut blank = leading_blank;
-                        let items = singleton
-                            .methods
-                            .into_iter()
-                            .map(|method| ModelBodyItem::Method {
-                                method,
-                                leading_comments: Vec::new(),
-                                leading_blank_line: false,
-                            })
-                            .chain(singleton.class_body.into_iter().map(|mut expr| {
-                                // Its constants live on the singleton class, where the Ruby trees read them (`expr::SINGLETON_BODY`).
-                                if let crate::expr::ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &mut *expr.node {
-                                    value.decisions |= crate::expr::SINGLETON_BODY;
-                                }
-                                ModelBodyItem::Unknown {
-                                    expr,
-                                    leading_comments: Vec::new(),
-                                    leading_blank_line: false,
-                                }
-                            }));
                         for mut item in items {
                             *item.leading_comments_mut() = std::mem::take(&mut leading);
                             item.set_leading_blank_line(std::mem::take(&mut blank));
@@ -610,16 +527,42 @@ pub(super) fn ingest_model_with_enum_constants(
                 let consts = if spliced { &hook_consts } else { &class_consts };
                 // `LEAD_IN, OLD_AFTER = 4 * 30, 2.weeks`: one constant write per target.
                 let writes = if spliced { Ok(None) } else { multi_constants.constant_writes(stmt, file) };
-                let items = match writes {
-                    Ok(Some(writes)) => {
-                        let mut leading = leading;
-                        Ok(writes
-                            .into_iter()
-                            .map(|expr| ModelBodyItem::Unknown { expr, leading_comments: std::mem::take(&mut leading), leading_blank_line: false })
-                            .collect())
+                let items = if let Some(cw) = stmt.as_constant_write_node()
+                    && let Some((left, exclusive, _)) = super::visibility::endless_range_bare_marker(&stmt)
+                {
+                    let begin = left.as_ref().map(|n| ingest_expr(n, file)).transpose();
+                    begin.map(|begin| {
+                        let range = Expr::new(
+                            super::util::node_span(&cw.value(), file),
+                            ExprNode::Range { begin, end: None, exclusive },
+                        );
+                        let assign = Expr::new(
+                            super::util::node_span(&stmt, file),
+                            ExprNode::Assign {
+                                target: crate::expr::LValue::Const {
+                                    path: vec![Symbol::from(constant_id_str(&cw.name()))],
+                                },
+                                value: range,
+                            },
+                        );
+                        vec![ModelBodyItem::Unknown {
+                            expr: assign,
+                            leading_comments: leading,
+                            leading_blank_line: false,
+                        }]
+                    })
+                } else {
+                    match writes {
+                        Ok(Some(writes)) => {
+                            let mut leading = leading;
+                            Ok(writes
+                                .into_iter()
+                                .map(|expr| ModelBodyItem::Unknown { expr, leading_comments: std::mem::take(&mut leading), leading_blank_line: false })
+                                .collect())
+                        }
+                        Ok(None) => ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts),
+                        Err(err) => Err(err),
                     }
-                    Ok(None) => ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts),
-                    Err(err) => Err(err),
                 };
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
@@ -855,6 +798,92 @@ fn note_end(prev_end: &mut Option<usize>, spliced: bool, node: &Node<'_>) {
 /// A statement of a spliced `ActiveSupport.on_load` block the model ingest
 /// refuses: Rails runs it as part of the class body, so the compiled app would
 /// lose it — an error naming the hook and the model, never a silent drop.
+/// The statements of a model-like class body that are more than one call:
+/// read the same way in a model's own body and in a Concern's `included do`
+/// (`library_class::ingest_concern_model_items_with_constants`), whose
+/// statements Rails runs as the includer's class body. `None` for any other
+/// statement, which `ingest_model_body_items` reads. `statement` is as
+/// written (`private def x`), `stmt` the definition it wraps; `body` is what
+/// the same body read before it, and `visibility` the body's markers, when
+/// they apply.
+///
+/// - a `define_method` loop over a literal list unrolls into the `def`s it
+///   makes, as the library walk does;
+/// - `alias_method :to, :from` of an instance method `body` already defined
+///   copies that def, as the library walk does (`library_class::alias_source`),
+///   and the copy takes the visibility Ruby gives the alias: the original's.
+///   Not one whose body calls `super`: Ruby's alias reaches the original
+///   name's super method and a renamed copy would reach its own;
+/// - `alias new old` (keyword form) is a typed item, resolved by
+///   `lower_model_to_library_class` once columns, associations and accessors
+///   are synthesized, with snapshot semantics (#481: an enum alias failed
+///   when this resolved it against the hand-written `def`s alone);
+/// - `class << self … end`: the singleton block's defs are class methods
+///   (`Room.create_for`), one item each.
+pub(super) fn read_body_form(
+    statement: &Node<'_>,
+    stmt: &Node<'_>,
+    owner: &ClassId,
+    file: &str,
+    body: &[ModelBodyItem],
+    visibility: Option<&Visibility>,
+    loop_visibility: &crate::det::HashSet<String>,
+) -> Option<IngestResult<Vec<ModelBodyItem>>> {
+    let method = |method| ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: false };
+    if let Some(methods) =
+        super::define_method_loop::unroll(stmt, owner, file, crate::dialect::MethodReceiver::Instance, loop_visibility, true)
+    {
+        return Some(Ok(methods
+            .into_iter()
+            .map(|mut m| {
+                if let Some(visibility) = visibility {
+                    visibility.apply(statement, &mut m);
+                }
+                method(m)
+            })
+            .collect()));
+    }
+    if let Some(mut copy) = stmt.as_call_node().and_then(|call| model_alias_method_copy(&call, body)) {
+        if let Some(visibility) = visibility {
+            visibility.apply(statement, &mut copy);
+        }
+        return Some(Ok(vec![method(copy)]));
+    }
+    if let Some(alias) = stmt.as_alias_method_node() {
+        let to = super::library_class::alias_keyword_name(&alias.new_name());
+        let from = super::library_class::alias_keyword_name(&alias.old_name());
+        // Neither side a plain name (`alias $a $b`): not a method alias at all.
+        let Some((to, from)) = to.zip(from) else {
+            return Some(Err(IngestError::Unsupported {
+                file: file.into(),
+                message: "alias names a method this body has not defined".into(),
+            }));
+        };
+        return Some(Ok(vec![ModelBodyItem::Alias {
+            new: Symbol::from(to.as_str()),
+            old: Symbol::from(from.as_str()),
+            leading_comments: Vec::new(),
+            leading_blank_line: false,
+            span: super::util::node_span(stmt, file),
+        }]));
+    }
+    let sc = stmt.as_singleton_class_node()?;
+    Some(ingest_singleton_class_body(&sc, owner, file, visibility).map(|singleton| {
+        singleton
+            .methods
+            .into_iter()
+            .map(method)
+            .chain(singleton.class_body.into_iter().map(|mut expr| {
+                // Its constants live on the singleton class, where the Ruby trees read them (`expr::SINGLETON_BODY`).
+                if let ExprNode::Assign { target: crate::expr::LValue::Const { .. }, value } = &mut *expr.node {
+                    value.decisions |= crate::expr::SINGLETON_BODY;
+                }
+                ModelBodyItem::Unknown { expr, leading_comments: Vec::new(), leading_blank_line: false }
+            }))
+            .collect()
+    }))
+}
+
 fn report_hook_statement(hook: Option<&str>, file: &str, node: &Node<'_>, model: &str, err: &IngestError) {
     let Some(hook) = hook else { return };
     super::prism::push(crate::diagnostic::Diagnostic::unsupported(
@@ -883,6 +912,10 @@ pub(super) fn type_alias_methods(app: &mut crate::App) {
             let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
             let [to, from] = args.as_slice() else { continue };
             let (Some(new), Some(old), "alias_method") = (name(to), name(from), method.as_str()) else { continue };
+            // Not an alias to itself, which Ruby leaves alone: its forwarder would call itself.
+            if new == old {
+                continue;
+            }
             // Not a def of this body, which was copied already unless it calls `super`: a renamed copy would reach its own.
             if model.body[..i].iter().any(|item| matches!(item, ModelBodyItem::Method { method, .. }
                 if method.name == old && method.receiver == crate::dialect::MethodReceiver::Instance))
@@ -2509,6 +2542,8 @@ struct ConstTaint {
     /// The constants a [`REFLECTION_METHODS`] call's receiver chain is
     /// rooted at (`Rule.const_set`): owners whose constants it may replace.
     reflected: crate::det::HashSet<String>,
+    /// [`Self::reflected`] without the receivers only a dynamic `send` reaches.
+    reopened: crate::det::HashSet<String>,
     /// The constant a `const_set(:NAME, …)` / `remove_const(:NAME)` call
     /// names, whatever its receiver.
     named_writes: crate::det::HashSet<String>,
@@ -2715,6 +2750,15 @@ const REFLECTION_TARGETS: &[&str] = &[
     "method", "public_method", "singleton_method", "instance_method", "public_instance_method",
 ];
 
+/// `send(kind, …)`, whose name only the run decides: not one that spells out `:const_set`.
+pub(super) fn dynamic_dispatch(call: &ruby_prism::CallNode<'_>) -> bool {
+    matches!(constant_id_str(&call.name()).as_ref(), "send" | "__send__" | "public_send")
+        && call
+            .arguments()
+            .and_then(|a| a.arguments().iter().next())
+            .is_some_and(|first| symbol_value(&first).is_none() && string_value(&first).is_none())
+}
+
 /// True when a `send` / `__send__` / `public_send` call is proven unable to
 /// invoke any constant-reflecting or eval method on its receiver:
 /// - Its first argument is a literal Symbol/String not in [`REFLECTION_TARGETS`].
@@ -2904,6 +2948,8 @@ pub(super) struct TreeTaint {
     pub(super) keys: crate::det::HashSet<String>,
     /// The [`REFLECTION_METHODS`] receivers.
     pub(super) reflected: crate::det::HashSet<String>,
+    /// [`Self::reflected`] without the receivers only a dynamic `send` reaches.
+    pub(super) reopened: crate::det::HashSet<String>,
     /// `ALIAS = H` edges recorded in this file, for cross-file alias closure.
     pub(super) aliases: Vec<(String, String)>,
     /// One-way `source -> target` derived edges recorded in this file.
@@ -2944,6 +2990,7 @@ impl ConstTaint {
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
             reflected: Default::default(),
+            reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
             element_escapes: Default::default(),
@@ -2981,6 +3028,7 @@ impl ConstTaint {
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
             reflected: Default::default(),
+            reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
             element_escapes: Default::default(),
@@ -2994,6 +3042,7 @@ impl ConstTaint {
             snapshot_aliases,
             snapshot_derived,
             reflected,
+            reopened,
             named_writes,
             element_escapes,
             ..
@@ -3005,7 +3054,7 @@ impl ConstTaint {
         snapshot_taint.extend(named_writes.iter().cloned());
         rebinding_tainted.extend(named_writes);
         Self::alias_closure(&mut tainted, &aliases, &derived);
-        TreeTaint { tainted, rebinding_tainted, keys, reflected, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
+        TreeTaint { tainted, rebinding_tainted, keys, reflected, reopened, aliases, derived, snapshot_taint, snapshot_aliases, snapshot_derived }
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -3036,6 +3085,7 @@ impl ConstTaint {
             snapshot_aliases: Vec::new(),
             snapshot_derived: Vec::new(),
             reflected: Default::default(),
+            reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
             element_escapes: Default::default(),
@@ -3265,6 +3315,9 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
             }
             if REFLECTION_METHODS.contains(&method.as_ref()) && !send_cannot_reflect(node, false) && !eval_block_is_def_only(node) {
                 if let Some(root) = chain_root(&recv) {
+                    if !dynamic_dispatch(node) {
+                        self.reopened.insert(root.clone());
+                    }
                     // `Object.const_set(:Name, …)` defines or replaces the
                     // one top-level `Name`, not every owner.
                     match named_constant_write(node) {
@@ -3279,6 +3332,7 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
                 && let Some(name) = string_value(&recv)
             {
                 self.reflected.extend(name.trim_start_matches("::").split("::").map(str::to_string));
+                self.reopened.extend(name.trim_start_matches("::").split("::").map(str::to_string));
             }
         }
         ruby_prism::visit_call_node(self, node);
@@ -3516,6 +3570,11 @@ pub(super) struct ClassConsts {
     /// literal (optionally `.freeze`d) that could not be statically folded into
     /// `lists` (for example `RESERVED = [*OTHER, "x"].freeze`).
     pub(super) runtime_array_names: crate::det::HashSet<String>,
+    /// List and Hash constants this body changes, so that no copy of them is right (`MODES << mode`).
+    pub(super) changed_lists: crate::det::HashSet<String>,
+    /// Lists and Hashes of another owner that do not fold here because the app may change them, or may reach the owner
+    /// by reflection (`EnumConstants::owner_live_list`): read when the validation runs, as Rails reads the same object.
+    pub(super) live_foreign_lists: crate::det::HashSet<String>,
     /// The class sits directly at the top level (`class User`, not
     /// `module Admin; class User` nor `class Admin::User`), so its
     /// lexical scope is only its own body. Set by `ingest_model`;
@@ -3649,6 +3708,9 @@ impl ClassConsts {
         // `Ractor.make_shareable(value)` is `value`, frozen, as `value.freeze` is.
         let value = make_shareable_value(&written).unwrap_or(written);
         if tainted.contains(&name) {
+            if Self::is_array_literal_node(&value) || self.list(&value).is_some() || self.hash_keys_of(&value).is_some() {
+                self.changed_lists.insert(name.clone());
+            }
             // Only an element left: keep the Hash's keys aside until
             // `import` / `owner_constant_keys` checks app-wide key taint.
             if !keys_tainted.contains(&name)
@@ -4037,6 +4099,8 @@ impl ClassConsts {
         self.element_hash_keys.extend(other.element_hash_keys);
         self.integers.extend(other.integers);
         self.from_union.extend(other.from_union);
+        self.changed_lists.extend(other.changed_lists);
+        self.runtime_array_names.extend(other.runtime_array_names);
     }
 
     /// Copy into this table the folded values of the constants the body
@@ -4163,6 +4227,9 @@ impl ClassConsts {
                     && !(self.regexp_shadowed && table.from_union.contains(&member))
                 {
                     self.regexes.insert(key.clone(), value.clone());
+                }
+                if constants.owner_live_list(&key, owners).is_some_and(|owner| Some(owner.as_str()) != own) {
+                    self.live_foreign_lists.insert(key.clone());
                 }
                 if let Some((owner, member, table)) = constants.owner_immutable_constant(&key, owners)
                     && Some(owner.as_str()) != own
@@ -6547,6 +6614,7 @@ fn parse_primary_key_decl(stmt: &Node<'_>, constants: &EnumConstants, owners: &[
 /// table singular in front (`Rule::Condition::Note` is `rule_condition_notes`), or `None` for the bare default.
 fn nested_table(name: &str, prefix: &str, schema: &Schema, bases: &super::library_class::ModelBases) -> Option<String> {
     let (parent, _) = name.rsplit_once("::")?;
+    let parent = bases.table_owner(parent);
     let parent_table = match bases.concrete_model_table(parent)? {
         Some(declared) => declared.to_string(),
         None => nested_table(parent, prefix, schema, bases).unwrap_or_else(|| format!("{prefix}{}", crate::naming::rails_table_name(parent))),

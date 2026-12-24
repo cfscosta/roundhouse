@@ -379,6 +379,8 @@ class PgConn
   # as db.rb's are: what it exists for is the point lookup a page repeats.
   QC_CAPTURE_ROWS = 16
 
+  WRITE_TAGS = ["INSERT", "UPDATE", "DELETE", "MERGE"]
+
   def qc_on?
     @qc_on
   end
@@ -413,8 +415,11 @@ class PgConn
 
   # Keep `st`'s result for the next identical SELECT, the first one only.
   def qc_store(st)
-    return nil if !@qc_on || st.sql.include?("$") || st.params.length > 0
+    return nil if !@qc_on
     r = st.result
+    # A prepared write empties the cache, as one through `exec` does, and its own rows are no read to keep.
+    return qc_clear if WRITE_TAGS.include?(PgDriver.command_tag(r).split(" ")[0])
+    return nil if st.sql.include?("$") || st.params.length > 0
     return nil if r.ntuples > QC_CAPTURE_ROWS
     @qc_by_sql[st.sql] = r if @qc_by_sql[st.sql].nil?
     nil

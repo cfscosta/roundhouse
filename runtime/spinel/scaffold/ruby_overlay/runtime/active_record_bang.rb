@@ -692,11 +692,26 @@ module ActiveRecord
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
 
-    # `_note_hydrated` with the row's `attributes` in hand, kept as the baseline without a copy. The model's
-    # factories call it where the compiler sees that `attributes` builds a new Hash of plain values at each call
-    # (src/emit/ruby/record_reads.rs).
-    def _note_hydrated_as(row)
-      @__last_saved_attributes = row
+    # Whether `attributes` is, for a row of this class, the method the compiler wrote for its model, which the model
+    # marks with an alias (src/emit/ruby/record_reads.rs). A subclass, a module or a macro of the app may write
+    # another. Ruby is asked once per class, at its first row.
+    def self._attributes_as_written?
+      return @__attributes_as_written unless @__attributes_as_written.nil?
+      @__attributes_as_written = instance_method(:attributes) == instance_method(:_attributes_as_written)
+    end
+
+    # The same of the rest of the baseline: the copy and the typed_store texts are the ones written here.
+    def self._baseline_as_written?
+      return @__baseline_as_written unless @__baseline_as_written.nil?
+      here = %i[_attributes_snapshot _typed_store_stored].all? { |name| instance_method(name).owner.equal?(ActiveRecord::Base) }
+      @__baseline_as_written = here && _attributes_as_written?
+    end
+
+    # `_note_hydrated` for a model whose `attributes`, as the compiler wrote it, builds a new Hash of plain values at
+    # each call: that Hash is the baseline, without a copy.
+    def _note_hydrated_as_built
+      return _note_hydrated unless self.class._baseline_as_written?
+      @__last_saved_attributes = attributes
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
       @__touched_updated_at = nil
@@ -814,11 +829,17 @@ module ActiveRecord
         missing << c unless present.key?(s) || s == pk
       end
       unloaded = missing.empty? ? nil : missing.freeze
+      missing_pk_ivar = nil
+      if !pk.empty? && !present.key?(pk)
+        pk_spec = specs[pk]
+        missing_pk_ivar = pk_spec ? pk_spec[1] : (:"@#{pk}" if schema_columns.include?(pk.to_sym))
+      end
       plan = [
         col_ops.freeze,
         alias_ops.empty? ? nil : alias_ops.freeze,
         unloaded,
-        declared_ops.empty? ? nil : declared_ops.freeze
+        declared_ops.empty? ? nil : declared_ops.freeze,
+        missing_pk_ivar
       ].freeze
       cache.clear if cache.size >= 64
       cache[key] = plan
@@ -832,7 +853,9 @@ module ActiveRecord
       alias_ops = plan[1]
       unloaded = plan[2]
       declared_ops = plan[3]
+      missing_pk_ivar = plan[4]
       rec.instance_variable_set(:@__unloaded_columns, unloaded) unless unloaded.nil?
+      rec.instance_variable_set(missing_pk_ivar, nil) unless missing_pk_ivar.nil?
       i = 0
       n = col_ops.length
       while i < n
@@ -924,8 +947,8 @@ module ActiveRecord
         begin
           if Db.step?(stmt)
             raw = Db._current_row(stmt)
-            if raw.nil?
-              # Non-SQLite driver fallback (e.g. JRuby/PG).
+            if raw.nil? || _rh_direct_hydration_blocked?
+              # Non-SQLite driver fallback (e.g. JRuby/PG) or runtime-prepended model.
               Db.finalize(stmt)
               stmt = nil
               ActiveRecord.adapter.each_row(sql) { |row| records << instantiate(row) }
@@ -2288,8 +2311,25 @@ module ActiveRecord
 
   class Base
     @cruby_subclasses = []
+    @__rh_prepend_epoch = 0
 
     class << self
+      def _rh_prepend_epoch
+        ActiveRecord::Base.instance_variable_get(:@__rh_prepend_epoch)
+      end
+
+      def prepend(*mods)
+        ActiveRecord::Base.instance_variable_set(:@__rh_prepend_epoch, _rh_prepend_epoch + 1)
+        super
+      end
+
+      def _rh_direct_hydration_blocked?
+        epoch = ActiveRecord::Base._rh_prepend_epoch
+        return @__rh_direct_blocked if @__rh_direct_epoch == epoch
+        @__rh_direct_epoch = epoch
+        @__rh_direct_blocked = !ancestors.first.equal?(self)
+      end
+
       def _cruby_subclasses
         ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
       end

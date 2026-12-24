@@ -24,6 +24,7 @@ const SPINEL_TEST_HELPER: &str =
 
 pub(crate) mod class_paths;
 pub(crate) mod expr;
+mod frozen_literals;
 mod inverse_seating;
 mod library;
 pub(crate) use library::{is_view_helper_element, is_view_helper_markup};
@@ -348,7 +349,8 @@ fn lowered_model_lcs_with_param_binds(
     }
     apply_model_lowering(&mut lcs, app);
     if cruby {
-        record_reads::apply(&mut lcs, &app.library_classes);
+        let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
+        record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults);
     }
     (lcs, params_specs)
 }
@@ -1673,8 +1675,14 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                      \x20\x20end\n\n\
                      \x20\x20def self.included(base)\n\
                      \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
-                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :_append_extra_query || base.method_defined?(name)\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :extended || name == :routes || name == :_append_extra_query || base.method_defined?(name)\n\
                      \x20\x20\x20\x20\x20\x20base.define_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
+                     \x20\x20\x20\x20end\n\
+                     \x20\x20end\n\n\
+                     \x20\x20def self.extended(base)\n\
+                     \x20\x20\x20\x20singleton_methods(false).each do |name|\n\
+                     \x20\x20\x20\x20\x20\x20next if name == :included || name == :extended || name == :routes || name == :_append_extra_query || base.respond_to?(name)\n\
+                     \x20\x20\x20\x20\x20\x20base.define_singleton_method(name) { |*args, **kwargs, &block| RouteHelpers.public_send(name, *args, **kwargs, &block) }\n\
                      \x20\x20\x20\x20end\n\
                      \x20\x20end\n\
                      end\n"

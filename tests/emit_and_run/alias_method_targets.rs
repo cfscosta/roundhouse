@@ -29,6 +29,18 @@ fn alias_method_resolves_what_rails_defines_in_the_class_body() {
     assert!(run.stdout.contains("aliases passed"), "{}", run.stdout);
 }
 
+/// An alias of a name to itself changes nothing, and one of `update!` would drop its attributes, so it is refused.
+#[test]
+fn alias_method_to_itself_is_left_and_one_that_needs_arguments_is_refused() {
+    let run = app("  validates :title, presence: true\n  alias_method :save!, :save!\n").run_ruby(
+        "a = Article.new(title: \"Title\", body: \"A body long enough\")\na.save!\nraise \"not saved\" unless Article.count == 1\nputs \"self passed\"\n",
+    );
+    run.assert_passes();
+    assert!(run.stdout.contains("self passed"), "{}", run.stdout);
+    let run = app("  validates :title, presence: true\n  alias_method :amend!, :update!\n").run_ruby("puts 1");
+    assert!(run.errors.iter().any(|e| e.contains("amend!")), "{:?}", run.errors);
+}
+
 #[test]
 fn alias_method_of_a_column_is_refused() {
     let run = app("  validates :title, presence: true\n  alias_method :heading, :title\n").run_ruby("puts 1");

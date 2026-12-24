@@ -38,8 +38,19 @@ fn a_table_declared_twice_differently_does_not_share_a_build() {
     assert_eq!(merged("db/schema.rb", a, b), None);
     let symbol = "ActiveRecord::Schema.define do\n  create_table :widgets, force: :cascade do |t|\n    t.integer \"rank\"\n  end\nend\n";
     assert_eq!(merged("db/schema.rb", a, symbol), None);
-    let versioned = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"members\" do |t|\n  end\nend\n";
-    assert_eq!(merged("db/schema.rb", a, versioned), None);
+}
+
+#[test]
+fn a_schema_shares_a_build_with_one_that_names_a_version_but_not_two_versions() {
+    let schema = |head: &str, table: &str| format!("{head} do\n  create_table \"{table}\" do |t|\n  end\nend\n");
+    let both = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"a\" do |t|\n  end\n  create_table \"b\" do |t|\n  end\nend\n";
+    let one = schema("ActiveRecord::Schema[8.1].define(version: 1)", "a");
+    for bare in ["ActiveRecord::Schema.define", "ActiveRecord::Schema[8.1].define"] {
+        assert_eq!(merged("db/schema.rb", &one, &schema(bare, "b")).as_deref(), Some(both));
+        assert!(merged("db/schema.rb", &schema(bare, "b"), &one).unwrap().starts_with("ActiveRecord::Schema[8.1].define(version: 1) do\n"));
+    }
+    assert_eq!(merged("db/schema.rb", &one, &schema("ActiveRecord::Schema[8.1].define(version: 2)", "b")), None);
+    assert_eq!(merged("db/schema.rb", &one, &schema("ActiveRecord::Schema[7.0].define", "b")), None);
 }
 
 #[test]
@@ -492,4 +503,31 @@ mod objects {
         }
         assert_eq!(here, key("rev-a", &there, f.compiler(), &[]).unwrap());
     }
+}
+
+#[test]
+fn a_build_that_does_not_combine_says_how_it_ended() {
+    let killed = "a.rb:1: warning: --rbs: ignored\n\nspinel: compiling\nsignal: 9 (SIGKILL)";
+    assert_eq!(emit_and_run::bundle::last_lines(killed), "spinel: compiling | signal: 9 (SIGKILL)");
+    let long = format!("{}\nsignal: 9 (SIGKILL)", "x".repeat(900));
+    assert!(emit_and_run::bundle::last_lines(&long).ends_with(" | signal: 9 (SIGKILL)"));
+    assert_eq!(emit_and_run::bundle::last_lines(""), "");
+}
+
+#[test]
+fn a_refusal_names_the_case_whose_script_or_file_it_points_into() {
+    use emit_and_run::bundle::{contract, refusal_lines, refusal_names, scripts_refused};
+    let scripts = ["puts 1\nputs 2\n", "def helper\n  3\nend\nputs helper\n", "puts 4\n"];
+    let program = contract(&scripts);
+    let line = 1 + program.lines().position(|l| l == "def helper").unwrap();
+    let refusal = format!("a.rb:1: warning: --rbs: ignored\nspinel: contract.rb:{line}: a def under a condition only the run time decides\nspinel: 1 refusal, nothing written\n");
+    assert_eq!(scripts_refused(&refusal_lines(&refusal), &scripts), [1]);
+    for (i, text) in ["puts 1", "puts helper", "puts 4"].iter().enumerate() {
+        let line = 1 + program.lines().position(|l| l.trim() == *text).unwrap();
+        assert_eq!(scripts_refused(&[&format!("spinel: contract.rb:{line}: no")], &scripts), [i], "{program}");
+    }
+    assert!(scripts_refused(&["spinel: contract.rb:1: the boot", "spinel: app/models/contract.rb:4: no"], &scripts).is_empty());
+    let call = "spinel: app/app/models/config_operation.rb:7: unsupported call: node 1 (CallNode `send`)\n";
+    assert!(refusal_names(&refusal_lines(call), &["app/models/config_operation.rb"], ""));
+    assert!(!refusal_names(&refusal_lines(call), &["app/models/note.rb"], ""));
 }

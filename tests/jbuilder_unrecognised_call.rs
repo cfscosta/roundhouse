@@ -385,7 +385,7 @@ fn an_inline_partial_pair_renders_what_jbuilder_renders() {
     for name in ["partial_collection", "set_partial_collection"] {
         let src = view(&files, name);
         assert!(
-            src.contains("widgets.map { |widget| Views::Widgets.widget_json(widget) }.join(\",\")"),
+            src.contains("widgets.map { |widget| Views::Widgets.widget_json(widget) }.join(\",\".freeze)"),
             "{name}: one partial call per element:\n{src}"
         );
     }

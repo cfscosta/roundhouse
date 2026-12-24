@@ -27,10 +27,11 @@ const NAME_LISTS: [&str; 7] = [
 ];
 
 /// `library`: the app's modules and other classes, which may override what a model answers.
-pub(super) fn apply(lcs: &mut [LibraryClass], library: &[LibraryClass]) {
+/// `keeps_defaults`: models whose hydration must still run through `new` (prepends, subclasses, custom `new`, aliases, etc.).
+pub(super) fn apply(lcs: &mut [LibraryClass], library: &[LibraryClass], keeps_defaults: &HashSet<ClassId>) {
     let builds_its_table = models_building_their_table(lcs, library);
     let lazy_json_models = models_eligible_for_lazy_json_snapshot(lcs, library);
-    let direct_hydration = models_eligible_for_direct_hydration(lcs, library);
+    let direct_hydration = models_eligible_for_direct_hydration(lcs, library, keeps_defaults);
     let lazy_dirty = models_eligible_for_lazy_dirty(lcs, library);
     let custom_instantiate = models_with_custom_instantiate(lcs, library);
     for lc in lcs.iter_mut() {
@@ -274,24 +275,45 @@ fn build_lazy_json_snapshot(attrs: &MethodDef) -> Option<MethodDef> {
     }
     let mut snap = attrs.clone();
     snap.name = Symbol::from("_attributes_snapshot");
-    snap.body = body;
+    snap.body = where_attributes_is_as_written(body);
     Some(snap)
 }
 
-/// `instance._note_hydrated` -> `instance._note_hydrated_as(instance.attributes)`.
+/// `instance._note_hydrated` -> `instance._note_hydrated_as_built`.
 fn keep_the_row_attributes_built(e: &mut Expr) {
-    if let ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized } = &mut *e.node
+    if let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &mut *e.node
         && method.as_str() == "_note_hydrated"
         && args.is_empty()
     {
-        let attributes = Symbol::from("attributes");
-        let row = ExprNode::Send { recv: Some(recv.clone()), method: attributes, args: vec![], block: None, parenthesized: false };
-        *method = Symbol::from("_note_hydrated_as");
-        args.push(Expr::new(e.span, row));
-        *parenthesized = true;
+        *method = Symbol::from("_note_hydrated_as_built");
         return;
     }
     e.node.for_each_child_mut(&mut keep_the_row_attributes_built);
+}
+
+/// `if self.class._attributes_as_written? then <body> else super end`: what `body` answers in place of `attributes`
+/// holds only while `attributes` is the method the compiler read.
+fn where_attributes_is_as_written(body: Expr) -> Expr {
+    let span = body.span;
+    let ask = |recv: Expr, method: &str| {
+        let method = Symbol::from(method);
+        Expr::new(span, ExprNode::Send { recv: Some(recv), method, args: vec![], block: None, parenthesized: false })
+    };
+    let cond = ask(ask(Expr::new(span, ExprNode::SelfRef), "class"), "_attributes_as_written?");
+    let copy = Expr::new(span, ExprNode::Super { args: None, block: None });
+    Expr::new(span, ExprNode::If { cond, then_branch: body, else_branch: copy })
+}
+
+/// Whether `method` is the `attributes` that a row of `lc` takes its baseline from: the class marks it where it writes
+/// it, and Ruby is asked at the class's first row whether `attributes` is that method still. A macro, a hook or a
+/// gem may have written another since, which no pass sees.
+pub(super) fn marks_as_written(lc: &LibraryClass, method: &MethodDef) -> bool {
+    fn asks(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "_note_hydrated_as_built" | "_attributes_as_written?"));
+        e.node.for_each_child(&mut |child| found |= asks(child));
+        found
+    }
+    method.receiver == MethodReceiver::Instance && method.name.as_str() == "attributes" && lc.methods.iter().any(|m| asks(&m.body))
 }
 
 /// `[:id, :title]` -> `[:id, :title].freeze`: a literal of names frozen where it is written is one Array on CRuby,
@@ -604,7 +626,11 @@ fn collect_reachable_modules<'a>(
     Some(out)
 }
 
-fn models_eligible_for_direct_hydration(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
+fn models_eligible_for_direct_hydration(
+    lcs: &[LibraryClass],
+    library: &[LibraryClass],
+    keeps_defaults: &HashSet<ClassId>,
+) -> HashSet<ClassId> {
     let by_name = build_class_index(lcs, library);
     let mut eligible = HashSet::default();
     let has_any_init = |c: &LibraryClass| {
@@ -612,7 +638,7 @@ fn models_eligible_for_direct_hydration(lcs: &[LibraryClass], library: &[Library
             || c.unknown_calls.iter().any(|u| unknown_call_mentions(u, "initialize"))
     };
     for lc in lcs {
-        if lc.is_module {
+        if lc.is_module || keeps_defaults.contains(&lc.name) {
             continue;
         }
         let has_synth_init = lc.methods.iter().any(|m| {
@@ -1008,7 +1034,7 @@ fn build_direct_hydration_plan(
     };
     if ctor_method.as_str() != "new"
         || !matches!(&*ctor_recv.node, ExprNode::Const { path } if const_path_matches_class(path, &lc.name))
-        || !(ctor_args.is_empty() || (ctor_args.len() == 1 && is_hydrate_attrs_const(&ctor_args[0])))
+        || !(ctor_args.len() == 1 && is_hydrate_attrs_const(&ctor_args[0]))
     {
         return None;
     }
@@ -1133,7 +1159,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     if plan.lazy_dirty {
         row_src.push_str("  @__rh_raw_row = row\n");
     } else if plan.keeps_the_row {
-        row_src.push_str("  _note_hydrated_as(attributes)\n");
+        row_src.push_str("  _note_hydrated_as_built()\n");
     } else {
         row_src.push_str("  _note_hydrated()\n");
     }
@@ -1153,7 +1179,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
 
     // 3. Class methods: `from_stmt(stmt)` + optional `_rh_hydrate_specs` / flags
     let mut cls_src = String::from(
-        "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil?\n  allocate._hydrate_from_row(row)\nend\n",
+        "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\n",
     );
     if let Some(specs) = plan.specs {
         cls_src.push_str("def self._rh_hydrate_specs\n  @_rh_hydrate_specs ||= {\n");

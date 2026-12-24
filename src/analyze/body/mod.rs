@@ -4070,8 +4070,7 @@ impl<'a> BodyTyper<'a> {
                 if let Some(t) = expect_hash_arg_ty(recv.as_ref(), recv_ty.as_ref(), method.as_str(), args, upload_array_fields) {
                     return t;
                 }
-                // Not `Integer?`: `nil.to_fs` raises in Rails, so only a number that cannot be nil types.
-                if matches!(recv_ty, Some(Ty::Int) | Some(Ty::Float))
+                if recv_ty.as_ref().and_then(crate::lower::number_to_fs::number_of).is_some()
                     && block.is_none()
                     && crate::lower::number_to_fs::is_number_to_fs(method, args)
                 {
@@ -6545,7 +6544,10 @@ fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
     let mut out = Vec::new();
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, elem)) = map_bang(stmt) {
-        out.push((is_ivar, name, elem, true));
+        // Not certain past a `break`, which leaves the elements after it as they were.
+        let breaks = matches!(&*stmt.node, ExprNode::Send { block: Some(b), .. }
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)));
+        out.push((is_ivar, name, elem, !breaks));
     }
     out
 }
