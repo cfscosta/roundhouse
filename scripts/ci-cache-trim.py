@@ -52,6 +52,10 @@ def main():
     parser.add_argument("--pin", required=True)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    # Not a pin read as empty or cut short: every store would then be another revision's, and the trim would take them all.
+    if not re.fullmatch(r"[0-9a-f]{40}", args.pin.strip()):
+        print(f"::error::{args.pin!r} is not a Spinel revision: nothing is deleted")
+        return 1
     caches = [json.loads(line) for line in gh("api", "--paginate", f"repos/{args.repo}/actions/caches?per_page=100", "--jq", ".actions_caches[] | {id, key, ref, created_at, size_in_bytes}").splitlines() if line.strip()]
     pulls = {int(n) for n in gh("pr", "list", "--repo", args.repo, "--state", "open", "--limit", "1000", "--json", "number", "--jq", ".[].number").split()}
     doomed = plan(caches, args.pin.strip(), pulls, time.time())

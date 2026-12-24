@@ -1,6 +1,7 @@
 """Which Spinel binary stores the trim deletes, without GitHub."""
 
 import importlib.util
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -67,6 +68,20 @@ class Plan(unittest.TestCase):
             cache(4, "spinel-timings"),
         ])
         self.assertEqual(deleted, {})
+
+
+class Pin(unittest.TestCase):
+    def test_a_pin_that_is_not_a_revision_deletes_nothing(self):
+        for pin in ("", "850ed611bab4", "not a revision"):
+            done = subprocess.run(
+                ["python3", "-B", str(ROOT / "scripts/ci-cache-trim.py"), "--repo", "nobody/nothing", "--pin", pin, "--apply"],
+                # Not the real client: reaching it at all would be the failure.
+                env={"PATH": "/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("nothing is deleted", done.stdout)
 
 
 if __name__ == "__main__":
