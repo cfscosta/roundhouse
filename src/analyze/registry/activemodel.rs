@@ -97,6 +97,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("<<", errors_ty.clone()),
         ("add", errors_ty.clone()),
         ("clear", errors_ty.clone()),
+        ("generate_message", Ty::Str),
     ] {
         errors_cls.instance_methods.insert(Symbol::from(m), ty);
     }

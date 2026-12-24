@@ -563,9 +563,9 @@ module ActiveRecord
         msg = if !options[:message].nil?
           raw = options[:message]
           raw = raw.call if raw.respond_to?(:call)
-          raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options) : raw.to_s
+          raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options, attr) : raw.to_s
         elsif symbolic
-          _resolve_error_symbol(type, options)
+          _resolve_error_symbol(type, options, attr)
         elsif type.respond_to?(:call)
           type.call.to_s
         else
@@ -573,6 +573,25 @@ module ActiveRecord
         end
         optionless = options.all? { |k, _| k == :message || k == :strict }
         _append_error_detail(attr, type, msg, optionless)
+      end
+
+      def generate_message(attribute, type = :invalid, options = {})
+        opts = options.is_a?(Hash) ? options : {}
+        if opts.key?(:message) && !opts[:message].nil?
+          raw = opts[:message]
+          if raw.is_a?(Symbol)
+            type = raw
+          elsif raw.respond_to?(:call)
+            return raw.arity == 2 ? raw.call(@record, opts).to_s : raw.call.to_s
+          else
+            return raw.to_s
+          end
+        end
+        if type.respond_to?(:call)
+          return type.arity == 2 ? type.call(@record, opts).to_s : type.call.to_s
+        end
+        return type.to_s unless type.is_a?(Symbol)
+        _resolve_error_symbol(type, opts, attribute.to_s)
       end
 
       private
@@ -621,15 +640,58 @@ module ActiveRecord
         entries
       end
 
-      def _resolve_error_symbol(sym, options)
-        if defined?(::I18n) && ::I18n.respond_to?(:t)
-          opts = options.reject { |k, _| k == :message || k == :strict }
-          translated = begin
-            ::I18n.t(:"errors.messages.#{sym}", **opts, default: :"__rh_missing__")
-          rescue StandardError
-            :"__rh_missing__"
+      def _error_i18n_model_keys
+        klass = @record.class
+        keys = []
+        while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
+          if klass.respond_to?(:model_name) && klass.model_name.respond_to?(:i18n_key)
+            keys << klass.model_name.i18n_key.to_s
+          elsif klass.name
+            keys << klass.name.to_s.gsub("::", "/").gsub(/([A-Z\d]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
           end
-          return translated.to_s unless translated == :"__rh_missing__"
+          break unless klass.respond_to?(:superclass)
+          klass = klass.superclass
+        end
+        keys.uniq
+      end
+
+      def _error_i18n_candidate_keys(sym, attribute)
+        scope = @record.class.respond_to?(:i18n_scope) ? @record.class.i18n_scope.to_s : "activerecord"
+        attr = attribute.nil? ? nil : attribute.to_s
+        keys = []
+        _error_i18n_model_keys.each do |mk|
+          keys << "#{scope}.errors.models.#{mk}.attributes.#{attr}.#{sym}" unless attr.nil? || attr.empty?
+          keys << "#{scope}.errors.models.#{mk}.#{sym}"
+        end
+        keys << "#{scope}.errors.messages.#{sym}"
+        keys << "errors.attributes.#{attr}.#{sym}" unless attr.nil? || attr.empty?
+        keys << "errors.messages.#{sym}"
+        keys
+      end
+
+      def _resolve_error_symbol(sym, options, attribute = nil)
+        opts = options.is_a?(Hash) ? options.reject { |k, _| k == :message || k == :strict } : {}
+        keys = _error_i18n_candidate_keys(sym, attribute)
+        if !(defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup)) && File.exist?(File.expand_path("i18n_locale.rb", __dir__))
+          require_relative "i18n_locale"
+        end
+        if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
+          loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
+          count = opts[:count]
+          keys.each do |key|
+            text = ::I18n.runtime_lookup(loc, key, count)
+            next if text.nil?
+            return ::I18n.respond_to?(:interpolate_runtime) ? ::I18n.interpolate_runtime(text, opts, false).to_s : text.to_s
+          end
+        elsif defined?(::I18n) && ::I18n.respond_to?(:t)
+          keys.each do |key|
+            translated = begin
+              ::I18n.t(key.to_sym, **opts, default: :"__rh_missing__")
+            rescue StandardError
+              :"__rh_missing__"
+            end
+            return translated.to_s unless translated == :"__rh_missing__"
+          end
         end
         DEFAULT_ERROR_MESSAGES.fetch(sym) { sym.to_s.tr("_", " ") }
       end
@@ -2181,6 +2243,105 @@ module ActiveRecord
     # returns the first row as a column-name Hash, or `nil` when no row matches.
     def select_one(sql, _name = nil)
       select_all(sql).to_a.first
+    end
+  end
+
+  class RawConnection
+    # SQLite3::Database#busy_handler_timeout= (milliseconds): forwards to the
+    # active CRuby SQLite3 connection handle when present so request-scoped or
+    # task-scoped lock wait adjustments match Rails' SQLite3 adapter.
+    def busy_handler_timeout=(milliseconds)
+      ms = milliseconds.to_i
+      if defined?(::Db) && ::Db.respond_to?(:current_dbh)
+        dbh = ::Db.current_dbh
+        if dbh && dbh.respond_to?(:busy_handler_timeout=)
+          dbh.busy_handler_timeout = ms
+        elsif dbh && dbh.respond_to?(:busy_timeout=)
+          dbh.busy_timeout = ms
+        end
+      end
+      @busy_handler_timeout = ms
+    end
+    alias_method :busy_timeout=, :busy_handler_timeout=
+
+    def busy_handler_timeout
+      @busy_handler_timeout
+    end
+  end
+
+  module Type
+    class Value
+      def json_encoded?
+        @json_coder || @type == :json
+      end
+
+      def deserialize(value)
+        return nil if value.nil?
+        if json_encoded?
+          return value.is_a?(::String) ? RoundhouseJsonColumn.load(value) : value
+        end
+        case @type
+        when :datetime, :time
+          raw = value.is_a?(::Time) ? value : ActiveSupport.parse_db_time(value.to_s)
+          ActiveSupport.present_db(raw)
+        when :date
+          ActiveSupport.cast_date(value)
+        when :integer
+          ActiveSupport.cast_integer(value)
+        when :float
+          ActiveSupport.cast_float(value)
+        when :decimal
+          ActiveSupport.cast_decimal(value)
+        when :boolean
+          ActiveSupport.cast_boolean(value)
+        when :string, :text
+          value.to_s
+        else
+          value
+        end
+      end
+
+      def cast(value)
+        deserialize(value)
+      end
+    end
+  end
+
+  class Base
+    class << self
+      alias_method :_scalar_find, :find
+
+      # Support Array and multi-ID `Model.find([1, 2])`, `Model.find([])`, and
+      # `Model.find(1, 2)` via `Relation#find` while keeping single scalar IDs
+      # on the direct fast path.
+      def find(*ids)
+        return _scalar_find(ids[0]) if ids.length == 1 && !ids[0].is_a?(Array)
+        return _scalar_find(nil) if ids.empty?
+        all.find(ids.length == 1 ? ids[0] : ids)
+      end
+
+      def attribute_names
+        (schema_columns + schema_attribute_api_names).map(&:to_s).uniq
+      end
+
+      def quoted_table_name
+        connection.quote_table_name(table_name)
+      end
+
+      alias_method :_shared_written_sql, :_written_sql
+
+      # JSON-encode values written to `t.json` / `serialize ..., coder: JSON`
+      # columns in bulk writes (`upsert`, `upsert_all`, `insert_all`, `update_all`)
+      # so strings, numbers, booleans, arrays, and hashes round-trip as valid JSON.
+      def _written_sql(column, value)
+        if !value.nil? && !(defined?(::Arel::Nodes::Node) && value.is_a?(::Arel::Nodes::Node))
+          col_type = type_for_attribute(column)
+          if col_type && col_type.respond_to?(:json_encoded?) && col_type.json_encoded?
+            return ActiveRecord.adapter.escape_value(col_type.serialize(value))
+          end
+        end
+        _shared_written_sql(column, value)
+      end
     end
   end
 end
