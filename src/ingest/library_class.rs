@@ -288,12 +288,12 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
         let owner = ClassId(Symbol::from(path.join("::")));
         let DeclBody {
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             constants,
             unknown_calls,
             class_initializers,
-            class_attributes: _,
+            class_attributes: _, noted: _,
             conditional_definitions,
         } = match walk_decl_body(block.body(), &owner, file, DeclBodyMode::Instance) {
             Ok(body) => body,
@@ -306,7 +306,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             parent: None,
             parent_span: Span::synthetic(),
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -941,7 +941,9 @@ fn ingest_library_classes_impl(
                     }
                     class.constants.extend(reopening.constants);
                     class.unknown_calls.extend(reopening.unknown_calls);
+                    crate::class_body::insert(&mut class.ran, reopening.ran);
                 }
+                crate::class_body::record(&mut class);
                 class.constants.sort_by_key(|(_, value)| value.span.start);
                 if let Some(crate::dialect::LibraryClassOrigin::DataDefine { class_constant_start, .. }) = &mut class.origin {
                     *class_constant_start = (first_class_constant < class.constants.len()).then_some(first_class_constant);
@@ -1035,6 +1037,7 @@ fn ingest_library_classes_impl(
             let mut consts = file_constants;
             consts.extend(std::mem::take(&mut host.constants));
             host.constants = consts;
+            crate::class_body::record(host);
         }
     }
     if file_level {
@@ -1149,7 +1152,7 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, include_spans, include_statements, methods, constants, unknown_calls, class_initializers, class_attributes: _, conditional_definitions } =
+        let DeclBody { includes, include_spans, include_statements, ran, methods, constants, unknown_calls, class_initializers, class_attributes: _, noted: _, conditional_definitions } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         out.push(LibraryClass {
@@ -1158,7 +1161,7 @@ fn data_block_classes(
             parent: None,
             parent_span: Span::synthetic(),
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -1277,7 +1280,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, include_spans, include_statements, methods, constants, mut unknown_calls, mut class_initializers, class_attributes: _, conditional_definitions } =
+    let DeclBody { includes, include_spans, include_statements, ran, methods, constants, mut unknown_calls, mut class_initializers, class_attributes: _, noted: _, conditional_definitions } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     for call in &mut unknown_calls {
@@ -1292,7 +1295,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         parent: None,
         parent_span: Span::synthetic(),
         includes,
-        include_spans, include_statements,
+        include_spans, include_statements, ran,
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -1785,12 +1788,12 @@ pub(super) fn library_class_and_struct_base(
 
     let DeclBody {
         mut includes,
-        mut include_spans, mut include_statements,
+        mut include_spans, mut include_statements, ran,
         mut methods,
         mut constants,
         mut unknown_calls,
         mut class_initializers,
-        class_attributes: _, conditional_definitions,
+        class_attributes: _, noted: _, conditional_definitions,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
     // Not the write under a superclass: Ruby skips `X = … unless defined?(X)` when the parent holds `X`, which this body cannot see.
     if class.superclass().is_some()
@@ -1909,7 +1912,7 @@ pub(super) fn library_class_and_struct_base(
                 source_parent_span
             },
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -2893,6 +2896,7 @@ fn struct_library_class(base: ClassId, methods: Vec<MethodDef>, origin: crate::d
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -3357,6 +3361,7 @@ fn struct_constant_class(owner: &ClassId, spec: StructConstant<'_>, file: &str) 
         class.constants.extend(body.constants);
         class.unknown_calls.extend(body.unknown_calls);
         class.class_ivar_initializers.extend(body.class_initializers);
+        class.ran = body.ran;
     }
     Ok(base.into_iter().chain([class]).collect())
 }
@@ -3407,12 +3412,12 @@ pub(super) fn library_class_from_module_node_with_scope(
     let visibility = Visibility::resolve_library(module.body().as_ref(), file, Some(&owner), None)?;
     let DeclBody {
         includes,
-        include_spans, include_statements,
+        include_spans, include_statements, ran,
         methods,
         constants,
         mut unknown_calls,
         mut class_initializers,
-        class_attributes: _, conditional_definitions,
+        class_attributes: _, noted: _, conditional_definitions,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     let mut methods = methods;
@@ -3423,7 +3428,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         parent: None,
         parent_span: Span::synthetic(),
         includes,
-        include_spans, include_statements,
+        include_spans, include_statements, ran,
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -3575,6 +3580,10 @@ pub(super) struct DeclBody {
     pub(super) include_spans: Vec<Span>,
     /// `LibraryClass::include_statements`, for the same includes.
     pub(super) include_statements: Vec<u32>,
+    /// `LibraryClass::ran`, as the walk goes ([`DeclBody::note`]).
+    pub(super) ran: Vec<crate::class_body::BodyStatement>,
+    /// How much of each list `ran` has.
+    pub(super) noted: [usize; 5],
     pub(super) methods: Vec<MethodDef>,
     pub(super) constants: Vec<(Symbol, Expr)>,
     pub(super) unknown_calls: Vec<Expr>,
@@ -3587,7 +3596,37 @@ pub(super) struct DeclBody {
 }
 
 impl DeclBody {
+    /// Adds what the walk has taken since the last note to `ran`.
+    fn note(&mut self) {
+        let [constants, initializers, calls, methods, includes] = self.noted;
+        let spans = self.constants.iter().skip(constants).map(|(_, value)| value.span)
+            .chain(self.class_initializers.iter().skip(initializers).map(|e| e.span))
+            .chain(self.unknown_calls.iter().skip(calls).map(|e| e.span))
+            .chain(self.methods.iter().skip(methods).map(|m| m.name_span))
+            .chain(self.include_spans.iter().skip(includes).copied());
+        self.ran.extend(spans.filter(|s| !s.is_synthetic()).map(crate::class_body::BodyStatement::own));
+        self.settle();
+    }
+
+    /// The same for what was put anywhere in the lists, not at their ends:
+    /// each where it is written.
+    fn note_late(&mut self) {
+        let mut walked = std::mem::take(&mut self.ran);
+        let known: HashSet<Span> = walked.iter().map(|s| s.span).collect();
+        self.noted = [0; 5];
+        self.note();
+        let late = std::mem::take(&mut self.ran).into_iter().filter(|s| !known.contains(&s.span)).collect();
+        crate::class_body::insert(&mut walked, late);
+        self.ran = walked;
+    }
+
+    fn settle(&mut self) {
+        self.noted = [self.constants.len(), self.class_initializers.len(), self.unknown_calls.len(), self.methods.len(), self.include_spans.len()];
+    }
+
     fn extend(&mut self, other: Self) {
+        self.note();
+        self.ran.extend(other.ran);
         crate::dialect::include_statements::extended(
             &mut self.include_statements,
             &self.include_spans,
@@ -3604,6 +3643,7 @@ impl DeclBody {
         self.class_initializers.extend(other.class_initializers);
         self.class_attributes.extend(other.class_attributes);
         self.conditional_definitions.extend(other.conditional_definitions);
+        self.settle();
     }
 
     fn finalize_classvars(
@@ -4620,6 +4660,7 @@ fn walk_decl_body_hosted<'pr>(
     let class_side = super::multi_constants::ClassSide::of(owner, &statements);
     let mut local_history: Vec<Expr> = Vec::new();
     for statement in statements {
+        out.note();
         // Not dropped with the body's other locals: a constant built from them (fugit's `NHOURS = sixties[0, 13]…`) replays their writes ahead of its value.
         if !const_locals.is_empty()
             && statement.as_constant_write_node().is_none()
@@ -5820,6 +5861,7 @@ fn walk_decl_body_hosted<'pr>(
     // the promoted method here, and a private instance copy appended at
     // the end. The promoted copy's sibling bare calls are retargeted to
     // the module spelling, since its `self` is the module.
+    out.note();
     if !module_function_named.is_empty() {
         let mut promoted: Vec<Symbol> = Vec::new();
         for pos in &direct_def_positions {
@@ -6073,6 +6115,8 @@ fn walk_decl_body_hosted<'pr>(
             }
         }
     }
+    // What a `class_eval` loop's strings gave it is placed at the loop.
+    out.note_late();
     out.finalize_classvars(&class_attributes, &class_attr_defaults, file)?;
     Ok(out)
 }
@@ -10437,6 +10481,7 @@ fn file_constants_holder(file: &str, constants: &[(Symbol, Expr)]) -> LibraryCla
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -10505,5 +10550,6 @@ fn hoist_block_constants(lc: &mut LibraryClass, constants: Vec<super::data_facto
         let at = lc.constants.iter().position(|(n, _)| *n == factory).unwrap_or(lc.constants.len());
         lc.constants.insert(at, (name, value));
     }
+    crate::class_body::record(lc);
     Ok(())
 }

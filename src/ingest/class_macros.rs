@@ -414,6 +414,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut failed: HashSet<Symbol> = HashSet::default();
         let mut replayed_at: HashMap<usize, Vec<Expr>> = HashMap::default();
         let mut ivar_initializers: Vec<Expr> = Vec::new();
+        // By the call: what it ran on the class, in order.
+        let mut ran_at: Vec<(Span, Vec<crate::class_body::BodyStatement>)> = Vec::new();
         for (index, expr) in lc.unknown_calls.iter().enumerate() {
             let mut made: Vec<LibraryClass> = Vec::new();
             let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
@@ -565,6 +567,12 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         return Err(format!("`{target}#{}` is defined twice", m.name.as_str()));
                     }
                 }
+                let mut ran: Vec<crate::class_body::BodyStatement> = slots.iter().map(|(_, value)| value).chain(&replays).chain(&ivar_writes)
+                    .map(|e| crate::class_body::BodyStatement { span: e.span, step: e.cold().macro_step, at: expr.span.end })
+                    .collect();
+                ran.sort_by_key(|s| s.step.map_or(0, |step| step.index));
+                ran.extend(run.methods.iter().filter(|m| !m.name_span.is_synthetic()).map(|m| crate::class_body::BodyStatement { at: expr.span.end, ..crate::class_body::BodyStatement::own(m.name_span) }));
+                ran_at.push((expr.span, ran));
                 slot_constants.extend(slots);
                 if !replays.is_empty() {
                     replayed_at.insert(index, replays);
@@ -623,6 +631,13 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
         lc.class_ivar_initializers.extend(ivar_initializers);
+        for (call, ran) in ran_at {
+            if let Some(i) = lc.ran.iter().position(|s| s.span == call) {
+                // A call a Concern's block made runs where the block does.
+                let at = if lc.ran[i].at == call.start { call.end } else { lc.ran[i].at };
+                lc.ran.splice(i..=i, ran.into_iter().map(|s| crate::class_body::BodyStatement { at, ..s }));
+            }
+        }
         let calls = std::mem::take(&mut lc.unknown_calls);
         lc.unknown_calls = calls
             .into_iter()
@@ -3731,6 +3746,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -3773,6 +3789,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     class.includes = decl.includes;
     class.include_spans = decl.include_spans;
     class.include_statements = decl.include_statements;
+    class.ran = decl.ran;
     class.methods = decl.methods;
     class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;

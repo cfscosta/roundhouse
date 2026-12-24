@@ -1949,6 +1949,7 @@ mod includers_of_modules_tests {
             includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods: Vec::new(),
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),

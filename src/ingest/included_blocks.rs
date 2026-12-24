@@ -301,7 +301,7 @@ pub(super) fn carry(app: &mut App, sources: &[SourceFile], resolver: &crate::ana
             let taken = match &body {
                 Some((body, defs)) => {
                     let block = Block { module: &module, part, at, body, defs, written: &written };
-                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new() }.run()
+                    Merge { app, i, line: &line, constants: &constants, block, taken: Vec::new(), ran: Vec::new() }.run()
                 }
                 None => Vec::new(),
             };
@@ -474,6 +474,8 @@ struct Merge<'a> {
     block: Block<'a>,
     /// The span of each statement the class took.
     taken: Vec<Span>,
+    /// What the block ran on the class, in order.
+    ran: Vec<Span>,
 }
 
 /// What a block does to the class at one place.
@@ -492,12 +494,23 @@ impl<'a> Merge<'a> {
             match step {
                 Step::Defines(method) => {
                     self.taken.push(method.name_span);
+                    self.ran.push(method.name_span);
                     callable.defined(&method);
                     self.give(method);
                 }
-                Step::Runs(call) => self.statement(call, &mut callable),
+                Step::Runs(call) => {
+                    let before = self.taken.len();
+                    self.statement(call, &mut callable);
+                    if self.taken.len() > before {
+                        self.ran.push(call.span);
+                    }
+                }
             }
         }
+        // At the `include`, after what it has run so far.
+        let at = if self.block.at.is_synthetic() { u32::MAX } else { self.block.at.end };
+        let ran = std::mem::take(&mut self.ran).into_iter().map(|span| crate::class_body::BodyStatement { at, ..crate::class_body::BodyStatement::own(span) }).collect();
+        crate::class_body::insert(&mut self.class_mut().ran, ran);
         self.taken
     }
 

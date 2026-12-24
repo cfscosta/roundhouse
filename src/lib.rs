@@ -15,6 +15,7 @@ pub mod bytecode;
 pub mod catalog;
 /// Machine-readable `roundhouse check` inventory + ranked hotspot report.
 pub mod check_report;
+pub mod class_body;
 pub mod controller_layout;
 pub mod diagnostic;
 pub mod database;
