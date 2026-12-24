@@ -550,6 +550,10 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/rails_nilable_receivers_app.rs"]
+mod rails_nilable_receivers_app;
+#[path = "spinel_toolchain/rails_nilable_receivers.rs"]
+mod rails_nilable_receivers;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "spinel_toolchain/string_in_time_zone.rs"]

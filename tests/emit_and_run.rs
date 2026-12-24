@@ -722,6 +722,8 @@ mod time_find_zone;
 mod time_zone_missing_zonefile;
 #[path = "emit_and_run/rails_nilable_receivers.rs"]
 mod rails_nilable_receivers;
+#[path = "support/rails_nilable_receivers_app.rs"]
+mod rails_nilable_receivers_app;
 #[path = "emit_and_run/time_to_date.rs"]
 mod time_to_date;
 #[path = "emit_and_run/concurrent_map.rs"]

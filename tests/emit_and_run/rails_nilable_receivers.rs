@@ -1,54 +1,21 @@
-//! Rails' methods on a value that may be nil, or on whatever a request parameter held.
-//! The expected values are Rails 8.1.4's own.
+//! The Ruby half of `support/rails_nilable_receivers_app.rs`, and a request parameter read as a day.
+
+use super::rails_nilable_receivers_app::{SCRIPT, app};
 
 #[test]
 fn a_nilable_value_answers_as_rails_does() {
-    let run = super::emit_and_run::real_blog()
-        .write(
-            "app/models/figure.rb",
-            r#"class Figure
-  def self.half(n)
-    n > 1 ? n / 2.0 : nil
-  end
-
-  def self.whole(n)
-    n > 1 ? n * 1000 : nil
-  end
-
-  def self.shown(n)
-    [half(n).to_fs(:delimited), whole(n).to_fs(:delimited, delimiter: "."), whole(n).to_fs(:human_size)]
-  end
-
-  def self.day(text)
-    text.to_date
-  end
-
-  def self.touch_first
-    article = Article.find_by(title: "figures")
-    article.increment!(:id, 0)
-    article.title
-  end
-end
-"#,
-        )
-        .run_ruby(
-            r##"def check(name, got, want) = got == want || raise("#{name}: want #{want.inspect}, got #{got.inspect}")
-def raised = (yield; "nothing")
-check "numbers", Figure.shown(5000), ["2,500.0", "5.000.000", "4.77 MB"]
-error = begin; Figure.shown(1); rescue NoMethodError => e; e.message; end
-check "nil", error, "undefined method 'to_fs' for nil"
-check "a day", Figure.day("2020-02-29").to_s, "2020-02-29"
-check "a day in words", Figure.day("3rd Feb 2001 04:05").to_s, "2001-02-03"
-check "two digits", Figure.day("20-02-01").to_s, "0020-02-01"
-check "blank", [Figure.day(""), Figure.day(" \n")], [nil, nil]
-check "no day", (begin; Figure.day("x"); rescue Date::Error => e; e.message; end), "invalid date"
-Article.create!(title: "figures", body: "long enough a body")
-check "a record", Figure.touch_first, "figures"
-puts "nilable receivers passed"
-"##,
-        );
+    let run = app().run_ruby(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("nilable receivers passed"), "{}", run.stdout);
+}
+
+/// A String the analysis did not type reaches CRuby's own `to_date`.
+#[test]
+fn a_string_of_no_known_type_is_read_as_a_day() {
+    super::emit_and_run::real_blog()
+        .write("app/models/figure.rb", "class Figure\n  def self.day(text)\n    text.to_date\n  end\nend\n")
+        .run_ruby("raise Figure.day(\"2020-02-29\").to_s unless Figure.day(\"2020-02-29\").to_s == \"2020-02-29\" && Figure.day(\" \").nil?\n")
+        .assert_passes();
 }
 
 #[test]
