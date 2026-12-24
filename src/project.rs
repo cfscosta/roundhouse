@@ -30,7 +30,7 @@ use zip::write::SimpleFileOptions;
 
 use crate::App;
 use crate::emit::{self, EmittedFile};
-use crate::gems::{DEMAND_REQUIRES, GEM_REQUIRES, Marker, VARIATION_MARKER, compiler_runtime_gems};
+use crate::gems::{DEMAND_REQUIRES, GEM_REQUIRES, LOCKED_COMPANIONS, Marker, VARIATION_MARKER, compiler_runtime_gems};
 use crate::ingest::ingest_app;
 
 pub use crate::build_target::{BuildTarget, ParamBindCapability};
@@ -6752,7 +6752,7 @@ fn ruby_family_runtime_files(
     rack_mounts::apply(&mut files, app, true)?;
     apply_cable_strip(&mut files, app)?;
     apply_makefile_test_list_stems(&mut files, &test_stems);
-    apply_runtime_gem_wiring(&mut files, app)?;
+    apply_runtime_gem_wiring(&mut files, app, flavor)?;
     apply_lock_gated_gem_wiring(&mut files, app)?;
     // The general unknown-gem fallback remains CRuby-only. Extension facts
     // above explicitly select native gems for both Ruby-family targets.
@@ -13902,7 +13902,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     // it has to read the FINAL file set, not the fixture.
     apply_makefile_asset_list(&mut files, app);
     apply_makefile_stylesheet_list(&mut files, app);
-    apply_test_gem_wiring(&mut files);
+    apply_test_gem_wiring(&mut files, app.gem_lock.as_ref());
     apply_spinel_sql_functions(&mut files, app)?;
     apply_pagination_demand(&mut files)?;
     apply_pagy_demand(&mut files, app)?;
@@ -14290,7 +14290,7 @@ fn patch_webmock_api_include(helper: &mut String) {
 /// the same behaviour built at its own transport seam; nothing here
 /// pretends otherwise. Same seam the tree already uses for sqlite3 and
 /// bcrypt.
-fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
+fn apply_test_gem_wiring(files: &mut Vec<(String, String)>, lock: Option<&crate::gems::Lockfile>) {
     // (marker a test body writes, gem, the require that gives it)
     //
     // WebMock is named as a CONSTANT (`WebMock.stub_request`), so the
@@ -14309,7 +14309,7 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
     // every understood `stub_request` chain to the slot by the time this
     // scan runs, so on the ruby family the slot's delegate is what reaches
     // the gem — and that is the demand.
-    const TEST_GEMS: [(Marker, &str, &str); 10] = [
+    const TEST_GEMS: [(Marker, &str, &str); 12] = [
         (Marker::AnyText(&["WebMock.", "WebMock::", "HttpStub."]), "webmock", "webmock/minitest"),
         // `MochaBridge.` is the lowering's own spelling of a chain it hands
         // back to the gem (`lower::mocha`), and the paren-less forms are
@@ -14335,6 +14335,8 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
         (Marker::Constant("OneLogin"), "ruby-saml", "onelogin/ruby-saml"),
         (Marker::Constant("Zip"), "rubyzip", "zip"),
         (Marker::Constant("Marcel"), "marcel", "marcel"),
+        (Marker::Constant("Net::SSH"), "net-ssh", "net/ssh"),
+        (Marker::Constant("Ed25519"), "ed25519", "ed25519"),
     ];
 
     let mut needed: Vec<(&str, &str)> = Vec::new();
@@ -14423,7 +14425,18 @@ fn apply_test_gem_wiring(files: &mut Vec<(String, String)>) {
              # tree runs where the gems are NOT already installed.\n\
              group :test do\n",
         );
-        for (gem, _) in &needed {
+        let mut declared: Vec<&str> = needed.iter().map(|(gem, _)| *gem).collect();
+        for (gem, companions) in LOCKED_COMPANIONS {
+            if !declared.contains(gem) {
+                continue;
+            }
+            for companion in *companions {
+                if !declared.contains(companion) && lock.is_some_and(|l| l.has(companion)) {
+                    declared.push(companion);
+                }
+            }
+        }
+        for gem in &declared {
             if gemfile.contains(&format!("gem {gem:?}")) {
                 continue;
             }
@@ -14823,7 +14836,11 @@ fn ensure_runtime_gem_declaration(gemfile: &mut String, gem: &str, declaration: 
 /// seam — `spin_shape` swaps `runtime/bcrypt_facade.rb` for the real spin
 /// package and adds it to the manifest. This is the CRuby half of that
 /// same decision, which had no half until now.
-fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+fn apply_runtime_gem_wiring(
+    files: &mut Vec<(String, String)>,
+    app: &App,
+    flavor: RubyFlavor,
+) -> Result<(), String> {
     // `app/` only. The runtime tree names several of these itself (the
     // façade lists all nine), and a scan that saw those would declare
     // every gem for every app — the same self-fulfilling wiring the
@@ -14840,6 +14857,23 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
         });
         if demanded {
             needed.push(gem);
+        }
+    }
+    // The optional gems a demanded gem loads by itself, when the app's
+    // lockfile carries them (net-ssh's ed25519 key support). Published
+    // bcrypt_pbkdf 1.1.2 ships only MRI/native builds without a `-java`
+    // gem variant, which fails `jruby -S bundle install`, so keep it CRuby-only.
+    for (gem, companions) in LOCKED_COMPANIONS {
+        if !needed.contains(gem) {
+            continue;
+        }
+        for companion in *companions {
+            if flavor == RubyFlavor::JRuby && *companion == "bcrypt_pbkdf" {
+                continue;
+            }
+            if !needed.contains(companion) && app.gem_lock.as_ref().is_some_and(|lock| lock.has(companion)) {
+                needed.push(companion);
+            }
         }
     }
     // A project's extension rows, after the compiler's and in extension
@@ -14864,6 +14898,11 @@ fn apply_runtime_gem_wiring(files: &mut Vec<(String, String)>, app: &App) -> Res
         && !needed.contains(&"redis")
     {
         needed.push("redis");
+    }
+    if flavor == RubyFlavor::JRuby {
+        if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
+            lift_out_of_test_group(gemfile, "bcrypt_pbkdf");
+        }
     }
     let gated = lock_gated_requires(app);
     if needed.is_empty() && gated.is_empty() {
@@ -19730,7 +19769,7 @@ mod tests {
             ),
             ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
         ];
-        apply_test_gem_wiring(&mut files);
+        apply_test_gem_wiring(&mut files, None);
         let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
         assert!(
             !gemfile.contains("webmock"),
@@ -19742,7 +19781,7 @@ mod tests {
             "class ArticleTest < TestBase\n  def test_x\n    WebMock.stub_request(:get, \"/\")\n  end\nend\n"
                 .to_string();
         files[2].1 = "source \"https://rubygems.org\"\n".to_string();
-        apply_test_gem_wiring(&mut files);
+        apply_test_gem_wiring(&mut files, None);
         let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
         assert!(gemfile.contains("webmock"), "a test body's demand stands:\n{gemfile}");
     }
@@ -19758,7 +19797,7 @@ mod tests {
                 ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
                 ("Gemfile.lock".to_string(), "GEM\n".to_string()),
             ];
-            apply_test_gem_wiring(&mut files);
+            apply_test_gem_wiring(&mut files, None);
             files.iter().any(|(p, _)| p == "Gemfile.lock")
         };
         assert!(!test("WebMock.stub_request(:get, \"/\")\n"));
@@ -19964,6 +20003,8 @@ mod tests {
             ("JWT.encode({ a: 1 }, \"k\", \"HS256\")", "jwt"),
             ("RestClient.get(\"http://example.test\")", "rest-client"),
             ("WebAuthn.generate_user_id", "webauthn"),
+            ("Net::SSH.start(\"h\", \"u\") { |ssh| ssh.exec!(\"true\") }", "net-ssh"),
+            ("Ed25519::SigningKey.new(seed).verify_key", "ed25519"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -19974,16 +20015,82 @@ mod tests {
                 ("app/models/article.rb".to_string(), format!("class Article\n  def x\n    {body}\n  end\nend\n")),
                 ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
             ];
-            apply_test_gem_wiring(&mut files);
+            apply_test_gem_wiring(&mut files, None);
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(!gemfile_declares_outside_test_group(gemfile, gem), "{gem}: the test wiring alone: {gemfile}");
-            apply_runtime_gem_wiring(&mut files, &App::new()).unwrap();
+            apply_runtime_gem_wiring(&mut files, &App::new(), RubyFlavor::CRuby).unwrap();
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(gemfile_declares_outside_test_group(gemfile, gem), "{gem}: {gemfile}");
             assert_eq!(gemfile.matches(&format!("gem {gem:?}")).count(), 1, "{gem}: declared once: {gemfile}");
             assert!(!gemfile.contains("group :test"), "{gem}: the emptied group stays: {gemfile}");
             assert!(!gemfile.contains("Test-only gems"), "{gem}: its comment stays: {gemfile}");
         }
+    }
+
+    /// net-ssh reads an ed25519 key only with ed25519 and bcrypt_pbkdf
+    /// installed, and no app body names either: an app naming `Net::SSH`
+    /// declares each companion its lockfile carries, and only those.
+    #[test]
+    fn net_ssh_declares_the_companions_its_lock_carries() {
+        let declared = |lock: Option<&str>, flavor: RubyFlavor| {
+            let mut files = vec![
+                (
+                    "app/services/remote_shell.rb".to_string(),
+                    "class RemoteShell\n  def run(host)\n    Net::SSH.start(host, \"u\") { |ssh| ssh.exec!(\"true\") }\n  end\nend\n".to_string(),
+                ),
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+            ];
+            let mut app = App::new();
+            app.gem_lock = lock.map(crate::gems::Lockfile::parse);
+            apply_runtime_gem_wiring(&mut files, &app, flavor).unwrap();
+            let gemfile = files.iter().find(|(p, _)| p == "Gemfile").unwrap().1.clone();
+            ["net-ssh", "ed25519", "bcrypt_pbkdf"].into_iter().filter(|g| gemfile.contains(&format!("gem {g:?}"))).collect::<Vec<_>>()
+        };
+        assert_eq!(declared(None, RubyFlavor::CRuby), ["net-ssh"]);
+        let full = "GEM\n  specs:\n    bcrypt_pbkdf (1.1.2)\n    ed25519 (1.4.0)\n    net-ssh (7.3.10)\n\nDEPENDENCIES\n  bcrypt_pbkdf\n  ed25519\n  net-ssh\n";
+        assert_eq!(declared(Some(full), RubyFlavor::CRuby), ["net-ssh", "ed25519", "bcrypt_pbkdf"]);
+        assert_eq!(declared(Some(full), RubyFlavor::JRuby), ["net-ssh", "ed25519"]);
+        let ssh_only = "GEM\n  specs:\n    net-ssh (7.3.10)\n\nDEPENDENCIES\n  net-ssh\n";
+        assert_eq!(declared(Some(ssh_only), RubyFlavor::CRuby), ["net-ssh"]);
+
+        // Test-only Net::SSH demand also declares lock-carried companions in group :test on CRuby,
+        // and strips bcrypt_pbkdf on JRuby.
+        let lock = crate::gems::Lockfile::parse(full);
+        let mut test_files = vec![
+            ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
+            (
+                "test/models/ssh_test.rb".to_string(),
+                "class SshTest < TestBase\n  def test_x\n    Net::SSH.start(\"h\", \"u\")\n  end\nend\n".to_string(),
+            ),
+            ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+        ];
+        apply_test_gem_wiring(&mut test_files, Some(&lock));
+        let test_gemfile = &test_files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
+        for gem in ["net-ssh", "ed25519", "bcrypt_pbkdf"] {
+            assert!(test_gemfile.contains(&format!("gem {gem:?}")), "test-only {gem}: {test_gemfile}");
+        }
+        let mut jruby_app = App::new();
+        jruby_app.gem_lock = Some(lock);
+        apply_runtime_gem_wiring(&mut test_files, &jruby_app, RubyFlavor::JRuby).unwrap();
+        let jruby_gemfile = &test_files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
+        assert!(jruby_gemfile.contains("gem \"net-ssh\""), "{jruby_gemfile}");
+        assert!(jruby_gemfile.contains("gem \"ed25519\""), "{jruby_gemfile}");
+        assert!(!jruby_gemfile.contains("gem \"bcrypt_pbkdf\""), "{jruby_gemfile}");
+    }
+
+    /// The boot requires `net/ssh` and `ed25519` only for an app that names
+    /// the constant: `Net::HTTP` alone is not net-ssh's.
+    #[test]
+    fn net_ssh_and_ed25519_are_demand_gated_requires() {
+        for (konst, require, gem) in [("Net::SSH", "net/ssh", "net-ssh"), ("Ed25519", "ed25519", "ed25519")] {
+            assert!(DEMAND_REQUIRES.contains(&(require, konst, gem)), "{require}");
+            assert!(GEM_REQUIRES.contains(&require), "{require}");
+        }
+        assert!(names_constant("Net::SSH.start(host, user) do |ssh|\n", "Net::SSH"));
+        assert!(names_constant("rescue Net::SSH::AuthenticationFailed\n", "Net::SSH"));
+        assert!(names_constant("key = Net::SSH::KeyFactory.load_data_private_key(data, nil, false)\n", "Net::SSH"));
+        assert!(!names_constant("Net::HTTP.get(uri)\n", "Net::SSH"));
+        assert!(!names_constant("x = Foo::Net::SSH.start(h)\n", "Net::SSH"));
     }
 
     /// Only a gem the test groups alone declare is lifted, and a group keeps
@@ -20011,6 +20118,8 @@ mod tests {
             ("client = ::RestClient", "rest-client", "rest-client"),
             ("WebAuthn.generate_user_id", "webauthn", "webauthn"),
             ("Zip::File.open(\"a.zip\") { |z| z }", "rubyzip", "zip"),
+            ("Ed25519::SigningKey.new(seed).verify_key", "ed25519", "ed25519"),
+            ("Net::SSH.start(\"h\", \"u\")", "net-ssh", "net/ssh"),
         ] {
             let mut files = vec![
                 ("test/test_helper.rb".to_string(), "require_relative \"../boot\"\n".to_string()),
@@ -20020,7 +20129,7 @@ mod tests {
                 ),
                 ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
             ];
-            apply_test_gem_wiring(&mut files);
+            apply_test_gem_wiring(&mut files, None);
             let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
             assert!(gemfile.contains(&format!("{gem:?}")), "{gem}: {gemfile}");
             let helper = &files.iter().find(|(p, _)| p == "test/test_helper.rb").unwrap().1;
@@ -20045,7 +20154,7 @@ mod tests {
             ),
             ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
         ];
-        apply_test_gem_wiring(&mut files);
+        apply_test_gem_wiring(&mut files, None);
         let helper = &files.iter().find(|(p, _)| p == "test/test_helper.rb").unwrap().1;
         let boot = helper.find("require_relative \"../boot\"\n").expect("boot");
         let vips = helper.find("require \"vips\"\n").expect("vips require");
