@@ -208,6 +208,11 @@ module ActionView
       value.nil? ? "" : " #{key}=\"#{attr_escape(attr_value_text(key, value))}\""
     end
 
+    # The text side of `<%= text || tag %>`, escaped where there is one.
+    def self.escaped_or_nil(value)
+      value.nil? || value == false ? nil : html_escape(value.to_s)
+    end
+
     # The same for a value inside a `data:` or `aria:` Hash.
     def self.nested_tag_attr(key, value)
       value.nil? ? "" : " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\""

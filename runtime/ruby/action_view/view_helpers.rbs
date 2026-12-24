@@ -45,6 +45,7 @@ module ActionView
     def self.builder_xml_chars: (String s) -> String
   def self.h: (untyped value) -> String
   def self.tag_attr: (String key, untyped value) -> String
+  def self.escaped_or_nil: (untyped value) -> String?
   def self.nested_tag_attr: (String key, untyped value) -> String
     # Percent-encoding for a query-string value; ASCII-only (see the .rb).
     def self.url_encode: (String s) -> String

@@ -3158,14 +3158,26 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     }
     let span = last.span;
     let content = std::mem::replace(last, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+    let buf = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
     // `capture` keeps a String only: `tag.p { 5 }` is an empty paragraph.
     let literal = matches!(&*content.node, ExprNode::Lit { value } if !matches!(value, Literal::Str { .. }));
     let no_text = literal || matches!(&content.ty, Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool | crate::ty::Ty::Sym | crate::ty::Ty::Nil));
     if no_text {
-        *last.node = ExprNode::Seq { exprs: if literal { vec![] } else { vec![content] } };
+        // Assigned, as a bare `a && b` is no statement of a template; and an empty text after it, so the block still writes one.
+        let empty = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: String::new() } });
+        let append = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
+                value: Expr::new(span, ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![empty], block: None, parenthesized: false }),
+            },
+        );
+        let dropped = (!literal).then(|| {
+            Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("rh_dropped") }, value: content })
+        });
+        *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([append]).collect() };
         return Some(out);
     }
-    let buf = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
     let text = Expr::new(
         span,
         ExprNode::Send { recv: Some(content), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },

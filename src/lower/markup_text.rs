@@ -465,7 +465,9 @@ impl<'a> Body<'a> {
 
     /// Marks a shown value that answers markup on some path, its text escaped, and says whether it did.
     fn mark_shown(&mut self, shown: &mut Expr) -> bool {
-        let chooses = matches!(&*unwrapped(shown).node, ExprNode::BoolOp { .. });
+        // Not `render(@posts) || "No posts"`, which the walker writes as the collection and what it answers when empty.
+        let rendered = |e: &Expr| matches!(&*unwrapped(e).node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "render");
+        let chooses = matches!(&*unwrapped(shown).node, ExprNode::BoolOp { left, .. } if !rendered(left));
         let picks = chooses || matches!(&*unwrapped(shown).node, ExprNode::If { .. });
         let joins = matches!(&*unwrapped(shown).node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "safe_join");
         let marks = (picks
@@ -487,6 +489,7 @@ impl<'a> Body<'a> {
                 span,
                 ExprNode::Send { recv: None, method: Symbol::from("raw"), args: vec![inner], block: None, parenthesized: true },
             );
+            shown.ty = Some(Ty::Str);
         }
         marks
     }
@@ -511,10 +514,15 @@ impl<'a> Body<'a> {
             && let ExprNode::Lambda { body, .. } = &mut *block.node
             && !writes_template(body)
             && match recv.as_ref().map(|r| &*r.node) {
-                None => matches!(method.as_str(), "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to"),
-                Some(ExprNode::Send { recv: None, method, args, .. }) => method.as_str() == "tag" && args.is_empty(),
-                Some(ExprNode::Var { .. }) => matches!(method.as_str(), "button" | "label"),
-                _ => false,
+                None => {
+                    matches!(method.as_str(), "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to") && self.app_helper(method).is_none()
+                }
+                // Not a builder of the app's own class, whose method may read what the block answers.
+                Some(_) => {
+                    recv.as_ref().is_some_and(|r| self.tag_builder(r))
+                        || matches!(method.as_str(), "button" | "label")
+                            && matches!(recv.as_ref().and_then(|r| r.ty.as_ref()), Some(Ty::Class { id, .. }) if id.0.as_str() == "ActionView::Helpers::FormBuilder")
+                }
             }
         {
             let shown = match &mut *body.node {
@@ -815,27 +823,22 @@ fn writable(e: &mut Expr) {
     }
 }
 
-/// `title.presence || tag.i("none")` as `title.presence ? title.presence : tag.i("none")`, whose text can be escaped alone.
-/// Only for a value read without arguments or a block, as it is read twice.
+/// `title.presence || tag.i("none")` with its text escaped alone: `escaped_or_nil(title.presence) || tag.i("none")`.
+/// Not an `if` over the text, which would read it twice.
 fn text_or_markup(e: &mut Expr, kind: impl Fn(&Expr) -> Kind) {
-    fn plain_read(e: &Expr) -> bool {
-        match &*e.node {
-            ExprNode::Var { .. } | ExprNode::Ivar { .. } => true,
-            ExprNode::Send { recv: Some(recv), args, block: None, .. } => args.is_empty() && plain_read(recv),
-            _ => false,
-        }
-    }
     let e = match &mut *e.node {
         ExprNode::Seq { exprs } if exprs.len() == 1 => &mut exprs[0],
         _ => e,
     };
-    if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &*e.node
+    if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &mut *e.node
         && !matches!(kind(left), Kind::Markup | Kind::Empty | Kind::Mixed)
         && kind(right) == Kind::Markup
-        && plain_read(left)
     {
-        let chosen = ExprNode::If { cond: left.clone(), then_branch: left.clone(), else_branch: right.clone() };
-        *e.node = chosen;
+        let span = left.span;
+        let text = std::mem::replace(left, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+        let helpers = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("ViewHelpers")] });
+        left.node = Box::new(ExprNode::Send { recv: Some(helpers), method: Symbol::from("escaped_or_nil"), args: vec![text], block: None, parenthesized: true });
+        left.ty = Some(Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() });
     }
 }
 
@@ -848,6 +851,7 @@ fn raw_marks(e: &mut Expr) {
     {
         args.extend(recv.take());
         *method = Symbol::from("raw");
+        e.ty = Some(Ty::Str);
     }
 }
 
@@ -971,7 +975,7 @@ fn answers_markup(method: &str) -> bool {
         || crate::emit::ruby::is_view_helper_markup(method)
         || matches!(
             method,
-            "h" | "render" | "safe_join" | "capture" | "turbo_frame_tag" | "time_tag" | "button_tag" | "link_to_unless"
+            "h" | "escaped_or_nil" | "render" | "safe_join" | "capture" | "turbo_frame_tag" | "time_tag" | "button_tag" | "link_to_unless"
                 | "link_to_unless_current" | "video_tag" | "audio_tag" | "picture_tag" | "favicon_link_tag" | "auto_discovery_link_tag"
                 | "escape_once" | "fields_for" | "form_for" | "fields" | "content_for" | "inline_svg_tag" | "image_submit_tag"
         )
