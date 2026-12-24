@@ -1702,7 +1702,9 @@ pub(super) fn emit_send_base(
     match (recv, m) {
         (Some(r), "[]") => format!("{}[{}]", emit_expr(r), args_s.join(", ")),
         (Some(r), op) if is_binary_operator(op) && args_s.len() == 1 => {
-            format!("{} {op} {}", emit_expr(r), args_s[0])
+            let left = crate::emit::shared::operand::grouped_operand(op, r, false, emit_expr(r));
+            let right = crate::emit::shared::operand::grouped_operand(op, &args[0], true, args_s[0].clone());
+            format!("{left} {op} {right}")
         }
         (Some(r), name) if is_setter_method(name) && args_s.len() == 1 => {
             let attr = &name[..name.len() - 1];

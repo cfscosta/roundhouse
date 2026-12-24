@@ -1571,7 +1571,8 @@ pub(super) fn emit_send(
     // `Send { recv: a, method: "==", args: [b] }`. Emit them infix.
     if let (Some(r), Some(op)) = (recv, binary_op(method)) {
         if args.len() == 1 {
-            let lhs = emit_expr(ctx, r);
+            let lhs = crate::emit::shared::operand::grouped_operand(method, r, false, emit_expr(ctx, r));
+            let grouped_rhs = crate::emit::shared::operand::grouped_operand(method, &args[0], true, args_s[0].clone());
             // An ordering against a nullable column reads its value
             // (callers test nil first), and an Integer side widens to
             // float64 against a Float literal bound: Go compares neither
@@ -1581,7 +1582,7 @@ pub(super) fn emit_send(
                 let int_lhs = nullable_field_go_ty(r).as_deref() == Some("*int64") || matches!(r.ty.as_ref(), Some(Ty::Int));
                 let float_rhs = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Float { .. } });
                 let lhs_v = if int_lhs && float_rhs { format!("float64({lhs_v})") } else { lhs_v };
-                return format!("{lhs_v} {op} {}", args_s[0]);
+                return format!("{lhs_v} {op} {grouped_rhs}");
             }
             // A number column against a Float literal (numericality's
             // `equal_to:` / `other_than:`): an Integer side widens as for an
@@ -1654,7 +1655,7 @@ pub(super) fn emit_send(
                     format!("({rhs} == nil || {lhs} != *{rhs})")
                 };
             }
-            return format!("{lhs} {} {}", op, args_s[0]);
+            return format!("{lhs} {op} {grouped_rhs}");
         }
     }
 

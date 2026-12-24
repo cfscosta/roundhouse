@@ -1782,7 +1782,9 @@ fn emit_send(
                 return format!("(string.CompareOrdinal({}, {}) {op} 0)", emit_expr(r), args_s[0]);
             }
             crate::emit::shared::ops::BinopCase::NativeInfix(op) => {
-                return format!("{} {} {}", emit_expr(r), op, args_s[0]);
+                let left = crate::emit::shared::operand::grouped_operand(op, r, false, emit_expr(r));
+                let right = crate::emit::shared::operand::grouped_operand(op, &args[0], true, args_s[0].clone());
+                return format!("{left} {op} {right}");
             }
             // Not `.Add` on a String: C# strings are immutable, so `buf << x` rebinds the buffer
             crate::emit::shared::ops::BinopCase::Append
