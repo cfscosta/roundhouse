@@ -1717,11 +1717,17 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
     // the TS pipeline; was previously missing from spinel emit.
     let seeds_funcs = crate::lower::lower_seeds_to_library_functions(app);
     if !seeds_funcs.is_empty() {
-        files.extend(library::emit_module_file_pair(
+        let mut pair = library::emit_module_file_pair(
             &seeds_funcs,
             app,
             PathBuf::from("db/seeds.rb"),
-        ));
+        );
+        if let Some(seeds_rb) = pair.iter_mut().find(|f| f.path == PathBuf::from("db/seeds.rb")) {
+            seeds_rb.content.push_str(
+                "\nmodule Rails\n  class Application\n    def load_seed\n      Seeds.run\n      nil\n    end\n  end\nend\n",
+            );
+        }
+        files.extend(pair);
     }
 
     // Lower fixtures up-front so the test_helper renderer can list them
