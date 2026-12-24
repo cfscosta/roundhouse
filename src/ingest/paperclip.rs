@@ -111,15 +111,17 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         let Some(program) = root.as_program_node() else { continue };
         defaults.extend(program.statements().body().iter().filter_map(|stmt| super::ingest_expr(&stmt, "<paperclip_defaults>").ok()));
     }
+    // Its client is the bucket's way in and out.
+    let bucket = crate::lower::aws_s3::locked(app);
     let mut unstored = Vec::new();
     for expr in &defaults {
-        options_beyond_storing(expr, &mut unstored);
+        options_beyond_storing(expr, bucket, &mut unstored);
     }
     let schema = app.schema.clone();
     let mut declared = Declared::default();
     for model in &mut app.models {
         let mut replaced = Vec::new();
-        expand_model(model, &schema, &unstored, &mut declared, &mut replaced);
+        expand_model(model, &schema, bucket, &unstored, &mut declared, &mut replaced);
         if !replaced.is_empty() {
             app.paperclip_sources.push((model.name.clone(), replaced));
         }
@@ -128,6 +130,7 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         return;
     }
     app.paperclip_stores = declared.stores;
+    app.paperclip_bucket = declared.stores && (declared.bucket || defaults.iter().any(in_bucket));
     app.paperclip_attachments = declared.unstored;
     app.paperclip_attachments.extend(unread);
     // Ahead of the initializers, which may read an attachment.
@@ -138,6 +141,8 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
 struct Declared {
     /// Some attachment's files are written here, so the storing half ships.
     stores: bool,
+    /// One of those is kept in a bucket.
+    bucket: bool,
     /// What each other declaration does not do, as its error.
     unstored: Vec<Diagnostic>,
 }
@@ -168,10 +173,15 @@ fn style_options_beyond_storing(styles: &Expr, out: &mut Vec<String>) {
 
 /// Each option in a Hash of them that the storing half does not carry: another storage, a processor or a command line
 /// of the app's own.
-fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
+fn options_beyond_storing(expr: &Expr, bucket: bool, out: &mut Vec<String>) {
     const CARRIED: &[&str] = &[
         "styles", "path", "url", "default_url", "default_style", "hash_secret", "hash_data", "hash_digest", "use_timestamp", "escape_url",
         "preserve_files", "keep_old_files", "validate_media_type",
+    ];
+    /// Of a bucket (`runtime/gems/paperclip/s3.rb`).
+    const BUCKET: &[&str] = &[
+        "bucket", "s3_acl_enabled", "s3_credentials", "s3_headers", "s3_host_alias", "s3_host_name", "s3_metadata", "s3_options", "s3_permissions",
+        "s3_prefixes_in_alias", "s3_protocol", "s3_region", "s3_server_side_encryption", "s3_storage_class", "s3_url_options",
     ];
     if let ExprNode::Hash { entries, .. } = &*expr.node {
         for (key, value) in entries {
@@ -180,8 +190,8 @@ fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
                 continue;
             };
             let here = name.as_str() == "storage"
-                && matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem");
-            if !here && !CARRIED.contains(&name.as_str()) {
+                && matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem" || bucket && value.as_str() == "s3");
+            if !here && !CARRIED.contains(&name.as_str()) && !(bucket && BUCKET.contains(&name.as_str())) {
                 out.push(format!("`{}:`", name.as_str()));
             }
             if name.as_str() == "styles" {
@@ -190,7 +200,15 @@ fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
         }
         return;
     }
-    expr.node.for_each_child(&mut |child| options_beyond_storing(child, out));
+    expr.node.for_each_child(&mut |child| options_beyond_storing(child, bucket, out));
+}
+
+/// Whether `storage: :s3` is written anywhere in the options.
+fn in_bucket(options: &Expr) -> bool {
+    let mut found = matches!(&*options.node, ExprNode::Hash { .. })
+        && given(options, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "s3"));
+    options.node.for_each_child(&mut |child| found |= in_bucket(child));
+    found
 }
 
 /// A Hash written here, or such ones merged: anything else may hold an option no check sees.
@@ -207,7 +225,8 @@ fn written_out(options: &Expr) -> bool {
 /// The value of one literal option.
 fn given<'a>(options: &'a Expr, name: &str) -> Option<&'a Expr> {
     let ExprNode::Hash { entries, .. } = &*options.node else { return None };
-    entries.iter().find_map(|(key, value)| match &*key.node {
+    // The last, as Ruby keeps of a key written twice.
+    entries.iter().rev().find_map(|(key, value)| match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value: key } } if key.as_str() == name => Some(value),
         _ => None,
     })
@@ -250,7 +269,7 @@ fn with_constants_written_out(mut options: Expr, model: &Model) -> Expr {
     options
 }
 
-fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[String], declared: &mut Declared, replaced: &mut Vec<Replaced>) {
+fn expand_model(model: &mut Model, schema: &crate::schema::Schema, bucket: bool, unstored: &[String], declared: &mut Declared, replaced: &mut Vec<Replaced>) {
     let calls: Vec<(usize, String, Option<Expr>, crate::span::Span)> = model
         .body
         .iter()
@@ -280,7 +299,7 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[S
         if !written_out(&seen) {
             beyond.push("options not written out in it".to_string());
         }
-        options_beyond_storing(&seen, &mut beyond);
+        options_beyond_storing(&seen, bucket, &mut beyond);
         // A default the declaration gives again is not in force.
         beyond.extend(unstored.iter().filter(|name| given(&seen, name.trim_matches('`').trim_end_matches(':')).is_none()).cloned());
         if given(&seen, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem")) {
@@ -322,7 +341,10 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[S
         }
         additions.push((at, items));
         match beyond {
-            None => declared.stores = true,
+            None => {
+                declared.stores = true;
+                declared.bucket |= in_bucket(&seen);
+            }
             Some(option) => declared.unstored.push(Diagnostic::unsupported(
                 span,
                 None,

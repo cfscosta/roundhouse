@@ -13,6 +13,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use super::super::EmittedFile;
+use super::frozen_literals::CoreChanges;
 use crate::App;
 use crate::dialect::{AccessorKind, LibraryClass, LibraryClassOrigin, MethodDef, MethodReceiver, MethodVisibility};
 use crate::expr::{Expr, ExprNode, LValue, Literal, Pattern};
@@ -9951,22 +9952,155 @@ fn rewrite_layout_wrap(
     // content_type:, location:)` doesn't accept it, so it must never
     // survive to the call.
     let mut layout_kwarg: Option<Expr> = None;
-    for a in args.iter_mut().skip(1) {
-        if let ExprNode::Hash { entries, .. } = &mut *a.node {
-            entries.retain(|(k, v)| {
-                let is_layout = matches!(
-                    &*k.node,
-                    ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
-                        if value.as_str() == "layout"
+    fn strip_layout_from_hash(entries: &mut Vec<(Expr, Expr)>, layout_kwarg: &mut Option<Expr>) -> bool {
+        let mut found = false;
+        entries.retain(|(k, v)| {
+            let is_layout = matches!(
+                &*k.node,
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } }
+                    if value.as_str() == "layout"
+            );
+            if is_layout {
+                *layout_kwarg = Some(v.clone());
+                found = true;
+            }
+            !is_layout
+        });
+        found
+    }
+    fn wrap_except_layout(expr: &mut Expr) {
+        match &mut *expr.node {
+            ExprNode::Hash { .. } => {}
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                wrap_except_layout(recv);
+                wrap_except_layout(&mut args[0]);
+            }
+            _ => {
+                let span = expr.span;
+                let decisions = expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+                let mut inner = expr.clone();
+                inner.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                // Materialize via Ruby's keyword-splat coercion (`{}.merge(**inner)`)
+                // before `.except(:layout)` so `to_hash`-only objects and `nil` work
+                // identically to `**inner, layout: false`.
+                let coerced = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(Expr::new(
+                            span,
+                            ExprNode::Hash { entries: Vec::new(), kwargs: false },
+                        )),
+                        method: Symbol::from("merge"),
+                        args: vec![Expr::new(
+                            span,
+                            ExprNode::KeywordSplat { value: inner },
+                        )],
+                        block: None,
+                        parenthesized: true,
+                    },
                 );
-                if is_layout {
-                    layout_kwarg = Some(v.clone());
-                }
-                !is_layout
-            });
+                let mut wrapped = Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(coerced),
+                        method: Symbol::from("except"),
+                        args: vec![Expr::new(
+                            span,
+                            ExprNode::Lit {
+                                value: crate::expr::Literal::Sym {
+                                    value: Symbol::from("layout"),
+                                },
+                            },
+                        )],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                wrapped.decisions |= decisions;
+                *expr = wrapped;
+            }
         }
     }
-    args.retain(|a| !matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.is_empty()));
+    fn strip_layout_from_merge(expr: &mut Expr, layout_kwarg: &mut Option<Expr>) -> bool {
+        let mut found = false;
+        let mut replace_with: Option<Expr> = None;
+        match &mut *expr.node {
+            ExprNode::Hash { entries, .. } => {
+                found = strip_layout_from_hash(entries, layout_kwarg);
+            }
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                let lhs_found = strip_layout_from_merge(recv, layout_kwarg);
+                let rhs_found = strip_layout_from_merge(&mut args[0], layout_kwarg);
+                if rhs_found {
+                    wrap_except_layout(recv);
+                }
+                found = lhs_found || rhs_found;
+                if matches!(&*recv.node, ExprNode::Hash { entries, .. } if entries.is_empty()) {
+                    replace_with = Some(args[0].clone());
+                } else if matches!(&*args[0].node, ExprNode::Hash { entries, .. } if entries.is_empty()) {
+                    replace_with = Some(recv.clone());
+                }
+            }
+            _ => {}
+        }
+        if let Some(mut next) = replace_with {
+            next.decisions |= expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT;
+            *expr = next;
+        }
+        found
+    }
+    for i in 1..args.len() {
+        let found_here = {
+            let a = &mut args[i];
+            let is_erased = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+            let mut handled = false;
+            let mut found = false;
+            let mut replace_forward = false;
+            match &mut *a.node {
+                ExprNode::Hash { entries, .. } => {
+                    handled = true;
+                    found = strip_layout_from_hash(entries, &mut layout_kwarg);
+                }
+                ExprNode::KeywordSplat { value } => {
+                    handled = true;
+                    found = strip_layout_from_merge(value, &mut layout_kwarg);
+                }
+                ExprNode::ForwardKeywordsWithPairs { entries } => {
+                    handled = true;
+                    found = strip_layout_from_hash(entries, &mut layout_kwarg);
+                    replace_forward = entries.is_empty();
+                }
+                _ => {}
+            }
+            if replace_forward {
+                *a = Expr::new(a.span, ExprNode::ForwardKeywords);
+            } else if !handled && is_erased {
+                found = strip_layout_from_merge(a, &mut layout_kwarg);
+            }
+            found
+        };
+        if found_here {
+            for prev in &mut args[1..i] {
+                let is_erased = prev.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+                match &mut *prev.node {
+                    ExprNode::KeywordSplat { value } => wrap_except_layout(value),
+                    _ if is_erased => wrap_except_layout(prev),
+                    _ => {}
+                }
+            }
+        }
+    }
+    args.retain(|a| match &*a.node {
+        ExprNode::Hash { entries, .. } => !entries.is_empty(),
+        ExprNode::KeywordSplat { value } => {
+            !matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
+        }
+        _ => true,
+    });
     if args.is_empty() {
         return;
     }
@@ -11203,6 +11337,16 @@ fn route_helpers_of(app: &App) -> std::rc::Rc<RouteHelpers> {
     match NameIndex::current(app) {
         Some(index) => index.route_helpers.get_or_init(|| std::rc::Rc::new(build_route_helpers(app))).clone(),
         None => std::rc::Rc::new(build_route_helpers(app)),
+    }
+}
+
+/// What the app's source changes about Ruby's core methods, read once per
+/// installed lookup index.
+fn core_changes_of(app: &App) -> std::rc::Rc<CoreChanges> {
+    let read = || std::rc::Rc::new(CoreChanges::of(app));
+    match NameIndex::current(app) {
+        Some(index) => index.core_changes.get_or_init(read).clone(),
+        None => read(),
     }
 }
 
@@ -14048,7 +14192,9 @@ fn emit_library_class_decl_in(
         }
     });
     let guarded = read_statement_cleanup(lc);
-    let lc = guarded.as_ref();
+    // Literals no code can observe go out frozen (`frozen_literals`): Ruby-family only, like the pass above.
+    let frozen = super::frozen_literals::freeze_unobservable(guarded.as_ref(), &core_changes_of(app));
+    let lc = frozen.as_ref();
     let path = out_path.clone();
     super::expr::with_emitted_file(&path, || {
         super::expr::with_core_class_reopen(is_core_class_name(lc.name.0.as_str()), || {
@@ -15743,6 +15889,9 @@ fn emit_library_class_decl_inner(
             rewrite_renamed_concern_super(&mut copy.body, &lc.name, orig, &params, block_param.as_ref());
         }
         render_library_method(s, owned.as_ref().unwrap_or(m), &body_pad);
+        if super::record_reads::marks_as_written(lc, m) {
+            writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
+        }
     };
     let render_body = |s: &mut String, items: &[(u32, BodyItem<'_>)]| {
         for (_, item) in items {
@@ -16492,6 +16641,8 @@ struct NameIndex {
     written: HashMap<String, crate::rbs::Spellings>,
     /// `route_helpers_of` this app, built at the first ask.
     route_helpers: std::cell::OnceCell<std::rc::Rc<RouteHelpers>>,
+    /// `core_changes_of` this app, read at the first ask.
+    core_changes: std::cell::OnceCell<std::rc::Rc<CoreChanges>>,
     source_ptr: usize,
     source_len: usize,
 }
@@ -16534,6 +16685,7 @@ impl NameIndex {
             library_classes,
             first_modules_bare: std::cell::OnceCell::new(),
             route_helpers: std::cell::OnceCell::new(),
+            core_changes: std::cell::OnceCell::new(),
             constant_paths: std::cell::OnceCell::new(),
             file_constant_owners: std::cell::OnceCell::new(),
             written: declared_spellings(app),

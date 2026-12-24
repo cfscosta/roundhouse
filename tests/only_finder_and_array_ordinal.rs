@@ -123,7 +123,7 @@ fn array_ordinals_become_index_reads() {
         "splitter",
     );
     assert!(
-        src.contains("split(\":\", 2)[1]"),
+        src.contains("split(\":\".freeze, 2)[1]"),
         "`second` on a split result should be an index read:\n{src}"
     );
     assert!(!src.contains(".second"), "no `second` should survive:\n{src}");
