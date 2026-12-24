@@ -45,6 +45,18 @@ end
 
 const MODEL: &str = r#"
 class Article < ApplicationRecord
+  def label
+    42
+  end
+
+  def before_label(value = label, label = "fallback")
+    label
+  end
+
+  def before_keyword(value: label, label: "fallback")
+    label
+  end
+
   def preview(value: Formatter.new.instance_exec { decorate("title") })
     decorate(2)
   end
@@ -92,6 +104,17 @@ fn analyzed() -> App {
         ),
         ("app/models/article.rb", MODEL),
         ("app/services/labels.rb", SERVICE),
+        ("app/services/string.rb", r#"
+class String
+  def preview
+    "".instance_eval { tag(1) }
+  end
+
+  def tag(n)
+    n
+  end
+end
+"#),
         ("app/services/formatter.rb", r#"
 class Formatter
   def decorate(text)
@@ -174,4 +197,20 @@ fn controller_class_defaults_forward_earlier_arguments() {
     assert_eq!(param(&app, "ArticlesController", "summary"), &Ty::Str);
     assert_eq!(param(&app, "ArticlesController", "format_title"), &Ty::Str);
     assert_eq!(param(&app, "ArticlesController", "caption"), &Ty::Str);
+}
+
+#[test]
+fn defaults_do_not_see_later_parameters() {
+    let app = analyzed();
+    for name in ["before_label", "before_keyword"] {
+        let method = app.models.iter().flat_map(|m| m.methods()).find(|m| m.name.as_str() == name).unwrap();
+        assert_eq!(method.params[0].default.as_ref().unwrap().ty, Some(Ty::Int), "{name}");
+        assert_eq!(method.body.ty, Some(Ty::Str), "{name}");
+    }
+}
+
+#[test]
+fn instance_eval_on_a_string_contributes_to_the_reopened_class() {
+    let app = analyzed();
+    assert_eq!(param(&app, "String", "tag"), &Ty::Int);
 }

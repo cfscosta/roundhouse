@@ -5862,8 +5862,19 @@ impl Analyzer {
         // Seed again so the body sees the inferred types of omitted arguments.
         let mut ctx = self.seed_method_params(base, owner, method, dsl_macro_host);
         if method.params.iter().any(|p| p.default.is_some()) {
-            for default in method.params.iter_mut().filter_map(|p| p.default.as_mut()) {
-                self.body_typer().analyze_expr(default, &ctx);
+            // Walking backwards leaves exactly the earlier parameters in
+            // scope. A later name can still be a bare call on self here.
+            if let Some(block) = &method.block_param {
+                ctx.local_bindings.remove(&block.name);
+            }
+            for param in method.params.iter_mut().rev() {
+                ctx.local_bindings.remove(&param.name);
+                ctx.class_objects.remove(&param.name);
+                ctx.query_class_objects.remove(&param.name);
+                ctx.unseen_params.remove(&param.name);
+                if let Some(default) = &mut param.default {
+                    self.body_typer().analyze_expr(default, &ctx);
+                }
             }
             ctx = self.seed_method_params(base, owner, method, dsl_macro_host);
         }
@@ -8645,7 +8656,7 @@ impl Analyzer {
                         && self.body_typer().rebinds_block_self(r.ty.as_ref(), method, r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0)
                     {
                         let class_side = r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 || singleton_of(r.ty.as_ref()).is_some();
-                        let owners = r.ty.as_ref().map(direct_class_ids).unwrap_or_default();
+                        let owners = r.ty.as_ref().map(eval_block_owners).unwrap_or_default();
                         if owners.is_empty() {
                             self.collect_send_sites(b, None, class_side, &HashMap::default(), fwd, None, out);
                         }
@@ -10771,6 +10782,19 @@ fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
             Ty::Class { id: ClassId(Symbol::from("Class")), args: vec![ty.clone()].into() }
         }
         ty => ty,
+    }
+}
+
+// In an eval block self is the receiver itself, including a reopened
+// core class. An Array contributes Array here, never its element type.
+fn eval_block_owners(ty: &Ty) -> Vec<ClassId> {
+    match ty {
+        Ty::Union { variants } => variants.iter().flat_map(eval_block_owners).collect(),
+        Ty::Bool => vec![ClassId("TrueClass".into()), ClassId("FalseClass".into())],
+        _ => match crate::lower::send_dispatch::builtin_class(ty) {
+            Some(name) => vec![ClassId(name.into())],
+            None => direct_class_ids(ty),
+        },
     }
 }
 
