@@ -82,6 +82,15 @@ fn a_blank_string_of_another_encoding_is_no_day() {
         .assert_passes();
 }
 
+/// Rails' `Date#to_date` answers the Date itself, its calendar with it.
+#[test]
+fn a_date_beside_a_string_keeps_its_calendar() {
+    super::emit_and_run::real_blog()
+        .write("app/models/figure.rb", "class Figure\n  def self.day(text)\n    given = \"#{text}\" == \"\" ? Date.new(1500, 3, 1, Date::GREGORIAN) : \"#{text}\"\n    given.to_date\n  end\nend\n")
+        .run_ruby("raise Figure.day(\"\").jd.to_s unless Figure.day(\"\").jd == 2268983\n")
+        .assert_passes();
+}
+
 /// No strict runtime carries the Date package: the target refuses the app as a whole.
 #[test]
 #[should_panic(expected = "Date-only values are not supported")]
