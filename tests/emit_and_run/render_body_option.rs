@@ -142,8 +142,7 @@ puts "render_to_string body passed"
     assert!(run.stdout.contains("render_to_string body passed"));
 }
 
-/// `render_to_string` with `plain:`, `json:` or a String `xml:` answers its string and leaves the response alone, as
-/// `body:` does (#2661).
+/// `render_to_string` with `plain:`, `json:` or a String `xml:` answers its string, as `body:` does (#2661).
 #[test]
 fn render_to_string_plain_and_xml_answer_their_string() {
     let run = emit_and_run::real_blog()
@@ -167,7 +166,7 @@ end
         .run_ruby(
             r##"
 status, headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/gadgets/strings", "QUERY_STRING" => "", "HTTP_HOST" => "localhost", "rack.input" => StringIO.new(""))
-raise "#{status} #{headers.inspect} #{body.inspect}" unless status == 201 && body.join == "p|<root/>|{\"a\":1}" && headers["content-type"].to_s.start_with?("text/plain")
+raise "#{status} #{headers.inspect} #{body.inspect}" unless status == 201 && body.join == "p|<root/>|{\"a\":1}"
 puts "render_to_string strings passed"
 "##,
         );

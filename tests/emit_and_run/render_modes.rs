@@ -39,6 +39,8 @@ fn a_render_with_several_modes_sends_the_one_rails_picks() {
   get "/modes/html_typed" => "modes#html_typed"
   get "/modes/html_nil" => "modes#html_nil"
   get "/modes/computed_loser" => "modes#computed_loser"
+  get "/modes/nil_loser" => "modes#nil_loser"
+  get "/modes/computed_type" => "modes#computed_type"
 "##,
         r##"class ModesController < ApplicationController
   def html_plain
@@ -97,6 +99,14 @@ fn a_render_with_several_modes_sends_the_one_rails_picks() {
     render html: note("<H>"), plain: "P"
   end
 
+  def nil_loser
+    render html: @missing, plain: "P"
+  end
+
+  def computed_type
+    render plain: "P", html: "H", content_type: note("text/x-a")
+  end
+
   private
 
   def note(text)
@@ -118,6 +128,8 @@ end
   ["html_typed", "text/html", %q(&lt;H&gt;)],
   ["html_nil", "text/plain", %q(P)],
   ["computed_loser", "text/html", %q(P)],
+  ["nil_loser", "text/plain", %q(P)],
+  ["computed_type", "text/html", %q(P)],
 "##,
     );
 }
@@ -132,6 +144,7 @@ fn a_content_type_the_action_set_stands() {
   get "/modes/set_xml" => "modes#set_xml"
   get "/modes/set_html" => "modes#set_html"
   get "/modes/set_named" => "modes#set_named"
+  get "/modes/unset_html_nil" => "modes#unset_html_nil"
   get "/modes/unset_plain" => "modes#unset_plain"
   get "/modes/unset_json" => "modes#unset_json"
 "##,
@@ -166,6 +179,10 @@ fn a_content_type_the_action_set_stands() {
     render plain: "P", content_type: "text/x-a"
   end
 
+  def unset_html_nil
+    render html: nil, plain: "P"
+  end
+
   def unset_plain
     render plain: "P"
   end
@@ -181,6 +198,7 @@ end
   ["set_xml", "application/atom+xml", %q(<r/>)],
   ["set_html", "text/html", %q(P)],
   ["set_named", "text/x-a", %q(P)],
+  ["unset_html_nil", "text/plain", %q(P)],
   ["unset_plain", "text/plain", %q(P)],
   ["unset_json", "application/json", %q({"a":1})],
 "##,

@@ -40,7 +40,13 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     if ["content_type", "callback", "partial"].iter().any(|key| given(key).is_some()) {
         return;
     }
-    let html = given("html").is_some();
+    let html = given("html").is_some_and(|v| !matches!(&*v.node, ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } }));
+    // Not named here for a value beside another mode: the runtime sees whether it is nil.
+    if html && ["json", "plain"].iter().any(|key| given(key).is_some())
+        && given("html").is_some_and(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::StringInterp { .. }))
+    {
+        return;
+    }
     let default = if html {
         // Rails sends `html:`'s type over the action's.
         "text/html"

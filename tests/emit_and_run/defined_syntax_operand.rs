@@ -26,6 +26,10 @@ const WIDGET: &str = r#"class Widget
   def self.kept(count)
     [defined?(count = 5), count]
   end
+
+  def self.gathered(*args, **opts, &blk)
+    [defined?(args = 1), args, defined?(opts = 1), opts, defined?(blk = 1), blk]
+  end
 end
 "#;
 
@@ -34,6 +38,7 @@ check [Widget.answer, Widget.branch], ["expression", "taken"]
 check Widget.expressions, ["expression"] * 10
 check Widget.others, ["true", "nil", "nil", "nil", "assignment", nil, nil, "constant"]
 check Widget.kept(3), ["assignment", 3]
+check Widget.gathered(3, a: 1), ["assignment", [3], "assignment", { a: 1 }, "assignment", nil]
 puts "defined syntax passed"
 "##;
 
@@ -52,6 +57,7 @@ fn a_defined_operand_its_kind_does_not_decide_is_refused() {
         ("defined?([MISSING])", "`defined?` does not support this target yet"),
         ("defined?({ a: MISSING })", "`defined?` does not support this target yet"),
         ("defined?(x = 1)\n    x", "declares the local `x`"),
+        ("[1].each { |x| x }\n    [defined?(x = 1), x]", "declares the local `x`"),
     ] {
         let widget = format!("class Widget\n  def self.answer\n    {body}\n  end\nend\n");
         let error = roundhouse::ingest::ingest_library_classes(widget.as_bytes(), "app/models/widget.rb").expect_err(body).to_string();

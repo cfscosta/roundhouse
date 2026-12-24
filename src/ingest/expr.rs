@@ -1200,8 +1200,12 @@ fn local_only_defined_declares(operand: &Node<'_>, file: &str) -> Option<String>
         declared: Vec<String>,
         written: Vec<String>,
         read: Vec<String>,
+        closed_blocks: usize,
     }
     impl Locals {
+        fn holds_operand(&self, loc: &ruby_prism::Location<'_>) -> bool {
+            loc.start_offset() <= self.at.0 && self.at.1 <= loc.end_offset()
+        }
         fn note(&mut self, node: &Node<'_>) {
             let start = node.location().start_offset();
             let name = |id: ruby_prism::ConstantId<'_>| constant_id_str(&id).to_string();
@@ -1220,11 +1224,17 @@ fn local_only_defined_declares(operand: &Node<'_>, file: &str) -> Option<String>
                 .or_else(|| node.as_optional_parameter_node().map(|n| name(n.name())))
                 .or_else(|| node.as_required_keyword_parameter_node().map(|n| name(n.name())))
                 .or_else(|| node.as_optional_keyword_parameter_node().map(|n| name(n.name())))
+                .or_else(|| node.as_rest_parameter_node().and_then(|n| n.name()).map(name))
+                .or_else(|| node.as_keyword_rest_parameter_node().and_then(|n| n.name()).map(name))
+                .or_else(|| node.as_block_parameter_node().and_then(|n| n.name()).map(name))
             else {
                 return;
             };
             if start < self.at.0 {
-                self.declared.push(declared);
+                // Not one of a block that ends before the operand: it is that block's own.
+                if self.closed_blocks == 0 {
+                    self.declared.push(declared);
+                }
             } else if start < self.at.1 {
                 self.written.push(declared);
             }
@@ -1237,9 +1247,20 @@ fn local_only_defined_declares(operand: &Node<'_>, file: &str) -> Option<String>
         fn visit_leaf_node_enter(&mut self, node: Node<'pr>) {
             self.note(&node);
         }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let closed = usize::from(!self.holds_operand(&node.location()));
+            self.closed_blocks += closed;
+            ruby_prism::visit_block_node(self, node);
+            self.closed_blocks -= closed;
+        }
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let closed = usize::from(!self.holds_operand(&node.location()));
+            self.closed_blocks += closed;
+            ruby_prism::visit_lambda_node(self, node);
+            self.closed_blocks -= closed;
+        }
         fn visit_def_node(&mut self, node: &ruby_prism::DefNode<'pr>) {
-            let loc = node.location();
-            if loc.start_offset() <= self.at.0 && self.at.1 <= loc.end_offset() {
+            if self.holds_operand(&node.location()) {
                 *self = Locals { at: self.at, ..Locals::default() };
                 ruby_prism::visit_def_node(self, node);
                 // Not the reads after the method: they are another scope's.
@@ -4733,7 +4754,7 @@ fn block_param_names(params_node: Option<Node<'_>>) -> Vec<Symbol> {
         return vec![];
     };
     let Some(pn) = bpn.parameters() else { return vec![] };
-    let mut names: Vec<Symbol> = pn.requireds()
+    pn.requireds()
         .iter()
         .filter_map(|req| {
             if let Some(rp) = req.as_required_parameter_node() {
@@ -4743,12 +4764,7 @@ fn block_param_names(params_node: Option<Node<'_>>) -> Vec<Symbol> {
             // temp the body unpacks first (`destructure_block_params`).
             req.as_multi_target_node().map(|_| nested_temp(&req, Span::synthetic()))
         })
-        .collect();
-    // Not one name for `|field, |`: its comma takes the row apart, as a second parameter does.
-    if names.len() == 1 && pn.rest().is_some_and(|rest| rest.as_implicit_rest_node().is_some()) {
-        names.push(Symbol::from("_"));
-    }
-    names
+        .collect()
 }
 
 /// A block's or lambda's body, shaped by its parameters: destructured

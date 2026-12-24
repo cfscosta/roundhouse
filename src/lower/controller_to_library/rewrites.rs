@@ -1011,10 +1011,17 @@ pub(super) fn rewrite_render_to_views(
                     let given: Vec<&str> = ["json", "xml", "body", "plain", "html", "template", "action"]
                         .into_iter().filter(|key| mode(key).is_some()).collect();
                     let winner = given.first().copied().unwrap_or("");
+                    let falsy = |v: &Expr| matches!(&*v.node, ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } });
+                    // Whether `html:` sets the type turns on its value, which a read does not show; and the type it
+                    // sets replaces a `content_type:` that may run code.
+                    let html_type_open = matches!(winner, "json" | "plain")
+                        && mode("html").is_some_and(|v| !matches!(&*v.node, ExprNode::Lit { .. } | ExprNode::StringInterp { .. })
+                            || (!falsy(v) && mode("content_type").is_some_and(|v| !plain_render_value(v))));
                     // The modes it wins over are not sent, but their values are evaluated: one that is not a plain
                     // read keeps the call as written, as `partial:` beside a body does, which Rails renders instead.
                     if given.len() > 1
                         && (given.iter().any(|key| *key != winner && !mode(key).is_some_and(plain_render_value))
+                            || html_type_open
                             || (mode("partial").is_some() && !matches!(winner, "json" | "xml")))
                     {
                         // The runtime picks among these once Ruby has evaluated them all.
@@ -1172,8 +1179,7 @@ pub(super) fn rewrite_render_to_views(
                     }
                     // Rails sends `text/html` beside any `html:` that is not nil or false, over the mode that wins,
                     // the call's own `content_type:` and a type the action set.
-                    let html_type = mode("html").is_some_and(|v| !matches!(&*v.node,
-                        ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } }));
+                    let html_type = mode("html").is_some_and(|v| !falsy(v));
                     if html_type && (winner != "html" || mode("content_type").is_some_and(plain_render_value)) {
                         rest.retain(|(key, _)| !matches!(&*key.node,
                             ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type"));
