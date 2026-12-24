@@ -2564,8 +2564,12 @@ module ActiveSupport
         return real.utc_to_local(time)
       end
       zone = ActiveSupport::TimeZone.lookup(@name)
-      offset = zone ? zone.utc_offset : 0
       t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:at)
+        zoned = zone.at(t.utc)
+        return Time.utc(zoned.year, zoned.month, zoned.day, zoned.hour, zoned.min, zoned.sec, zoned.usec)
+      end
+      offset = zone ? zone.utc_offset : 0
       Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) + offset
     end
 
@@ -2574,8 +2578,12 @@ module ActiveSupport
         return dst.nil? ? real.local_to_utc(time) : real.local_to_utc(time, dst)
       end
       zone = ActiveSupport::TimeZone.lookup(@name)
-      offset = zone ? zone.utc_offset : 0
       t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:local)
+        zoned = zone.local(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec)
+        return zoned.respond_to?(:getutc) ? zoned.getutc : Time.at(zoned.to_i, zoned.usec).utc
+      end
+      offset = zone ? zone.utc_offset : 0
       Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) - offset
     end
 

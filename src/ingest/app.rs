@@ -20310,10 +20310,10 @@ fn carry_included_test_helpers(
             .map(|c| c.name.0.as_str().trim_start_matches("::").to_string())
             .collect();
         for lc in pending {
-            let wait = lc.parent.as_ref().is_some_and(|p| {
+            let own = lc.name.0.as_str().trim_start_matches("::");
+            let wait = lc.parent.iter().chain(&lc.includes).any(|p| {
                 let pname = p.0.as_str().trim_start_matches("::");
-                pname != lc.name.0.as_str().trim_start_matches("::")
-                    && pending_names.contains(pname)
+                pname != own && pending_names.contains(pname)
             });
             if wait {
                 deferred.push(lc);

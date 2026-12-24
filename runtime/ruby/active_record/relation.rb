@@ -2099,22 +2099,13 @@ module ActiveRecord
         @reordering = true
       end
       return nil if theirs.empty?
-      same_table = other.table_sql == @table
+      unless other.table_sql == @table
+        raise NotImplementedError, "merge: the ordering of a relation on #{other.table_sql} cannot be applied to one on #{@table}"
+      end
       theirs.each do |o|
-        if same_table
-          unless @orders.include?(o)
-            own_orders
-            @orders << o
-          end
-        else
-          clauses = o.include?("(") || o.include?("'") || o.include?("\"") ? [o] : o.split(",")
-          clauses.each do |clause|
-            term = qualify_order_term(clause.strip, other.table_sql)
-            unless @orders.include?(term)
-              own_orders
-              @orders << term
-            end
-          end
+        unless @orders.include?(o)
+          own_orders
+          @orders << o
         end
       end
       nil

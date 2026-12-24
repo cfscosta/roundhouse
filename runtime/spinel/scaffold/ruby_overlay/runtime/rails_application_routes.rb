@@ -361,7 +361,8 @@ module Rails
     def dig(key, *rest)
       val = self[key]
       return val if rest.empty? || val.nil?
-      val.respond_to?(:dig) ? val.dig(*rest) : nil
+      raise TypeError, "#{val.class} does not have #dig method" unless val.respond_to?(:dig)
+      val.dig(*rest)
     end
 
     def to_h
@@ -382,6 +383,8 @@ module Rails
         key = str.chomp("?")
         val = self[key]
         !val.nil? && val != false && !(val.respond_to?(:empty?) && val.empty?)
+      elsif str.end_with?("!")
+        super
       elsif args.empty? && block.nil?
         sym = str.to_sym
         return self[sym] if key?(sym)

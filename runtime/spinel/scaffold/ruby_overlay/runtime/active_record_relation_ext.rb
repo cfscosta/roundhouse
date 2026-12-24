@@ -2500,6 +2500,69 @@ module ActiveRecord
       end
       rel
     end
+
+    alias_method :_shared_merge_orders!, :merge_orders! if method_defined?(:merge_orders!) && !method_defined?(:_shared_merge_orders!)
+
+    def merge_orders!(other)
+      return _shared_merge_orders!(other) if other.table_sql == @table
+      theirs = other.order_clauses
+      if other.reordering?
+        @orders = []
+        @orders_shared = false
+        @reordering = true
+      end
+      return nil if theirs.empty?
+      theirs.each do |clause_group|
+        _split_order_terms(clause_group).each do |clause|
+          term = qualify_order_term(clause.strip, other.table_sql)
+          unless @orders.include?(term)
+            own_orders
+            @orders << term
+          end
+        end
+      end
+      nil
+    end
+
+    def _split_order_terms(sql)
+      return [sql] unless sql.include?(",")
+      terms = []
+      buf = +""
+      depth = 0
+      quote = nil
+      i = 0
+      while i < sql.length
+        ch = sql[i]
+        if quote
+          buf << ch
+          if ch == quote
+            if sql[i + 1] == quote
+              buf << quote
+              i += 2
+              next
+            end
+            quote = nil
+          end
+        elsif ch == "'" || ch == "\""
+          quote = ch
+          buf << ch
+        elsif ch == "("
+          depth += 1
+          buf << ch
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+          buf << ch
+        elsif ch == "," && depth == 0
+          terms << buf
+          buf = +""
+        else
+          buf << ch
+        end
+        i += 1
+      end
+      terms << buf unless buf.empty?
+      terms.empty? ? [sql] : terms
+    end
   end
 
   class Base
