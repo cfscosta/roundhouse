@@ -41,6 +41,22 @@ pub(crate) fn expand_model_macros(
         .map(|c| c.name.0.as_str().to_string())
         .chain(app.models.iter().map(|m| m.name.0.as_str().to_string()))
         .collect();
+    let mut shadowed_consts: HashSet<String> = app_names.clone();
+    for c in &app.library_classes {
+        for (name, _) in &c.constants {
+            shadowed_consts.insert(format!("{}::{}", c.name.0, name));
+        }
+    }
+    for m in &app.models {
+        for item in &m.body {
+            if let ModelBodyItem::Unknown { expr, .. } = item
+                && let ExprNode::Assign { target: crate::expr::LValue::Const { path }, .. } = &*expr.node
+                && let [name] = path.as_slice()
+            {
+                shadowed_consts.insert(format!("{}::{}", m.name.0, name));
+            }
+        }
+    }
     params_specs.mark_file_fields(&app.models);
     // Index once. Do not clone these defs onto every model, and do not
     // pretend the hook mixin was `include`d — availability is an
@@ -198,7 +214,7 @@ pub(crate) fn expand_model_macros(
                 })
                 && supported_source_signature(def, sources, false, rest_each(def).is_some(), false)
                 && supported_source_call(expr, sources))
-            .then(|| expand(def, args, sources, &model.name, origin, &ancestors_of(app, &model.name), &app_names))
+            .then(|| expand(def, args, sources, &model.name, origin, &ancestors_of(app, &model.name), &app_names, &shadowed_consts))
             .flatten()
             .filter(|expansion| mixins_resolve_alike(app, origin, &expansion.items))
             .map(|mut expansion| {
@@ -678,16 +694,14 @@ fn expand(
     origin: &ClassId,
     ancestors: &[ClassId],
     app_names: &HashSet<String>,
+    shadowed_consts: &HashSet<String>,
 ) -> Option<Expansion> {
     let scopes: Vec<&ClassId> = [owner, origin].into_iter().chain(ancestors.iter()).collect();
     if let Some(methods) = expand_rest_each(def, args, sources, &scopes, app_names) {
         return Some(Expansion { methods, items: Vec::new() });
     }
-    if let Some(methods) = expand_define_methods(def, args, sources) {
-        return Some(Expansion {
-            methods,
-            items: Vec::new(),
-        });
+    if let Some(expansion) = expand_define_methods(def, args, sources, owner, &scopes, app_names, shadowed_consts) {
+        return Some(expansion);
     }
     class_eval::expand(def, args, sources, owner)
 }
@@ -696,7 +710,11 @@ fn expand_define_methods(
     def: &MethodDef,
     args: &[Expr],
     sources: &[SourceFile],
-) -> Option<Vec<MethodDef>> {
+    owner: &ClassId,
+    scopes: &[&ClassId],
+    app_names: &HashSet<String>,
+    shadowed_consts: &HashSet<String>,
+) -> Option<Expansion> {
     let bindings = bindings(def, args)?;
     if string_binding_read_as_value(&def.body, &bindings) {
         return None;
@@ -706,6 +724,7 @@ fn expand_define_methods(
         _ => std::slice::from_ref(&def.body),
     };
     let mut methods: Vec<MethodDef> = Vec::new();
+    let mut items: Vec<ModelBodyItem> = Vec::new();
     for statement in statements {
         let ExprNode::Send {
             recv,
@@ -727,7 +746,7 @@ fn expand_define_methods(
         }
         if method.as_str() == "define_method" {
             let [name] = args.as_slice() else { return None };
-            let name = substitute(name.clone(), &bindings, &HashSet::default())?;
+            let name = substitute(name.clone(), &bindings, &HashSet::default(), scopes, app_names, shadowed_consts)?;
             let name = interned_name(&name)?;
             // Ruby accepts arbitrary interned names in define_method,
             // but an emitted `def` must be syntactically valid.
@@ -774,14 +793,13 @@ fn expand_define_methods(
             let mut helpers: HashSet<Symbol> =
                 methods.iter().map(|m| m.name.clone()).collect();
             helpers.insert(name);
-            generated.body = substitute(body.clone(), &bindings, &helpers)?;
+            generated.body = substitute(body.clone(), &bindings, &helpers, scopes, app_names, shadowed_consts)?;
             methods.push(generated);
-        } else {
+        } else if matches!(method.as_str(), "private" | "protected" | "public") {
             let visibility = match method.as_str() {
                 "private" => MethodVisibility::Private,
                 "protected" => MethodVisibility::Protected,
-                "public" => MethodVisibility::Public,
-                _ => return None,
+                _ => MethodVisibility::Public,
             };
             if block.is_some()
                 || args.is_empty()
@@ -791,13 +809,24 @@ fn expand_define_methods(
             }
             let helpers = HashSet::default();
             for arg in args {
-                let name = substitute(arg.clone(), &bindings, &helpers)?;
+                let name = substitute(arg.clone(), &bindings, &helpers, scopes, app_names, shadowed_consts)?;
                 let name = interned_name(&name)?;
                 methods.iter_mut().find(|m| m.name == name)?.visibility = visibility;
             }
+        } else {
+            let source = statement
+                .span
+                .file
+                .0
+                .checked_sub(1)
+                .and_then(|i| sources.get(i as usize))?;
+            let text = source
+                .text
+                .get(statement.span.start as usize..statement.span.end as usize)?;
+            class_eval::ingest_bound_statement(text, def, &bindings, owner, source.path.as_str(), &mut items)?;
         }
     }
-    (!methods.is_empty()).then_some(methods)
+    (!methods.is_empty()).then_some(Expansion { methods, items })
 }
 
 /// `def monetize(*fields); fields.each do |field| … end; end`: the rest parameter's name, the block's, and the
@@ -933,7 +962,7 @@ fn bound_name(expr: &Expr, bindings: &HashMap<Symbol, Expr>) -> Option<Symbol> {
             }
             Some(Symbol::from(out.as_str()))
         }
-        _ => interned_name(&substitute(expr.clone(), bindings, &HashSet::default())?),
+        _ => interned_name(&substitute(expr.clone(), bindings, &HashSet::default(), &[], &HashSet::default(), &HashSet::default())?),
     }
 }
 
@@ -1126,20 +1155,51 @@ fn supported_source_statement(
 ///
 /// `helpers` are method names defined by this same macro expansion —
 /// the only call-chain receivers safe to collapse through `send`.
+fn unshadowed_app_const(
+    path: &[Symbol],
+    scopes: &[&ClassId],
+    app_names: &HashSet<String>,
+    shadowed_consts: &HashSet<String>,
+) -> bool {
+    let names: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+    let rooted = names.first() == Some(&"");
+    let written: Vec<&str> = names.into_iter().filter(|s| !s.is_empty()).collect();
+    let [leaf] = written.as_slice() else { return false };
+    if !rooted {
+        for owner in scopes {
+            let mut scope = owner.0.as_str().to_string();
+            loop {
+                if shadowed_consts.contains(&format!("{scope}::{leaf}")) {
+                    return false;
+                }
+                match scope.rsplit_once("::") {
+                    Some((outer, _)) => scope = outer.to_string(),
+                    None => break,
+                }
+            }
+        }
+    }
+    app_names.contains(*leaf)
+}
+
 fn substitute(
     mut expr: Expr,
     bindings: &HashMap<Symbol, Expr>,
     helpers: &HashSet<Symbol>,
+    scopes: &[&ClassId],
+    app_names: &HashSet<String>,
+    shadowed_consts: &HashSet<String>,
 ) -> Option<Expr> {
     match &mut *expr.node {
         ExprNode::Var { name, .. } => return bindings.get(name).cloned(),
-        // Moving a constant reference into the includer changes its
-        // lexical binding (even String may be shadowed there).
+        ExprNode::Const { path } => {
+            return unshadowed_app_const(path, scopes, app_names, shadowed_consts).then_some(expr);
+        }
         ExprNode::Lit { .. } | ExprNode::SelfRef | ExprNode::Ivar { .. } => {}
         ExprNode::Send { block: None, .. } | ExprNode::Seq { .. } => {
             let mut valid = true;
             expr.node.for_each_child_mut(&mut |child| {
-                if let Some(replaced) = substitute(child.clone(), bindings, helpers) {
+                if let Some(replaced) = substitute(child.clone(), bindings, helpers, scopes, app_names, shadowed_consts) {
                     *child = replaced;
                 } else {
                     valid = false;

@@ -16,7 +16,8 @@
 
 use super::emit_and_run;
 
-const SCHEMA: &str = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :notes, force: true do |t|\n    t.string :tag, null: false\n  end\nend\n";
+#[allow(dead_code)]
+pub const SCHEMA: &str = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table :notes, force: true do |t|\n    t.string :tag, null: false\n  end\nend\n";
 
 pub const SHARDS: &str = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\n  connects_to shards: {\n    left: { writing: :left, reading: :left_reader },\n    right: { writing: :right, reading: :right_reader }\n  }\nend\n";
 /// `ROLES` with a reader that is not a replica, so only the scope's guard refuses a write.

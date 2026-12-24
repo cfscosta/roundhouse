@@ -4771,7 +4771,15 @@ fn walk_decl_body_hosted<'pr>(
                 continue;
             }
             let name = Symbol::from(constant_id_str(&cw.name()));
-            let value = if let Some(call) = super::data_factory::declaration(&stmt) {
+            let value = if let Some((left, exclusive, _)) = visibility::endless_range_bare_marker(&statement) {
+                module_function_active = false;
+                bare_visibility_marker = true;
+                let begin = left.as_ref().map(|n| ingest_expr(n, file)).transpose()?;
+                Expr::new(
+                    super::util::node_span(&cw.value(), file),
+                    ExprNode::Range { begin, end: None, exclusive },
+                )
+            } else if let Some(call) = super::data_factory::declaration(&stmt) {
                 super::data_factory::head(&call, file)?
             } else {
                 ingest_expr(&cw.value(), file)?
