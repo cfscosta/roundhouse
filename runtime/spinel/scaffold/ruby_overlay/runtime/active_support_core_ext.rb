@@ -2067,6 +2067,16 @@ if defined?(ActiveSupport::Notifications)
   module ActiveSupport
     module Notifications
       module InstantiationListeningCache
+        SUBSCRIBER_MUTEX = Mutex.new
+
+        def subscribe(*args, **kwargs, &block)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
+        def unsubscribe(subscriber)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
         def refresh_listening
           super
           @instantiation_listening = listening?("instantiation.active_record")

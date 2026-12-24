@@ -198,6 +198,43 @@ class PerfQueryCachePluckSanitizeTest < ActiveSupport::TestCase
     ensure
       Entry.define_singleton_method(:ignored_columns, orig_ignored)
     end
+    # Restoring ignored_columns must re-collapse previously rejected projections
+    recollapsed = ActiveSupport::Notifications._rh_normalize_notification_sql(raw_preload_sql, nil, nil)
+    assert_equal %(SELECT "entries".* FROM "entries" WHERE "entries"."id" IN (?, ?)), recollapsed
+
+    # UTF-8 literals before WHERE and mixed-case `In (...)` normalize cleanly without byte/char drift
+    utf8_sql = %(SELECT '#{"é" * 30}' FROM entries WHERE "entries"."id" In (1, 2) AND "entries"."owner_id" = 3)
+    norm_utf8 = ActiveSupport::Notifications._rh_normalize_notification_sql(utf8_sql, nil, nil)
+    assert_equal %(SELECT '#{"é" * 30}' FROM entries WHERE "entries"."id" In (?, ?) AND "entries"."owner_id" = ?), norm_utf8
+
+    # Publishing a frozen Hash payload without :binds must not raise FrozenError
+    frozen_seen = []
+    fsub = ActiveSupport::Notifications.subscribe("sql.active_record") { |_n, _s, _f, _id, p| frozen_seen << p }
+    begin
+      frozen_payload = { sql: "SELECT COUNT(*) AS n FROM entries", name: "SQL" }.freeze
+      ActiveSupport::Notifications.publish("sql.active_record", 0.0, 0.0, frozen_payload)
+    ensure
+      ActiveSupport::Notifications.unsubscribe(fsub)
+    end
+    assert_equal 1, frozen_seen.length
+    assert_equal %(SELECT COUNT(*) FROM "entries"), frozen_seen.first[:sql]
+    assert frozen_seen.first.frozen?
+
+    # Non-SELECT >2KB statements (e.g., UPDATE ... FROM) stay uncached
+    long_update = "UPDATE entries SET title = '#{"x" * 2500}' FROM owners WHERE entries.owner_id = owners.id"
+    refute Db.stmt_cacheable_sql?(long_update)
+
+    # QueryCache replay isolates mutable String cells across repeated reads
+    ActiveRecord::Base.cache do
+      first_rows = SqliteAdapter.select_rows("SELECT title FROM entries WHERE id = #{e1.id}")
+      first_rows[0]["title"].replace("MUTATED") unless first_rows[0]["title"].frozen?
+      second_rows = SqliteAdapter.select_rows("SELECT title FROM entries WHERE id = #{e1.id}")
+      assert_equal "One", second_rows[0]["title"]
+    end
+    mutable_cell = +"One"
+    isolated = Db.dup_row_strings([mutable_cell, 42])
+    mutable_cell.replace("MUTATED")
+    assert_equal ["One", 42], isolated
 
     # instantiation_listening? tracks subscribe/unsubscribe and emits exact record_count
     refute ActiveSupport::Notifications.instantiation_listening?

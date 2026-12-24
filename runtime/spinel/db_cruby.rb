@@ -108,14 +108,35 @@ module Db
   STMT_CACHE_MAX_SQL_BYTES = 2048
   STMT_CACHE_MAX_TOTAL_SQL_BYTES = 24_576
   STMT_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+  STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
 
   def self.stmt_cacheable_sql?(sql)
     sz = sql.bytesize
     return true if sz <= STMT_CACHE_MAX_SQL_BYTES
     return false if sz > STMT_CACHE_MAX_TOTAL_SQL_BYTES
-    from_idx = sql.index(" FROM ")
+    return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(sql)
+    from_idx = sql.byteindex(" FROM ")
     return false if from_idx.nil?
     (sz - from_idx) <= STMT_CACHE_MAX_SQL_BYTES
+  end
+
+  def self.dup_row_strings(row)
+    i = 0
+    n = row.length
+    while i < n
+      v = row[i]
+      if v.is_a?(String) && !v.frozen?
+        out = row.dup
+        while i < n
+          cell = out[i]
+          out[i] = cell.dup if cell.is_a?(String) && !cell.frozen?
+          i += 1
+        end
+        return out
+      end
+      i += 1
+    end
+    row
   end
   # Query-log capture (issue #27). `nil` ⇒ not capturing; an Array ⇒
   # accumulate the SQL each prepare/exec issues. The funnel hook
@@ -1667,7 +1688,7 @@ module Db
           row = stmt.step
         end
         while !row.nil? && rows.length < QC_COMPLETE_ROWS
-          rows << row
+          rows << dup_row_strings(row)
           row = stmt.step
         end
         keep = !row.nil?
@@ -1943,7 +1964,7 @@ module Db
     entry = handle
     if (hit = entry[:replay])
       if entry[:pos] < hit[:rows].length
-        entry[:row] = hit[:rows][entry[:pos]]
+        entry[:row] = dup_row_strings(hit[:rows][entry[:pos]])
         entry[:pos] += 1
         return true
       end
@@ -2007,7 +2028,7 @@ module Db
         # re-execution rather than a replay.
         entry[:capture] = nil
       else
-        c[:rows] << row
+        c[:rows] << dup_row_strings(row)
       end
     end
     !row.nil?

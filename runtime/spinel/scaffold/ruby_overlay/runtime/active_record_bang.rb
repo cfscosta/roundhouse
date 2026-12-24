@@ -1866,7 +1866,7 @@ if defined?(ActiveSupport::Notifications)
       return hit == :none ? nil : hit unless hit.nil?
       tbl = nil
       if head.start_with?('SELECT "')
-        q2 = head.index('"."id" AS id, "', 8)
+        q2 = head.byteindex('"."id" AS id, "', 8)
         if q2
           cand = head.byteslice(8, q2 - 8)
           if NORM_IDENT_RE.match?(cand)
@@ -1892,12 +1892,15 @@ if defined?(ActiveSupport::Notifications)
         cache_key = cols ? (tbl ? "#{cols}\0#{tbl}\0#{sql}" : sql) : sql
         cached = NORM_CACHE_MUTEX.synchronize { NORM_SQL_CACHE[cache_key] }
         if cached
-          collapsed_tbl = cached[1]
-          return cached[0] if collapsed_tbl.nil? || !_rh_table_has_ignored_columns?(collapsed_tbl)
+          dep_tbl = cached[1]
+          if dep_tbl.nil? || (_rh_table_has_ignored_columns?(dep_tbl) != cached[2])
+            return cached[0]
+          end
         end
       end
       out = sql
-      collapsed_tbl = nil
+      dep_tbl = nil
+      was_collapsed = false
       if cols && tbl
         prefix = "SELECT #{cols} FROM "
         if out.start_with?(prefix)
@@ -1914,7 +1917,7 @@ if defined?(ActiveSupport::Notifications)
       # Adapter-emitted find_by_ids / preload SQL (`SELECT "t"."c" AS c, ... FROM t WHERE t.id ...`):
       # collapse full-table `"t"."col" AS col` projections and quote unquoted `FROM t` / `t.col`.
       if out.equal?(sql) && out.start_with?('SELECT "')
-        from_idx = out.index(" FROM ")
+        from_idx = out.byteindex(" FROM ")
         if from_idx
           head = out.byteslice(0, from_idx)
           t = _rh_select_head_table(head)
@@ -1926,13 +1929,16 @@ if defined?(ActiveSupport::Notifications)
             elsif after_raw.start_with?(%("#{t}")) && (after_raw.bytesize == tlen + 2 || ((b = after_raw.getbyte(tlen + 2)) == 32 || (b >= 9 && b <= 13)))
               after_raw.byteslice(tlen + 2, after_raw.bytesize - (tlen + 2))
             end
-            if after_from && !_rh_table_has_ignored_columns?(t)
-              dot_re = NORM_CACHE_MUTEX.synchronize do
-                NORM_TBL_DOT_RES[t] ||= /\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/
+            if after_from
+              dep_tbl = t
+              unless _rh_table_has_ignored_columns?(t)
+                dot_re = NORM_CACHE_MUTEX.synchronize do
+                  NORM_TBL_DOT_RES[t] ||= /\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/
+                end
+                after_from = after_from.gsub(dot_re, %("#{t}"."\\1")) if after_from.include?("#{t}.")
+                out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
+                was_collapsed = true
               end
-              after_from = after_from.gsub(dot_re, %("#{t}"."\\1")) if after_from.include?("#{t}.")
-              out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
-              collapsed_tbl = t
             end
           end
         end
@@ -1944,11 +1950,11 @@ if defined?(ActiveSupport::Notifications)
       # Normalize inlined integer literals in quoted-column `WHERE` predicates
       # (`"t"."c" IN (1, 2)` -> `"t"."c" IN (?, ?)`, `"t"."c" = 1` -> `"t"."c" = ?`)
       # to match Rails' bound-parameter SQL shape in `sql.active_record` notifications.
-      if (w_idx = out.index(" WHERE "))
+      if (w_idx = out.byteindex(" WHERE "))
         tail = out.byteslice(w_idx + 7, out.bytesize - (w_idx + 7))
         if tail.include?('"."')
           norm_tail = tail
-          if norm_tail.include?("IN") || norm_tail.include?("in")
+          if norm_tail.include?("(")
             norm_tail = norm_tail.gsub(NORM_WHERE_IN_RE) do
               prefix_in = $1
               nums = $2
@@ -1967,7 +1973,7 @@ if defined?(ActiveSupport::Notifications)
         frozen_out = out.frozen? ? out : out.dup.freeze
         NORM_CACHE_MUTEX.synchronize do
           NORM_SQL_CACHE.clear if NORM_SQL_CACHE.size >= NORM_SQL_CACHE_CAP
-          NORM_SQL_CACHE[cache_key] = [frozen_out, collapsed_tbl].freeze
+          NORM_SQL_CACHE[cache_key] = [frozen_out, dep_tbl, was_collapsed].freeze
         end
         out = frozen_out
       end
@@ -1986,7 +1992,7 @@ if defined?(ActiveSupport::Notifications)
           if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
             if !payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && !payload.key?(:binds)
               was_frozen = payload.frozen?
-              lazy = ActiveSupport::Notifications::LazySqlPayload.from_hash(payload, orig_sql)
+              lazy = ActiveSupport::Notifications::LazySqlPayload.from_hash(was_frozen ? payload.dup : payload, orig_sql)
               lazy[:name] = new_name if new_name
               lazy[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
               lazy.__rh_mark_sql_normalized!
