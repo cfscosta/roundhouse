@@ -413,12 +413,18 @@ class PgConn
     h
   end
 
+  # `WITH d AS (DELETE … RETURNING …) SELECT … FROM d` is tagged SELECT.
+  # Not told from a WITH that only names such a word in a literal: that read is just not kept.
+  def writing_cte?(sql)
+    sql.match?(/\A[\s(]*WITH\b/i) && sql.match?(/\b(INSERT|UPDATE|DELETE|MERGE)\b/i)
+  end
+
   # Keep `st`'s result for the next identical SELECT, the first one only.
   def qc_store(st)
     return nil if !@qc_on
     r = st.result
     # A prepared write empties the cache, as one through `exec` does, and its own rows are no read to keep.
-    return qc_clear if WRITE_TAGS.include?(PgDriver.command_tag(r).split(" ")[0])
+    return qc_clear if WRITE_TAGS.include?(PgDriver.command_tag(r).split(" ")[0]) || writing_cte?(st.sql)
     return nil if st.sql.include?("$") || st.params.length > 0
     return nil if r.ntuples > QC_CAPTURE_ROWS
     @qc_by_sql[st.sql] = r if @qc_by_sql[st.sql].nil?

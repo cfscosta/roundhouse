@@ -38,5 +38,12 @@ module ActionView
       end
       tokens.join(" ")
     end
+
+    # The shared one, over a Time's own text with its milliseconds, which `to_s` drops and `time_field` writes.
+    def self.temporal_attr(name, kind, value)
+      return "" if value.nil?
+      text = temporal_text(kind, value.is_a?(Time) ? value.strftime("%Y-%m-%d %H:%M:%S.%L") : value.to_s)
+      text == "" ? "" : " #{name}=\"#{html_escape(text)}\""
+    end
   end
 end
