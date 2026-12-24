@@ -63,11 +63,11 @@ end
         .assert_passes();
 }
 
-/// No strict runtime carries the Date package.
+/// No strict runtime carries the Date package: the target refuses the app as a whole.
 #[test]
-fn a_strict_target_reports_a_string_read_as_a_day() {
-    let (_, errors) = super::emit_and_run::real_blog()
+#[should_panic(expected = "Date-only values are not supported")]
+fn a_strict_target_refuses_a_string_read_as_a_day() {
+    super::emit_and_run::real_blog()
         .write("app/models/figure.rb", "class Figure\n  def self.day(text)\n    \"#{text}\".to_date.to_s\n  end\nend\n")
         .emit(roundhouse::project::BuildTarget::Rust);
-    assert!(errors.iter().any(|e| e.contains("Date")), "{errors:#?}");
 }
