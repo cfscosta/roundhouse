@@ -169,7 +169,7 @@ fn live_framework_units() -> Vec<EmittedFile> {
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
     let mut files = Vec::new();
-    if !app.models.is_empty() {
+    if !app.models.is_empty() || !app.controllers.is_empty() {
         files.push(EmittedFile {
             path: PathBuf::from("app/db.py"),
             content: DB_SOURCE.to_string(),

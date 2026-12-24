@@ -380,6 +380,9 @@ fn emit_views(
     out.push_str(&body);
     // Namespace facade: controller/model bodies call `Views.<Resource>.<fn>`.
     out.push_str("\n\nclass Views:\n");
+    if order.is_empty() {
+        out.push_str("    pass\n");
+    }
     for name in &order {
         out.push_str(&format!("    {name} = {name}\n"));
     }

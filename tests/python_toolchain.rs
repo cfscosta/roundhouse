@@ -634,3 +634,33 @@ if got != want:
     raise AssertionError(f"{got!r}")
 "#);
 }
+
+/// #1637: an app with no model ships every runtime module its files import.
+#[test]
+#[ignore]
+fn app_without_models_serves_a_page() {
+    assert_probe_passes(page_app(), r#"import app.schema_sql
+from app import db
+from app.test_support import TestClient
+
+db.setup_test_db(app.schema_sql.CREATE_TABLES)
+response = TestClient().get("/page")
+if (response.status, response.body.strip()) != (200, "<p>hi</p>"):
+    raise AssertionError(f"{response.status} {response.body!r}")
+"#);
+}
+
+/// #1637: an app with no view imports, and its action answers.
+#[test]
+#[ignore]
+fn app_without_views_serves_a_page() {
+    let app = with_widget_model(page_app())
+        .remove("app/views/pages/show.html.erb")
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n    render plain: \"hi\"\n  end\nend\n");
+    assert_probe_passes(app, r#"from app.v2 import dispatch
+
+response = dispatch.handle("GET", "/page")
+if (response.status, response.body) != (200, "hi"):
+    raise AssertionError(f"{response.status} {response.body!r}")
+"#);
+}
