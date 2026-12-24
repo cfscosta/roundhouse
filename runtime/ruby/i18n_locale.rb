@@ -232,28 +232,23 @@ module I18n
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
     name = key.to_s
-    controller_fallback = nil
+    fallback_full = ""
     if name.start_with?(".") && !lazy_scope.empty?
       parts = lazy_scope.split("\u001c", 2)
       primary_scope = parts[0].to_s
       fallback_scope = parts[1].to_s
-      controller_fallback = (fallback_scope + name).to_sym unless fallback_scope.empty?
+      fallback_full = normalize_key(scope.empty? ? fallback_scope + name : scope + "." + fallback_scope + name) unless fallback_scope.empty?
       name = primary_scope + name
     end
     full = normalize_key(scope.empty? ? name : scope + "." + name)
     count = options[:count]
     found = runtime_lookup(loc, full, count)
     considered = []
-    defaults = options[:default]
-    unless controller_fallback.nil?
-      if defaults.nil? || defaults == false
-        defaults = [controller_fallback]
-      elsif defaults.is_a?(Array)
-        defaults = [controller_fallback] + defaults
-      else
-        defaults = [controller_fallback, defaults]
-      end
+    if found.nil? && !fallback_full.empty?
+      considered << loc + "." + fallback_full
+      found = runtime_lookup(loc, fallback_full, count)
     end
+    defaults = options[:default]
     if found.nil? && !defaults.nil?
       list = defaults.is_a?(Array) ? defaults : [defaults]
       list.each do |default|
@@ -299,22 +294,28 @@ module I18n
     leaves = runtime_leaves
     opaque = runtime_opaque
     nodes = runtime_nodes
+    matched_full = ""
+    matched_at = ""
     candidates.each do |full|
+      next unless matched_at.empty?
       # Not each kind over the whole chain: the first locale that has the key answers, whatever it holds there.
       first = runtime_chain(loc).find { |l| leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full) }
-      next if first.nil?
-      at = first + "." + full
-      kind = opaque.fetch(at, []).first.to_s
-      return translate_items(full, options) if kind == "A"
-      return translate_integer(full, options) if kind == "I"
-      return translate_float(full, options) if kind == "F"
-      return translate_boolean(full, options) if kind == "B"
+      unless first.nil?
+        matched_full = full
+        matched_at = first + "." + full
+      end
+    end
+    unless matched_at.empty?
+      kind = opaque.fetch(matched_at, []).first.to_s
+      return translate_items(matched_full, options) if kind == "A"
+      return translate_integer(matched_full, options) if kind == "I"
+      return translate_float(matched_full, options) if kind == "F"
+      return translate_boolean(matched_full, options) if kind == "B"
       # Not `translate_tree` over an Array or number below: it reads Strings only, and would drop them from the Hash.
       # Not without a node there: a value of a kind the catalog does not hold (`[1, 2]`) is no tree, and is refused below.
-      if nodes.key?(at) && !leaves.key?(at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(at + ".") }
-        return translate_tree(full, options)
+      if nodes.key?(matched_at) && !leaves.key?(matched_at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(matched_at + ".") }
+        return translate_tree(matched_full, options)
       end
-      break
     end
     translate_runtime(key, options, lazy_scope, in_view, raises)
   end
