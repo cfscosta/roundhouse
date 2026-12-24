@@ -15,6 +15,10 @@ module GemMiddleware
 
   # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.
   def self.endpoint(controller, action, env)
-    Main.run_endpoint(controller, action, env)
+    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)
+      main_rb = File.join(Rails.root.to_s, "main.rb")
+      require main_rb if File.file?(main_rb)
+    end
+    ::Main.run_endpoint(controller, action, env)
   end
 end

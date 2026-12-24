@@ -17564,7 +17564,7 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
-                    if matches!(method.as_str(), "discard_on" | "retry_on")
+                    if matches!(method.as_str(), "discard_on" | "retry_on" | "limits_concurrency")
             )
         }));
     }

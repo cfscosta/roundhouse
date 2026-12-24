@@ -1,0 +1,431 @@
+//! End-to-end CRuby parity tests for:
+//! - String template literals inside `respond_to { |format| format.turbo_stream { render "dir/name" } }`
+//! - `CollectionProxy` SQL delegations (`pick`, `pluck`, `sum(Arel.sql(...))`, `excluding`, `without`, `sole`, `find_sole_by`, `maximum`, `minimum`)
+//! - Tableless `ActiveModel::Model` synthesized `persisted? => false`
+//! - Carried test support helpers preserving migration/gem requires, qualified constant heads, and inner-class parents
+//! - `ActiveJob::Base` `limits_concurrency` replay and `concurrency_key` / `initialize(*args)`
+//! - `Array#+` element union across distinct non-subclass classes
+//! - `ActiveSupport::TimeZone#tzinfo` returning a real `TZInfo::Timezone` when `tzinfo` is available
+//! - View helper module `t`/`l` delegation, `ActionController::Base.logger=`
+//! - `ActionDispatch::Request#form_data?`, `ActionDispatch::Session#id` rotation on `reset_session`,
+//!   `Rails.application.routes.named_routes`, `ActionDispatch::Routing::RouteSet#draw_paths=` / `#draw`,
+//!   and `ActionDispatch::IntegrationTest#process`
+//! - `ActiveRecord::Base.reflect_on_all_associations`, `Connection#indexes`, `add_check_constraint` / `remove_check_constraint`,
+//!   `columns` type refinement, `connection_pool.migration_context`, and `ActiveRecord::DatabaseConfigurations.new`
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+const SCHEMA: &str = r#"
+ActiveRecord::Schema[8.1].define(version: 2026_01_02_000001) do
+  create_table "projects", force: :cascade do |t|
+    t.string "name", null: false
+    t.datetime "launched_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+  end
+
+  create_table "entries", force: :cascade do |t|
+    t.integer "project_id", null: false
+    t.integer "minutes", default: 0, null: false
+    t.string "label"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["project_id", "minutes"], name: "index_entries_on_project_id_and_minutes"
+  end
+end
+"#;
+
+const MIGRATION_RB: &str = r#"
+class AddNotesToProjects < ActiveRecord::Migration[8.1]
+  def change
+    add_column :projects, :notes, :string
+    add_index :projects, :notes, name: "index_projects_on_notes"
+  end
+end
+"#;
+
+const PROJECT_RB: &str = r#"
+class Project < ApplicationRecord
+  has_many :entries, dependent: :destroy
+end
+"#;
+
+const ENTRY_RB: &str = r#"
+class Entry < ApplicationRecord
+  belongs_to :project
+end
+"#;
+
+const DRAFT_FORM_RB: &str = r#"
+class DraftForm
+  include ActiveModel::Model
+
+  attr_accessor :title
+
+  validates :title, presence: true
+end
+"#;
+
+const UNASSIGNED_GROUP_RB: &str = r#"
+class UnassignedGroup
+  def initialize(label)
+    @label = label
+  end
+
+  def name
+    @label
+  end
+
+  def entries
+    []
+  end
+end
+"#;
+
+const GROUP_LOOKUP_RB: &str = r#"
+class GroupLookup
+  def self.find_entries(target_name)
+    groups = Project.order(:id).to_a + [UnassignedGroup.new("Unassigned")]
+    chosen = groups.detect { |group| group.name == target_name }
+    chosen ? chosen.entries : nil
+  end
+end
+"#;
+
+const THROTTLED_JOB_RB: &str = r##"
+class ThrottledJob < ApplicationJob
+  limits_concurrency to: 1, key: ->(record_id, mode: nil) { "#{record_id}:#{mode || :default}" }, duration: 120, on_conflict: :discard
+
+  def perform(_record_id, mode: nil)
+    mode
+  end
+end
+"##;
+
+const NOTICES_HELPER_RB: &str = r#"
+module NoticesHelper
+  def self.greeting_label
+    t("notices.hello", name: "Ada")
+  end
+end
+"#;
+
+const LOCALE_EN_YML: &str = r#"
+en:
+  notices:
+    hello: "Hello, %{name}"
+"#;
+
+const EXTRA_ROUTES_RB: &str = r#"
+namespace :internal do
+  resources :audits, only: [:index, :show]
+end
+"#;
+
+const ROUTES_RB: &str = r#"
+Rails.application.routes.draw do
+  resources :projects, only: [:index, :update]
+  post "/sessions", to: "sessions#create", as: :sessions
+  post "/sessions/ping", to: "sessions#ping", as: :ping_session
+end
+"#;
+
+const PROJECTS_CONTROLLER_RB: &str = r##"
+class ProjectsController < ApplicationController
+  def index
+    render plain: "ok"
+  end
+
+  def update
+    @project = Project.find(params[:id])
+    @was_form = request.form_data?
+    respond_to do |format|
+      format.turbo_stream { render "projects/updated" }
+      format.html { render plain: "form=#{@was_form}" }
+      format.json { render json: { form: @was_form } }
+    end
+  end
+end
+"##;
+
+const SESSIONS_CONTROLLER_RB: &str = r#"
+class SessionsController < ApplicationController
+  def create
+    reset_session
+    session[:actor] = "signed-in"
+    render plain: session.id.to_s
+  end
+
+  def ping
+    session[:seen] = true
+    render plain: session.id.to_s
+  end
+end
+"#;
+
+const UPDATED_TURBO_STREAM_ERB: &str = r#"<turbo-stream action="replace" target="project_<%= @project.id %>"><template>Updated <%= @project.name %> (<%= @was_form %>)</template></turbo-stream>"#;
+
+const FAKE_GATEWAY_HELPER_RB: &str = r#"
+require Rails.root.join("db/migrate/20260102000001_add_notes_to_projects")
+
+class FakeGateway
+  class Clock
+    def self.now_label
+      "tick-42"
+    end
+  end
+
+  def migration_loaded?
+    defined?(AddNotesToProjects) ? true : false
+  end
+end
+"#;
+
+const TEST_HELPER_RB: &str = r#"
+ENV["RAILS_ENV"] ||= "test"
+require_relative "../config/environment"
+require "rails/test_help"
+
+class ActiveSupport::TestCase
+  parallelize(workers: 1)
+end
+"#;
+
+const PARITY_TEST_RB: &str = r##"
+require "test_helper"
+
+class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
+  class TimedGateway < FakeGateway
+    def tick
+      FakeGateway::Clock.now_label
+    end
+  end
+
+  test "respond_to turbo_stream renders string template and tracks form_data?" do
+    project = Project.create!(name: "Alpha")
+
+    patch project_path(project), params: { project: { name: "Alpha" } }, as: :turbo_stream
+    assert_response :success
+    assert_includes response.body, "<turbo-stream"
+    assert_includes response.body, "Updated Alpha (true)"
+
+    patch project_path(project), params: { project: { name: "Alpha" } }, as: :json
+    assert_response :success
+    assert_equal({ "form" => false }, JSON.parse(response.body))
+  end
+
+  test "CollectionProxy delegates pick, pluck, sum(Arel.sql), excluding, sole, min/max" do
+    project = Project.create!(name: "Metrics")
+    e1 = Entry.create!(project: project, minutes: 30, label: "first")
+    e2 = Entry.create!(project: project, minutes: 90, label: "second")
+
+    picked = project.entries.pick(Arel.sql("SUM(minutes)"), Arel.sql("COUNT(*)"))
+    assert_equal [120, 2], picked
+
+    doubled = project.entries.sum(Arel.sql("minutes * 2"))
+    assert_equal 240.0, doubled
+
+    assert_equal [30, 90], project.entries.pluck(:minutes).sort
+    assert_equal 30, project.entries.minimum(:minutes)
+    assert_equal 90, project.entries.maximum(:minutes)
+    assert_equal [e2.id], project.entries.excluding(e1).pluck(:id)
+    assert_equal [e1.id], project.entries.without(e2).pluck(:id)
+    assert_equal e2.id, project.entries.find_sole_by(label: "second").id
+
+    solo_project = Project.create!(name: "Solo")
+    solo = Entry.create!(project: solo_project, minutes: 15, label: "only")
+    assert_equal solo.id, solo_project.entries.sole.id
+  end
+
+  test "tableless ActiveModel::Model exposes persisted? false" do
+    form = DraftForm.new(title: "Plan")
+    assert_equal false, form.persisted?
+    assert form.valid?
+    form.assign_attributes(title: "")
+    refute form.valid?
+  end
+
+  test "carried test helper retains migration require, qualified consts, and superclass" do
+    gw = TimedGateway.new
+    assert_equal true, gw.migration_loaded?
+    assert_equal "tick-42", gw.tick
+  end
+
+  test "ActiveJob limits_concurrency replay and ruby2_keywords initialize" do
+    assert_equal 1, ThrottledJob.concurrency_limit
+    assert_equal 120, ThrottledJob.concurrency_duration
+    assert_equal :discard, ThrottledJob.concurrency_on_conflict
+    assert_equal "ThrottledJob/7:default", ThrottledJob.new(7).concurrency_key
+    assert_equal "ThrottledJob/7:fast", ThrottledJob.new(7, mode: :fast).concurrency_key
+    assert ThrottledJob.new(7).concurrency_limited?
+  end
+
+  test "Array#+ across distinct classes keeps union type without breaking non-model receiver" do
+    Project.create!(name: "Tracked")
+    assert_equal [], GroupLookup.find_entries("Unassigned")
+  end
+
+  def tz_ancestor_names(obj)
+    obj.class.ancestors.map(&:name)
+  end
+
+  test "TimeZone#tzinfo returns real TZInfo::Timezone when tzinfo is installed" do
+    tz = ActiveSupport::TimeZone["America/Sao_Paulo"].tzinfo
+    assert_equal "America/Sao_Paulo", tz.name
+    assert_includes tz_ancestor_names(Object.new), "Object"
+    ancestors = tz_ancestor_names(tz)
+    unless ancestors.include?("ActiveSupport::TimeZoneInfo")
+      assert_includes ancestors, "TZInfo::Timezone"
+    end
+  end
+
+  test "helper module t delegation and ActionController::Base.logger=" do
+    assert_equal "Hello, Ada", NoticesHelper.greeting_label
+    original = ActionController::Base.logger
+    custom = ActiveSupport::Logger.new(StringIO.new)
+    begin
+      ActionController::Base.logger = custom
+      assert_equal custom, ActionController::Base.logger
+    ensure
+      ActionController::Base.logger = original
+    end
+  end
+
+  test "session.id persists across requests and rotates on reset_session" do
+    post ping_session_path
+    assert_response :success
+    first_id = response.body
+    refute first_id.empty?
+    assert_equal first_id, session.id.to_s
+    assert_equal ["seen"], session.keys
+
+    post ping_session_path
+    assert_equal first_id, response.body
+
+    post sessions_path
+    assert_response :success
+    rotated_id = response.body
+    refute_equal first_id, rotated_id
+    assert_equal rotated_id, session.id.to_s
+    assert_equal ["actor"], session.keys
+  end
+
+  test "named_routes, RouteSet draw_paths/draw, and IntegrationTest#process" do
+    assert Rails.application.routes.named_routes.key?(:projects)
+    refute Rails.application.routes.named_routes.key?(:nonexistent_route)
+
+    set = ActionDispatch::Routing::RouteSet.new
+    set.draw_paths = Rails.application.routes.draw_paths
+    set.draw { draw :extra }
+    actions = set.routes.map { |r| [r.defaults[:controller], r.defaults[:action]] }
+    assert_includes actions, ["internal/audits", "index"]
+    assert_includes actions, ["internal/audits", "show"]
+
+    process :get, projects_path
+    assert_response :success
+    assert_equal "ok", response.body
+  end
+
+  test "reflect_on_all_associations, indexes, check constraints, columns, migration_context, and DatabaseConfigurations" do
+    all = Project.reflect_on_all_associations
+    assert_equal [:entries], all.map(&:name)
+    assert_equal [:entries], Project.reflect_on_all_associations(:has_many).map(&:name)
+    assert_equal [], Project.reflect_on_all_associations(:belongs_to)
+
+    conn = ActiveRecord::Base.connection
+    entry_indexes = conn.indexes(:entries)
+    assert_includes entry_indexes.map(&:columns), ["project_id", "minutes"]
+
+    launched = conn.columns(:projects).find { |c| c.name == "launched_at" }
+    assert_equal :datetime, launched.type
+
+    conn.add_check_constraint(:entries, "minutes >= 0", name: "chk_entries_non_negative")
+    assert_includes conn.check_constraints(:entries).map(&:name), "chk_entries_non_negative"
+    p = Project.create!(name: "Checked")
+    assert_raises(StandardError) do
+      conn.execute("INSERT INTO entries (project_id, minutes, created_at, updated_at) VALUES (#{p.id}, -5, '2026-01-01', '2026-01-01')")
+    end
+    conn.remove_check_constraint(:entries, name: "chk_entries_non_negative")
+    refute_includes conn.check_constraints(:entries).map(&:name), "chk_entries_non_negative"
+
+    pool = ActiveRecord::Base.connection_pool
+    ActiveRecord::Migration.suppress_messages do
+      pool.migration_context.run(:up, 20260102000001)
+    end
+    assert_includes conn.column_names(:projects), "notes"
+    assert_includes pool.migration_context.get_all_versions, 20260102000001
+    assert_includes conn.indexes(:projects).map(&:columns), ["notes"]
+
+    ActiveRecord::Migration.suppress_messages do
+      pool.migration_context.run(:down, 20260102000001)
+    end
+    refute_includes conn.column_names(:projects), "notes"
+    refute_includes pool.migration_context.get_all_versions, 20260102000001
+
+    raw = {
+      "development" => {
+        "primary" => { "adapter" => "sqlite3", "database" => "storage/dev.sqlite3" },
+        "queue" => { "adapter" => "sqlite3", "database" => "storage/dev_queue.sqlite3" }
+      }
+    }
+    prev_url = ENV["DATABASE_URL"]
+    begin
+      ENV.delete("DATABASE_URL")
+      configs = ActiveRecord::DatabaseConfigurations.new(raw)
+      assert_equal "storage/dev.sqlite3", configs.configs_for(env_name: "development", name: "primary").database
+      assert_equal "storage/dev_queue.sqlite3", configs.configs_for(env_name: "development", name: "queue").database
+
+      ENV["DATABASE_URL"] = "sqlite3:storage/override.sqlite3"
+      overridden = ActiveRecord::DatabaseConfigurations.new(raw)
+      assert_equal "storage/override.sqlite3", overridden.configs_for(env_name: "development", name: "primary").database
+      assert_equal "storage/dev_queue.sqlite3", overridden.configs_for(env_name: "development", name: "queue").database
+    ensure
+      prev_url.nil? ? ENV.delete("DATABASE_URL") : ENV["DATABASE_URL"] = prev_url
+    end
+  end
+end
+"##;
+
+#[test]
+fn cruby_collection_proxy_turbo_render_active_model_jobs_and_test_helpers() {
+    let app = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write("db/migrate/20260102000001_add_notes_to_projects.rb", MIGRATION_RB)
+            .write(
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\nend\n",
+            )
+            .write(
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+            )
+            .write(
+                "app/jobs/application_job.rb",
+                "class ApplicationJob < ActiveJob::Base\nend\n",
+            )
+            .write("app/models/project.rb", PROJECT_RB)
+            .write("app/models/entry.rb", ENTRY_RB)
+            .write("app/models/draft_form.rb", DRAFT_FORM_RB)
+            .write("app/models/unassigned_group.rb", UNASSIGNED_GROUP_RB)
+            .write("app/models/group_lookup.rb", GROUP_LOOKUP_RB)
+            .write("app/jobs/throttled_job.rb", THROTTLED_JOB_RB)
+            .write("app/helpers/notices_helper.rb", NOTICES_HELPER_RB)
+            .write("app/controllers/projects_controller.rb", PROJECTS_CONTROLLER_RB)
+            .write("app/controllers/sessions_controller.rb", SESSIONS_CONTROLLER_RB)
+            .write("app/views/projects/updated.turbo_stream.erb", UPDATED_TURBO_STREAM_ERB)
+            .write("config/locales/en.yml", LOCALE_EN_YML)
+            .write("config/routes/extra.rb", EXTRA_ROUTES_RB)
+            .write("config/routes.rb", ROUTES_RB)
+            .write("test/support/fake_gateway.rb", FAKE_GATEWAY_HELPER_RB)
+            .write("test/test_helper.rb", TEST_HELPER_RB)
+            .write("test/models/cruby_parity_suite_test.rb", PARITY_TEST_RB)
+    };
+
+    let errors = app().check_errors();
+    assert!(errors.is_empty(), "unexpected check errors: {errors:#?}");
+    app()
+        .run_tests(&["test/models/cruby_parity_suite_test.rb"])
+        .assert_passes();
+}

@@ -6587,6 +6587,14 @@ fn ruby_family_runtime_files(
         walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
     }
 
+    // Carry raw `config/routes/*.rb` fragments for the Ruby target so code
+    // that inspects drawn route files via `ActionDispatch::Routing::RouteSet#draw`
+    // (`draw :name` against `Rails.application.routes.draw_paths`) finds them.
+    let routes_dir = fixture.join("config/routes");
+    if routes_dir.is_dir() {
+        walk_dir_into(&routes_dir, "config/routes/", &mut files)?;
+    }
+
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
     // real gems (markly / nokogiri / mail) ARE available — main.rb
@@ -6739,7 +6747,7 @@ fn ruby_family_runtime_files(
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
         let body = format!(
-            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    Main.run_endpoint(controller, action, env)\n  end\nend\n"
+            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
         );
         for (path, content) in files.iter_mut() {
             if path == "runtime/gem_middleware.rb" {

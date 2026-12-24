@@ -126,7 +126,7 @@ fn ingest_test_classes(
     modules
 }
 
-fn collect_migration_requires(root: &Node<'_>, file: &str) -> Vec<String> {
+pub(super) fn collect_migration_requires(root: &Node<'_>, file: &str) -> Vec<String> {
     let Some(program) = root.as_program_node() else {
         return Vec::new();
     };
@@ -221,7 +221,7 @@ fn normalize_migration_path(raw: String) -> Option<String> {
     }
 }
 
-fn collect_gem_requires(root: &Node<'_>) -> Vec<String> {
+pub(super) fn collect_gem_requires(root: &Node<'_>) -> Vec<String> {
     let Some(program) = root.as_program_node() else {
         return Vec::new();
     };

@@ -1943,7 +1943,13 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                     ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "plain" | "body")))
                 && !entries.iter().any(|(k, _)| matches!(&*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type")));
-            if matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } }) || names_template {
+            if matches!(
+                &*args[0].node,
+                ExprNode::Lit {
+                    value: Literal::Sym { .. } | Literal::Str { .. },
+                }
+            ) || names_template
+            {
                 let new_args = add_format_kwarg(args, fmt, body.span);
                 ExprNode::Send {
                     recv: None,

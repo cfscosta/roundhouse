@@ -270,6 +270,16 @@ module ActionDispatch
       Mime::Type.lookup(mt)
     end
 
+    FORM_DATA_MEDIA_TYPES = [
+      "application/x-www-form-urlencoded",
+      "multipart/form-data"
+    ].freeze
+
+    def form_data?
+      type = media_type
+      (request_method == "POST" && type.nil?) || FORM_DATA_MEDIA_TYPES.include?(type)
+    end
+
     def content_type
       raw = @env["CONTENT_TYPE"]
       raw.nil? || raw.to_s.empty? ? nil : raw.to_s
