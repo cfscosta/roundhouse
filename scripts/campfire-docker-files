@@ -32,13 +32,15 @@ cat > "$DIR/Dockerfile" <<'DOCKERFILE'
 # nothing else. The second carries only the binary and what it reads at
 # run time. clang, not gcc: the build is one 12 MB translation unit, and
 # clang compiles it in under half the time.
+# Not plain clang, which stops at 256 nested brackets: Spinel passes the
+# same flag when it runs clang itself.
 
 FROM debian:trixie-slim AS build
 RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y clang make libsqlite3-dev libjemalloc-dev libvips-dev && \
     rm -rf /var/lib/apt/lists/*
 COPY pack /src
-RUN make -C /src -j"$(nproc)" CC=clang
+RUN make -C /src -j"$(nproc)" CC="clang -fbracket-depth=4096"
 
 FROM debian:trixie-slim
 # ca-certificates: the CA store the binary's OpenSSL verifies against —
@@ -184,7 +186,7 @@ compiler, \`make\`, \`libsqlite3-dev\`, \`libjemalloc-dev\` and \`libvips-dev\`
 (and \`ffmpeg\` on the path for video previews):
 
 \`\`\`sh
-make -C pack -j CC=clang
+make -C pack -j CC="clang -fbracket-depth=4096"
 mkdir -p app/storage && cd app && ../pack/campfire
 \`\`\`
 
