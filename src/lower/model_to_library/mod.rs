@@ -1255,6 +1255,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         // not this projection), so this envelope needs none.
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: crate::class_body::of_model(model),
         methods,
         nullable_columns: nullable_column_names(table),
         unopened_name_segments: Vec::new(),
