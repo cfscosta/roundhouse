@@ -42,6 +42,11 @@ module ActiveSupport
     alias assert_not_operator refute_operator
     alias assert_no_match refute_match
 
+    def assert_no_difference(expression)
+      before = expression.call
+      yield.tap { assert_equal before, expression.call }
+    end
+
     def assert_not(value, message = nil) = assert(!value, message)
     def assert_nothing_raised(*) = yield.tap { self.assertions += 1 }
   end

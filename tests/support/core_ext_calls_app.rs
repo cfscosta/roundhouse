@@ -68,6 +68,22 @@ const MODEL: &str = r##"
     [rows.to_a.minimum(:title), rows.to_a.in_order_of(:title, %w[c a]).map(&:title), rows.to_a.second_to_last.title]
   end
 
+  def self.core_ext_sentence_copy
+    names = ["one"]
+    names.to_sentence << "!"
+    names
+  end
+
+  def self.core_ext_cache_keys
+    [[:a, 1..3], [Set.new([:x, "y"]), 7], [["b", 2], nil]].map { |key| ActiveSupport::Cache.expand_cache_key(key) }
+  end
+
+  def self.core_ext_filtered
+    given = { "token" => "t", "id" => 2, "user" => { "name" => "n", "token" => "u" } }.with_indifferent_access
+    filtered = ActiveSupport::ParameterFilter.new([:token]).filter(given)
+    [filtered[:token], filtered[:id], filtered["id"], filtered[:user][:name], filtered[:user][:token], given[:token]]
+  end
+
   def self.core_ext_from(source)
     from(source).count
   end
@@ -97,6 +113,11 @@ got = Article.core_ext_edges
 raise got.inspect unless got == [[[1], [3]], [2, 3, 9], [:b, :a], 7, [1, 2, 3, nil], ["a"]]
 got = Article.core_ext_records
 raise got.inspect unless got == ["a", ["c", "a"], "b"]
+raise Article.core_ext_sentence_copy.inspect unless Article.core_ext_sentence_copy == ["one"]
+got = Article.core_ext_cache_keys
+raise got.inspect unless got == ["a/1/2/3", "x/y/7", "b/2/"]
+got = Article.core_ext_filtered
+raise got.inspect unless got == ["[FILTERED]", 2, 2, "n", "[FILTERED]", "t"]
 raise "from" unless Article.core_ext_from("articles") == 3
 puts "core ext calls passed"
 "##;

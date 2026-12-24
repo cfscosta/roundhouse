@@ -2796,6 +2796,13 @@ impl<'a> BodyTyper<'a> {
                     };
                     return answer.unwrap_or_else(unknown);
                 }
+                // Not the catalog's `untyped`: a Symbol read of a filtered indifferent Hash is lowered to its String key by this type.
+                if id.0.as_str() == "ActiveSupport::ParameterFilter" && method.as_str() == "filter"
+                    && let [given] = call_args
+                    && given.ty.as_ref().and_then(crate::analyze::indifferent::value_of).is_some()
+                {
+                    return crate::analyze::indifferent::of(Ty::Untyped);
+                }
                 // Not Rails' numeric or TZInfo lookups: only a zone NAME reaches the runtime port's `lookup`.
                 if id.0.as_str() == "ActiveSupport::TimeZone" && method.as_str() == "[]" {
                     return match call_args {
