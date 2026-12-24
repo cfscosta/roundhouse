@@ -58,7 +58,7 @@ module ActionController
           end
         else
           body_text = ActionController::JsonRender.body(json, json_render_escape)
-          content_type = "application/json; charset=utf-8" if content_type.nil?
+          content_type = rendered_content_type("application/json; charset=utf-8") if content_type.nil?
         end
       else
         unless callback.equal?(RENDER_UNSET)
@@ -66,7 +66,7 @@ module ActionController
         end
         if !plain.equal?(RENDER_UNSET)
           body_text = plain.to_s
-          content_type = "text/plain" if content_type.nil?
+          content_type = rendered_content_type("text/plain") if content_type.nil?
         elsif !html.equal?(RENDER_UNSET)
           body_text = ActionView::ViewHelpers.html_escape(html.to_s)
           content_type = "text/html" if content_type.nil?

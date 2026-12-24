@@ -1017,6 +1017,19 @@ pub(super) fn rewrite_render_to_views(
                         && (given.iter().any(|key| *key != winner && !mode(key).is_some_and(plain_render_value))
                             || (mode("partial").is_some() && !matches!(winner, "json" | "xml")))
                     {
+                        // The runtime picks among these once Ruby has evaluated them all.
+                        let picked_at_run_time = entries.iter().all(|(k, _)| matches!(&*k.node,
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if matches!(value.as_str(), "json" | "plain" | "html" | "status" | "content_type" | "location")));
+                        if picked_at_run_time && !to_string && args.len() == 1 {
+                            return Some(Expr::new(e.span, ExprNode::Send {
+                                recv: None,
+                                method: Symbol::from("render_keyword_options"),
+                                args: args.clone(),
+                                block: None,
+                                parenthesized: true,
+                            }));
+                        }
                         return None;
                     }
                     let mut rest: Vec<(Expr, Expr)> = Vec::new();

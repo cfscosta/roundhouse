@@ -36,11 +36,15 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
             matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name).then_some(v)
         })
     };
-    // Not beside `html:`, whose type Rails sends over the action's, nor `callback:`, which keeps a type of its own.
-    if ["content_type", "html", "callback", "partial"].iter().any(|key| given(key).is_some()) {
+    // Not `callback:`, which keeps a type of its own.
+    if ["content_type", "callback", "partial"].iter().any(|key| given(key).is_some()) {
         return;
     }
-    let default = if given("json").is_some() {
+    let html = given("html").is_some();
+    let default = if html {
+        // Rails sends `html:`'s type over the action's.
+        "text/html"
+    } else if given("json").is_some() {
         super::controller_to_library::rewrites::JSON_RESPONSE_TYPE
     } else if given("xml").is_some() {
         "application/xml"
@@ -54,17 +58,22 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         lit.ty = Some(crate::ty::Ty::Str);
         lit
     };
-    let mut standing = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: None,
-            method: Symbol::from("rendered_content_type"),
-            args: vec![text(default)],
-            block: None,
-            parenthesized: true,
-        },
-    );
-    standing.ty = Some(crate::ty::Ty::Str);
+    let standing = if html {
+        text(default)
+    } else {
+        let mut asked = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("rendered_content_type"),
+                args: vec![text(default)],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        asked.ty = Some(crate::ty::Ty::Str);
+        asked
+    };
     entries.push((
         Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("content_type") } }),
         standing,
