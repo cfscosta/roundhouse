@@ -105,6 +105,28 @@ fn binary_asset_aliases_exclude_private_config() {
     assert_eq!(paths(&ingested), ["public/cover.png", "public/images/home.png"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_config_and_git_roots_are_excluded_by_their_real_paths() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let app = scratch::dir("rh-linked-roots");
+    for dir in ["public", "shared", "metadata", "db", "app/models"] {
+        fs::create_dir_all(app.join(dir)).unwrap();
+    }
+    fs::write(app.join("db/schema.rb"), SCHEMA).unwrap();
+    fs::write(app.join("app/models/thing.rb"), "class Thing < ApplicationRecord\nend\n").unwrap();
+    for (name, target) in [("config", "shared"), (".git", "metadata")] {
+        symlink(target, app.join(name)).unwrap();
+        fs::write(app.join(name).join("fixture.bin"), NOT_UTF8).unwrap();
+        symlink(format!("../{name}/fixture.bin"), app.join(format!("public/{target}.bin"))).unwrap();
+        symlink(format!("../{target}"), app.join("public").join(target)).unwrap();
+    }
+    fs::write(app.join("public/cover.png"), NOT_UTF8).unwrap();
+    let ingested = roundhouse::ingest::ingest_app(&app).expect("ingest fixture");
+    assert_eq!(paths(&ingested), ["public/cover.png"]);
+}
+
 /// A UTF-8 file under the same roots is NOT collected — the emitters
 /// already carry text, and a second copy here would fight them.
 #[test]
