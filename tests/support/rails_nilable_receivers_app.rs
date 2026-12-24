@@ -3,7 +3,7 @@
 use super::emit_and_run::{Overlay, real_blog};
 
 pub fn app() -> Overlay {
-    real_blog().write("app/models/figure.rb", r#"class Figure
+    real_blog().write("app/models/figure.rb", r##"class Figure
   def self.half(n)
     n > 1 ? n / 2.0 : nil
   end
@@ -26,7 +26,7 @@ pub fn app() -> Overlay {
     article.title
   end
 end
-"#)
+"##)
 }
 
 pub const SCRIPT: &str = r##"def check(name, got, want) = got == want || raise("#{name}: want #{want.inspect}, got #{got.inspect}")
