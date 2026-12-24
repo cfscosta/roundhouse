@@ -471,12 +471,14 @@ if defined?(ActiveSupport::Logger)
             @shift_age = shift_age
             @shift_size = shift_size || 1_048_576
             @mutex = Mutex.new
+            @closed = false
             @io = open_file
           end
 
           def <<(str)
             data = str.to_s
             @mutex.synchronize do
+              return self if @closed
               @io = open_file if @io.nil? || @io.closed?
               rotate_if_needed(data.bytesize)
               @io << data
@@ -487,6 +489,7 @@ if defined?(ActiveSupport::Logger)
           def write(str)
             data = str.to_s
             @mutex.synchronize do
+              return 0 if @closed
               @io = open_file if @io.nil? || @io.closed?
               rotate_if_needed(data.bytesize)
               @io.write(data)
@@ -494,7 +497,10 @@ if defined?(ActiveSupport::Logger)
           end
 
           def close
-            @mutex.synchronize { @io.close unless @io.nil? || @io.closed? }
+            @mutex.synchronize do
+              @closed = true
+              @io.close unless @io.nil? || @io.closed?
+            end
           end
 
           private

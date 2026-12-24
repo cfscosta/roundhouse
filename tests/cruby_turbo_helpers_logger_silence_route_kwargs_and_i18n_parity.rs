@@ -290,6 +290,15 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
       ensure
         rec_logger.close
       end
+
+      # Explicitly closed rotating logger stays closed and does not recreate a removed file.
+      closed_path = File.join(dir, "closed.log")
+      closed_logger = ActiveSupport::Logger.new(closed_path, 2, 32)
+      closed_logger.info("before_close")
+      closed_logger.close
+      File.delete(closed_path)
+      closed_logger.info("after_close")
+      refute File.exist?(closed_path)
     end
   end
 
