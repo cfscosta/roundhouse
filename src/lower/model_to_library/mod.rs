@@ -1392,6 +1392,17 @@ fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<E
                 ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
                 _ => continue,
             };
+            if side == MethodReceiver::Instance {
+                for copy in aliases_copying(model, idx, name) {
+                    for m in methods.iter_mut().filter(|m| m.receiver == side && m.name.as_str() == copy) {
+                        m.visibility = visibility;
+                    }
+                }
+                // Not left to the spans below: the accessor may be emitted under the earlier `def`'s.
+                if (idx + 1..model.body.len()).any(|i| markers::body_item_accessor_methods_at(model, i).iter().any(|n| n == name)) {
+                    continue;
+                }
+            }
             let later_methods: Vec<crate::span::Span> = model.body[idx + 1..]
                 .iter()
                 .enumerate()
@@ -1446,6 +1457,45 @@ fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<E
         }
     }
     unmatched_calls
+}
+
+/// The names an `alias` after `model.body[marker]` copies `name` to, chained
+/// ones included. Ruby copies the visibility in effect at the alias, so not one
+/// after `name` was defined again, nor one that is itself defined again later.
+fn aliases_copying<'a>(model: &'a Model, marker: usize, name: &'a str) -> Vec<&'a str> {
+    let mut held = vec![name];
+    for (idx, item) in model.body.iter().enumerate().skip(marker + 1) {
+        match item {
+            crate::dialect::ModelBodyItem::Alias { new, old, .. } => {
+                let copies = held.contains(&old.as_str());
+                held.retain(|n| *n != new.as_str());
+                if copies {
+                    held.push(new.as_str());
+                }
+            }
+            crate::dialect::ModelBodyItem::Method { method, .. } if method.receiver == MethodReceiver::Instance => {
+                // Not only `Alias` items: `alias_method` of a `def` in this body is a copy of it already, with its body's span.
+                let copies = !method.body.span.is_synthetic()
+                    && model.body[..idx].iter().any(|earlier| {
+                        matches!(earlier, crate::dialect::ModelBodyItem::Method { method: source, .. }
+                            if source.receiver == MethodReceiver::Instance
+                                && source.name != method.name
+                                && source.body.span == method.body.span
+                                && held.contains(&source.name.as_str()))
+                    });
+                held.retain(|n| *n != method.name.as_str());
+                if copies {
+                    held.push(method.name.as_str());
+                }
+            }
+            _ => {
+                let declared = markers::body_item_accessor_methods_at(model, idx);
+                held.retain(|n| !declared.iter().any(|d| d == n));
+            }
+        }
+    }
+    held.retain(|n| *n != name);
+    held
 }
 
 /// `(class side, name, visibility)` per name a model's `private :x` gives a

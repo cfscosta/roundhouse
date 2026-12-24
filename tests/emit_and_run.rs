@@ -22517,6 +22517,8 @@ mod namespaced_class_consts;
 
 #[path = "emit_and_run/boolop_precedence.rs"]
 mod boolop_precedence;
+#[path = "emit_and_run/concern_marker_then_copy.rs"]
+mod concern_marker_then_copy;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 
