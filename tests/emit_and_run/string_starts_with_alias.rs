@@ -22,9 +22,21 @@ end
   end
 end
 "##)
+        .write("app/models/custom_label.rb", r##"class CustomLabel
+  def starts_with?(prefix)
+    prefix == "Ask"
+  end
+end
+"##)
         .write("app/models/probe.rb", r##"module Probe
   def self.check(label, ok)
     raise "#{label} differs from Rails" unless ok
+  end
+
+  def self.kind(value)
+    return "question" if value&.starts_with?("Ask")
+    return "loud" if value&.ends_with?("!", "?")
+    "plain"
   end
 
   def self.run
@@ -35,6 +47,10 @@ end
     check("starts_with? false", !loud.question?)
     check("ends_with? of several", asked.plain?)
     check("ends_with? true", !loud.plain?)
+    check("untyped prefix", kind("Ask me") == "question")
+    check("untyped suffix", kind("Really?") == "loud")
+    check("nil", kind(nil) == "plain")
+    check("custom predicate", kind(CustomLabel.new) == "question")
   end
 end
 "##)
@@ -61,4 +77,13 @@ fn string_starts_with_alias_answers_as_start_with_on_spinel() {
     let run = app().run_spinel_with_db(SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
+}
+
+#[test]
+fn spinel_boot_supplies_string_aliases_for_untyped_receivers() {
+    let (tree, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let boot = std::fs::read_to_string(tree.join("boot.rb")).unwrap();
+    assert!(boot.contains("alias_method :starts_with?, :start_with?"));
+    assert!(boot.contains("alias_method :ends_with?, :end_with?"));
 }

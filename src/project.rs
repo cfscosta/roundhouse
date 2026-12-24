@@ -2008,6 +2008,17 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
         requires.push_str("require_relative \"runtime/active_support_gzip_spinel\"\n");
         sigs.push("active_support_gzip_spinel");
     }
+    // Unknown receivers can be Strings or custom classes. Keep dispatch intact
+    // and declare the lowerer's aliases on String before app classes load.
+    // Spinel's builtin alias pass requires direct class-body declarations.
+    let aliases = crate::lower::string_core_ext::STRING_ALIASES;
+    if own(&|text| aliases.iter().any(|&(name, _)| text.contains(name))) {
+        requires.push_str("class String\n");
+        for (alias, method) in aliases {
+            requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
+        }
+        requires.push_str("end\n");
+    }
     // Not only a dotted call: a class method calls them bare (`descendants.each`); not a word inside another name, nor
     // an assignment (`descendants = …`), though a comparison (`module_parent == Object`) still calls it.
     let names_bare = |text: &str, name: &str| {
