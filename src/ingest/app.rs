@@ -3282,7 +3282,7 @@ end
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
                     }
-                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
+                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())).collect();
                     let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                     splice_test_helpers(&mut tm, &helpers);
                     carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
@@ -3455,7 +3455,7 @@ end
                 // superclass and the modules every test case includes, so
                 // a name they define is not copied over from those.
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
-                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
+                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())).collect();
                 let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                 splice_test_helpers(&mut tm, &helpers);
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
@@ -20082,8 +20082,27 @@ fn collect_test_module_consts(
         }
     }
     for ic in &tm.inner_classes {
+        if let Some(parent) = &ic.parent {
+            let p = parent.0.as_str().trim_start_matches("::");
+            if let Some(first) = p.split("::").next().filter(|s| !s.is_empty()) {
+                needed.insert(Symbol::from(first));
+            }
+            needed.insert(Symbol::from(p));
+        }
+        for inc in &ic.includes {
+            let inc_name = inc.0.as_str().trim_start_matches("::");
+            if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
+                needed.insert(Symbol::from(first));
+            }
+            needed.insert(Symbol::from(inc_name));
+        }
         for m in &ic.methods {
             collect_referenced_names(&m.body, ignored, needed);
+            for p in &m.params {
+                if let Some(d) = &p.default {
+                    collect_referenced_names(d, ignored, needed);
+                }
+            }
         }
         for (_, v) in &ic.constants {
             collect_referenced_names(v, ignored, needed);
@@ -20282,15 +20301,24 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     Ok(SharedTestHelpers { modules: out, nested })
 }
 
+struct IncludedTestHelper {
+    module: crate::ident::ClassId,
+    classes: Vec<LibraryClass>,
+    prepends: Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
+    file_requires: Vec<String>,
+    gem_requires: Vec<String>,
+}
+
 /// Each `test/test_helpers/` or `test/support/` file that is not spliced into
 /// every test case (plus top-level helper modules defined in `test/test_helper.rb`),
-/// as (its top-level module/class, every class the file defines).
+/// as its top-level module/class, every class the file defines, and any
+/// top-level migration/gem requires it relies on.
 fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
     shared: &[LibraryClass],
     test_files: &[PathBuf],
-) -> IngestResult<Vec<(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)>> {
+) -> IngestResult<Vec<IncludedTestHelper>> {
     let mut candidates: Vec<(PathBuf, bool)> = test_helper_dir_files(vfs, dir)?
         .into_iter()
         .map(|f| (f, false))
@@ -20317,7 +20345,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         candidates.extend(root_entries.into_iter().map(|entry| (entry, false)));
     }
     candidates.extend(test_files.iter().map(|f| (f.clone(), true)));
-    let mut out = Vec::new();
+    let mut out: Vec<IncludedTestHelper> = Vec::new();
     for (entry, in_test_folder) in candidates {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         // A test folder's file is a helper only when it holds no test
@@ -20356,8 +20384,19 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                 restore_source_keywords(&mut m.params);
             }
         }
-        let prepends = extract_helper_module_prepends(&source, &entry.display().to_string(), &classes);
-        out.push((top, classes, prepends));
+        let file_str = entry.display().to_string();
+        let prepends = extract_helper_module_prepends(&source, &file_str, &classes);
+        let parsed = ruby_prism::parse(&source);
+        let root = parsed.node();
+        let file_requires = super::test::collect_migration_requires(&root, &file_str);
+        let gem_requires = super::test::collect_gem_requires(&root);
+        out.push(IncludedTestHelper {
+            module: top,
+            classes,
+            prepends,
+            file_requires,
+            gem_requires,
+        });
     }
     // Top-level helper modules defined directly in `test/test_helper.rb`
     // (e.g. `module WithoutStuckSessionRule`) that individual tests `include`.
@@ -20374,7 +20413,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         || name.contains("::")
                         || RAILS_TEST_BASES.iter().any(|(b, _)| *b == name)
                         || shared.iter().any(|s| s.name == lc.name)
-                        || out.iter().any(|(m, _, _)| *m == lc.name)
+                        || out.iter().any(|h| h.module == lc.name)
                     {
                         continue;
                     }
@@ -20382,7 +20421,13 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         restore_source_keywords(&mut m.params);
                     }
                     let top = lc.name.clone();
-                    out.push((top, vec![lc], Vec::new()));
+                    out.push(IncludedTestHelper {
+                        module: top,
+                        classes: vec![lc],
+                        prepends: Vec::new(),
+                        file_requires: Vec::new(),
+                        gem_requires: Vec::new(),
+                    });
                 }
             }
         }
@@ -20598,7 +20643,7 @@ fn extract_helper_module_prepends(
 /// lower cleanly.
 fn carry_included_test_helpers(
     tm: &mut TestModule,
-    helpers: &[(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)],
+    helpers: &[IncludedTestHelper],
 ) {
     let mut ignored = crate::det::HashSet::default();
     let mut referenced_consts = crate::det::HashSet::default();
@@ -20606,7 +20651,14 @@ fn carry_included_test_helpers(
 
     loop {
         let mut grew = false;
-        for (module, classes, prepends) in helpers {
+        for helper in helpers {
+            let IncludedTestHelper {
+                module,
+                classes,
+                prepends,
+                file_requires,
+                gem_requires,
+            } = helper;
             let is_included = tm.includes.contains(module);
             let is_referenced = referenced_consts.contains(&module.0);
             if !is_included && !is_referenced {
@@ -20624,6 +20676,9 @@ fn carry_included_test_helpers(
                     }
                     for inc in &lc.includes {
                         let inc_name = inc.0.as_str().trim_start_matches("::");
+                        if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
+                            referenced_consts.insert(Symbol::from(first));
+                        }
                         referenced_consts.insert(Symbol::from(inc_name));
                     }
                     for m in &lc.methods {
@@ -20644,6 +20699,18 @@ fn carry_included_test_helpers(
             for (model, mod_id, span) in prepends {
                 if !tm.prepends.iter().any(|(m, md, _)| m == model && md == mod_id) {
                     tm.prepends.push((model.clone(), mod_id.clone(), *span));
+                    grew = true;
+                }
+            }
+            for req in file_requires {
+                if !tm.file_requires.contains(req) {
+                    tm.file_requires.push(req.clone());
+                    grew = true;
+                }
+            }
+            for req in gem_requires {
+                if !tm.gem_requires.contains(req) {
+                    tm.gem_requires.push(req.clone());
                     grew = true;
                 }
             }
@@ -21410,7 +21477,17 @@ fn collect_referenced_names(
             methods.insert(name.clone());
         }
         EN::Const { path } => {
+            if let Some(first) = path.first() {
+                let trimmed = first.as_str().trim_start_matches("::");
+                if let Some(head) = trimmed.split("::").next().filter(|s| !s.is_empty()) {
+                    consts.insert(Symbol::from(head));
+                }
+            }
             if let Some(last) = path.last() {
+                let trimmed = last.as_str().trim_start_matches("::");
+                if let Some(tail) = trimmed.rsplit("::").next().filter(|s| !s.is_empty()) {
+                    consts.insert(Symbol::from(tail));
+                }
                 consts.insert(last.clone());
             }
         }

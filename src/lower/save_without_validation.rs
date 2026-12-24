@@ -34,6 +34,10 @@ use crate::ident::Symbol;
 
 // Not every bare `save(validate: false)`: outside a model's own instance method, or on a model defining `save` itself, it is another method that may take the kwarg.
 pub fn apply_bare_model_saves(app: &mut App) {
+    apply_bare_model_saves_for(app, false);
+}
+
+pub fn apply_bare_model_saves_for(app: &mut App, bang_save_after_validation: bool) {
     for model in &mut app.models {
         let own_save = model.methods().any(|m| matches!(m.name.as_str(), "save" | "save!"));
         if own_save {
@@ -43,7 +47,7 @@ pub fn apply_bare_model_saves(app: &mut App) {
             if !matches!(method.receiver, crate::dialect::MethodReceiver::Instance) {
                 continue;
             }
-            rewrite_bare(&mut method.body);
+            rewrite_bare(&mut method.body, bang_save_after_validation);
         }
     }
     // A module only models include, defining no `save` of its own (Devise's `Recoverable`): its bare `save` is the
@@ -89,25 +93,25 @@ pub fn apply_bare_model_saves(app: &mut App) {
             continue;
         }
         for method in lc.methods.iter_mut().filter(|m| matches!(m.receiver, crate::dialect::MethodReceiver::Instance)) {
-            rewrite_bare(&mut method.body);
+            rewrite_bare(&mut method.body, bang_save_after_validation);
         }
     }
 }
 
-fn rewrite_bare(expr: &mut Expr) {
-    expr.node.for_each_child_mut(&mut rewrite_bare);
+fn rewrite_bare(expr: &mut Expr, bang_save_after_validation: bool) {
+    expr.node.for_each_child_mut(&mut |c| rewrite_bare(c, bang_save_after_validation));
     if matches!(&*expr.node, ExprNode::Send { recv: None, .. }) {
-        rewrite_kwarg(expr);
+        rewrite_kwarg(expr, bang_save_after_validation);
     }
 }
 
-pub(crate) fn rewrite_node(expr: &mut Expr) {
+pub(crate) fn rewrite_node_for(expr: &mut Expr, bang_save_after_validation: bool) {
     if matches!(&*expr.node, ExprNode::Send { recv: Some(_), .. }) {
-        rewrite_kwarg(expr);
+        rewrite_kwarg(expr, bang_save_after_validation);
     }
 }
 
-fn rewrite_kwarg(expr: &mut Expr) {
+fn rewrite_kwarg(expr: &mut Expr, bang_save_after_validation: bool) {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, block: None, .. } = &mut *expr.node else {
         return;
@@ -123,9 +127,14 @@ fn rewrite_kwarg(expr: &mut Expr) {
     if !key_is_validate {
         return;
     }
+    let skipped_name = if bang_save_after_validation && method.as_str() == "save!" {
+        "save_after_validation!"
+    } else {
+        "save_after_validation"
+    };
     match &*v.node {
         ExprNode::Lit { value: Literal::Bool { value: false } } => {
-            *method = Symbol::from("save_after_validation");
+            *method = Symbol::from(skipped_name);
             args.clear();
         }
         ExprNode::Lit { value: Literal::Bool { value: true } } => args.clear(),
@@ -143,7 +152,7 @@ fn rewrite_kwarg(expr: &mut Expr) {
             let call = |name: &str| {
                 Expr::new(span, ExprNode::Send { recv: receiver.clone(), method: Symbol::from(name), args: Vec::new(), block: None, parenthesized: true })
             };
-            let skipped = call("save_after_validation");
+            let skipped = call(skipped_name);
             let validated = call(method.as_str());
             let falsy = Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } });
             let cond = Expr::new(span, ExprNode::Send { recv: Some(value), method: Symbol::from("=="), args: vec![falsy], block: None, parenthesized: true });

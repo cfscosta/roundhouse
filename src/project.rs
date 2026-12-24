@@ -2699,6 +2699,39 @@ fn report_paperclip(app: &App, target: BuildTarget) {
     }
 }
 
+/// `dependent: :restrict_with_error` halts `before_destroy` via Ruby's `throw(:abort)`,
+/// which strict target runtimes do not support.
+fn report_restrict_with_error(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in &app.models {
+        for (span, assoc) in model.spanned_associations() {
+            let is_restrict_error = matches!(
+                assoc,
+                crate::dialect::Association::HasMany {
+                    dependent: crate::dialect::Dependent::RestrictWithError,
+                    ..
+                } | crate::dialect::Association::HasOne {
+                    dependent: crate::dialect::Dependent::RestrictWithError,
+                    ..
+                }
+            );
+            if is_restrict_error {
+                emit::diagnostics::report_unsupported(
+                    span,
+                    target.as_str(),
+                    "dependent: :restrict_with_error",
+                    format!(
+                        "`dependent: :restrict_with_error` halts `before_destroy` via `throw(:abort)`, which the {} runtime does not support",
+                        target.as_str()
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
 fn report_optimistic_locking(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -4649,6 +4682,7 @@ fn target_files_inner(
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
     report_optimistic_locking(app, target);
+    report_restrict_with_error(app, target);
     report_activerecord_import(app, target);
     report_paperclip(app, target);
     report_aws_s3(app, target);
@@ -6614,6 +6648,14 @@ fn ruby_family_runtime_files(
         walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
     }
 
+    // Carry raw `config/routes/*.rb` fragments for the Ruby target so code
+    // that inspects drawn route files via `ActionDispatch::Routing::RouteSet#draw`
+    // (`draw :name` against `Rails.application.routes.draw_paths`) finds them.
+    let routes_dir = fixture.join("config/routes");
+    if routes_dir.is_dir() {
+        walk_dir_into(&routes_dir, "config/routes/", &mut files)?;
+    }
+
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
     // real gems (markly / nokogiri / mail) ARE available — main.rb
@@ -6745,6 +6787,7 @@ fn ruby_family_runtime_files(
         &mut files,
     )?;
     apply_database_config_options(&mut files, app);
+    apply_named_routes(&mut files, app);
     apply_seeds_boot_require(&mut files);
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
@@ -6766,7 +6809,7 @@ fn ruby_family_runtime_files(
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
         let body = format!(
-            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    Main.run_endpoint(controller, action, env)\n  end\nend\n"
+            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
         );
         for (path, content) in files.iter_mut() {
             if path == "runtime/gem_middleware.rb" {
@@ -10946,6 +10989,63 @@ fn apply_controller_paths(files: &mut [(String, String)], flat: &[crate::lower::
     let header = format!("module RouteTable\n  CONTROLLER_PATHS = {{ {} }}.freeze\n\n", rows.join(", "));
     for (path, content) in files.iter_mut() {
         if path == "config/routes.rb" && !content.contains("CONTROLLER_PATHS") {
+            *content = content.replacen("module RouteTable\n", &header, 1);
+        }
+    }
+}
+
+/// Add `RouteTable::NAMED_ROUTES` to `config/routes.rb` for CRuby/JRuby trees.
+/// Maps each named route helper stem (`"projects"`, `"edit_project"`, `"root"`)
+/// to `[verb, path_spec, controller_path, action]` so
+/// `Rails.application.routes.named_routes[:name]` exposes real route metadata.
+fn apply_named_routes(files: &mut [(String, String)], app: &App) {
+    let flat = crate::lower::flatten_routes(app);
+    let mut rows = std::collections::BTreeMap::new();
+    for r in &flat {
+        if !r.named || !r.helpers_enabled || r.as_name.is_empty() {
+            continue;
+        }
+        let class = r.controller.0.as_str();
+        let base = class.strip_suffix("Controller").unwrap_or(class);
+        let ctrl_path = if class == "RoundhouseRedirects" || class.is_empty() {
+            String::new()
+        } else {
+            crate::naming::underscore(base)
+        };
+        let verb = match r.method {
+            crate::dialect::HttpMethod::Get => "GET",
+            crate::dialect::HttpMethod::Post => "POST",
+            crate::dialect::HttpMethod::Put => "PUT",
+            crate::dialect::HttpMethod::Patch => "PATCH",
+            crate::dialect::HttpMethod::Delete => "DELETE",
+            crate::dialect::HttpMethod::Head => "HEAD",
+            crate::dialect::HttpMethod::Options => "OPTIONS",
+            crate::dialect::HttpMethod::Any => "ANY",
+        };
+        let spec = if r.source_path.contains("(.:format)") {
+            r.source_path.clone()
+        } else {
+            format!("{}(.:format)", r.source_path)
+        };
+        rows.entry(r.as_name.clone()).or_insert((
+            verb,
+            spec,
+            ctrl_path,
+            r.action.as_str().to_string(),
+        ));
+    }
+    let entries: Vec<String> = rows
+        .iter()
+        .map(|(name, (verb, spec, ctrl, act))| {
+            format!("{name:?} => [{verb:?}, {spec:?}, {ctrl:?}, {act:?}]")
+        })
+        .collect();
+    let header = format!(
+        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n\n",
+        entries.join(", ")
+    );
+    for (path, content) in files.iter_mut() {
+        if path == "config/routes.rb" && !content.contains("NAMED_ROUTES") {
             *content = content.replacen("module RouteTable\n", &header, 1);
         }
     }

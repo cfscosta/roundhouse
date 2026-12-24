@@ -2669,12 +2669,7 @@ module ActiveRecord
     # extracted post-validation half directly.
     def update_attribute(name, value)
       self[name] = value
-      status = false
-      self.class.transaction do
-        status = save_after_validation
-        raise ActiveRecord::Rollback unless status
-      end
-      status
+      save_after_validation
     end
 
     # Rails' `save` runs inside a transaction (`with_transaction_
@@ -2694,7 +2689,7 @@ module ActiveRecord
           # Ahead of valid?, as base.rb's save explains.
           _autosave_belongs_to
           ok = validate ? (context.nil? ? valid? : valid?(context)) : true
-          status = ok ? save_after_validation : false
+          status = ok ? create_or_update : false
         rescue ActiveRecord::RecordInvalid
           # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
           # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
@@ -2703,6 +2698,13 @@ module ActiveRecord
         raise ActiveRecord::Rollback unless status
       end
       status
+    end
+
+    # Rails' persistence hook inside `save`'s transaction so models and
+    # concerns overriding `def create_or_update(...)` (e.g. rescuing
+    # `ActiveRecord::RecordNotUnique`) intercept inserts and updates.
+    def create_or_update
+      _perform_create_or_update
     end
 
     # base.rb's body, frozen as Rails answers `errors.full_messages_for`, empty or not.
@@ -2751,10 +2753,43 @@ module ActiveRecord
       raise RecordInvalid, self
     end
 
+    # Validation-skipping entry point (targeted by `save(validate: false)`
+    # lowering and `update_attribute`): runs `create_or_update` inside a
+    # transaction and rescues `ActiveRecord::RecordInvalid => false`, matching
+    # Rails 8.1 `ActiveRecord::Persistence#save(validate: false)`.
+    def save_after_validation
+      status = false
+      @_save_halted = false
+      self.class.transaction do
+        begin
+          status = create_or_update
+        rescue ActiveRecord::RecordInvalid
+          status = false
+        end
+        raise ActiveRecord::Rollback unless status
+      end
+      status
+    end
+
+    # Validation-skipping bang entry point (`save!(validate: false)`): runs
+    # `create_or_update` inside a transaction, lets `RecordInvalid` raised by
+    # an override propagate (rolling back), and raises `RecordNotSaved` for any
+    # falsy persistence result, matching Rails 8.1 `ActiveRecord::Persistence#save!`.
+    def save_after_validation!
+      @_save_halted = false
+      status = false
+      self.class.transaction do
+        status = create_or_update
+        raise ActiveRecord::Rollback unless status
+      end
+      raise RecordNotSaved.new("Failed to save the record", self) unless status
+      self
+    end
+
     # base.rb's body with each before_* hook able to halt the save, as
     # Rails' before callbacks can; an after_* hook's `throw :abort` is not
     # caught, as in Rails, where it escapes as UncaughtThrowError.
-    def save_after_validation
+    def _perform_create_or_update
       _raise_readonly_record_error if readonly?
       if _halted_by_abort { before_save }
         @_save_halted = true
@@ -2888,6 +2923,21 @@ module ActiveRecord
         done = true
       end
       !done
+    end
+
+    # Records a `dependent: :restrict_with_error` message on `:base`.
+    # Lives on the Ruby/JRuby/Spinel connection reopen (not shared `base.rb`)
+    # because strict targets report `dependent: :restrict_with_error` instead
+    # of emitting Ruby `throw(:abort)` / `ErrorDetail`. The CRuby overlay
+    # overrides this to resolve current-locale I18n and `human_attribute_name`.
+    def _restrict_dependent_destroy_error(_assoc_name, kind, human_record)
+      has_one = kind == "has_one"
+      prefix = has_one ? "Cannot delete record because a dependent " : "Cannot delete record because dependent "
+      suffix = has_one ? " exists" : " exist"
+      msg = prefix + human_record + suffix
+      @errors << msg
+      @error_details << ErrorDetail.new("base", has_one ? "restrict_dependent_destroy.has_one" : "restrict_dependent_destroy.has_many", msg, msg, true, false)
+      nil
     end
 
     # Rails' `touch` runs in a transaction too, and is an update as far

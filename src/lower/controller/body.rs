@@ -1943,7 +1943,23 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                     ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "plain" | "body")))
                 && !entries.iter().any(|(k, _)| matches!(&*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type")));
-            if matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } }) || names_template {
+            // Respect an explicit `format:` / `formats:` option already passed
+            // to `render` / `render_to_string` instead of appending the arm's
+            // default after it (where a trailing duplicate would override it).
+            let has_explicit_format = args.iter().any(|arg| {
+                matches!(&*arg.node, ExprNode::Hash { entries, .. }
+                    if entries.iter().any(|(k, _)| matches!(&*k.node,
+                        ExprNode::Lit { value: Literal::Sym { value } }
+                            if matches!(value.as_str(), "format" | "formats"))))
+            });
+            if !has_explicit_format
+                && (matches!(
+                    &*args[0].node,
+                    ExprNode::Lit {
+                        value: Literal::Sym { .. } | Literal::Str { .. },
+                    }
+                ) || names_template)
+            {
                 let new_args = add_format_kwarg(args, fmt, body.span);
                 ExprNode::Send {
                     recv: None,

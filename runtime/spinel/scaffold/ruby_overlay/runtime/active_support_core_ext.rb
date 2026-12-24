@@ -190,7 +190,7 @@ class Numeric
 end
 
 class SafeString < String
-  def initialize(value)
+  def initialize(value = "")
     super(value)
     @html_safe = true
   end
@@ -338,6 +338,10 @@ class SafeString < String
   rescue ArgumentError
     # C-level Proc has no Ruby binding.
   end
+end
+
+module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
 end
 
 class String
@@ -2654,6 +2658,21 @@ module ActiveSupport
         LOCAL_ENVIRONMENTS.include?(self)
       end
     end
+  end
+
+  # Return a real `TZInfo::Timezone` from `ActiveSupport::TimeZone#tzinfo` on
+  # CRuby when the `tzinfo` gem is available (matching Rails and enabling
+  # scheduling gems such as `et-orbi` / `fugit` that check `is_a?(TZInfo::Timezone)`),
+  # falling back to `ActiveSupport::TimeZoneInfo` when `tzinfo` is absent.
+  if const_defined?(:TimeZone)
+    module TimeZoneTzinfoReal
+      def tzinfo
+        info = super
+        return info unless info.is_a?(ActiveSupport::TimeZoneInfo)
+        info._tzinfo_real || info
+      end
+    end
+    TimeZone.prepend(TimeZoneTzinfoReal)
   end
 
   # Extend `ActiveSupport::TimeZoneInfo` on CRuby with TZInfo period/offset

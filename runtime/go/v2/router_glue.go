@@ -75,12 +75,15 @@ func Router() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		body, status, contentType, location, flash := Dispatch(m.Controller, m.Action, m.PathParams, r)
+		body, status, contentType, location, cacheControl, flash := Dispatch(m.Controller, m.Action, m.PathParams, r)
 		if location != "" {
 			w.Header().Set("Location", location)
 		}
 		if contentType != "" {
 			w.Header().Set("Content-Type", contentType)
+		}
+		if cacheControl != "" {
+			w.Header().Set("Cache-Control", cacheControl)
 		}
 		// Carry the flash the action set into the next request (or clear
 		// it once shown). Set-Cookie is a header, so this must precede

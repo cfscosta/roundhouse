@@ -139,6 +139,7 @@ require_relative "runtime/action_view_form_builder_extras"
 require_relative "runtime/action_view_form_builder"
 require_relative "runtime/action_view_tags"
 require_relative "runtime/active_record"
+require_relative "runtime/active_record_attribute_keys"
 require_relative "runtime/active_record_bang"
 require_relative "runtime/active_record_runtime_macros"
 # `ActiveRecord::Base.connection_db_config`, `connection_pool` and
@@ -405,7 +406,6 @@ require_relative "runtime/action_controller_render_cruby"
 require_relative "runtime/action_controller_turbo_stream_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
-require_relative "runtime/active_record_attribute_keys"
 require_relative "runtime/active_record_migration_cruby"
 require_relative "runtime/route_helpers_routes"
 # Rails 8.1.4 `send_data(filename:)`: the Content-Disposition escaping
@@ -710,6 +710,16 @@ if defined?(RouteHelpers)
       ActionView::ViewHelpers.current_page?(*args, **kwargs, &block)
     end
 
+    def t(*args, **kwargs, &block)
+      ActionView::ViewHelpers.t(*args, **kwargs, &block)
+    end
+    alias_method :translate, :t
+
+    def l(*args, **kwargs)
+      ActionView::ViewHelpers.l(*args, **kwargs)
+    end
+    alias_method :localize, :l
+
     def method_missing(name, *args, **kwargs, &block)
       if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
         RouteHelpers.public_send(name, *args, **kwargs, &block)
@@ -759,6 +769,24 @@ if defined?(RouteHelpers)
       mod.extend(rh_helper_routes)
     rescue FrozenError
       nil
+    end
+  end
+end
+
+if defined?(ActionController::Base) && !ActionController::Base.respond_to?(:logger=)
+  class ActionController::Base
+    def self.logger
+      return @logger if instance_variable_defined?(:@logger)
+      return superclass.logger if superclass.respond_to?(:logger) && superclass != Object
+      defined?(::Rails) && ::Rails.respond_to?(:logger) ? ::Rails.logger : nil
+    end
+
+    def self.logger=(value)
+      @logger = value
+    end
+
+    def logger
+      self.class.logger
     end
   end
 end

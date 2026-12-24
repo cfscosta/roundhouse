@@ -3528,13 +3528,43 @@ impl<'a> BodyTyper<'a> {
                 }
                 // `[] + [h]` is an Array of `h`: when the receiver's
                 // element is empty or not yet known, `+`, `|` and
-                // `concat` take the argument's. A known receiver element
-                // keeps answering for the result, as before.
+                // `concat` take the argument's. When concatenating arrays of
+                // unrelated classes (`[ModelA] + [WrapperB]`), keep the union
+                // so downstream calls do not assume every element is `ModelA`.
                 if let ("+" | "|" | "concat", [other]) = (method.as_str(), args) {
-                    if let (Ty::Var { .. } | Ty::Bottom, Some(Ty::Array { elem: other })) =
-                        (elem, &other.ty)
-                    {
-                        return Ty::Array { elem: other.clone() };
+                    if let Some(Ty::Array { elem: other_elem }) = &other.ty {
+                        if matches!(elem, Ty::Var { .. } | Ty::Bottom) {
+                            return Ty::Array { elem: other_elem.clone() };
+                        }
+                        if let (
+                            Ty::Class { id: left_id, .. },
+                            Ty::Class { id: right_id, .. },
+                        ) = (elem, other_elem.as_ref())
+                            && left_id != right_id
+                        {
+                            let mut cur = self.classes().get(right_id).and_then(|c| c.parent.as_ref());
+                            let mut right_inherits_left = false;
+                            let mut depth = 0;
+                            while let Some(pid) = cur {
+                                if pid == left_id {
+                                    right_inherits_left = true;
+                                    break;
+                                }
+                                depth += 1;
+                                if depth > 16 {
+                                    break;
+                                }
+                                cur = self.classes().get(pid).and_then(|c| c.parent.as_ref());
+                            }
+                            if !right_inherits_left {
+                                return Ty::Array {
+                                    elem: std::sync::Arc::new(union_of(
+                                        elem.clone(),
+                                        other_elem.as_ref().clone(),
+                                    )),
+                                };
+                            }
+                        }
                     }
                 }
                 // `Model.where(..).friendly` (friendly_id): only on a

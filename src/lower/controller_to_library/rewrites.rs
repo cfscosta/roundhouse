@@ -5465,12 +5465,13 @@ fn rewrite_expect(
 ) -> Expr {
     if args.len() == 1 {
         let arg = &args[0];
-        // Single-symbol ID form (`params.expect(:id)`, `params.expect(:article_id)`) → @params[:sym].to_i.
-        // On CRuby/JRuby (where `Hash#expect` is in the overlay), non-ID scalars (`params.expect(:board)`)
-        // stay `@params.expect(:sym)` so they preserve String values and raise ParameterMissing when absent.
-        // Spinel and strict targets keep the legacy `.to_i` lowering for every single-symbol expect.
+        // On CRuby/JRuby (where `Hash#expect` is in the overlay), single-symbol scalar
+        // `params.expect(:sym)` (including `:id` / `:*_id`) stays `@params.expect(:sym)`
+        // so non-integer IDs (ISO dates, domains, slugs) keep their String values and
+        // absent keys raise ActionController::ParameterMissing. Spinel and strict targets
+        // keep the legacy `.to_i` lowering for single-symbol expect.
         if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node
-            && (!preserve_scalar_expect || value.as_str() == "id" || value.as_str().ends_with("_id"))
+            && !preserve_scalar_expect
         {
             return params_index_to_i(value, span);
         }
