@@ -1662,7 +1662,8 @@ pub mod bundle {
         // Not the whole output: its warnings run to hundreds of lines, and a `spin test` lists every test that passed.
         output
             .lines()
-            .filter(|l| !l.contains("warning:") && (l.contains("error") || (l.starts_with("FAIL ") && l.contains('#'))))
+            // Not "error" alone: Spinel refuses a program as `spinel: app/models/a.rb:7: unsupported call`, and the case that wrote the file went unnamed.
+            .filter(|l| !l.contains("warning:") && (l.contains("error") || (l.starts_with("FAIL ") && l.contains('#')) || (l.starts_with("spinel: ") && l.contains(".rb:"))))
             .collect()
     }
 
@@ -1682,6 +1683,38 @@ pub mod bundle {
         lines.iter().any(|l| paths.iter().any(|p| l.contains(p)) || test.as_ref().is_some_and(|t| l.starts_with(t.as_str())))
     }
 
+    /// The program of a build that `scripts` share, each run by its number.
+    pub fn contract(scripts: &[&str]) -> String {
+        let mut contract = String::from("require_relative \"boot\"\n");
+        for (i, script) in scripts.iter().enumerate() {
+            contract.push_str(&case_entry(i, script));
+        }
+        contract
+    }
+
+    /// Which of `scripts` a refusal of their `contract` points into, as `contract.rb:36:` does.
+    pub fn scripts_refused(lines: &[&str], scripts: &[&str]) -> Vec<usize> {
+        let at: Vec<usize> = lines
+            .iter()
+            .filter_map(|l| {
+                let (before, rest) = l.split_once("contract.rb:")?;
+                // Not `app/models/contract.rb`, a file of the app's.
+                (before.is_empty() || before.ends_with([' ', '/']) && !before.contains("app/")).then_some(())?;
+                rest.split(':').next()?.parse().ok()
+            })
+            .collect();
+        let mut end = 1;
+        let mut named = Vec::new();
+        for (i, script) in scripts.iter().enumerate() {
+            let start = end + 1;
+            end += case_entry(i, script).lines().count();
+            if at.iter().any(|line| (start..=end).contains(line)) {
+                named.push(i);
+            }
+        }
+        named
+    }
+
     fn cases_refused<'a>(cases: &[&'a Case], output: &str) -> Vec<&'a Case> {
         let lines = refusal_lines(output);
         let mut shown = lines.clone();
@@ -1689,13 +1722,16 @@ pub mod bundle {
         for line in shown.iter().take(4) {
             eprintln!("spinel bundle refused: {}", line.chars().take(300).collect::<String>());
         }
+        let scripts: Vec<&str> = cases.iter().map(|case| case.script.as_str()).collect();
+        let pointed = scripts_refused(&lines, &scripts);
         let named: Vec<&Case> = cases
             .iter()
-            .filter(|case| {
+            .enumerate()
+            .filter(|(i, case)| {
                 let paths: Vec<&str> = case.edits.iter().filter_map(|e| if let Edit::Write { path, .. } = e { Some(path.as_str()) } else { None }).collect();
-                refusal_names(&lines, &paths, &case.script)
+                pointed.contains(i) || refusal_names(&lines, &paths, &case.script)
             })
-            .copied()
+            .map(|(_, case)| *case)
             .collect();
         // Not a file most of them write: it tells no case from the rest.
         if named.len() * 2 > cases.len() { Vec::new() } else { named }
@@ -1719,10 +1755,7 @@ pub mod bundle {
             Built::Tree(tree) => tree,
             other => return other,
         };
-        let mut contract = String::from("require_relative \"boot\"\n");
-        for (i, case) in cases.iter().enumerate() {
-            contract.push_str(&case_entry(i, &case.script));
-        }
+        let contract = contract(&cases.iter().map(|case| case.script.as_str()).collect::<Vec<_>>());
         let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
             let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
             let flags: Vec<&str> = cases[0].flags.iter().map(String::as_str).collect();

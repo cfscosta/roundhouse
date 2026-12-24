@@ -1453,8 +1453,9 @@ def spinel_toolchain_plan(tests, count=SPINEL_TOOLCHAIN_SHARDS, timings=None, un
         max(
             spinel_makespan([spinel_toolchain_seconds(t, timings) for t in mine], SPINEL_TOOLCHAIN_THREADS)
             + (tail if i == count - 1 else 0),
-            load / SPINEL_TOOLCHAIN_THREADS,
-            most,
+            load / SPINEL_TOOLCHAIN_CORES,
+            # Not its own seconds: the shard's other tests run beside it, and view_component's compile met its deadline there.
+            most * SPINEL_TOOLCHAIN_THREADS / SPINEL_TOOLCHAIN_CORES,
         )
         for i, (mine, load, most) in enumerate(zip(shards, loads, longest))
     ]

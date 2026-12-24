@@ -2305,8 +2305,9 @@ class Results(unittest.TestCase):
         shards, seconds = ci.spinel_toolchain_plan(tests, timings=timings)
         budgets = [ci.spinel_budget(s, ci.SPINEL_TOOLCHAIN_BUDGET, 1) for s in seconds]
         mine = next(k for k, shard in enumerate(shards) if "t00" in shard)
-        self.assertEqual(seconds[mine], 2000)
-        self.assertEqual(budgets[mine], {"budget": 3000, "timeout_minutes": 51})
+        # (beside the shard's other tests it runs at three quarters of its speed)
+        self.assertEqual(round(seconds[mine]), 2667)
+        self.assertEqual(budgets[mine], {"budget": 4000, "timeout_minutes": 68})
         self.assertTrue(all(b["budget"] == ci.SPINEL_TOOLCHAIN_BUDGET for k, b in enumerate(budgets) if k != mine))
 
     def test_a_shards_budget_follows_its_planned_total(self):
@@ -2318,14 +2319,15 @@ class Results(unittest.TestCase):
                 (shard,) = ci.spinel_framework_shards(suites, count=1, timings=timings)
                 planned = 8 * each / ci.SPINEL_FRAMEWORK_PARALLEL
                 self.assertEqual(shard["budget"], max(ci.math.ceil(planned * 1.5), ci.SPINEL_FRAMEWORK_BUDGET))
-        # A toolchain shard ends once its CPU seconds are spread over its threads, as the plan places tests.
+        # A toolchain shard ends once its CPU seconds are spread over its cores, as the plan places tests.
         tests = [f"t{i:02}" for i in range(10)]
         timings = {"toolchain": {t: 600 for t in tests}, "toolchain_cpu": {t: 1000 for t in tests}}
         shards, seconds = ci.spinel_toolchain_plan(tests, count=2, timings=timings)
         self.assertEqual([len(s) for s in shards], [5, 5])
         # (and the last one, tiny_api's gate after them)
-        self.assertEqual(seconds, [5 * 1000 / ci.SPINEL_TOOLCHAIN_THREADS, 5 * 1000 / ci.SPINEL_TOOLCHAIN_THREADS + ci.SPINEL_TOOLCHAIN_TAIL_SECONDS])
-        self.assertEqual(ci.spinel_budget(seconds[0], ci.SPINEL_TOOLCHAIN_BUDGET, 1), {"budget": 1875, "timeout_minutes": 33})
+        tail = ci.SPINEL_TOOLCHAIN_TAIL_SECONDS * ci.SPINEL_TOOLCHAIN_THREADS
+        self.assertEqual(seconds, [5 * 1000 / ci.SPINEL_TOOLCHAIN_CORES, (5 * 1000 + tail) / ci.SPINEL_TOOLCHAIN_CORES])
+        self.assertEqual(ci.spinel_budget(seconds[0], ci.SPINEL_TOOLCHAIN_BUDGET, 1), {"budget": 2500, "timeout_minutes": 43})
         # Each shard's own list is the plan's: the budgets are sized on the tests the shard then runs.
         units = [["t01", "t02", "t03"]]
         for count in (2, ci.SPINEL_TOOLCHAIN_SHARDS):
@@ -2363,7 +2365,9 @@ class Results(unittest.TestCase):
             self.assertGreaterEqual(budget, min(4000 * ci.SPINEL_BUDGET_MARGIN, ci.SPINEL_BUDGET_CAP))
         # Longest first, as the threads start them: a long test listed last would end a wave later.
         timings = {"toolchain": {"a": 1000, "b": 300, "c": 300, "d": 300, "e": 300, "f": 300}}
-        self.assertEqual(ci.spinel_toolchain_plan(list("abcdef"), count=1, timings=timings)[1], [1000 + ci.SPINEL_TOOLCHAIN_TAIL_SECONDS])
+        timings["toolchain_cpu"] = {t: s / 2 for t, s in timings["toolchain"].items()}
+        (planned,) = ci.spinel_toolchain_plan(list("abcdef"), count=1, timings=timings)[1]
+        self.assertEqual(round(planned), 1333)
 
     def test_a_shard_with_one_long_test_takes_others_beside_it(self):
         # On one thread of four it leaves three idle. Not as many as elsewhere where it is what ends last: each slows it.
