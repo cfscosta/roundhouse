@@ -1684,6 +1684,12 @@ module ActiveRecord
         row.each { |name, value| one[name.to_s] = value }
         keyed.push(one)
       end
+      cols = keyed[0].keys
+      keyed.each do |row|
+        unless row.keys.sort == cols.sort
+          raise ArgumentError, "All objects being inserted must have the same keys"
+        end
+      end
       keyed
     end
 
@@ -1815,11 +1821,6 @@ module ActiveRecord
       return Result.new([], 0) if rows.length == 0
       keyed = _string_keyed_rows(rows)
       cols = keyed[0].keys
-      keyed.each do |row|
-        unless row.keys.sort == cols.sort
-          raise ArgumentError, "All objects being inserted must have the same keys"
-        end
-      end
 
       now = _database_now_sql
       stamps = _bulk_stamps(cols, record_timestamps)
