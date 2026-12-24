@@ -1141,6 +1141,64 @@ fn unrenderable_association_joins(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+/// Not left to the type alone: a grouped calculation typed as a Hash checks clean and then raises or answers other keys.
+fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
+    use crate::expr::Literal;
+    let models: HashMap<&crate::ident::ClassId, &crate::dialect::Model> = app.models.iter().map(|m| (&m.name, m)).collect();
+    let literal = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(crate::ident::Symbol::from(value.as_str())),
+        _ => None,
+    };
+    let refusal = |expr: &Expr| -> Option<(&'static str, String)> {
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return None };
+        let name = match method.as_str() {
+            // Lowering's own names for a grouped `sum`, which an emit diagnoses after it.
+            "sum" | "group_sum" | "group_sum_integer" => "sum",
+            "average" => "average",
+            "minimum" => "minimum",
+            "maximum" => "maximum",
+            _ => return None,
+        };
+        let model = match recv.ty.as_ref()?.peel_nilable() {
+            Ty::Relation { of } => *models.get(of)?,
+            Ty::Array { elem } => match &**elem {
+                Ty::Class { id, .. } => *models.get(id)?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let group_args = crate::lower::group_count::group_in_relation_chain(recv)?.group_args;
+        if name == "average" {
+            return Some((name, "no runtime computes a grouped average".to_string()));
+        }
+        let Some(arg) = args.first() else {
+            return Some((name, "it names no column".to_string()));
+        };
+        if name != "sum"
+            && let Some(column) = literal(arg)
+            && !column.as_str().contains('.')
+            && !model.attributes.fields.is_empty()
+            && !model.attributes.fields.contains_key(&column)
+        {
+            return Some((name, format!("`{column}` is not a column of `{}`", model.name.0)));
+        }
+        let label = group_args.iter().filter_map(literal).find(|column| model.enums.contains_key(column))?;
+        Some((name, format!("Rails keys the Hash by the labels of the enum `{label}`, and the runtime by its stored values")))
+    };
+    fn visit(expr: &Expr, refusal: &dyn Fn(&Expr) -> Option<(&'static str, String)>, out: &mut Vec<Diagnostic>) {
+        if !expr.span.is_synthetic()
+            && let Some((name, why)) = refusal(expr)
+        {
+            out.push(Diagnostic::unsupported(expr.span, None, format!("grouped {name}").as_str(), why));
+        }
+        expr.node.for_each_child(&mut |child| visit(child, refusal, out));
+    }
+    let mut out = Vec::new();
+    crate::lower::for_each_emit_body_ref(app, &mut |body| visit(body, &refusal, &mut out));
+    out
+}
+
 /// A `turbo_refresh_method_tag` / `turbo_refresh_scroll_tag` in a
 /// template that the view lowering can't fold to its `<meta>` element
 /// (`lower::view::turbo_refresh_tag_form` gives the reason). No runtime
@@ -1706,6 +1764,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(unrenderable_association_joins(app));
     out.extend(unlowered_simple_format(app));
     out.extend(unlowered_turbo_refresh_tags(app));
+    out.extend(unanswered_grouped_calculations(app));
     out.extend(controller_shadowed_view_helpers(app));
     out.extend(link_to_if_params_shadowing_nested_locals(app));
     out.extend(devise_refusals(app));
