@@ -2011,8 +2011,8 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     // Unknown receivers can be Strings or custom classes. Keep dispatch intact
     // and declare the lowerer's aliases on String before app classes load.
     // Spinel's builtin alias pass requires direct class-body declarations.
-    let aliases = crate::lower::string_core_ext::STRING_ALIASES;
-    if own(&|text| aliases.iter().any(|&(name, _)| text.contains(name))) {
+    let mut aliases = crate::lower::string_core_ext::remaining_string_aliases(app).peekable();
+    if aliases.peek().is_some() {
         requires.push_str("class String\n");
         for (alias, method) in aliases {
             requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));

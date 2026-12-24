@@ -49,6 +49,7 @@ end
     check("ends_with? true", !loud.plain?)
     check("untyped prefix", kind("Ask me") == "question")
     check("untyped suffix", kind("Really?") == "loud")
+    check("neither", kind("ordinary") == "plain")
     check("nil", kind(nil) == "plain")
     check("custom predicate", kind(CustomLabel.new) == "question")
   end
@@ -86,4 +87,34 @@ fn spinel_boot_supplies_string_aliases_for_untyped_receivers() {
     let boot = std::fs::read_to_string(tree.join("boot.rb")).unwrap();
     assert!(boot.contains("alias_method :starts_with?, :start_with?"));
     assert!(boot.contains("alias_method :ends_with?, :end_with?"));
+}
+
+#[test]
+fn spinel_only_installs_predicates_still_called_after_lowering() {
+    let source = r#"class Probe
+  def self.call(value)
+    value&.starts_with?("Ask")
+  end
+
+  def ends_with?(suffix)
+    suffix == "ends_with?"
+  end
+end
+"#;
+    let boot = |src: &str| {
+        let (tree, errors) = emit_and_run::empty_app()
+            .write("app/models/probe.rb", src)
+            .emit(roundhouse::project::BuildTarget::Spinel);
+        assert!(errors.is_empty(), "{errors:#?}");
+        std::fs::read_to_string(tree.join("boot.rb")).unwrap()
+    };
+    let mixed = boot(source);
+    assert!(mixed.contains("alias_method :starts_with?, :start_with?"));
+    assert!(!mixed.contains("alias_method :ends_with?"));
+
+    // A known String is lowered to the core method. The definition
+    // and literal above alone must not trigger either alias.
+    let typed = boot(&source.replace("value&.", r#""Ask me"."#));
+    assert!(!typed.contains("alias_method :starts_with?"));
+    assert!(!typed.contains("alias_method :ends_with?"));
 }

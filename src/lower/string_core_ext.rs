@@ -320,7 +320,25 @@ pub(crate) fn rewrite_fused_node(expr: &mut Expr) -> bool {
 /// ActiveSupport's underscore-style aliases of a String's own predicates.
 /// A known String uses the core method on the same receiver. Untyped
 /// calls retain normal dispatch through the Ruby-family String aliases.
-pub(crate) const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
+const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
+
+/// Calls left after grounding still dispatch on the original receiver.
+/// Look at sends, so a method declaration or a string literal cannot
+/// introduce a new method on String in an unrelated program.
+pub(crate) fn remaining_string_aliases(app: &App) -> impl Iterator<Item = (&'static str, &'static str)> {
+    fn visit(expr: &Expr, used: &mut [bool]) {
+        if let ExprNode::Send { recv: Some(_), method, .. } = &*expr.node {
+            for (slot, (alias, _)) in used.iter_mut().zip(STRING_ALIASES) {
+                *slot |= method.as_str() == *alias;
+            }
+        }
+        expr.node.for_each_child(&mut |child| visit(child, used));
+    }
+
+    let mut used = [false; STRING_ALIASES.len()];
+    crate::lower::for_each_emit_body_ref(app, &mut |body| visit(body, &mut used));
+    STRING_ALIASES.iter().copied().zip(used).filter_map(|(pair, needed)| needed.then_some(pair))
+}
 
 fn rewrite_alias(expr: &mut Expr) -> bool {
     let ExprNode::Send { recv: Some(receiver), method, block: None, .. } = &mut *expr.node else {
