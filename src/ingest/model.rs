@@ -610,16 +610,42 @@ pub(super) fn ingest_model_with_enum_constants(
                 let consts = if spliced { &hook_consts } else { &class_consts };
                 // `LEAD_IN, OLD_AFTER = 4 * 30, 2.weeks`: one constant write per target.
                 let writes = if spliced { Ok(None) } else { multi_constants.constant_writes(stmt, file) };
-                let items = match writes {
-                    Ok(Some(writes)) => {
-                        let mut leading = leading;
-                        Ok(writes
-                            .into_iter()
-                            .map(|expr| ModelBodyItem::Unknown { expr, leading_comments: std::mem::take(&mut leading), leading_blank_line: false })
-                            .collect())
+                let items = if let Some(cw) = stmt.as_constant_write_node()
+                    && let Some((left, exclusive, _)) = super::visibility::endless_range_bare_marker(&stmt)
+                {
+                    let begin = left.as_ref().map(|n| ingest_expr(n, file)).transpose();
+                    begin.map(|begin| {
+                        let range = Expr::new(
+                            super::util::node_span(&cw.value(), file),
+                            ExprNode::Range { begin, end: None, exclusive },
+                        );
+                        let assign = Expr::new(
+                            super::util::node_span(&stmt, file),
+                            ExprNode::Assign {
+                                target: crate::expr::LValue::Const {
+                                    path: vec![Symbol::from(constant_id_str(&cw.name()))],
+                                },
+                                value: range,
+                            },
+                        );
+                        vec![ModelBodyItem::Unknown {
+                            expr: assign,
+                            leading_comments: leading,
+                            leading_blank_line: false,
+                        }]
+                    })
+                } else {
+                    match writes {
+                        Ok(Some(writes)) => {
+                            let mut leading = leading;
+                            Ok(writes
+                                .into_iter()
+                                .map(|expr| ModelBodyItem::Unknown { expr, leading_comments: std::mem::take(&mut leading), leading_blank_line: false })
+                                .collect())
+                        }
+                        Ok(None) => ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts),
+                        Err(err) => Err(err),
                     }
-                    Ok(None) => ingest_model_body_items(&stmt, &owner, file, leading, Some(&mut class_attr_defaults), consts),
-                    Err(err) => Err(err),
                 };
                 CLASSIFYING_MODEL_BODY.with(|c| c.set(was));
                 items
