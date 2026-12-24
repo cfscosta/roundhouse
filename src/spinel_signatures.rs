@@ -25,7 +25,7 @@ fn table(text: &str) -> HashMap<Method, HashSet<Slot>> {
 }
 
 /// Take the listed types out of every signature file of the tree.
-pub(crate) fn loosen(files: &mut [(String, String)]) {
+pub fn loosen(files: &mut [(String, String)]) {
     for (path, text) in files.iter_mut() {
         if path.starts_with("runtime/") && path.ends_with(".rbs")
             && let Some(loosened) = loosened(text, &TABLE)
