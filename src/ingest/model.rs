@@ -66,6 +66,18 @@ pub(super) fn ingest_model_with_enum_constants(
     model_bases: &super::library_class::ModelBases,
 ) -> IngestResult<Option<Model>> {
     super::sources::register(file, &String::from_utf8_lossy(source));
+    ingest_registered_model(source, file, schema, prefixes, base_prefixes, enum_constants, model_bases)
+}
+
+fn ingest_registered_model(
+    source: &[u8],
+    file: &str,
+    schema: &Schema,
+    prefixes: &TablePrefixes,
+    base_prefixes: &TablePrefixes,
+    enum_constants: &EnumConstants,
+    model_bases: &super::library_class::ModelBases,
+) -> IngestResult<Option<Model>> {
     let result = super::prism::parse(source, file);
     let root = result.node();
     // Scope-aware: a model declared as `module Admin; class Report`
@@ -158,6 +170,9 @@ pub(super) fn ingest_model_with_enum_constants(
     };
 
     let attributes = if let Some(table) = schema.tables.get(&Symbol::from(table_name.as_str())) {
+        if let Some(settled) = class.body().and_then(|body| super::schema_conditions::settled(source, body, table)) {
+            return ingest_registered_model(&settled, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
+        }
         row_from_table(table)
     } else {
         Row::closed()

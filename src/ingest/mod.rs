@@ -66,6 +66,7 @@ pub(crate) mod source_gem_autoload;
 mod metal_actions;
 mod uncalled_definers;
 mod job_class_lookup;
+mod schema_conditions;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
