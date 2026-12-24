@@ -325,6 +325,9 @@ jobs:
                 target/debug/emit_preview --target \"\$target\" fixtures/real-blog >/dev/null
               done
             "
+      # Not in build-roundhouse, which the Campfire jobs wait for: nothing waits for this job but the summary.
+      - name: The memory-census build compiles
+        run: cargo check --locked --bin roundhouse --features memory-census
       - name: Record actual successful execution
         id: execution
         if: success() && steps.reuse.outputs.eligible == 'true' && steps.build.outcome == 'success' && steps.check.outcome == 'success'
