@@ -21,6 +21,14 @@ module ActiveSupport
     nil
   end
 
+  # String#to_date. A request parameter comes as whatever the request held.
+  def self.string_to_date(value)
+    raise NoMethodError, "undefined method 'to_date' for #{value.nil? ? "nil" : "an instance of #{value.class}"}" unless value.is_a?(String)
+    text = value.to_s
+    return nil if text.match?(/\A[[:space:]]*\z/)
+    Date.parse(text, false)
+  end
+
   # ActiveSupport::TimeZone#strptime (`Time.zone.strptime`): the format's fields read in the app's zone.
   def self.zone_strptime(str, format)
     parts = Date._strptime(str, format)

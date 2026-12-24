@@ -2106,6 +2106,9 @@ impl<'a> BodyTyper<'a> {
                 if method.as_str() == "in_time_zone" {
                     return unknown();
                 }
+                if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() {
+                    return Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() };
+                }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
         }
@@ -3717,6 +3720,10 @@ impl<'a> BodyTyper<'a> {
                     unknown()
                 }
             }
+            // nil for a blank one (`lower::time_calendar`).
+            Some(Ty::Str) if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() => self
+                .lookup_string_instance(method)
+                .unwrap_or_else(|| Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() }),
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
@@ -4192,7 +4199,8 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
     let accepts = |actual: Option<&Ty>, expected: &Ty| match actual {
         None | Some(Ty::Var { .. } | Ty::Untyped) => true,
         // Not only an exact String: a request parameter's other arms (nil, an Array, nested params) raise in Rails too, as `Time.parse` accepts.
-        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.contains(&Ty::Str),
+        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.iter().any(|v| *v == Ty::Str || is_param_value(v)),
+        Some(actual) if *expected == Ty::Str && is_param_value(actual) => true,
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
     Some(if args.len() <= expected.len()
@@ -5889,6 +5897,10 @@ pub(super) fn params_as_hash() -> Ty {
 
 /// The request-params value a nested read answers: a scalar, a hash or an array, whichever the request carried.
 pub(crate) const PARAM_VALUE: &str = "Roundhouse::ParamValue";
+
+fn is_param_value(ty: &Ty) -> bool {
+    matches!(ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE)
+}
 
 pub(crate) fn param_value_ty() -> Ty {
     Ty::Class { id: crate::ident::ClassId(Symbol::from(PARAM_VALUE)), args: vec![].into() }

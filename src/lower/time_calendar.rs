@@ -130,6 +130,11 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         rewrite_date_value(expr, &recv, &method_name, &call_args);
         return;
     }
+    if method.as_str() == "to_date" && args.is_empty() && may_be_string(r) {
+        *expr.node = active_support_call("string_to_date", vec![r.clone()]);
+        expr.ty = Some(Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() });
+        return;
+    }
     if !is_time_value(r) {
         return;
     }
@@ -809,6 +814,19 @@ fn is_time_zone_send(e: &Expr) -> bool {
 }
 
 // Not every `Time`-typed receiver: the `Time` constant and `Time.zone` flatten onto the same type as a Time value.
+/// A String, or a request parameter: its other shapes raise in the runtime, as in Rails.
+fn may_be_string(e: &Expr) -> bool {
+    let param = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "ActionController::Parameters" | crate::analyze::PARAM_VALUE));
+    match &e.ty {
+        Some(Ty::Str) => true,
+        Some(Ty::Union { variants }) => {
+            variants.iter().any(|v| *v == Ty::Str || param(v)) && !variants.iter().any(|v| matches!(v, Ty::Date | Ty::Time | Ty::Untyped))
+        }
+        Some(ty) => param(ty),
+        None => false,
+    }
+}
+
 fn is_time_value(e: &Expr) -> bool {
     if is_time_const(e) || is_time_zone_send(e) {
         return false;
