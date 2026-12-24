@@ -535,6 +535,11 @@ pub struct AssocScopedMethod {
     pub creates: bool,
     /// The body queries at implicit self — [`rewrite_assoc_scope_body`].
     pub queries: bool,
+    /// Private class method reached only via implicit self from a scope or
+    /// another registered class method: receives `__rel` on internal calls,
+    /// but is never exposed as a public Relation delegate or rewritten from
+    /// an external `relation.method` call site.
+    pub is_private: bool,
 }
 
 /// Constructors a class-method body roots at implicit self. `build` is
@@ -942,10 +947,11 @@ pub fn survey_assoc_class_methods(
             None => (target.clone(), name.clone()),
         })
         .collect();
+    let mut implicit_demand: HashSet<(ClassId, Symbol)> = HashSet::default();
     for model in &app.models {
         for item in &model.body {
             if let ModelBodyItem::Scope { scope, .. } = item {
-                collect_implicit_self_sends(&scope.body, &model.name, &mut model_demand);
+                collect_implicit_self_sends(&scope.body, &model.name, &mut implicit_demand);
             }
             // A uniqueness condition's bare class method runs on the relation the lowering hands it, as a scope's does.
             if let ModelBodyItem::Validation { validation, .. } = item {
@@ -967,8 +973,14 @@ pub fn survey_assoc_class_methods(
         }
     }
     loop {
-        let (mut reg, declined) =
-            build_assoc_class_methods(&app.models, assocs, scopes, &demand, &model_demand);
+        let (mut reg, declined) = build_assoc_class_methods_with_implicit(
+            &app.models,
+            assocs,
+            scopes,
+            &demand,
+            &model_demand,
+            &implicit_demand,
+        );
         // A callee found only at implicit self needs the relation only
         // when its body uses it. A helper that neither queries nor
         // creates (campfire's `match_terms`, which quotes search words)
@@ -978,11 +990,12 @@ pub fn survey_assoc_class_methods(
             per_model.retain(|name, entry| {
                 entry.creates
                     || entry.queries
-                    || explicit_demand.contains(&(model.clone(), name.clone()))
+                    || (!entry.is_private
+                        && explicit_demand.contains(&(model.clone(), name.clone())))
             });
         }
         reg.retain(|_, per_model| !per_model.is_empty());
-        let before = model_demand.len();
+        let before = implicit_demand.len();
         for model in &app.models {
             let Some(per_model) = reg.get(&model.name) else { continue };
             for item in &model.body {
@@ -990,12 +1003,12 @@ pub fn survey_assoc_class_methods(
                     if method.receiver == crate::dialect::MethodReceiver::Class
                         && per_model.contains_key(&method.name)
                     {
-                        collect_implicit_self_sends(&method.body, &model.name, &mut model_demand);
+                        collect_implicit_self_sends(&method.body, &model.name, &mut implicit_demand);
                     }
                 }
             }
         }
-        if model_demand.len() == before {
+        if implicit_demand.len() == before {
             return (inherit_down(&app.models, reg), declined);
         }
     }
@@ -1122,6 +1135,18 @@ pub fn build_assoc_class_methods(
     demand: &HashSet<(Symbol, Symbol)>,
     model_demand: &HashSet<(ClassId, Symbol)>,
 ) -> (AssocClassMethods, Vec<DeclinedAssocScope>) {
+    let empty_implicit: HashSet<(ClassId, Symbol)> = HashSet::default();
+    build_assoc_class_methods_with_implicit(models, assocs, scopes, demand, model_demand, &empty_implicit)
+}
+
+fn build_assoc_class_methods_with_implicit(
+    models: &[Model],
+    assocs: &AssocRegistry,
+    scopes: &ScopeRegistry,
+    demand: &HashSet<(Symbol, Symbol)>,
+    model_demand: &HashSet<(ClassId, Symbol)>,
+    implicit_demand: &HashSet<(ClassId, Symbol)>,
+) -> (AssocClassMethods, Vec<DeclinedAssocScope>) {
     let mut reg: AssocClassMethods = HashMap::default();
     let mut declined: Vec<DeclinedAssocScope> = Vec::new();
     let mut seen: HashSet<(ClassId, Symbol)> = HashSet::default();
@@ -1147,9 +1172,7 @@ pub fn build_assoc_class_methods(
                 continue;
             }
             let Some((owner_model, method)) = class_method_owner(models, target, mname) else { continue };
-            if method.visibility == crate::dialect::MethodVisibility::Private
-                && !mname.as_str().starts_with("__super")
-            {
+            if method.visibility == crate::dialect::MethodVisibility::Private {
                 continue;
             }
             let target = &owner_model.name;
@@ -1161,7 +1184,12 @@ pub fn build_assoc_class_methods(
                 AssocScopeShape::Takes { creates, queries } => {
                     reg.entry(target.clone()).or_default().insert(
                         mname.clone(),
-                        AssocScopedMethod { params: method.params.clone(), creates, queries },
+                        AssocScopedMethod {
+                            params: method.params.clone(),
+                            creates,
+                            queries,
+                            is_private: false,
+                        },
                     );
                 }
                 AssocScopeShape::Blocked(reason) => declined.push(DeclinedAssocScope {
@@ -1213,6 +1241,7 @@ pub fn build_assoc_class_methods(
                     ],
                     creates: false,
                     queries: true,
+                    is_private: false,
                 },
             );
             continue;
@@ -1220,9 +1249,7 @@ pub fn build_assoc_class_methods(
         // The defining model: `target` itself or an ancestor
         // (`ApplicationRecord`), which then grows the parameter.
         let Some((owner_model, method)) = class_method_owner(models, target, mname) else { continue };
-        if method.visibility == crate::dialect::MethodVisibility::Private
-            && !mname.as_str().starts_with("__super")
-        {
+        if method.visibility == crate::dialect::MethodVisibility::Private {
             continue;
         }
         let target = &owner_model.name;
@@ -1244,13 +1271,84 @@ pub fn build_assoc_class_methods(
                         params: method.params.clone(),
                         creates: false,
                         queries: false,
+                        is_private: false,
                     },
                 );
             }
             AssocScopeShape::Takes { creates, queries } => {
                 reg.entry(target.clone()).or_default().insert(
                     mname.clone(),
-                    AssocScopedMethod { params: method.params.clone(), creates, queries },
+                    AssocScopedMethod {
+                        params: method.params.clone(),
+                        creates,
+                        queries,
+                        is_private: false,
+                    },
+                );
+            }
+            AssocScopeShape::Blocked(reason) => declined.push(DeclinedAssocScope {
+                model: target.clone(),
+                method: mname.clone(),
+                reason,
+            }),
+        }
+    }
+    // Implicit-self callees inside scopes and already-registered class methods:
+    // private helpers stay eligible for internal relation threading (`row_count`,
+    // concern `__super_*` targets) while staying marked `is_private` so they are
+    // never emitted as public Relation delegates or rewritten from external calls.
+    let mut wanted_implicit: Vec<&(ClassId, Symbol)> = implicit_demand.iter().collect();
+    wanted_implicit
+        .sort_by(|a, b| (a.0 .0.as_str(), a.1.as_str()).cmp(&(b.0 .0.as_str(), b.1.as_str())));
+    for (target, mname) in wanted_implicit {
+        if is_relation_chain_method(mname.as_str())
+            || crate::catalog::is_relation_context_builder(mname.as_str())
+        {
+            continue;
+        }
+        if scopes.get(target).is_some_and(|s| s.contains_key(mname)) {
+            continue;
+        }
+        let Some(target_model) = models.iter().find(|m| m.name == *target) else { continue };
+        if matches!(mname.as_str(), "find_by_token_for" | "find_by_token_for!")
+            && !crate::lower::generates_token_for::token_for_decls(target_model).is_empty()
+            && !target_model.body.iter().any(|item| matches!(item,
+                ModelBodyItem::Method { method, .. } if method.name == *mname))
+        {
+            if !seen.insert((target.clone(), mname.clone())) {
+                continue;
+            }
+            reg.entry(target.clone()).or_default().insert(
+                mname.clone(),
+                AssocScopedMethod {
+                    params: vec![
+                        crate::dialect::Param::positional(Symbol::from("purpose")),
+                        crate::dialect::Param::positional(Symbol::from("token")),
+                    ],
+                    creates: false,
+                    queries: true,
+                    is_private: false,
+                },
+            );
+            continue;
+        }
+        let Some((owner_model, method)) = class_method_owner(models, target, mname) else { continue };
+        let target = &owner_model.name;
+        if !seen.insert((target.clone(), mname.clone())) {
+            continue;
+        }
+        let is_private = method.visibility == crate::dialect::MethodVisibility::Private;
+        match assoc_scope_shape(method, target, scopes) {
+            AssocScopeShape::None => {}
+            AssocScopeShape::Takes { creates, queries } => {
+                reg.entry(target.clone()).or_default().insert(
+                    mname.clone(),
+                    AssocScopedMethod {
+                        params: method.params.clone(),
+                        creates,
+                        queries,
+                        is_private,
+                    },
                 );
             }
             AssocScopeShape::Blocked(reason) => declined.push(DeclinedAssocScope {
@@ -3796,7 +3894,7 @@ pub fn mentions_assoc_class_method(
     collect_assoc_method_demand(expr, assocs, scope_names, &mut demand);
     demand
         .iter()
-        .any(|(_, m)| acm.values().any(|per_model| per_model.contains_key(m)))
+        .any(|(_, m)| acm.values().any(|per_model| per_model.get(m).is_some_and(|e| !e.is_private)))
 }
 
 /// True when a model constant starts a Relation chain or a terminal that
@@ -4117,12 +4215,13 @@ impl Ctx<'_> {
     fn scope_params(&self, model: &ClassId, method: &Symbol) -> Option<&Vec<Param>> {
         self.scopes.get(model).and_then(|s| s.get(method))
     }
-    /// The method's own params when it is a class method taking an
+    /// The method's own params when it is a public class method taking an
     /// association scope — `Some` is also the "is registered" answer.
     fn assoc_class_method_params(&self, model: &ClassId, method: &Symbol) -> Option<&Vec<Param>> {
         self.assoc_class_methods
             .get(model)
             .and_then(|s| s.get(method))
+            .filter(|m| !m.is_private)
             .map(|m| &m.params)
     }
     /// A copy of self for args / blocks / non-receiver subtrees.

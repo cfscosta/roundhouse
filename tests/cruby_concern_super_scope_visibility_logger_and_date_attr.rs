@@ -112,6 +112,7 @@ const API_KEY_RB: &str = r#"class ApiKey < ApplicationRecord
     end
 
     def transform_value(x = 1)
+      __rh_super_block = 7
       super
     end
 
@@ -234,6 +235,9 @@ class ConcernSuperScopeLoggerTest < ActionDispatch::IntegrationTest
     Rating.create!(kind: "csat", score: 5)
     Rating.create!(kind: "nps", score: 10)
     assert_equal 1, Rating.summary_count
+    assert_equal 1, Rating.where(score: 5).summary_count
+    assert_equal 0, Rating.where(score: 99).summary_count
+    refute Rating.where(score: 5).respond_to?(:filtered_rows)
 
     # 3. Union receiver (Group | Roster::UnassignedGroup) + relation threading across concern super
     g = Group.create!(name: "Core")

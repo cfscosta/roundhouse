@@ -6154,17 +6154,72 @@ fn splice_concern_class_methods_into_includers(
         false
     };
 
+    fn collect_expr_var_names(e: &crate::expr::Expr, out: &mut HashSet<Symbol>) {
+        match &*e.node {
+            crate::expr::ExprNode::Var { name, .. }
+            | crate::expr::ExprNode::Let { name, .. } => {
+                out.insert(name.clone());
+            }
+            crate::expr::ExprNode::Assign { target, .. }
+            | crate::expr::ExprNode::OpAssign { target, .. } => {
+                if let crate::expr::LValue::Var { name, .. } = target {
+                    out.insert(name.clone());
+                }
+            }
+            crate::expr::ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let crate::expr::LValue::Var { name, .. } = t {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            crate::expr::ExprNode::Lambda {
+                params,
+                rest_param,
+                extra_params,
+                block_param,
+                block_locals,
+                ..
+            } => {
+                for p in params {
+                    out.insert(p.clone());
+                }
+                if let Some(r) = rest_param {
+                    out.insert(r.clone());
+                }
+                for p in extra_params {
+                    out.insert(p.name.clone());
+                }
+                if let Some(b) = block_param {
+                    out.insert(b.clone());
+                }
+                for l in block_locals {
+                    out.insert(l.clone());
+                }
+            }
+            crate::expr::ExprNode::BeginRescue { rescues, .. } => {
+                for c in rescues {
+                    if let Some(v) = &c.binding {
+                        out.insert(v.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| collect_expr_var_names(c, out));
+    }
+
     let build_forwarded = |winner: &crate::dialect::MethodDef| -> Option<(Vec<crate::expr::Expr>, Option<crate::expr::Expr>, Option<Symbol>)> {
         if winner.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super) {
             return None;
         }
-        if winner.has_anonymous_block {
+        if winner.has_anonymous_block || winner.params.iter().any(|p| p.forwarding) {
             return None;
         }
         let bare = calls_bare_super(&winner.body);
         if bare
             && (winner.unsupported_formals.is_some()
-                || winner.params.iter().any(|p| p.forwarding || p.name.as_str().is_empty()))
+                || winner.params.iter().any(|p| p.name.as_str().is_empty()))
         {
             return None;
         }
@@ -6175,7 +6230,7 @@ fn splice_concern_class_methods_into_includers(
         let mut forwarded = Vec::new();
         let mut keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = Vec::new();
         for p in &winner.params {
-            if p.forwarding || p.name.as_str().is_empty() {
+            if p.name.as_str().is_empty() {
                 continue;
             }
             if (p.keyword && p.rest) || p.from_kwrest {
@@ -6200,6 +6255,11 @@ fn splice_concern_class_methods_into_includers(
         let (block, synth_block_param) = if let Some(bp) = winner.block_param.as_ref() {
             (Some(var(&bp.name)), None)
         } else {
+            let mut used: HashSet<Symbol> = winner.params.iter().map(|p| p.name.clone()).collect();
+            collect_expr_var_names(&winner.body, &mut used);
+            for d in winner.params.iter().filter_map(|p| p.default.as_ref()) {
+                collect_expr_var_names(d, &mut used);
+            }
             let bname = (1..64)
                 .map(|i| {
                     Symbol::from(if i == 1 {
@@ -6208,7 +6268,7 @@ fn splice_concern_class_methods_into_includers(
                         format!("__rh_super_block{i}")
                     })
                 })
-                .find(|candidate| !winner.params.iter().any(|p| p.name == *candidate))?;
+                .find(|candidate| !used.contains(candidate))?;
             (Some(var(&bname)), Some(bname))
         };
         Some((forwarded, block, synth_block_param))

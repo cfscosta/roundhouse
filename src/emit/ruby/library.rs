@@ -3915,6 +3915,9 @@ pub(crate) fn emit_relation_scope_delegates(app: &App) -> Option<EmittedFile> {
         let mut names: Vec<&Symbol> = per.keys().collect();
         names.sort_by_key(|n| n.as_str());
         for n in names {
+            if per[n].is_private {
+                continue;
+            }
             let key = n.as_str().to_string();
             if RELATION_BUILTINS.contains(&key.as_str())
                 || by_name.contains_key(&key)

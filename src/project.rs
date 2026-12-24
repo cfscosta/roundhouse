@@ -2922,7 +2922,8 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
             if spinel && ty.as_str() != "date" {
                 continue;
             }
-            let over_column = app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
+            let over_column = !spinel
+                && app.schema.tables.get(&model.table.0).is_some_and(|t| t.columns.iter().any(|c| c.name == *decl.name));
             if over_column || ty.as_str() == "boolean" || !crate::lower::model_to_library::unclaimed::ATTRIBUTE_CASTS.contains(&ty.as_str()) {
                 continue;
             }
@@ -11046,7 +11047,6 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         if matches!(
             name,
             "ActiveSupport::ConfigurationFile"
-                | "ActiveSupport::EnvironmentInquirer"
                 | "Arel::Nodes::Ordering"
                 | "Arel::Nodes::Ascending"
                 | "Arel::Nodes::Descending"
