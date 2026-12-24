@@ -167,3 +167,129 @@ fn enum_validate_options_refuse_unsupported_keys_and_integer_allow_nil() {
     let job = if_app.models.iter().find(|m| m.name.0.as_str() == "Job").unwrap();
     assert!(!job.enum_validated.iter().any(|c| c.as_str() == "stage"));
 }
+
+#[test]
+fn hash_value_enum_folding_respects_load_time_mutations_and_key_identity() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let ingest_job = |extra_files: &[(&str, &str)], model_src: &str| {
+        let mut files = HashMap::from([
+            (PathBuf::from("db/schema.rb"), SCHEMA.as_bytes().to_vec()),
+            (
+                PathBuf::from("app/models/application_record.rb"),
+                b"class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n".to_vec(),
+            ),
+            (PathBuf::from("app/models/job.rb"), model_src.as_bytes().to_vec()),
+        ]);
+        for (path, body) in extra_files {
+            files.insert(PathBuf::from(path), body.as_bytes().to_vec());
+        }
+        roundhouse::ingest::ingest_app_from_tree(files)
+    };
+
+    let stage_labels = |app: &roundhouse::App| -> Vec<String> {
+        let job = app.models.iter().find(|m| m.name.0.as_str() == "Job").unwrap();
+        job.enums
+            .get(&roundhouse::Symbol::from("stage"))
+            .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default()
+    };
+
+    // 1. Executable initializer inside `class << self` mutating H's element refuses stale fold.
+    assert!(
+        ingest_job(
+            &[],
+            r#"class Job < ApplicationRecord
+  H = { a: "draft" }
+  class << self
+    SNAP = H.fetch(:a).replace("live")
+  end
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+        )
+        .is_err(),
+        "singleton-class mutation must refuse stale fold"
+    );
+
+    // 2. Method call in a constant initializer (`WARMED = warmup`) mutating H's element refuses stale fold.
+    assert!(
+        ingest_job(
+            &[],
+            r#"class Job < ApplicationRecord
+  H = { a: "draft" }
+  def self.warmup
+    H.fetch(:a).replace("live")
+  end
+  WARMED = warmup
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+        )
+        .is_err(),
+        "constant-init call mutation must refuse stale fold"
+    );
+
+    // 3. Shared element mutation through `H.values.first.replace("live")` refuses stale fold.
+    assert!(
+        ingest_job(
+            &[],
+            r#"class Job < ApplicationRecord
+  H = { a: "draft" }
+  H.values.first.replace("live")
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+        )
+        .is_err(),
+        "Hash#values element mutation must refuse stale fold"
+    );
+
+    // 4. Colliding constant keys (`A = :same; B = :same`) deduplicate to the last value ("live"),
+    //    while aliased constant keys refuse to fold, and cross-file distinct classes fold cleanly.
+    let colliding_app = ingest_job(
+        &[],
+        r#"class Job < ApplicationRecord
+  A = :same
+  B = :same
+  H = { A => "old", B => "live" }.freeze
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+    )
+    .expect("colliding scalar constant keys should fold to last value");
+    assert_eq!(stage_labels(&colliding_app), vec!["live".to_string()]);
+
+    assert!(
+        ingest_job(
+            &[],
+            r#"class Job < ApplicationRecord
+  class BaseErr < StandardError; end
+  AliasErr = BaseErr
+  H = { BaseErr => "old", AliasErr => "live" }.freeze
+  enum :stage, H.values.index_with(&:itself)
+end
+"#,
+        )
+        .is_err(),
+        "aliased constant keys must refuse fold"
+    );
+
+    let cross_file_app = ingest_job(
+        &[(
+            "app/services/remote/client.rb",
+            "module Remote\n  class Client\n    class AuthFailed < StandardError; end\n    class TimedOut < StandardError; end\n  end\nend\n",
+        )],
+        r#"class Job < ApplicationRecord
+  REASONS = {
+    Remote::Client::AuthFailed => "auth_failed",
+    Remote::Client::TimedOut => "timed_out"
+  }.freeze
+  enum :stage, REASONS.values.index_by(&:itself)
+end
+"#,
+    )
+    .expect("cross-file distinct class keys should fold cleanly");
+    assert_eq!(stage_labels(&cross_file_app), vec!["auth_failed".to_string(), "timed_out".to_string()]);
+}
