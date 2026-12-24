@@ -3308,8 +3308,7 @@ impl Analyzer {
                 }
                 for method in model.methods_mut() {
                     let side = if method.receiver == MethodReceiver::Class { &class_side_ctx } else { &reseeded_ctx };
-                    let mctx = self.seed_method_params(side, &model_name, method, true);
-                    self.body_typer().analyze_method_body(&mut method.body, &mctx);
+                    self.analyze_method_with_defaults(side, &model_name, method, true);
                 }
             }
             self.harvest_one_model(model, &app.schema);
@@ -8650,13 +8649,20 @@ impl Analyzer {
                 if let Some(b) = block {
                     // An eval block's bare sends use its receiver, not the
                     // enclosing method's self. Arguments above still use the caller.
-                    if let Some(r) = recv
-                        && !matches!(&*r.node, ExprNode::SelfRef)
-                        && !matches!(r.ty, Some(Ty::SelfInstance))
-                        && self.body_typer().rebinds_block_self(r.ty.as_ref(), method, r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0)
-                    {
-                        let class_side = r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 || singleton_of(r.ty.as_ref()).is_some();
-                        let owners = r.ty.as_ref().map(eval_block_owners).unwrap_or_default();
+                    // In a class method, `new` builds an instance of the enclosing owner.
+                    let receiver = recv.as_ref().filter(|r| !matches!(&*r.node, ExprNode::SelfRef));
+                    let instance;
+                    let ty = match receiver.and_then(|r| r.ty.as_ref()) {
+                        Some(Ty::SelfInstance) => {
+                            instance = self_class.map(|id| Ty::Class { id: id.clone(), args: vec![].into() });
+                            instance.as_ref()
+                        }
+                        other => other,
+                    };
+                    let class_side = receiver.is_some_and(|r| r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0)
+                        || singleton_of(ty).is_some();
+                    if receiver.is_some() && self.body_typer().rebinds_block_self(ty, method, class_side) {
+                        let owners = ty.map(eval_block_owners).unwrap_or_default();
                         if owners.is_empty() {
                             self.collect_send_sites(b, None, class_side, &HashMap::default(), fwd, None, out);
                         }

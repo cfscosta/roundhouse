@@ -3,7 +3,41 @@
 use roundhouse::{App, ClassId, Ty, analyze::Analyzer, ingest::ingest_app_from_tree};
 
 const SERVICE: &str = r#"
+module CustomEval
+  def class_eval
+    yield
+  end
+end
+
 class Labels
+  def from_extension(value = Article.class_eval { headline(1) }, other: Article.headline(:known))
+    value
+  end
+
+  def headline(n)
+    n
+  end
+
+  def from_string(value = "".instance_exec { annotate(1) })
+    value
+  end
+
+  def annotate(n)
+    n
+  end
+
+  def self.make(value = new.instance_eval { mark(1) }, other: mark(:known))
+    value
+  end
+
+  def mark(n)
+    n
+  end
+
+  def self.mark(n)
+    n
+  end
+
   def heading(value = Formatter.class_eval { heading_for(:top) })
     heading_for(1)
   end
@@ -53,6 +87,21 @@ end
 
 const MODEL: &str = r#"
 class Article < ApplicationRecord
+  extend CustomEval
+  @title = 7
+
+  def self.headline(n)
+    n
+  end
+
+  def self.caption(value = consume(@title))
+    value
+  end
+
+  def self.consume(n)
+    n
+  end
+
   def label
     42
   end
@@ -114,6 +163,10 @@ fn analyzed() -> App {
         ("app/services/labels.rb", SERVICE),
         ("app/services/string.rb", r#"
 class String
+  def instance_exec
+    yield
+  end
+
   def preview
     "".instance_eval { tag(1) }
   end
@@ -181,8 +234,7 @@ fn ordinary_defaults_combine_forwarded_and_literal_evidence() {
     );
 }
 
-#[test]
-fn same_named_default_calls_keep_their_receiver_side() {
+fn assert_label_helpers(name: &str) {
     use roundhouse::dialect::MethodReceiver;
 
     let app = analyzed();
@@ -190,9 +242,19 @@ fn same_named_default_calls_keep_their_receiver_side() {
     // The public parameter map collapses both sides. Each identity
     // method's body exposes the parameter type inferred for that side.
     for (side, expected) in [(MethodReceiver::Instance, Ty::Int), (MethodReceiver::Class, Ty::Sym)] {
-        let tag = labels.methods.iter().find(|m| m.receiver == side && m.name.as_str() == "tag").unwrap();
-        assert_eq!(tag.body.ty, Some(expected), "{side:?}");
+        let helper = labels.methods.iter().find(|m| m.receiver == side && m.name.as_str() == name).unwrap();
+        assert_eq!(helper.body.ty, Some(expected), "{side:?} {name}");
     }
+}
+
+#[test]
+fn same_named_default_calls_keep_their_receiver_side() {
+    assert_label_helpers("tag");
+}
+
+#[test]
+fn new_in_a_class_default_rebinds_to_an_instance() {
+    assert_label_helpers("mark");
 }
 
 #[test]
@@ -234,4 +296,21 @@ fn defaults_do_not_see_later_parameters() {
 fn instance_eval_on_a_string_contributes_to_the_reopened_class() {
     let app = analyzed();
     assert_eq!(param(&app, "String", "tag"), &Ty::Int);
+}
+
+#[test]
+fn model_defaults_use_class_ivars_instead_of_columns() {
+    assert_eq!(param(&analyzed(), "Article", "consume"), &Ty::Int);
+}
+
+#[test]
+fn eval_overridden_on_a_builtin_keeps_lexical_self() {
+    assert_eq!(param(&analyzed(), "Labels", "annotate"), &Ty::Int);
+}
+
+#[test]
+fn eval_overridden_by_an_extension_keeps_lexical_self() {
+    let app = analyzed();
+    assert_eq!(param(&app, "Article", "headline"), &Ty::Sym);
+    assert_eq!(param(&app, "Labels", "headline"), &Ty::Int);
 }

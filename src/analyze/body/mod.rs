@@ -2391,10 +2391,20 @@ impl<'a> BodyTyper<'a> {
     }
 
     pub(super) fn rebinds_block_self(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
-        matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
-            && !self.owns_operator(ty, method, class_object)
-            && !(matches!(ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
-                && self.owns_operator(ty, method, false))
+        if !matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec") {
+            return false;
+        }
+        // An application override that yields keeps the caller's self.
+        match ty {
+            Some(Ty::Union { variants }) => variants.iter().any(|t| self.rebinds_block_self(Some(t), method, class_object)),
+            Some(Ty::Class { id, .. }) => {
+                let target = super::singleton_of(ty).or(ty);
+                !self.app_defines_on_side(target, method, !class_object)
+                    && !(matches!(id.0.as_str(), "Class" | "Module") && self.owns_operator(ty, method, false))
+            }
+            Some(t) => !super::eval_block_owners(t).iter().any(|id| self.declares_instance_method(id, method)),
+            None => true,
+        }
     }
 
     fn owns_operator(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
