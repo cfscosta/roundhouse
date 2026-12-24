@@ -119,6 +119,8 @@ pub(super) enum RegexRecipePart {
 
 #[derive(Default)]
 pub(in crate::ingest) struct EnumConstants {
+    /// What would answer a model's `column_names.include?` otherwise than its table does.
+    pub(in crate::ingest) column_exceptions: crate::ingest::schema_conditions::Exceptions,
     values: crate::det::HashMap<String, EnumConstant>,
     /// [`Names`] of `values`' keys, with how many keys that was: names are
     /// only ever added, so the count says whether it is still current.
@@ -253,6 +255,22 @@ impl EnumConstants {
             pending.extend(edges.get(&owner).into_iter().flatten().cloned());
         }
         std::rc::Rc::new(found)
+    }
+
+    /// `class` and every class and module recorded above it, or None where one of them includes what no source names.
+    pub(in crate::ingest) fn ancestry_of(&self, class: &str) -> Option<crate::det::HashSet<String>> {
+        let ancestry = self.resolved_ancestry(&self.names());
+        let mut pending = vec![class.to_string()];
+        let mut seen = crate::det::HashSet::default();
+        while let Some(owner) = pending.pop() {
+            if ancestry.unknown.contains(&owner) {
+                return None;
+            }
+            if seen.insert(owner.clone()) {
+                pending.extend(ancestry.edges.get(&owner).into_iter().flatten().cloned());
+            }
+        }
+        Some(seen)
     }
 
     fn resolved_ancestry(&self, names: &Names) -> std::rc::Rc<ResolvedAncestry> {

@@ -3119,6 +3119,23 @@ unless Object.method_defined?(:stub)
 end
 "#,
         );
+        if !names.is_empty() {
+            out.push_str("\nclass TestBase\n");
+            for name in &names {
+                let stem = fixture_file_stem(name);
+                writeln!(
+                    out,
+                    "  unless method_defined?(:{stem})\n\
+                     \x20   def {stem}(*names)\n\
+                     \x20     return {name}.public_send(names[0]) if names.length == 1\n\
+                     \x20     names.map {{ |n| {name}.public_send(n) }}\n\
+                     \x20   end\n\
+                     \x20 end"
+                )
+                .unwrap();
+            }
+            out.push_str("end\n");
+        }
     }
     out
 }
