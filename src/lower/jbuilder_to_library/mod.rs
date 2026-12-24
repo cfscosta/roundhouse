@@ -2038,7 +2038,7 @@ fn emit_pairs(
                     "the key, its arguments or its block do not match a lowered shape (options that are not literals or that are only known at run time, a non-literal `set!` key, a block that names its own builder)",
                 ));
             }
-            JbStmt::Unknown if !ctx.late.is_empty() && !mentions_json(src) => {
+            JbStmt::Unknown if !mentions_json(src) => {
                 out.push(rewrite_h_escape(&rewrite_route_helpers(src, ctx)));
             }
             JbStmt::Unknown => {

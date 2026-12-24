@@ -85,6 +85,23 @@ fn a_value_changed_later_renders_as_it_ends() {
     assert_renders(CASES, &[]);
 }
 
+/// A statement that never reaches `json` still runs.
+#[test]
+fn a_statement_beside_the_json_calls_runs() {
+    assert_renders(
+        &[
+            ("before_the_call", "codes = [\"x\"]\ncodes << \"y\"\njson.codes codes\n", r#"{"codes":["x","y"]}"#),
+            ("counted", "n = 0\nn += 1\njson.n n\n", r#"{"n":1}"#),
+            ("counted_in_a_block", "n = 0\njson.rows([5, 6]) do |v|\n  n += v\n  json.n n\nend\njson.total n\n", r#"{"rows":[{"n":5},{"n":11}],"total":11}"#),
+            ("looped", "n = 0\n[1, 2].each { |v| n += v }\njson.n n\n", r#"{"n":3}"#),
+            ("under_a_condition", "codes = []\nif @widget.size\n  codes << 1\nend\njson.codes codes\n", r#"{"codes":[1]}"#),
+            ("on_a_record", "@widget.name = \"zz\"\njson.name @widget.name\n", r#"{"name":"zz"}"#),
+            ("in_a_partial", "json.partial!(\"widgets/counted\", n: 1)\n", r#"{"n":2}"#),
+        ],
+        &[("widgets/_counted", "n += 1\njson.n n\n")],
+    );
+}
+
 #[test]
 fn a_value_changed_from_outside_its_block_is_refused() {
     assert_refused(
