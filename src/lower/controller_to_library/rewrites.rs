@@ -1003,8 +1003,22 @@ pub(super) fn rewrite_render_to_views(
                     // (expr, content_type-to-tag) — html carries None
                     // (text/html is the runtime default).
                     let mut body: Option<(Expr, Option<&str>)> = None;
-                    let mut body_from_html = false;
-                    let mut body_option: Option<Expr> = None;
+                    // Not the last mode written: Rails asks the renderers first, then these in their own order,
+                    // and `action:` only names a template when `template:` does not.
+                    let mode = |key: &str| entries.iter().rev().find_map(|(k, v)| {
+                        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key).then_some(v)
+                    });
+                    let given: Vec<&str> = ["json", "xml", "body", "plain", "html", "template", "action"]
+                        .into_iter().filter(|key| mode(key).is_some()).collect();
+                    let winner = given.first().copied().unwrap_or("");
+                    // The modes it wins over are not sent, but their values are evaluated: one that is not a plain
+                    // read keeps the call as written, as `partial:` beside a body does, which Rails renders instead.
+                    if given.len() > 1
+                        && (given.iter().any(|key| *key != winner && !mode(key).is_some_and(plain_render_value))
+                            || (mode("partial").is_some() && !matches!(winner, "json" | "xml")))
+                    {
+                        return None;
+                    }
                     let mut rest: Vec<(Expr, Expr)> = Vec::new();
                     for (k, v) in entries {
                         let key = match &*k.node {
@@ -1017,6 +1031,7 @@ pub(super) fn rewrite_render_to_views(
                             // own `allow_browser` fallback is `render
                             // template: "sessions/incompatible_browser"`
                             // in campfire. The slash is resolved below.
+                            _ if key != winner && given.contains(&key) => {}
                             "action" | "template" => {
                                 name = render_target_symbol(v);
                                 if name.is_none() {
@@ -1043,15 +1058,11 @@ pub(super) fn rewrite_render_to_views(
                             // (every /u visit) and, had it not raised, a
                             // body escaped that Rails leaves alone.
                             "html" => {
-                                body_from_html = true;
                                 let safe = unwrap_html_safe(v);
                                 let expr = safe.unwrap_or_else(|| html_escape_call(v));
                                 body = Some((expr, None))
                             }
-                            "plain" => {
-                                body_from_html = false;
-                                body = Some((v.clone(), Some("text/plain")))
-                            }
+                            "plain" => body = Some((v.clone(), Some("text/plain"))),
                             "xml" => {
                                 let is_str = matches!(v.ty.as_ref(), Some(Ty::Str))
                                     || matches!(
@@ -1060,7 +1071,6 @@ pub(super) fn rewrite_render_to_views(
                                             | ExprNode::StringInterp { .. }
                                     );
                                 if is_str {
-                                    body_from_html = false;
                                     body = Some((v.clone(), Some("application/xml")));
                                 } else {
                                     let mut d = crate::lower::residue_diagnostic(
@@ -1079,9 +1089,15 @@ pub(super) fn rewrite_render_to_views(
                             // escape and no layout, as `plain:`, under the
                             // response's default type unless the call names
                             // one (an explicit `content_type:` wins below).
-                            // Taken after the loop: Rails picks it before
-                            // `plain:`, `html:` and a template, in any order.
-                            "body" => body_option = Some(v.clone()),
+                            "body" => {
+                                // Rails sends the body as a String (`nil` is "",
+                                // 123 is "123"); only a String is sent as it is,
+                                // anything else keeps the call as written.
+                                if !string_render_body(v) {
+                                    return None;
+                                }
+                                body = Some((v.clone(), Some("text/plain")))
+                            }
                             // Inline `render json: <expr>` — the body is
                             // the JSON encoding of the value. Encoding
                             // happens at runtime (JSON.generate for typed
@@ -1127,31 +1143,9 @@ pub(super) fn rewrite_render_to_views(
                             }
                         }
                     }
-                    // A renderer (`json:`) runs before Rails reads `body:`,
-                    // so beside one the body is not sent. The value is
-                    // still evaluated, so one that is not a plain read
-                    // keeps the call as written.
-                    let json_given = entries.iter().any(|(key, _)| matches!(&*key.node,
-                        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"));
-                    if json_given && body_option.as_ref().is_some_and(|v| !plain_render_value(v)) {
-                        return None;
-                    }
-                    // Beside `json:` and another mode the winner turns on
-                    // how `json:` and that mode are ordered (#2660), which
-                    // this does not model: the call stays as written.
-                    if json_given
-                        && body_option.is_some()
-                        && entries.iter().any(|(key, _)| matches!(&*key.node,
-                            ExprNode::Lit { value: Literal::Sym { value } }
-                                if matches!(value.as_str(), "plain" | "html" | "template" | "action")))
-                    {
-                        return None;
-                    }
-                    let body_option = body_option.filter(|_| !json_given);
-                    let body_wins = body_option.is_some();
                     // Not answered as a string: Rails hands back an html-safe buffer, and no runtime marker carries
-                    // that past a local, so a later `render html:` would escape it again. A winning `body:` is sent instead.
-                    if to_string && body_from_html && !body_wins {
+                    // that past a local, so a later `render html:` would escape it again.
+                    if to_string && winner == "html" {
                         let mut d = crate::lower::residue_diagnostic(
                             "controller_render",
                             "render_to_string_html",
@@ -1163,26 +1157,16 @@ pub(super) fn rewrite_render_to_views(
                         crate::emit::diagnostics::push(d);
                         return None;
                     }
-                    if let Some(v) = body_option {
-                        // The modes it wins over are not sent either, but
-                        // their values are evaluated: one that is not a
-                        // plain read keeps the call as written.
-                        if entries.iter().any(|(key, value)| matches!(&*key.node,
-                            ExprNode::Lit { value: Literal::Sym { value: k } }
-                                if matches!(k.as_str(), "plain" | "html" | "template" | "action"))
-                            && !plain_render_value(value))
-                        {
-                            return None;
+                    // Rails sends `text/html` beside any `html:` that is not nil or false, over the mode that wins,
+                    // the call's own `content_type:` and a type the action set.
+                    let html_type = mode("html").is_some_and(|v| !matches!(&*v.node,
+                        ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } }));
+                    if html_type && (winner != "html" || mode("content_type").is_some_and(plain_render_value)) {
+                        rest.retain(|(key, _)| !matches!(&*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type"));
+                        if let Some((_, tag)) = &mut body {
+                            *tag = Some("text/html");
                         }
-                        // Rails sends the body as a String (`nil` is "",
-                        // 123 is "123"); only a String is sent as it is,
-                        // anything else keeps the call as written.
-                        if !string_render_body(&v) {
-                            return None;
-                        }
-                        body = Some((v, Some("text/plain")));
-                        name = None;
-                        dynamic_template = None;
                     }
                     if entries.iter().any(|(key, _)| matches!(&*key.node,
                         ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"))

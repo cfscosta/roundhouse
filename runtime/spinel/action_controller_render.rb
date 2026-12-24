@@ -28,6 +28,11 @@ module ActionController
       nil
     end
 
+    # The type of a render whose call names none: `type`, unless the action has set one.
+    def rendered_content_type(type)
+      @_content_type_explicit && !@_content_type.to_s.empty? ? @_content_type.to_s : type
+    end
+
     def render_keyword_options(body = nil, status: :ok, content_type: nil, location: nil, json: RENDER_UNSET, plain: RENDER_UNSET, html: RENDER_UNSET, layout: RENDER_UNSET, callback: RENDER_UNSET)
       unless layout.equal?(RENDER_UNSET) || layout == false
         raise ArgumentError, "unknown keyword: :layout"
@@ -69,6 +74,8 @@ module ActionController
           body_text = body.nil? ? "" : body
         end
       end
+      # Rails' `_set_html_content_type`, which a truthy `html:` gets whichever option is sent.
+      content_type = "text/html" if !html.equal?(RENDER_UNSET) && html
       render(body_text, status: status, content_type: content_type, location: location)
     end
 
