@@ -1,6 +1,9 @@
 # frozen_string_literal: true
+require "cgi"
+
 # `Rack::Utils.q_values`, `Rack::Utils.select_best_encoding`, `Rack::Utils.unescape_path`,
-# `Rack::Utils.escape`, `Rack::Utils.secure_compare` and `Rack::Utils::HTTP_STATUS_CODES`, ported from rack 3.2
+# `Rack::Utils.escape_html`, `Rack::Utils.escape`, `Rack::Utils.secure_compare` and
+# `Rack::Utils::HTTP_STATUS_CODES`, ported from rack 3.2
 # (lib/rack/utils.rb) for the trees that have no rack gem to load. The
 # ruby family swaps this file for `require "rack/utils"` (see
 # `project::ruby_runtime_files`), so the gem's own code runs there —
@@ -259,6 +262,13 @@ module Rack
         end
       end
       out.force_encoding("UTF-8")
+    end
+
+    # Rack escapes even marked-safe strings. Spinel bundles CGI, so use
+    # the same implementation as Rack's fallback for ERB::Escape.
+    def self.escape_html(value)
+      escaped = CGI.escapeHTML(value.to_s)
+      escaped
     end
 
     # Rack's `escape`, `URI.encode_www_form_component`: ASCII letters, digits and `*-._` as written, a space as `+`,

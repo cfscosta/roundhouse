@@ -145,15 +145,53 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     type Overrides = crate::det::HashMap<String, crate::det::HashSet<String>>;
     fn visit(app: &App, overrides: &Overrides, expr: &Expr, out: &mut Vec<Diagnostic>) {
         let overridden = |id: &crate::ident::ClassId, m: &str| overrides.get(id.0.as_str()).is_some_and(|o| o.contains(m));
+        let field_id_lowered = |args: &[Expr]| -> bool {
+            if args.is_empty() {
+                return false;
+            }
+            let pos = match args.last().map(|a| &*a.node) {
+                Some(ExprNode::Hash { entries, kwargs: true }) => {
+                    let only_ns = entries.iter().all(|(k, _)| {
+                        matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "namespace")
+                    });
+                    if only_ns { &args[..args.len() - 1] } else { args }
+                }
+                _ => args,
+            };
+            if pos.is_empty()
+                || pos.iter().any(|a| {
+                    matches!(
+                        &*a.node,
+                        ExprNode::Hash { kwargs: true, .. }
+                            | ExprNode::Splat { .. }
+                            | ExprNode::KeywordSplat { .. }
+                    )
+                })
+            {
+                return false;
+            }
+            if app.pins_unresolved_params {
+                return true;
+            }
+            pos.iter().all(|a| {
+                matches!(
+                    &*a.node,
+                    ExprNode::Lit {
+                        value: crate::expr::Literal::Str { .. } | crate::expr::Literal::Sym { .. }
+                    }
+                )
+            })
+        };
         // A builder class of the app's or a gem's own (`builder: MoneyFormBuilder`): a method the lowering does not
         // expand runs on Rails' builder at request time, which the Ruby family's overlay carries and no other tree.
-        if let ExprNode::Send { recv: Some(r), method, .. } = &*expr.node
+        if let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
             && !expr.span.is_synthetic()
             && let Some(Ty::Class { id, .. }) = &r.ty
             && id.0.as_str() != "ActionView::Helpers::FormBuilder"
             && descends_from_form_builder(app, id)
             && !(method.as_str() == "object" || (method.as_str() == "object_name" && app.pins_unresolved_params))
             && (method.as_str() != "index" || overridden(id, "index"))
+            && !(method.as_str() == "field_id" && !overridden(id, "field_id") && field_id_lowered(args))
             && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden(id, method.as_str()))
         {
             out.push(Diagnostic::unsupported(
@@ -171,6 +209,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && !FORM_BUILDER_HANDLED_ELSEWHERE.contains(&method.as_str())
             // Not served on the strict targets: a url-only form's `object_name` binds Rails' FormBuilder, which only the Ruby family's runtime has.
             && !(method.as_str() == "object_name" && app.pins_unresolved_params)
+            && !(method.as_str() == "field_id" && !overridden(id, "field_id") && field_id_lowered(args))
         {
             let base = id.0.as_str() == "ActionView::Helpers::FormBuilder";
             let m = method.as_str();

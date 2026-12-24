@@ -1345,12 +1345,22 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             .and_then(|class| ctx.model_param_keys.get(class))
             .cloned()
             .unwrap_or_else(|| binding.model_name.clone());
+        let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
             &binding.form_local,
             &record_var,
             &model_name,
         );
+        if !overridden.contains("field_id") {
+            rewritten = self::form_with::rewrite_form_field_id_reads(
+                &rewritten,
+                &binding.form_local,
+                &binding.id_prefix,
+                &model_name,
+                ctx.dynamic_form_fields,
+            );
+        }
         rewritten = self::form_with::rewrite_form_index_reads(
             &rewritten,
             &binding.form_local,
@@ -1359,8 +1369,31 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 None => ExprNode::Lit { value: Literal::Nil },
             }),
         );
+        for p in &mut params {
+            if let Some(default) = &mut p.default {
+                *default = self::form_with::rewrite_form_object_reads(
+                    default,
+                    &binding.form_local,
+                    &record_var,
+                    &model_name,
+                );
+                if !overridden.contains("field_id") {
+                    *default = self::form_with::rewrite_form_field_id_reads(
+                        default,
+                        &binding.form_local,
+                        &binding.id_prefix,
+                        &model_name,
+                        ctx.dynamic_form_fields,
+                    );
+                }
+                *default = self::form_with::rewrite_form_index_reads(
+                    default,
+                    &binding.form_local,
+                    &Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+                );
+            }
+        }
         rewritten = fold_defined_form_local(&rewritten, &binding.form_local);
-        let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         let builder = (!overridden.is_empty()).then(|| binding.builder.as_ref().map(|b| {
             Expr::new(Span::synthetic(), ExprNode::Const { path: b.split("::").map(Symbol::from).collect() })
         })).flatten();

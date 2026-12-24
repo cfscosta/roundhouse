@@ -55,6 +55,22 @@ const MODULE_DECLARATIONS: &[&str] = &[
     "cattr_writer",
     "delegate_missing_to",
     "alias_attribute",
+    "autoload",
+    "thread_mattr_accessor",
+    "thread_mattr_reader",
+    "thread_mattr_writer",
+    "thread_cattr_accessor",
+    "thread_cattr_reader",
+    "thread_cattr_writer",
+    "concern",
+    "concerning",
+    "deprecate",
+    "redefine_method",
+    "redefine_singleton_method",
+    "silence_redefinition_of_method",
+    "remove_possible_method",
+    "class_variable_set",
+    "remove_class_variable",
 ];
 
 /// What the pass did, for [`finish`].
