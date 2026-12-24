@@ -118,7 +118,7 @@ fn a_custom_builders_override_of_a_stock_field_is_reported_off_the_ruby_family()
 #[test]
 fn a_builder_chosen_at_render_is_reported() {
     let form = |builder: &str| format!("<%= form_with(model: article{builder}) do |form| %>\n<%= form.text_field :title %>\n<% end %>\n");
-    for builder in [", builder: (article.title ? WrappingFormBuilder : nil)", ", builder: article.title.constantize"] {
+    for builder in [", builder: (article.title ? WrappingFormBuilder : nil)", ", builder: article.title.constantize", ", **{ builder: article.title.constantize }"] {
         let errors = overriding_app().write("app/views/articles/_form.html.erb", &form(builder)).check_errors();
         assert!(errors.iter().any(|e| e.contains("chosen at render")), "{builder}: {errors:#?}");
     }
@@ -126,6 +126,11 @@ fn a_builder_chosen_at_render_is_reported() {
         let errors = overriding_app().write("app/views/articles/_form.html.erb", &form(builder)).check_errors();
         assert!(errors.is_empty(), "{builder}: {errors:#?}");
     }
+    let errors = overriding_app()
+        .write("app/models/transcript.rb", "class Transcript\n  def self.fields(builder:) = builder.to_s\nend\n")
+        .write("app/views/articles/_form.html.erb", "<%= Transcript.fields(builder: article.title) %>\n")
+        .check_errors();
+    assert!(!errors.iter().any(|e| e.contains("chosen at render")), "{errors:#?}");
 }
 
 /// maybe's `StyledFormBuilder` shape: a `class_attribute` whose default is `field_helpers` less some, and a
