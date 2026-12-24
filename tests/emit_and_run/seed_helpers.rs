@@ -74,6 +74,22 @@ fn a_def_inside_a_seeds_block_is_still_refused() {
     assert!(errors.iter().any(|e| e.contains("nested def not supported")), "{errors:?}");
 }
 
+/// `Seeds.<name>` cannot stand for these: `run` is the script's own entry
+/// point, `User.label` has another owner, and a name defined twice answers
+/// by what has run.
+#[test]
+fn a_seeds_def_the_module_cannot_hold_is_still_refused() {
+    for seeds in [
+        "def run\n  puts \"helper\"\nend\nrun\n",
+        "def User.label\n  \"seed\"\nend\nputs User.label\n",
+        "def tag\n  \"first\"\nend\nputs tag\ndef tag\n  \"second\"\nend\nputs tag\n",
+        "if User.exists?\n  def tag\n    \"some\"\n  end\nelse\n  def tag\n    \"none\"\n  end\nend\nputs tag\n",
+    ] {
+        let (_, errors) = app().write("db/seeds.rb", seeds).emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("nested def not supported")), "{seeds}: {errors:?}");
+    }
+}
+
 /// Off the ruby family the helpers are refused, naming the target:
 /// TypeScript's `db/seeds.ts` shadows the helpers' `Seeds` class, and the
 /// SQL seed interpreter the compiled targets use declines a call of one.

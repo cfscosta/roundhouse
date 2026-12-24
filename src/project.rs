@@ -1566,13 +1566,6 @@ fn report_datetime_local_reads(app: &App, target: BuildTarget) {
     }
 }
 
-/// `ActiveSupport::TimeZone` (with `tzinfo`'s `TimeZoneInfo`) is a class
-/// of the ruby family's runtime (`runtime/ruby/active_support_ext.rb`).
-/// Crystal's build of a picker that reads it stops at `undefined constant
-/// ::ActiveSupport::TimeZone` and Go's at `undefined:
-/// ActiveSupportTimeZone_all`, so off the ruby family a `tzinfo` read is
-/// refused rather than emitted. Roda too: it keeps the view's line as
-/// written, and its app loads no ActiveSupport.
 /// `db/seeds.rb`'s own helpers (`def auction(…)` at the top of the
 /// script), lifted into the `Seeds` module beside `Seeds.run`
 /// (`ingest::seed_helpers`). Measured on the ruby family and Spinel;
@@ -1596,6 +1589,13 @@ fn report_seed_helpers(app: &App, target: BuildTarget) {
     }
 }
 
+/// `ActiveSupport::TimeZone` (with `tzinfo`'s `TimeZoneInfo`) is a class
+/// of the ruby family's runtime (`runtime/ruby/active_support_ext.rb`).
+/// Crystal's build of a picker that reads it stops at `undefined constant
+/// ::ActiveSupport::TimeZone` and Go's at `undefined:
+/// ActiveSupportTimeZone_all`, so off the ruby family a `tzinfo` read is
+/// refused rather than emitted. Roda too: it keeps the view's line as
+/// written, and its app loads no ActiveSupport.
 fn report_tzinfo_reads(app: &App, target: BuildTarget) {
     if matches!(
         target,
