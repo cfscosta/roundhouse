@@ -129,7 +129,7 @@ fn two_keys_for_one_column_keep_a_scopes_find_by() {
 /// The rewrite names its receiver twice, in the lookup and in the record
 /// built on a miss. A relation whose condition calls a method, or an
 /// association read off a method's answer, would run that method twice,
-/// so both stay `find_or_initialize_by`.
+/// so both stay `find_or_initialize_by`, and the method is named once.
 #[test]
 fn a_receiver_that_runs_code_keeps_find_or_initialize_by() {
     let body = article_with(
@@ -137,12 +137,13 @@ fn a_receiver_that_runs_code_keeps_find_or_initialize_by() {
          def pointed_draft(act)\n    Score.where(points: next_points).find_or_initialize_by(act: act)\n  end\n\n  \
          def owned_draft(act)\n    some_article.scores.find_or_initialize_by(act: act)\n  end\n",
     );
-    for marker in ["self.next_points", "self.some_article.scores"] {
+    for marker in ["self.next_points", "self.some_article"] {
         let line = body
             .lines()
             .find(|l| l.contains(marker) && l.contains("act: act") && !l.contains("def "))
             .unwrap_or_else(|| panic!("no call for {marker}:\n{body}"))
             .trim();
         assert!(line.contains("find_or_initialize_by(") && !line.contains("find_by("), "{line}");
+        assert_eq!(line.matches(marker).count(), 1, "{line}");
     }
 }

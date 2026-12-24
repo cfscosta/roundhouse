@@ -222,12 +222,15 @@ fn a_direct_class_call_still_binds_and_scopes_nothing() {
 #[test]
 fn find_by_bang_through_a_read_owner_seeds_a_relation() {
     let create = controller();
+    // The owner is a call, so it is read once, into a local the rest of the query names.
+    let (before, _) = create.split_once(" = Current.user)").unwrap_or_else(|| panic!("no local for the owner:\n{create}"));
+    let owner = before.rsplit('(').next().unwrap();
     assert!(
-        create.contains(
-            "ActiveRecord::Relation.new(Membership).where(user_id: Current.user.id)._null_without(:user_id)\
-             .preloaded(Current.user.memberships_target, Current.user.memberships_loaded?)\
+        create.contains(&format!(
+            "ActiveRecord::Relation.new(Membership).where(user_id: ({owner} = Current.user).id)._null_without(:user_id)\
+             .preloaded({owner}.memberships_target, {owner}.memberships_loaded?)\
              .find_by!(room_id:"
-        ),
+        )),
         "Current.user.memberships.find_by! seeds a relation:\n{create}"
     );
 }

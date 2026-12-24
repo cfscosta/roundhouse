@@ -23656,6 +23656,8 @@ mod has_many_as_inverse_of_belongs_to;
 mod has_many_create_then_update;
 #[path = "emit_and_run/has_many_list_answers.rs"]
 mod has_many_list_answers;
+#[path = "emit_and_run/has_many_list_writes.rs"]
+mod has_many_list_writes;
 #[path = "emit_and_run/has_many_load_merges_held_records.rs"]
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]
