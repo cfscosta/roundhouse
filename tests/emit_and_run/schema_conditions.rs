@@ -40,10 +40,19 @@ fn a_condition_the_schema_does_not_settle_stays_reported() {
         "  validates :title, presence: true if column_names.include?(ENV[\"COLUMN\"])\n",
         "  validates :title, presence: true if column_names.include?(\"title\") && ENV[\"STRICT\"]\n",
         "  validates :title, presence: { message: <<~TEXT } if column_names.include?(\"missing\")\n    is needed\n  TEXT\n",
+        "  def self.table_exists? = false\n  validates :title, presence: true if table_exists?\n",
         // Rails' list leaves the ignored one out.
         "  self.ignored_columns = [\"title\"]\n  validates :title, presence: true if column_names.include?(\"title\")\n",
     ] {
         let errors = app(body).check_errors();
         assert!(errors.iter().any(|e| e.contains("validates")), "{body}: {errors:#?}");
     }
+}
+
+#[test]
+fn a_column_a_parent_ignores_is_not_the_schemas_to_answer() {
+    let errors = app("  validates :title, presence: true if column_names.include?(\"title\")\n")
+        .edit("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n", "class ApplicationRecord < ActiveRecord::Base\n  self.ignored_columns = [\"title\"]\n")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("validates")), "{errors:#?}");
 }

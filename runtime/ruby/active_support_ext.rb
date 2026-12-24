@@ -807,6 +807,13 @@ module ActiveSupport
     list.map { |element| element[keys[0]] }
   end
 
+  def self.pluck_param(list, *keys)
+    names = keys.map { |key| key.is_a?(Symbol) ? key.to_s : key }
+    return list.map { |element| names.map { |name| element[name] } } if names.length > 1
+
+    list.map { |element| element[names[0]] }
+  end
+
   # `compact_blank` on a request parameter, an Array or a Hash as the request had it.
   def self.compact_blank(value)
     return value.reject { |item| blank?(item) } if value.is_a?(Array)

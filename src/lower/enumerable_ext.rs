@@ -23,7 +23,7 @@
 //! routing it through the module function would trade a typed call for
 //! an untyped one to fix nothing.
 
-use crate::expr::{Expr, ExprNode, Literal};
+use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::Ty;
 
@@ -560,21 +560,12 @@ fn ground_untyped_pluck(expr: &mut Expr) -> bool {
     {
         return false;
     }
-    // The request's Hashes are keyed by Strings here, where Rails' Parameters take a Symbol as well.
-    if receiver.ty.as_ref().is_some_and(crate::analyze::is_param_value) {
-        for key in args.iter_mut() {
-            let node = match &*key.node {
-                ExprNode::Lit { value: Literal::Str { .. } } => continue,
-                ExprNode::Lit { value: Literal::Sym { value } } => ExprNode::Lit { value: Literal::Str { value: value.as_str().to_string() } },
-                _ => ExprNode::Send { recv: Some(key.clone()), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
-            };
-            *key = Expr { ty: Some(Ty::Str), ..Expr::new(key.span, node) };
-        }
-    }
+    // Not `pluck`: the request's Hashes are keyed by Strings here, where Rails' Parameters take a Symbol as well.
+    let helper = if receiver.ty.as_ref().is_some_and(crate::analyze::is_param_value) { "pluck_param" } else { "pluck" };
     let receiver = recv.take().expect("checked above");
     *recv = Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] }));
     args.insert(0, receiver);
-    *method = Symbol::from("pluck");
+    *method = Symbol::from(helper);
     *parenthesized = true;
     true
 }

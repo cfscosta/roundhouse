@@ -13,6 +13,9 @@ pub fn app() -> Overlay {
     names = params[:q][:rows].pluck(:name)
     key = :id
     pairs = params[:q][:rows].pluck(key, "name")
+    keys = [:id, "name"]
+    raise "splat" unless params[:q][:rows].pluck(*keys) == pairs
+    raise "index" unless params[:q][:ids].compact_blank.pluck(0) == ["1", "3"]
     kept = params[:q][:h].compact_blank
     render plain: [ids.sum, names.join("+"), pairs.map { |pair| pair.join(":") }.join("+"), kept.keys.join("+")].join(",")
   end

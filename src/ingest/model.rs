@@ -170,7 +170,7 @@ fn ingest_registered_model(
     };
 
     let attributes = if let Some(table) = schema.tables.get(&Symbol::from(table_name.as_str())) {
-        if let Some(settled) = class.body().and_then(|body| super::schema_conditions::settled(source, body, table)) {
+        if let Some(settled) = class.body().and_then(|body| super::schema_conditions::settled(source, body, table, class_name.as_str(), enum_constants)) {
             return ingest_registered_model(&settled, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
         }
         row_from_table(table)

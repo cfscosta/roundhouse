@@ -7,11 +7,52 @@ use super::prism_api::PrismLocation;
 use super::util::{constant_id_str, flatten_statements, string_value};
 use crate::schema::Table;
 
+/// What the app's files do to Rails' own answers.
+#[derive(Default)]
+pub(super) struct Exceptions {
+    /// Classes and modules, by their last name, of the files that write `ignored_columns`, which `column_names` leaves out.
+    ignoring: crate::det::HashSet<String>,
+    /// A file defines one of the questions itself, for whatever class.
+    overridden: bool,
+}
+
+fn holds(source: &[u8], text: &str) -> bool {
+    source.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+impl Exceptions {
+    pub(super) fn record(&mut self, source: &[u8]) {
+        self.overridden |= ["column_names", "columns_hash", "table_exists?"]
+            .iter()
+            .any(|name| holds(source, &format!("def {name}")) || holds(source, &format!("def self.{name}")) || holds(source, &format!("define_method(:{name}")));
+        if holds(source, "ignored_columns") {
+            struct Names<'a>(&'a mut crate::det::HashSet<String>);
+            impl<'pr> ruby_prism::Visit<'pr> for Names<'_> {
+                fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+                    self.0.insert(constant_id_str(&node.name()).to_string());
+                    ruby_prism::visit_class_node(self, node);
+                }
+                fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+                    self.0.insert(constant_id_str(&node.name()).to_string());
+                    ruby_prism::visit_module_node(self, node);
+                }
+            }
+            ruby_prism::Visit::visit(&mut Names(&mut self.ignoring), &super::prism::parse_silent(source).node());
+        }
+    }
+
+    fn touch(&self, ancestry: &crate::det::HashSet<String>) -> bool {
+        self.overridden || ancestry.iter().any(|name| self.ignoring.contains(name.rsplit("::").next().unwrap_or(name)))
+    }
+}
+
 /// `source` with each settled condition taken out and its branch left where it stood, or None where the body has none.
 // Not the statements picked out of the tree: a dozen readers of the body flatten it themselves, and all would have to be told.
-pub(super) fn settled(source: &[u8], body: Node<'_>, table: &Table) -> Option<Vec<u8>> {
-    // Not the schema's own list then: `column_names` leaves those out.
-    if source.windows(15).any(|w| w == b"ignored_columns") {
+pub(super) fn settled(source: &[u8], body: Node<'_>, table: &Table, class: &str, constants: &super::model::EnumConstants) -> Option<Vec<u8>> {
+    if !["column_names", "columns_hash", "table_exists?"].iter().any(|name| holds(source, name))
+        || holds(source, "ignored_columns")
+        || constants.column_exceptions.touch(&constants.ancestry_of(class))
+    {
         return None;
     }
     let mut out = source.to_vec();

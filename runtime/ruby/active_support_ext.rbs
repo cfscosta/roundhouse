@@ -108,6 +108,7 @@ module ActiveSupport
   def self.assert_valid_keys: (Hash[Symbol, untyped] hash, Array[untyped] valid_keys) -> Hash[Symbol, untyped]
   def self.extract_options!: (untyped list) -> Hash[untyped, untyped]
   def self.compact_blank: (untyped value) -> untyped
+  def self.pluck_param: (untyped list, *(Symbol | String | Integer) keys) -> Array[untyped]
   def self.pluck: (untyped list, *(Symbol | String | Integer) keys) -> Array[untyped]
   def self.array_from: (untyped list, Integer position) -> untyped
   def self.array_to: (untyped list, Integer position) -> untyped
