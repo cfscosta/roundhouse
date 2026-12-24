@@ -108,7 +108,7 @@ end
         .run_ruby("doc = Doc.keep(\"n.txt\", \"hi\")\nraise doc.file.path unless File.binread(doc.file.path) == \"hi\" && doc.file.path.end_with?(\"/tmp/store_branch/1/original/n.txt\")\ndoc.destroy\n")
         .assert_passes();
     let one_only = "class Doc < ApplicationRecord\n  if Rails.env.test?\n    has_attached_file :file\n  end\nend\n";
-    let errors = app().write("app/models/doc.rb", one_only).check_errors();
+    let (_, errors) = app().write("app/models/doc.rb", one_only).emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.iter().any(|e| e.contains("has_attached_file")), "{errors:#?}");
 }
 
