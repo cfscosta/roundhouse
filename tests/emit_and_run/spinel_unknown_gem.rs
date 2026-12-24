@@ -38,3 +38,18 @@ fn a_constant_a_shared_port_defines_is_not_an_unknown_gem_s() {
     let (_emitted, errors) = app.emit(roundhouse::project::BuildTarget::Spinel);
     assert!(!errors.iter().any(|e| e.contains("TypeID")), "{errors:#?}");
 }
+
+#[test]
+fn rack_escape_html_is_available_to_application_code() {
+    let app = || emit_and_run::real_blog().write(
+        "app/models/escaper.rb",
+        "class Escaper\n  def self.call(text)\n    Rack::Utils.escape_html(text)\n  end\nend\n",
+    );
+    let (tree, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let port = std::fs::read_to_string(tree.join("runtime/rack_utils.rb")).unwrap();
+    assert!(port.contains("def self.escape_html("));
+    app().run_ruby(
+        r#"raise unless Escaper.call("<&>'\"") == "&lt;&amp;&gt;&#39;&quot;""#,
+    ).assert_passes();
+}

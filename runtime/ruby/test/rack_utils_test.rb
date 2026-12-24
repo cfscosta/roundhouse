@@ -21,6 +21,13 @@ require_relative "test_helper"
 require_relative "../rack_utils"
 
 class RackUtilsTest < Minitest::Test
+  def test_html_escaping_matches_rack
+    assert_equal "&lt;&gt;&quot;&#39;&amp; café", Rack::Utils.escape_html("<>\"'& café")
+    assert_equal "&amp;amp;", Rack::Utils.escape_html("&amp;")
+    assert_equal "42", Rack::Utils.escape_html(42)
+    assert_equal "", Rack::Utils.escape_html(nil)
+  end
+
   # [path, bytes of the unescaped path, valid UTF-8?]
   CASES = [
     ["/api/a%2Fb", [47, 97, 112, 105, 47, 97, 47, 98], true],
