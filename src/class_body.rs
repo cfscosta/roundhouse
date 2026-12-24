@@ -11,7 +11,7 @@
 //! It stands beside those lists and points at their items by span. A pass that
 //! drops an item has nothing to keep in step, as it is not asked for. One that
 //! adds an item calls [`record`], or [`record_at`] for what an `include`
-//! brought. Left unrecorded, the item is placed by its own offset, wrong for
+//! brought, or [`record_before`] for what runs ahead of another statement. Left unrecorded, the item is placed by its own offset, wrong for
 //! one another file wrote; the `emit_and_run` harness fails on it
 //! ([`unrecorded`]). A class a pass puts together may have no list, and is
 //! ordered by offsets alone.
@@ -156,6 +156,15 @@ pub fn record(lc: &mut LibraryClass) {
 pub fn record_at(lc: &mut LibraryClass, at: u32) {
     let late = unrecorded(lc).map(|(_, s)| BodyStatement { at, ..s }).collect();
     insert(&mut lc.ran, late);
+}
+
+/// The same for what runs right ahead of `next`, a statement `lc` has, and
+/// where `next` does, whichever file wrote it.
+pub fn record_before(lc: &mut LibraryClass, next: Span) {
+    let Some(index) = lc.ran.iter().position(|s| s.span == next) else { return record(lc) };
+    let at = lc.ran[index].at;
+    let late: Vec<_> = unrecorded(lc).map(|(_, s)| BodyStatement { at, ..s }).collect();
+    lc.ran.splice(index..index, late);
 }
 
 /// What `lc` holds and `ran` does not have, with its kind. Not what no source

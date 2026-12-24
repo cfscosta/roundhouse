@@ -363,3 +363,18 @@ fn a_nested_concerns_block_runs_after_the_models_statements_above_the_include() 
             .assert_passes();
     }
 }
+
+/// `delegate(*Registry.defaults.keys, …)` reads the names at the `include`, however long either file is above it.
+#[test]
+fn a_blocks_delegate_reads_its_names_at_the_include() {
+    let filler = "  # Moves what is below it down the file.\n".repeat(20);
+    for (in_concern, in_class) in [("", ""), (filler.as_str(), ""), ("", filler.as_str())] {
+        emit_and_run::empty_app()
+            .write("app/models/registry.rb", "class Registry\n  def self.log\n    @log ||= []\n  end\n\n  def self.defaults(extra = log.push(:read))\n    { name: 1 }\n  end\nend\n")
+            .write("app/models/source.rb", "class Source\n  def name\n    \"n\"\n  end\nend\n")
+            .write("app/models/concerns/carried.rb", &concern("Carried", &format!("{in_concern}  included do\n    delegate(*Registry.defaults.keys, to: :source)\n  end\n")))
+            .write("app/models/holder.rb", &format!("class Holder\n{in_class}  @above = Registry.log.size\n  include Carried\n  @below = Registry.log.size\n\n  def self.seen\n    [@above, @below]\n  end\n\n  def source\n    Source.new\n  end\nend\n"))
+            .run_ruby("got = [Holder.seen, Holder.new.name]\nraise got.inspect unless got == [[0, 1], \"n\"]\nputs \"ok\"\n")
+            .assert_passes();
+    }
+}

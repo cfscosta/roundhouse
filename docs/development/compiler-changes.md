@@ -71,7 +71,9 @@ pass that adds one of these from source must record it as well:
 
 - `class_body::record(lc)` when it is written in the class's own file;
 - `class_body::record_at(lc, at)` when an `include` brought it from another
-  file, with the end of that `include` as `at`.
+  file, with the end of that `include` as `at`;
+- `class_body::record_before(lc, next)` when it runs right ahead of `next`, a
+  statement the class has, whichever file wrote it.
 
 Methods and generated code (`FileId(0)`) need nothing, nor does dropping an
 item. The compiler asks only for the field in a new `LibraryClass` (`ran:
