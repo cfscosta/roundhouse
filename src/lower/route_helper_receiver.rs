@@ -221,6 +221,11 @@ pub fn qualify_lcs(lcs: &mut [crate::dialect::LibraryClass], app: &App) {
         .collect();
     for (lc, shadows) in lcs.iter_mut().zip(shadow_sets.iter()) {
         for m in &mut lc.methods {
+            for p in &mut m.params {
+                if let Some(default) = &mut p.default {
+                    *default = qualify(default, &answered, shadows, &id_segments);
+                }
+            }
             m.body = qualify(&m.body, &answered, shadows, &id_segments);
         }
     }

@@ -177,6 +177,7 @@ fn the_warnings_say_what_is_dropped() {
         "validates :title, uniqueness: conditions:",
         "validates :name, uniqueness: conditions:",
         "validates :slug, uniqueness: conditions:",
+        "validates :subtitle, on:",
     ] {
         assert!(!warnings.iter().any(|w| w.contains(construct)), "{construct} should lower cleanly: {warnings:#?}");
     }
@@ -191,7 +192,6 @@ fn the_warnings_say_what_is_dropped() {
     for construct in ["validates :author, length: too_long:", "validates :author, length: too_short:"] {
         has(construct, "the rule runs with its default message");
     }
-    has("validates :subtitle, on:", "the whole call is dropped, including `presence:`, `length:`");
     let terms: Vec<&String> = warnings.iter().filter(|w| w.contains("validates :terms_of_service, nowhere:")).collect();
     assert!(
         terms.len() == 1 && terms[0].contains("only the `nowhere:` rule is dropped, the call keeps `acceptance:`"),

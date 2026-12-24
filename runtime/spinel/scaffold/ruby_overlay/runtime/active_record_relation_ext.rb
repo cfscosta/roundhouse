@@ -1837,7 +1837,8 @@ module ActiveRecord
       def reset
         _reset_owner_cache!
         _relation.unload_records
-        Array.instance_method(:clear).bind_call(self) unless frozen?
+        # Not left empty for the next read to fill, as Rails does: a splat or `other + proxy` reads an Array without calling it.
+        Array.instance_method(:replace).bind_call(self, _relation.to_a) unless frozen?
         self
       end
 

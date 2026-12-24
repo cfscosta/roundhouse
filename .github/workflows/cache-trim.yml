@@ -4,7 +4,8 @@ name: Cache trim
 # roll has left behind are read by no run but were pushing out caches that every run reads (docs/ci/README.md).
 on:
   schedule:
-    - cron: '23 * * * *'
+    # Not hourly: a store saved over an older one leaves the older for the next trim, and at a gigabyte a save three of them stood between two hourly runs.
+    - cron: '8,23,38,53 * * * *'
   workflow_dispatch:
 
 permissions:

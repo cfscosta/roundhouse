@@ -226,6 +226,15 @@ pub(super) fn try_binary_operator(
             let rhs = super::super::wrap_if_needs_parens(&args[0], emit_expr(&args[0]));
             return Some(format!("Some({}) {method} {rhs}.as_deref()", emit_expr(r)));
         }
+        // Not with the String cases: both are a `String` here, and no Symbol equals a String.
+        if let ExprNode::Lit { value: crate::expr::Literal::Sym { .. } } = &*args[0].node
+            && matches!(&*r.node, ExprNode::Send { recv: Some(_), args, block: None, .. } if args.is_empty())
+            && matches!(r.ty.as_ref(), Some(crate::ty::Ty::Union { variants })
+                if matches!(&variants[..], [crate::ty::Ty::Sym, crate::ty::Ty::Nil] | [crate::ty::Ty::Nil, crate::ty::Ty::Sym]))
+        {
+            let lhs = super::super::wrap_if_needs_parens(r, emit_expr(r));
+            return Some(format!("{lhs}.as_deref() {method} Some({})", emit_expr(&args[0])));
+        }
         // The same against any String value (`assert_equal digest,
         // record.nullable_column`): borrowed, so neither side moves. The
         // nilable side only as a reader call (`record.column`), which is

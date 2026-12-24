@@ -284,6 +284,37 @@ fn inherited_reader_targets(
                 names.insert(name);
             }
         }
+        // `has_one_attached :file` / `has_many_attached :files` / `has_rich_text :body`
+        // synthesize attachment/rich-text reader methods later in lowering, so
+        // `delegate :filename, :byte_size, to: :file` targets them as methods on self.
+        for (_, attr) in crate::lower::attached::attached_attrs(m)
+            .into_iter()
+            .chain(crate::lower::attached::many_attached_attrs(m))
+        {
+            let name = attr.as_str().to_string();
+            if shadowed.insert(name.clone()) && !associations.contains(&name) {
+                names.insert(name);
+            }
+        }
+        for item in &m.body {
+            if let ModelBodyItem::Unknown { expr, .. } = item
+                && let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                && method.as_str() == "has_rich_text"
+                && let Some(first) = args.first()
+            {
+                let rich_name = match &*first.node {
+                    crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.as_str().to_string()),
+                    crate::expr::ExprNode::Lit { value: crate::expr::Literal::Str { value } } => Some(value.clone()),
+                    _ => None,
+                };
+                if let Some(name) = rich_name
+                    && shadowed.insert(name.clone())
+                    && !associations.contains(&name)
+                {
+                    names.insert(name);
+                }
+            }
+        }
         let mut concern_seen = HashSet::default();
         let mut concern_pending = crate::analyze::model_includes(m);
         while let Some(concern) = concern_pending.pop() {
