@@ -134,7 +134,7 @@ pub(super) fn inherit_abstract_parent_validations(app: &mut App) {
 
 /// Each model's parent among the app's models.
 fn resolved_parents(app: &App, index: &crate::det::HashMap<String, usize>) -> Vec<Option<usize>> {
-    app.models.iter().map(|m| resolve_parent(index, m.name.0.as_str(), m.parent.as_ref()?.0.as_str())).collect()
+    app.models.iter().map(|m| index.get(m.parent.as_ref()?.0.as_str()).copied()).collect()
 }
 
 /// Which models are tableless parents. A parent qualifies by its own body
@@ -165,22 +165,6 @@ fn inherited_validation(item: &ModelBodyItem) -> bool {
         }
         _ => false,
     }
-}
-
-/// `parent` as written in `child`'s file, resolved the way Ruby's
-/// constant lookup walks the child's enclosing modules.
-fn resolve_parent(index: &crate::det::HashMap<String, usize>, child: &str, parent: &str) -> Option<usize> {
-    if !parent.contains("::") {
-        let mut segs: Vec<&str> = child.split("::").collect();
-        segs.pop();
-        while !segs.is_empty() {
-            if let Some(&i) = index.get(&format!("{}::{}", segs.join("::"), parent)) {
-                return Some(i);
-            }
-            segs.pop();
-        }
-    }
-    index.get(parent).copied()
 }
 
 /// The test `ModelBases::record_tableless` applies to a superclass-less

@@ -57,6 +57,7 @@ pub const ACTIVE_JOB_RUBY_FIELDS: &[&str] = &[
 ];
 mod test_module;
 mod render;
+mod jbuilder_locals;
 mod ivar_set;
 pub(crate) use ivar_set::controller_name_of;
 mod effects;
@@ -5664,6 +5665,8 @@ impl Analyzer {
                 type_partial(view, &partial_locals_by_name)
             });
         }
+        let outside = jbuilder_locals::outside_sites(app, &partial_locals_by_name);
+        jbuilder_locals::settle(&mut app.views, &app.models, &outside, &untyped_partials, &type_partial);
         // Record the render-site local types on the App. They already
         // seeded each partial's body typing above; persisting them is
         // what lets the view LOWERER stamp the same fact into the

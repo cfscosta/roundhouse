@@ -1,23 +1,23 @@
 //! broadcasts_to expansion: one DSL line synthesizes three lifecycle
 //! methods (after_create_commit / after_update_commit /
 //! after_destroy_commit), each calling `Broadcasts.<action>(stream:,
-//! target:, html:)`. The lambda-form channel's param (e.g. `comment`
-//! in `->(comment) { "article_#{comment.article_id}_comments" }`)
-//! gets rewritten to ivar / self references so the expanded body
-//! reads from the model's own state.
+//! target:, html:)`. `lower::broadcasts::broadcasts_to` reads the
+//! declaration and answers its stream and target as a method of the
+//! record writes them.
 //!
 //! Convention (mirrors Rails turbo + spinel-blog reference):
 //!   - create: action = inserts_by (default :append). target = explicit
-//!     `target:` override OR the channel string (when literal). html =
+//!     `target:` override OR `model_name.plural`. html =
 //!     `Views::<Plural>.<singular>(self)`.
 //!   - update: action = :replace. target = "<class_singular>_#{@id}".
 //!     html = `Views::<Plural>.<singular>(self)`.
 //!   - destroy: action = :remove. target = "<class_singular>_#{@id}".
 //!     no html (remove takes no payload).
 
-use crate::dialect::{Association, MethodDef, Model, ModelBodyItem};
+use crate::dialect::{Association, MethodDef, Model};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol, VarId};
+use crate::lower::broadcasts::{gid_param_call, BroadcastAction, BroadcastsToStream};
 use crate::lower::view_to_library::PartialStems;
 use crate::span::Span;
 
@@ -30,49 +30,32 @@ pub(super) fn push_broadcasts_methods(
     stems: &PartialStems,
 ) {
     for item in &model.body {
-        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
-        if method.as_str() != "broadcasts_to" {
-            continue;
-        }
-        if args.is_empty() {
-            continue;
-        }
+        let Some((expr, args)) = crate::lower::broadcasts::broadcasts_to_args(item) else { continue };
+        let Ok(decl) = crate::lower::broadcasts::broadcasts_to(model, args) else { continue };
 
-        let (channel_expr, self_param) = match &*args[0].node {
-            ExprNode::Lambda { body, params, extra_params, .. } if extra_params.is_empty() => (body.clone(), params.first().cloned()),
-            ExprNode::Lit { value: Literal::Str { .. } } => (args[0].clone(), None),
-            _ => continue,
-        };
-
-        let mut create_action = BroadcastAct::Append;
-        let mut create_target_override: Option<Expr> = None;
-        if let Some(opts) = args.get(1) {
-            if let ExprNode::Hash { entries, .. } = &*opts.node {
-                for (k, v) in entries {
-                    let Some(key) = sym_key(k) else { continue };
-                    match key.as_str() {
-                        "inserts_by" => {
-                            if let ExprNode::Lit { value: Literal::Sym { value } } = &*v.node {
-                                create_action = match value.as_str() {
-                                    "prepend" => BroadcastAct::Prepend,
-                                    "replace" => BroadcastAct::Replace,
-                                    "append" => BroadcastAct::Append,
-                                    _ => BroadcastAct::Append,
-                                };
-                            }
-                        }
-                        "target" => create_target_override = Some(v.clone()),
-                        _ => {}
-                    }
-                }
+        let (stream_expr, guard) = match decl.stream {
+            BroadcastsToStream::Text(name) => {
+                let guard = may_be_blank(&name).then(|| StreamGuard { bind: None, missing: is_blank(&name) });
+                (name, guard)
             }
-        }
-
-        let stream_expr = rewrite_lambda_param(&channel_expr, self_param.as_ref());
-        let create_target = create_target_override
-            .map(|t| rewrite_lambda_param(&t, self_param.as_ref()))
-            .unwrap_or_else(|| stream_expr.clone());
+            BroadcastsToStream::Record { record, optional: false } => (gid_param_call(&record), None),
+            BroadcastsToStream::Record { record, .. } => {
+                let ExprNode::Send { method, .. } = &*record.node else { unreachable!() };
+                let local = Symbol::from(format!("stream_{method}"));
+                let bind = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Assign { target: LValue::Var { id: VarId(0), name: local.clone() }, value: record.clone() },
+                );
+                let guard = StreamGuard { bind: Some(bind), missing: is_nil(local.clone()) };
+                (gid_param_call(&var_ref(local)), Some(guard))
+            }
+        };
+        let create_action = match decl.inserts_by {
+            BroadcastAction::Prepend => BroadcastAct::Prepend,
+            BroadcastAction::Replace => BroadcastAct::Replace,
+            _ => BroadcastAct::Append,
+        };
+        let create_target = decl.target;
         let canonical_target = canonical_record_target(&model.name);
         let html_partial = views_render_self(&model.name, stems);
 
@@ -102,10 +85,61 @@ pub(super) fn push_broadcasts_methods(
         update_call.inherit_span(expr.span);
         destroy_call.inherit_span(expr.span);
 
-        fold_into_or_push(methods, model, "after_create_commit", create_call);
-        fold_into_or_push(methods, model, "after_update_commit", update_call);
-        fold_into_or_push(methods, model, "after_destroy_commit", destroy_call);
+        fold_into_or_push(methods, model, "after_create_commit", guarded(create_call, guard.as_ref()));
+        fold_into_or_push(methods, model, "after_update_commit", guarded(update_call, guard.as_ref()));
+        fold_into_or_push(methods, model, "after_destroy_commit", guarded(destroy_call, guard.as_ref()));
     }
+}
+
+struct StreamGuard {
+    bind: Option<Expr>,
+    missing: Expr,
+}
+
+/// Not an early `return`: the callback this folds into runs the model's other statements after it.
+fn guarded(call: Expr, guard: Option<&StreamGuard>) -> Expr {
+    let Some(guard) = guard else { return call };
+    let checked = Expr::new(
+        Span::synthetic(),
+        ExprNode::If { cond: guard.missing.clone(), then_branch: nil_lit(), else_branch: call },
+    );
+    match &guard.bind {
+        Some(bind) => Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![bind.clone(), checked] }),
+        None => checked,
+    }
+}
+
+fn may_be_blank(name: &Expr) -> bool {
+    match &*name.node {
+        ExprNode::Lit { .. } => false,
+        ExprNode::StringInterp { parts } => !parts
+            .iter()
+            .any(|p| matches!(p, crate::expr::InterpPart::Text { value } if !value.trim().is_empty())),
+        _ => true,
+    }
+}
+
+/// Not `name.strip` alone: a nil column is blank too.
+fn is_blank(name: &Expr) -> Expr {
+    let call = |recv: Expr, method: &str, ty: crate::ty::Ty| {
+        let mut e = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args: vec![], block: None, parenthesized: false },
+        );
+        e.ty = Some(ty);
+        e
+    };
+    let text = if matches!(&*name.node, ExprNode::StringInterp { .. } | ExprNode::Cast { .. }) {
+        name.clone()
+    } else {
+        let mut e = Expr::new(
+            Span::synthetic(),
+            ExprNode::StringInterp { parts: vec![crate::expr::InterpPart::Expr { expr: name.clone() }] },
+        );
+        e.ty = Some(crate::ty::Ty::Str);
+        e
+    };
+    call(call(text, "strip", crate::ty::Ty::Str), "empty?", crate::ty::Ty::Bool)
 }
 
 #[derive(Clone, Copy)]
@@ -300,50 +334,6 @@ fn camelize(snake: &str) -> String {
         }
     }
     out
-}
-
-/// Rewrite `param.attr` → `@attr` and bare `param` → `self`. The
-/// channel/target lambda's parameter refers to the record being
-/// broadcast; in the expanded method body those references resolve
-/// to the model's own state.
-fn rewrite_lambda_param(e: &Expr, param: Option<&Symbol>) -> Expr {
-    let Some(p) = param else { return e.clone() };
-    let new_node = match &*e.node {
-        ExprNode::Var { name, .. } if name == p => ExprNode::SelfRef,
-        ExprNode::Send { recv: Some(r), method, args, block, parenthesized } => {
-            // `param.attr` (no args, no block) → `@attr`.
-            if let ExprNode::Var { name, .. } = &*r.node {
-                if name == p && args.is_empty() && block.is_none() {
-                    return Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Ivar { name: method.clone() },
-                    );
-                }
-            }
-            ExprNode::Send {
-                recv: Some(rewrite_lambda_param(r, Some(p))),
-                method: method.clone(),
-                args: args.iter().map(|a| rewrite_lambda_param(a, Some(p))).collect(),
-                block: block.as_ref().map(|b| rewrite_lambda_param(b, Some(p))),
-                parenthesized: *parenthesized,
-            }
-        }
-        ExprNode::StringInterp { parts } => ExprNode::StringInterp {
-            parts: parts
-                .iter()
-                .map(|part| match part {
-                    crate::expr::InterpPart::Text { value } => {
-                        crate::expr::InterpPart::Text { value: value.clone() }
-                    }
-                    crate::expr::InterpPart::Expr { expr } => crate::expr::InterpPart::Expr {
-                        expr: rewrite_lambda_param(expr, Some(p)),
-                    },
-                })
-                .collect(),
-        },
-        _ => return e.clone(),
-    };
-    Expr::new(Span::synthetic(), new_node)
 }
 
 /// Rewrite Rails-API `<assoc>.broadcast_<action>_to(<stream>)` calls
@@ -852,8 +842,8 @@ fn literal_text(e: &Expr) -> Option<String> {
     }
 }
 
-fn return_if_nil(name: Symbol) -> Expr {
-    let cond = Expr::new(
+fn is_nil(name: Symbol) -> Expr {
+    Expr::new(
         Span::synthetic(),
         ExprNode::Send {
             recv: Some(var_ref(name)),
@@ -862,11 +852,14 @@ fn return_if_nil(name: Symbol) -> Expr {
             block: None,
             parenthesized: false,
         },
-    );
+    )
+}
+
+fn return_if_nil(name: Symbol) -> Expr {
     Expr::new(
         Span::synthetic(),
         ExprNode::If {
-            cond,
+            cond: is_nil(name),
             then_branch: Expr::new(Span::synthetic(), ExprNode::Return { value: nil_lit() }),
             else_branch: nil_lit(),
         },

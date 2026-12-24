@@ -2987,6 +2987,26 @@ fn report_render_modes(app: &App, target: BuildTarget) {
     }
 }
 
+/// Not lowered elsewhere: only the Ruby family's models have `to_gid_param` (`lower::broadcasts::push_to_gid_param`).
+fn report_record_broadcast_streams(app: &App, target: BuildTarget) {
+    use crate::lower::broadcasts::{broadcasts_to, broadcasts_to_args, BroadcastsToStream};
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+        return;
+    }
+    for model in &app.models {
+        for (expr, args) in model.body.iter().filter_map(broadcasts_to_args) {
+            if matches!(broadcasts_to(model, args), Ok(decl) if matches!(decl.stream, BroadcastsToStream::Record { .. })) {
+                crate::emit::diagnostics::report_unsupported(
+                    expr.span,
+                    target.as_str(),
+                    "broadcasts_to",
+                    "its stream is a record, and this target's models have no `to_gid_param` to name it with",
+                );
+            }
+        }
+    }
+}
+
 fn report_forgery_protection(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
         return;
@@ -4702,9 +4722,16 @@ fn target_files_inner(
             emit::diagnostics::push(diagnostic);
         }
     }
+    // Not in `check`: the CRuby and JRuby trees reopen `Hash`, so the call they are given runs.
+    if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
+        for diagnostic in crate::lower::deep_merge::diagnose(app) {
+            emit::diagnostics::push(diagnostic);
+        }
+    }
     report_json_store(app, target);
     report_attribute_casts(app, target);
     report_render_modes(app, target);
+    report_record_broadcast_streams(app, target);
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);

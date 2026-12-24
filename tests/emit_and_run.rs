@@ -55,6 +55,8 @@ mod active_model_serializer_08;
 mod respond_to_core_class;
 #[path = "emit_and_run/deep_stringify_keys.rs"]
 mod deep_stringify_keys;
+#[path = "emit_and_run/deep_merge_untyped_receiver.rs"]
+mod deep_merge_untyped_receiver;
 #[path = "emit_and_run/fixture_explicit_id.rs"]
 mod fixture_explicit_id;
 #[path = "emit_and_run/controller_content_type_writer.rs"]
@@ -96,8 +98,12 @@ mod scheduled_jobs;
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/broadcasts_to_record.rs"]
+mod broadcasts_to_record;
 #[path = "emit_and_run/grouped_aggregates.rs"]
 mod grouped_aggregates;
+#[path = "emit_and_run/grouped_calculation_types.rs"]
+mod grouped_calculation_types;
 #[path = "support/form_choice_fields_app.rs"]
 mod form_choice_fields_app;
 #[path = "emit_and_run/form_choice_fields.rs"]
@@ -22116,6 +22122,8 @@ mod jbuilder_record_values;
 mod jbuilder_dynamic_partial;
 #[path = "emit_and_run/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial_test;
+#[path = "emit_and_run/jbuilder_partial_local_types.rs"]
+mod jbuilder_partial_local_types;
 #[path = "emit_and_run/nil_operand.rs"]
 mod nil_operand;
 #[path = "emit_and_run/descendant_ivar.rs"]
@@ -24146,6 +24154,8 @@ mod module_method_missing_includer;
 // Declarations: a rooted class or module name inside a module.
 #[path = "emit_and_run/rooted_class_declarations.rs"]
 mod rooted_class_declarations;
+#[path = "emit_and_run/compact_module_lookup.rs"]
+mod compact_module_lookup;
 // A model whose include defines `method_missing`: ActiveRecord's own methods still answer.
 #[path = "emit_and_run/model_method_missing_active_record.rs"]
 mod model_method_missing_active_record;
