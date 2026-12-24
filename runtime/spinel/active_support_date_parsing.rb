@@ -27,7 +27,7 @@ module ActiveSupport
     when String
       ActiveSupport.blank?(value) ? nil : Date.parse(value.to_s, false)
     when Date
-      Date.new(value.year, value.month, value.day)
+      value.instance_of?(Date) ? value : Date.new(value.year, value.month, value.day)
     when Time
       date_current(value)
     else

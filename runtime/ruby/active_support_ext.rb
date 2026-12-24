@@ -807,6 +807,25 @@ module ActiveSupport
     list.map { |element| element[keys[0]] }
   end
 
+  def self.pluck_param(list, *keys)
+    raise NoMethodError, "undefined method 'pluck' for #{list.nil? ? "nil" : "an instance of #{list.class}"}" unless list.is_a?(Array)
+    return list.map { |element| keys.map { |key| param_item(element, key) } } if keys.length > 1
+
+    list.map { |element| param_item(element, keys[0]) }
+  end
+
+  def self.param_item(element, key)
+    element.is_a?(Hash) && key.is_a?(Symbol) ? element[key.to_s] : element[key]
+  end
+
+  # `compact_blank` on a request parameter, an Array or a Hash as the request had it.
+  def self.compact_blank(value)
+    return value.reject { |item| blank?(item) } if value.is_a?(Array)
+    return value.reject { |_key, item| blank?(item) } if value.is_a?(Hash)
+
+    raise NoMethodError, "undefined method 'compact_blank' for #{value.nil? ? "nil" : "an instance of #{value.class}"}"
+  end
+
   # The receiver-first forms of ActiveSupport's Array, String, Hash and Integer methods (`lower::core_ext_calls`).
   def self.array_from(list, position)
     list[position, list.length] || []
