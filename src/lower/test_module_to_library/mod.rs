@@ -999,6 +999,7 @@ fn build_library_class(
         includes: tm.includes.clone(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),

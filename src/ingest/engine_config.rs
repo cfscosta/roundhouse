@@ -1419,6 +1419,7 @@ fn carry_boot_mixin(app: &mut App, statement: &Expr) -> bool {
                 includes: mixins,
                 include_spans: vec![statement.span; count],
                 include_statements: Vec::new(),
+                ran: Vec::new(),
                 methods: Vec::new(),
                 nullable_columns: Vec::new(),
                 unopened_name_segments: Vec::new(),

@@ -433,6 +433,7 @@ pub(super) fn install<V: Vfs + ?Sized>(
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
