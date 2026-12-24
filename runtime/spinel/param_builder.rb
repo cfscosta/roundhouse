@@ -207,6 +207,8 @@ module ParamBuilder
     elsif after.start_with?("[]")
       child = ParamBuilder.hash_in_array_key(after)
       child = after[2, after.length - 2].to_s if child.nil?
+      # The path lookup splits the child with a regexp before store recurses.
+      raise ParamBuilder::Invalid unless child.valid_encoding?
       params[k] = [] if params[k].nil?
       list = params[k]
       raise ParamBuilder::Invalid unless list.is_a?(Array)

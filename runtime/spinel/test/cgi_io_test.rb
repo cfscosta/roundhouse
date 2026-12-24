@@ -213,6 +213,34 @@ class CgiIoTest < Minitest::Test
     assert CgiIo.parse_request({ "QUERY_STRING" => "q=a%FFé" }, StringIO.new)[:bad_request]
   end
 
+  def test_array_of_hashes_validates_each_child_key_in_queries_and_forms
+    ["a[][x]=1&a[][y]=2", "a[][x]=1&a[][%FF]=2"].each do |input|
+      env = { "REQUEST_METHOD" => "POST", "CONTENT_TYPE" => "application/x-www-form-urlencoded",
+              "CONTENT_LENGTH" => input.bytesize.to_s }
+      query = CgiIo.parse_request({ "QUERY_STRING" => input }, StringIO.new)
+      form = CgiIo.parse_request(env, StringIO.new(input))
+      [query, form].each do |request|
+        if input.include?("%FF")
+          assert request[:bad_request]
+        else
+          refute request[:bad_request]
+          assert_equal [{ "x" => "1", "y" => "2" }], request[:params]["a"]
+        end
+      end
+    end
+  end
+
+  def test_json_requires_an_exact_media_type
+    parse = lambda do |type, body|
+      env = { "REQUEST_METHOD" => "POST", "CONTENT_TYPE" => type, "CONTENT_LENGTH" => body.bytesize.to_s }
+      CgiIo.parse_request(env, StringIO.new(body))
+    end
+    body = '{"x":1}'
+    assert_equal({ "x" => 1 }, parse.call("Application/JSON; charset=utf-8", body)[:body_params])
+    assert_empty parse.call("application/json-extra", body)[:body_params]
+    refute parse.call("application/jsonfoo", "{")[:bad_request]
+  end
+
   def test_parse_request_rejects_conflicting_form_shapes
     body = "ids=1&ids[]=2"
     env = { "REQUEST_METHOD" => "PATCH", "PATH_INFO" => "/articles",

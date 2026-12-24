@@ -39,3 +39,20 @@ raise "query changed the verb" unless status == 200
     ));
     contract::blog().run_ruby(&script).assert_passes();
 }
+
+#[test]
+fn malformed_params_are_rejected_before_route_selection() {
+    let script = r#"
+require "stringio"
+env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "QUERY_STRING" => "a=%zz", "roundhouse.actions" => [] }
+status, _ = Main.run_rack(env)
+raise "invalid query was delegated" unless status == 400 && !env["roundhouse.declined"]
+
+body = "a=1&a[]=2"
+env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/missing", "CONTENT_LENGTH" => body.bytesize.to_s,
+        "CONTENT_TYPE" => "application/x-www-form-urlencoded" }
+status, _ = Main.dispatch_core(env, StringIO.new(body))
+raise "route miss hid invalid form" unless status == 400
+"#;
+    contract::blog().run_ruby(script).assert_passes();
+}

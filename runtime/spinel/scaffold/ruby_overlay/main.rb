@@ -121,6 +121,12 @@ module Main
 
     # Not parsed again for an endpoint the request reaches: the body has been read, and the endpoint's params are its.
     request = env["roundhouse.parsed_request"] ||= CgiIo.parse_request(env, stdin)
+    # Reject malformed parameters before a route constraint sees partial
+    # input or a route miss delegates the request to the host app.
+    if request[:bad_request]
+      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+    end
+
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
     Main.restore_session(env, request[:cookies] || {})
     # Not the parsed request alone, whose verb parse_request may have overridden already: the controller's request reads
@@ -236,13 +242,6 @@ module Main
       request_format = :rss if query_format == "rss"
       request_format = :xml if query_format == "xml"
       request_format = :js if query_format == "js"
-    end
-
-    # A JSON body that does not parse: Rails' params parser raises
-    # ParseError and the request is answered 400 before any action runs
-    # (the spinel twin: `Main.request_params` returning nil).
-    if request[:bad_request]
-      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     end
 
     env["roundhouse.path_params"] ||= matched.path_params

@@ -92,7 +92,7 @@ module CgiIo
         form.fields.each { |k, v| assign_form_pair(body_params, k, v) }
         override = body_params["_method"]
         form.file_parts.each { |part| assign_form_pair(body_params, part.name, part.file) }
-      elsif body_len > 0 && media_type.start_with?("application/json")
+      elsif body_len > 0 && media_type == "application/json"
         # `@rails/request.js` with `contentType: "application/json"`
         # (campfire's link unfurl): Rails parses the object into params,
         # keeping its nesting and its types; a body that is not an object
