@@ -17228,6 +17228,8 @@ mod to_json_escapes;
 mod string_to_d;
 #[path = "emit_and_run/helper_text_methods.rs"]
 mod helper_text_methods;
+#[path = "emit_and_run/pluralize_words.rs"]
+mod pluralize_words;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 
