@@ -50,6 +50,8 @@ pub(crate) fn unclaimed_calls(model: &Model, schema: &Schema) -> Vec<Unclaimed> 
     calls(model, schema, None)
 }
 
+const IN_A_CONDITION: &str = "it is written in a condition of the class body";
+
 /// A statement that leaves the program as it is, wherever it stands.
 fn changes_nothing(expr: &crate::expr::Expr) -> bool {
     let ExprNode::Send { recv, method, args, .. } = &*expr.node else { return false };
@@ -93,7 +95,7 @@ fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
                 out.push(Unclaimed {
                     span: e.span,
                     name: method.to_string(),
-                    reason: Some("it is written in a condition of the class body".to_string()),
+                    reason: Some(IN_A_CONDITION.to_string()),
                 });
             }
             _ => in_a_condition(e, out),
@@ -506,7 +508,14 @@ fn diagnostics_for_calls(model: &Model, calls: Vec<Unclaimed>) -> Vec<Diagnostic
                 detail.push_str(": ");
                 detail.push_str(reason);
             }
-            Diagnostic::unsupported(call.span, None, call.name.as_str(), detail)
+            let mut diagnostic = Diagnostic::unsupported(call.span, None, call.name.as_str(), detail);
+            // Not an error in a gem: its conditions mostly pick what this app is not (Mongoid's scopes, a controller's helpers).
+            if call.reason.as_deref() == Some(IN_A_CONDITION)
+                && crate::ingest::sources::path_of(call.span.file).is_some_and(|path| crate::ingest::absence_guards::is_source_gem_path(&path))
+            {
+                diagnostic.severity = crate::diagnostic::Severity::Warning;
+            }
+            diagnostic
         })
         .collect()
 }

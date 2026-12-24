@@ -23224,6 +23224,8 @@ mod rails_settings_cached;
 mod simple_form;
 #[path = "emit_and_run/classvar_block_initializers.rs"]
 mod classvar_block_initializers;
+#[path = "emit_and_run/conditional_model_declaration.rs"]
+mod conditional_model_declaration;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
