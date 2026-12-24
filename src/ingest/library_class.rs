@@ -292,6 +292,7 @@ pub fn class_eval_openings(source: &[u8], file: &str) -> IngestResult<Vec<ClassE
             methods,
             constants,
             unknown_calls,
+            class_body_calls: _,
             class_initializers,
             class_attributes: _,
             conditional_definitions,
@@ -1149,7 +1150,7 @@ fn data_block_classes(
         let name = ClassId(Symbol::from(format!("{}::{}", owner.0.as_str(), constant_id_str(&cw.name()))));
         // Not a carried marker: a Data block's `private_class_method :new` names the constructor Data defines.
         let visibility = Visibility::resolve_library(block.body().as_ref(), file, None, Some(&name))?;
-        let DeclBody { includes, include_spans, include_statements, methods, constants, unknown_calls, class_initializers, class_attributes: _, conditional_definitions } =
+        let DeclBody { includes, include_spans, include_statements, methods, constants, unknown_calls, class_body_calls: _, class_initializers, class_attributes: _, conditional_definitions } =
             walk_decl_body_with_visibility(block.body(), &name, file, DeclBodyMode::Instance, &visibility)?;
         debug_assert!(includes.is_empty() && constants.is_empty() && unknown_calls.is_empty());
         out.push(LibraryClass {
@@ -1277,7 +1278,7 @@ fn data_class(statement: &ruby_prism::Node<'_>, scope: Option<&ClassId>, file: &
         }
     }
     let visibility = Visibility::resolve_data(body().as_ref(), file, &owner)?;
-    let DeclBody { includes, include_spans, include_statements, methods, constants, mut unknown_calls, mut class_initializers, class_attributes: _, conditional_definitions } =
+    let DeclBody { includes, include_spans, include_statements, methods, constants, mut unknown_calls, class_body_calls: _, mut class_initializers, class_attributes: _, conditional_definitions } =
         walk_decl_body_with_visibility(body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     for call in &mut unknown_calls {
@@ -1789,6 +1790,7 @@ pub(super) fn library_class_and_struct_base(
         mut methods,
         mut constants,
         mut unknown_calls,
+        class_body_calls: _,
         mut class_initializers,
         class_attributes: _, conditional_definitions,
     } = walk_decl_body(class.body(), &owner, file, DeclBodyMode::Instance)?;
@@ -3411,6 +3413,7 @@ pub(super) fn library_class_from_module_node_with_scope(
         methods,
         constants,
         mut unknown_calls,
+        class_body_calls: _,
         mut class_initializers,
         class_attributes: _, conditional_definitions,
     } = walk_decl_body_with_visibility(module.body(), &owner, file, DeclBodyMode::Instance, &visibility)?;
@@ -3578,6 +3581,9 @@ pub(super) struct DeclBody {
     pub(super) methods: Vec<MethodDef>,
     pub(super) constants: Vec<(Symbol, Expr)>,
     pub(super) unknown_calls: Vec<Expr>,
+    /// Calls rewritten out of `class << self` (`include M` -> `extend M`) that
+    /// belong on the enclosing class body rather than inside `class << self`.
+    pub(super) class_body_calls: Vec<Expr>,
     pub(super) class_initializers: Vec<Expr>,
     /// `mattr_*` / `cattr_*` attribute names declared in this body —
     /// used when folding ClassMethods seeds onto the enclosing module.
@@ -3601,6 +3607,7 @@ impl DeclBody {
         self.methods.extend(other.methods);
         self.constants.extend(other.constants);
         self.unknown_calls.extend(other.unknown_calls);
+        self.class_body_calls.extend(other.class_body_calls);
         self.class_initializers.extend(other.class_initializers);
         self.class_attributes.extend(other.class_attributes);
         self.conditional_definitions.extend(other.conditional_definitions);
@@ -5026,7 +5033,10 @@ fn walk_decl_body_hosted<'pr>(
                 inner.unknown_calls = kept;
             }
             // The class's own singleton: its statements run, and its
-            // constants live, there (`expr::SINGLETON_BODY`).
+            // constants live, there (`expr::SINGLETON_BODY`). Rewritten
+            // `include M` -> `extend M` calls target the enclosing class
+            // body, so they move out without `SINGLETON_BODY`.
+            let hoisted_class_calls = std::mem::take(&mut inner.class_body_calls);
             if own {
                 for call in &mut inner.unknown_calls {
                     call.decisions |= crate::expr::SINGLETON_BODY;
@@ -5035,6 +5045,7 @@ fn walk_decl_body_hosted<'pr>(
                     value.decisions |= crate::expr::SINGLETON_BODY;
                 }
             }
+            out.unknown_calls.extend(hoisted_class_calls);
             out.extend(inner);
             continue;
         }
@@ -5445,7 +5456,7 @@ fn walk_decl_body_hosted<'pr>(
                                 if let ExprNode::Send { method, .. } = &mut *expr.node {
                                     *method = Symbol::from("extend");
                                 }
-                                out.unknown_calls.push(expr);
+                                out.class_body_calls.push(expr);
                                 continue;
                             }
                             // `include Resolvers.for(:product)`: a module
@@ -5522,14 +5533,19 @@ fn walk_decl_body_hosted<'pr>(
                             }) =>
                     {
                         if let Ok(mut expr) = ingest_expr(&stmt, file) {
-                            if let ExprNode::Send { args, .. } = &mut *expr.node {
-                                if let Some(first) = args.first_mut() {
+                            if let ExprNode::Send { method, args, .. } = &mut *expr.node {
+                                if args.len() > 1
+                                    && args[1..].iter().all(|a| matches!(&*a.node, ExprNode::Const { .. }))
+                                {
+                                    *method = Symbol::from("extend");
+                                    args.remove(0);
+                                } else if let Some(first) = args.first_mut() {
                                     first.node = Box::new(ExprNode::Lit {
                                         value: crate::expr::Literal::Sym { value: Symbol::from("extend") },
                                     });
                                 }
                             }
-                            out.unknown_calls.push(expr);
+                            out.class_body_calls.push(expr);
                         }
                     }
                     "attr_reader" | "attr_writer" | "attr_accessor"
