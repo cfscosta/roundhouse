@@ -4,3 +4,5 @@
 <%= fields.radio_button :commenter, "ann" %>
 <%= fields.check_box :commenter, {}, "ann", "" %>
 <%= fields.number_field :article_id, min: 1 %>
+<%= fields.time_select :starts_at %>
+<%= fields.select :commenter, [["Ann", "ann"]], {}, multiple: true %>

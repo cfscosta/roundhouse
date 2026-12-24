@@ -5,6 +5,7 @@ use super::emit_and_run::{Overlay, real_blog};
 
 pub fn app() -> Overlay {
     real_blog()
+        .edit("db/schema.rb", "    t.string \"commenter\"\n", "    t.string \"commenter\"\n    t.time \"starts_at\"\n")
         .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", "  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments\n")
         .write("app/views/articles/_form.html.erb", include_str!("fields_for_partial/_form.html.erb"))
         .write("app/views/articles/_comment_fields.html.erb", include_str!("fields_for_partial/_comment_fields.html.erb"))
@@ -16,8 +17,8 @@ pub fn script() -> String {
     format!(
         r##"EXPECTED = {:?}
 a = Article.create!(title: "T", body: "A body long enough for validation.")
-Comment.create!(article_id: a.id, commenter: "ann", body: "C <1>")
-Comment.create!(article_id: a.id, commenter: "bo", body: "D")
+Comment.create!(article_id: a.id, commenter: "ann", body: "C <1>", starts_at: "2000-01-01 09:15:00")
+Comment.create!(article_id: a.id, commenter: "bo", body: "D", starts_at: "2000-01-01 21:05:00")
 io = +""
 Views::Articles.form_into(io, Article.find(a.id), nil, nil)
 got = io.split("</form>").first(3).map {{ |form| form[form.index("<label")..-1] }}.join("=====\n")

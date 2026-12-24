@@ -14,10 +14,11 @@ require "tmpdir"
 ActionView::Base.remove_hidden_field_autocomplete = true
 ActionView::Helpers::FormHelper.form_with_generates_ids = true
 ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+ActiveRecord.default_timezone = :utc
 ActiveRecord::Schema.verbose = false
 ActiveRecord::Schema.define do
   create_table(:articles) { |t| t.string :title; t.text :body; t.timestamps }
-  create_table(:comments) { |t| t.integer :article_id; t.string :commenter; t.text :body; t.timestamps }
+  create_table(:comments) { |t| t.integer :article_id; t.string :commenter; t.text :body; t.time :starts_at; t.timestamps }
 end
 class Article < ActiveRecord::Base
   has_many :comments
@@ -27,8 +28,8 @@ class Comment < ActiveRecord::Base
   belongs_to :article
 end
 article = Article.create!(title: "T", body: "B")
-article.comments.create!(commenter: "ann", body: "C <1>")
-article.comments.create!(commenter: "bo", body: "D")
+article.comments.create!(commenter: "ann", body: "C <1>", starts_at: "2000-01-01 09:15:00")
+article.comments.create!(commenter: "bo", body: "D", starts_at: "2000-01-01 21:05:00")
 Dir.mktmpdir do |root|
   Dir.mkdir(File.join(root, "articles"))
   Dir[File.join(__dir__, "_*.erb")].each { |f| File.write(File.join(root, "articles", File.basename(f)), File.read(f)) }

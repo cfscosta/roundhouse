@@ -103,6 +103,17 @@ fn reads(e: &Expr, name: &Symbol) -> bool {
     }
 }
 
+/// `local_assigns[:f]`, or a method of it given the name.
+fn asks_local_assigns(e: &Expr, name: &Symbol) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(recv), args, .. }
+        if reads(recv, &Symbol::from("local_assigns"))
+            && args.iter().any(|a| match &*a.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value == name,
+                ExprNode::Lit { value: Literal::Str { value } } => value == name.as_str(),
+                _ => false,
+            }))
+}
+
 fn mentions(e: &Expr, name: &Symbol) -> bool {
     let mut found = reads(e, name);
     e.node.for_each_child(&mut |c| found |= mentions(c, name));
@@ -207,7 +218,7 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
     }
     /// Whether all `e` does with the builder `name` is what the lowering writes out.
     fn followed(e: &Expr, name: &Symbol, renders_ok: &dyn Fn(&str, &Symbol) -> bool) -> bool {
-        if reads(e, name) {
+        if reads(e, name) || asks_local_assigns(e, name) {
             return false;
         }
         if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(name)) {

@@ -3380,6 +3380,15 @@ pub(super) const BUILDER_ID_MARK: &str = "rhbuildermark_name";
 /// `value` for `mark` in every string under `e`: `escaped` in one that writes markup, where it stands in an attribute.
 pub(super) fn mark_text(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr) {
     e.node.for_each_child_mut(&mut |c| mark_text(c, mark, value, escaped));
+    // A rich text editor's `dom_id` suffix, which is a Symbol.
+    if let ExprNode::Lit { value: Literal::Sym { value: name } } = &*e.node
+        && name.as_str().contains(mark)
+    {
+        let mut text = Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: name.as_str().to_string() } });
+        mark_text(&mut text, mark, value, escaped);
+        *e = send(Some(text), "to_sym", Vec::new(), None, false);
+        return;
+    }
     let markup = match &*e.node {
         ExprNode::Lit { value: Literal::Str { value } } => value.contains("=\""),
         ExprNode::StringInterp { parts } => parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains("=\""))),

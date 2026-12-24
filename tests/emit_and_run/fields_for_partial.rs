@@ -12,7 +12,13 @@ fn a_nested_builder_handed_to_a_partial_renders_as_rails() {
 /// What only Rails' object answers keeps the object on Ruby, and the report elsewhere.
 #[test]
 fn a_partial_that_asks_the_builder_more_is_still_handed_the_object() {
-    let app = || app().write("app/views/articles/_comment_more.html.erb", "<%= fields.public_send(:text_field, :commenter) %><%= note %>\n");
+    for asked in ["fields.public_send(:text_field, :commenter)", "local_assigns[:fields].public_send(:text_field, :commenter)"] {
+        keeps_the_object(asked);
+    }
+}
+
+fn keeps_the_object(asked: &str) {
+    let app = || app().write("app/views/articles/_comment_more.html.erb", &format!("<%= {asked} %><%= note %>\n"));
     let (tree, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("handed to a partial")), "{errors:#?}");
     let view = std::fs::read_to_string(tree.join("app/views/articles/_form.rb")).expect("the form view");

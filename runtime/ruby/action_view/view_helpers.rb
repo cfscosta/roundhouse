@@ -2126,12 +2126,14 @@ module ActionView
       m = src[14, 2].to_i
       h = hour if !given && hour >= 0
       m = minute if !given && minute >= 0
-      out = %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
-      out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
-      out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
-      out = out + time_select_options(name, id, 4, h, 24, attrs)
+      # A nested builder's name can hold an index the page gave.
+      shown = html_escape(name)
+      out = %(<input type="hidden" id="#{id}_1i" name="#{shown}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_2i" name="#{shown}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_3i" name="#{shown}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + time_select_options(shown, id, 4, h, 24, attrs)
       out = out + separator
-      out = out + time_select_options(name, id, 5, m, 60, attrs)
+      out = out + time_select_options(shown, id, 5, m, 60, attrs)
       out
     end
 
