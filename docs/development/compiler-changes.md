@@ -63,6 +63,22 @@ cargo test --test ingest
 cargo run --bin roundhouse-ast -- --round-trip -e '[:a, :b]'
 ```
 
+## Adding a statement to a class
+
+A `LibraryClass` keeps its constants, class variables, calls and includes in
+separate lists; `LibraryClass::ran` says in what order Ruby runs them. An ingest
+pass that adds one of these from source must record it as well:
+
+- `class_body::record(lc)` when it is written in the class's own file;
+- `class_body::record_at(lc, at)` when an `include` brought it from another
+  file, with the end of that `include` as `at`.
+
+Methods and generated code (`FileId(0)`) need nothing, nor does dropping an
+item. The compiler asks only for the field in a new `LibraryClass` (`ran:
+Vec::new()` for a generated class), not for the record: without it the emitted
+order can be wrong with no error. Every app `tests/emit_and_run.rs` emits is
+checked for this, so the test of a new construct catches it.
+
 ## Semantic checks
 
 Preserve evaluation order, short-circuiting, and once-only evaluation. Use

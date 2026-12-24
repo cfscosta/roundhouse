@@ -893,6 +893,42 @@ module ActiveRecord
       to_a.map { |rec| rec.as_json }.to_json(*args)
     end
 
+    def _merge_scope_into_rows(rows)
+      sa = scope_attributes
+      return rows if sa.nil? || sa.empty?
+      rows.map do |row|
+        next row unless row.is_a?(Hash)
+        merged = {}
+        sa.each { |k, v| merged[k.to_s] = v }
+        row.each { |k, v| merged[k.to_s] = v }
+        merged
+      end
+    end
+
+    def upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+      @model.upsert_all(_merge_scope_into_rows(rows), unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def upsert(attrs, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+      upsert_all([attrs], unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
+      @model.insert_all(_merge_scope_into_rows(rows), unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def insert_all!(rows, returning: nil, record_timestamps: nil)
+      @model.insert_all!(_merge_scope_into_rows(rows), returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def insert(attrs, unique_by: nil, returning: nil, record_timestamps: nil)
+      insert_all([attrs], unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
+    end
+
+    def insert!(attrs, returning: nil, record_timestamps: nil)
+      insert_all!([attrs], returning: returning, record_timestamps: record_timestamps)
+    end
+
     # Wrap a direct `has_many` reader's materialized rows in an Array-backed,
     # owner-bound `ActiveRecord::Associations::CollectionProxy` so callers keep
     # folded SQL reads, `is_a?(Array)` / `equal?` identity on preloaded caches,
@@ -1796,6 +1832,61 @@ module ActiveRecord
         _relation.unload_records
         Array.instance_method(:replace).bind_call(self, _relation.to_a)
         self
+      end
+
+      def reset
+        _reset_owner_cache!
+        _relation.unload_records
+        Array.instance_method(:clear).bind_call(self) unless frozen?
+        self
+      end
+
+      def upsert_all(rows, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+        begin
+          _relation.upsert_all(rows, unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def upsert(attrs, unique_by: nil, on_duplicate: nil, update_only: nil, returning: nil, record_timestamps: nil)
+        begin
+          _relation.upsert(attrs, unique_by: unique_by, on_duplicate: on_duplicate, update_only: update_only, returning: returning, record_timestamps: record_timestamps)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def insert_all(rows, unique_by: nil, returning: nil, record_timestamps: nil)
+        begin
+          _relation.insert_all(rows, unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def insert_all!(rows, returning: nil, record_timestamps: nil)
+        begin
+          _relation.insert_all!(rows, returning: returning, record_timestamps: record_timestamps)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def insert(attrs, unique_by: nil, returning: nil, record_timestamps: nil)
+        begin
+          _relation.insert(attrs, unique_by: unique_by, returning: returning, record_timestamps: record_timestamps)
+        ensure
+          _reset_owner_cache!
+        end
+      end
+
+      def insert!(attrs, returning: nil, record_timestamps: nil)
+        begin
+          _relation.insert!(attrs, returning: returning, record_timestamps: record_timestamps)
+        ensure
+          _reset_owner_cache!
+        end
       end
 
       def method_missing(method, *args, **kwargs, &block)

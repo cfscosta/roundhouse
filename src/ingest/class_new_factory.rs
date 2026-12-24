@@ -57,13 +57,13 @@ pub(super) fn constant_classes(
         // A block the class-body walk refuses stays a constant, as before.
         let Ok(DeclBody {
             includes,
-            include_spans, include_statements,
+            include_spans, include_statements, ran,
             methods,
             constants,
             unknown_calls,
             class_body_calls: _,
             class_initializers,
-            class_attributes: _, conditional_definitions,
+            class_attributes: _, noted: _, conditional_definitions,
         }) = walk_decl_body(block_body, &id, file, DeclBodyMode::Instance)
         else {
             continue;
@@ -76,7 +76,7 @@ pub(super) fn constant_classes(
                 parent: Some(ClassId(Symbol::from(parent))),
                 parent_span: node_span(&parent_node, file),
                 includes,
-                include_spans, include_statements,
+                include_spans, include_statements, ran,
                 methods,
                 nullable_columns: Vec::new(),
                 unopened_name_segments: Vec::new(),
@@ -925,6 +925,7 @@ pub(super) fn expand_class_method_factories(
                 includes: Vec::new(),
                 include_spans: Vec::new(),
                 include_statements: Vec::new(),
+                ran: Vec::new(),
                 methods,
                 nullable_columns: Vec::new(),
                 unopened_name_segments: Vec::new(),

@@ -446,7 +446,7 @@ pub struct ExprCold {
 
 /// The place of one statement among all that one macro call ran. A class
 /// body keeps constants, class variables and calls in lists apart, so
-/// their order across the lists is this alone. See `app::BodyPosition`.
+/// their order across the lists is this alone. See `crate::class_body`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MacroStep {
     /// The end of the macro's call.

@@ -106,6 +106,17 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
         Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: ClassId(Symbol::from("ActiveRecord::Column")), args: vec![].into() }) }
     });
     base.class_methods.entry(Symbol::from("column_names")).or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+    base.class_methods.entry(Symbol::from("attribute_names")).or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+    base.class_methods.entry(Symbol::from("quoted_table_name")).or_insert(Ty::Str);
+    let raw_conn = classes.entry(ClassId(Symbol::from("ActiveRecord::RawConnection"))).or_default();
+    raw_conn.instance_methods.entry(Symbol::from("busy_handler_timeout=")).or_insert(Ty::Int);
+    raw_conn.instance_methods.entry(Symbol::from("busy_timeout=")).or_insert(Ty::Int);
+    raw_conn.instance_methods.entry(Symbol::from("busy_handler_timeout")).or_insert(Ty::Union {
+        variants: vec![Ty::Int, Ty::Nil].into(),
+    });
+    let type_val = classes.entry(ClassId(Symbol::from("ActiveRecord::Type::Value"))).or_default();
+    type_val.instance_methods.entry(Symbol::from("deserialize")).or_insert(Ty::Untyped);
+    type_val.instance_methods.entry(Symbol::from("cast")).or_insert(Ty::Untyped);
     const BASE: &str = include_str!("../../../runtime/ruby/active_record/base.rbs");
     const KEYS: &str = include_str!("../../../runtime/spinel/active_record_attribute_keys.rbs");
     let id = ClassId(Symbol::from("ActiveRecord::Base"));

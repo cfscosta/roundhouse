@@ -1478,6 +1478,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: vec![method],
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
