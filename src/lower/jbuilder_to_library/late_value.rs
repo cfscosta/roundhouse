@@ -28,13 +28,26 @@ pub(super) fn plan(body: &Expr) -> HashMap<usize, Late> {
     let mut writes = false;
     any(body, &mut |e| writes |= !changed(e).is_empty());
     if writes {
-        any(body, &mut |e| {
-            if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
+        any(body, &mut |e| match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
                 for r in refs(value) {
                     plan.link(name, &r);
                 }
                 plan.kinds.entry(name.clone()).and_modify(|k| *k = (*k).min(kind(value))).or_insert(kind(value));
             }
+            ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                plan.kinds.insert(name.clone(), Kind::Other);
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        plan.kinds.insert(name.clone(), Kind::Other);
+                    }
+                }
+            }
+            // Not the outer local's kind: a parameter of its name is another value.
+            ExprNode::Lambda { params, .. } => plan.kinds.extend(params.iter().map(|p| (p.clone(), Kind::Other))),
+            _ => {}
         });
         plan.list(&flatten_cache_blocks(stmts_of(body)), true, &Around::default());
     }
