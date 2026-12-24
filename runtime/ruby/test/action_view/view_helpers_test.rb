@@ -676,6 +676,13 @@ class ViewHelpersTest < Minitest::Test
     assert_equal ViewHelpers.digested_asset_path("theme.css") + "#x", ViewHelpers.stylesheet_href("theme#x")
   end
 
+  def test_asset_href_adds_js_unless_it_is_the_extension
+    assert_equal ViewHelpers.digested_asset_path("app.min.js"), ViewHelpers.asset_href("app.min", ".js")
+    assert_equal ViewHelpers.digested_asset_path("dir.v2/app.js"), ViewHelpers.asset_href("dir.v2/app", ".js")
+    assert_equal ViewHelpers.digested_asset_path("app.js"), ViewHelpers.asset_href("app.js", ".js")
+    assert_equal "/static/app.min.js", ViewHelpers.asset_href("/static/app.min", ".js")
+  end
+
   def test_escape_or_empty_returns_escaped_value
     assert_equal "hello", ViewHelpers.escape_or_empty("hello")
     assert_equal "&lt;b&gt;hi&lt;/b&gt;", ViewHelpers.escape_or_empty("<b>hi</b>")

@@ -17428,6 +17428,8 @@ mod string_to_d;
 mod helper_text_methods;
 #[path = "emit_and_run/pluralize_words.rs"]
 mod pluralize_words;
+#[path = "emit_and_run/javascript_include_tag_extname.rs"]
+mod javascript_include_tag_extname;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 
