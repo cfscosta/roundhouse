@@ -2956,6 +2956,32 @@ fn report_attribute_casts(app: &App, target: BuildTarget) {
     }
 }
 
+/// Not a call of a method these targets' controllers lack: it would raise when the action runs.
+fn report_render_modes(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    fn visit(expr: &crate::expr::Expr, target: BuildTarget) {
+        if let crate::expr::ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+            && method.as_str() == "render"
+            && let [only] = args.as_slice()
+            && let crate::expr::ExprNode::Hash { entries, kwargs: true } = &*only.node
+            && crate::lower::controller_to_library::rewrites::render_picked_at_run_time(entries)
+        {
+            emit::diagnostics::report_unsupported(
+                expr.span, target.as_str(), "render with several modes",
+                "which one Rails sends, or its content type, turns on a value only the running program has",
+            );
+        }
+        expr.node.for_each_child(&mut |child| visit(child, target));
+    }
+    for controller in &app.controllers {
+        for action in controller.actions() {
+            visit(&action.body, target);
+        }
+    }
+}
+
 fn report_forgery_protection(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
         return;
@@ -4673,6 +4699,7 @@ fn target_files_inner(
     }
     report_json_store(app, target);
     report_attribute_casts(app, target);
+    report_render_modes(app, target);
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);

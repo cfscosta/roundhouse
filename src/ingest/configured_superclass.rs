@@ -3955,7 +3955,7 @@ fn expand_into(owner: &str, eval: &Eval<'_>, in_class_methods: bool) -> Option<(
     Some((methods, ivars))
 }
 
-/// Whether `span` lies in the body of a `module ClassMethods` of its file.
+/// Not `module ClassMethods` alone: a Concern's `class_methods do` evaluates its block in that same module.
 fn within_class_methods(sources: &[crate::span::SourceFile], span: Span, owner: &str) -> bool {
     let Some(source) = (span.file.0 as usize).checked_sub(1).and_then(|i| sources.get(i)) else { return false };
     // Not any module named `ClassMethods`: only the carrier nested in the module ingest folds it into.
@@ -3983,6 +3983,17 @@ fn within_class_methods(sources: &[crate::span::SourceFile], span: Span, owner: 
             self.scope.extend(super::util::class_name_path(node).unwrap_or_default());
             ruby_prism::visit_class_node(self, node);
             self.scope.truncate(depth);
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            if node.name().as_slice() == b"class_methods"
+                && node.receiver().is_none_or(|r| r.as_self_node().is_some())
+                && let Some(block) = node.block().and_then(|b| b.as_block_node())
+                && self.scope.join("::") == self.owner
+            {
+                let loc = block.location();
+                self.hit |= super::prism_api::PrismLocation::start_offset(&loc) <= self.at && self.at < super::prism_api::PrismLocation::end_offset(&loc);
+            }
+            ruby_prism::visit_call_node(self, node);
         }
     }
     let result = ruby_prism::parse(source.text.as_bytes());

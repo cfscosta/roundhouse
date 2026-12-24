@@ -539,6 +539,14 @@ fn body_hands_itself_out(body: Option<Node<'_>>) -> bool {
         {
             return body_hands_itself_out(m.body());
         }
+        // Not only the `module ClassMethods` spelling: `class_methods do` opens that same module.
+        if let Some(call) = stmt.as_call_node()
+            && call.receiver().is_none_or(|r| r.as_self_node().is_some())
+            && constant_id_str(&call.name()) == "class_methods"
+            && let Some(block) = call.block().and_then(|b| b.as_block_node())
+        {
+            return body_hands_itself_out(block.body());
+        }
         stmt.as_call_node().is_some_and(|call| {
             call.receiver().is_some_and(|r| constant_path_of(&r).is_some())
                 && call.arguments().is_some_and(|a| a.arguments().iter().any(|arg| arg.as_self_node().is_some()))
