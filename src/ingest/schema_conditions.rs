@@ -3,6 +3,7 @@
 
 use ruby_prism::Node;
 
+use super::prism_api::PrismLocation;
 use super::util::{constant_id_str, flatten_statements, string_value};
 use crate::schema::Table;
 
