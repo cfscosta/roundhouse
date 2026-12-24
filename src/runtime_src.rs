@@ -16,7 +16,6 @@ use crate::dialect::{MethodDef, MethodReceiver, Param};
 use crate::effect::EffectSet;
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{ClassId, Symbol};
-use crate::rbs::parse_signatures;
 use crate::span::Span;
 use crate::ty::{FnTy, Ty};
 
@@ -450,7 +449,20 @@ fn type_of_literal_node(node: &Node<'_>) -> Option<Ty> {
 /// Parse Ruby source and extract every `def` it finds (at top level
 /// and one level inside module/class bodies) as a `MethodDef`.
 pub fn parse_methods(source: &str) -> Result<Vec<MethodDef>, String> {
-    Ok(parse_methods_with_owners(source)?.into_iter().map(|(method, _)| method).collect())
+    let methods = parse_methods_with_owners(source)?.into_iter().map(|(method, _)| method).collect();
+    Ok(flatten_owners(methods))
+}
+
+// Flat consumers expect the last segment on the returned methods.
+fn flatten_owners(mut methods: Vec<MethodDef>) -> Vec<MethodDef> {
+    for method in &mut methods {
+        if let Some(owner) = &mut method.enclosing_class {
+            if let Some((_, short)) = owner.as_str().rsplit_once("::") {
+                *owner = Symbol::new(short);
+            }
+        }
+    }
+    methods
 }
 
 /// Retain whether each method belongs to a Ruby module until its
@@ -524,12 +536,11 @@ impl RuntimeSignatures {
     }
 }
 
-fn runtime_signatures(source: &str, bare: bool) -> Result<crate::det::HashMap<String, RuntimeSignatures>, String> {
+fn runtime_signatures(source: &str) -> Result<crate::det::HashMap<String, RuntimeSignatures>, String> {
     use ruby_rbs::node::MethodDefinitionKind;
     let mut by_owner = crate::det::HashMap::<String, RuntimeSignatures>::default();
     crate::rbs::visit_app_signatures(source, &mut |owner, name, kind, ty, abstract_method| {
         let owner = owner.0.as_str();
-        let owner = if bare { owner.rsplit("::").next().unwrap_or(owner) } else { owner };
         let side = match kind {
             MethodDefinitionKind::Instance => Some(MethodReceiver::Instance),
             MethodDefinitionKind::Singleton => Some(MethodReceiver::Class),
@@ -547,6 +558,14 @@ fn runtime_signatures(source: &str, bare: bool) -> Result<crate::det::HashMap<St
         }
     })?;
     Ok(by_owner)
+}
+
+fn method_context(m: &MethodDef) -> crate::analyze::Ctx {
+    crate::analyze::Ctx {
+        class_side: m.receiver == MethodReceiver::Class,
+        instance_body: m.receiver == MethodReceiver::Instance,
+        ..Default::default()
+    }
 }
 
 /// Class-shape variant of `parse_methods_with_rbs`: ingest a whole
@@ -569,7 +588,7 @@ pub fn parse_library_with_rbs(
 
     let mut library_classes = ingest_library_classes(ruby_src, file)
         .map_err(|e| format!("ingest_library_classes: {e:?}"))?;
-    let sigs_by_full_path = runtime_signatures(rbs_src, false)?;
+    let sigs_by_full_path = runtime_signatures(rbs_src)?;
     // `@ivar: T` decls (e.g. HeaderStore `@keys: Array[String]`). Pass B
     // seeds these so empty `[]`/`{}` initializers stamp via
     // `propagate_expected_to_empty_container` — without this, Go/Kotlin/
@@ -693,7 +712,7 @@ pub fn parse_library_with_rbs(
         let build_ctx = |m: &MethodDef,
                          ivars: &crate::det::HashMap<Symbol, Ty>|
          -> crate::analyze::Ctx {
-            let mut ctx = crate::analyze::Ctx::default();
+            let mut ctx = method_context(m);
             if let Some(Ty::Fn(fn_ty)) = &m.signature {
                 for (param, p) in m.params.iter().zip(fn_ty.params.iter()) {
                     ctx.local_bindings.insert(param.name.clone(), (*p.ty).clone());
@@ -921,42 +940,24 @@ pub fn parse_methods_with_rbs_in_ctx(
 ) -> Result<Vec<MethodDef>, String> {
     let mut parsed = parse_methods_with_owners(ruby_src)?;
 
-    // MethodDef.enclosing_class uses the last segment. Keep a flat
-    // fallback for top-level defs emitted without their module wrapper.
-    let mut sig_by_class = runtime_signatures(rbs_src, true)?;
-    let flat_sigs = parse_signatures(rbs_src)?;
-    let mut flat_sig_map: crate::det::HashMap<Symbol, Ty> =
-        flat_sigs.methods.into_iter().collect();
-
-    // Names that satisfied a top-level (no enclosing class) Ruby def
-    // via flat lookup. These should also be skipped during the
-    // per-class orphan check — emit_method drops module wrappers, so
-    // a round-trip test re-parses with `enclosing_class = None` but
-    // the RBS sigs still live inside a `module M`.
-    let mut flat_matched_names: crate::det::HashSet<Symbol> =
-        crate::det::HashSet::default();
-
+    // Only top-level defs emitted without their module wrapper need flat lookup.
+    let mut sig_by_class = runtime_signatures(rbs_src)?;
     for (m, is_module) in &mut parsed {
-        let ty = if let Some(enclosing) = &m.enclosing_class {
-            let class_key = enclosing.as_str();
-            let class_sigs = sig_by_class.get_mut(class_key).ok_or_else(|| {
-                format!(
-                    "class `{}` method `{}` has no matching RBS signature",
-                    class_key, m.name
-                )
-            })?;
-            class_sigs.take(m.receiver, &m.name, *is_module).ok_or_else(|| {
-                format!(
-                    "class `{}` method `{}` has no matching RBS signature",
-                    class_key, m.name
-                )
-            })?
+        let ty = if let Some(owner) = &m.enclosing_class {
+            sig_by_class.get_mut(owner.as_str())
+                .and_then(|sigs| sigs.take(m.receiver, &m.name, *is_module))
+                .ok_or_else(|| format!("class `{owner}` method `{}` has no matching RBS signature", m.name))?
         } else {
-            let ty = flat_sig_map.remove(&m.name).ok_or_else(|| {
-                format!("method `{}` has no matching RBS signature", m.name)
-            })?;
-            flat_matched_names.insert(m.name.clone());
-            ty
+            // emit_method drops the module wrapper. Only an unambiguous
+            // owner can supply its signature, and only that owner consumes it.
+            let mut candidates = sig_by_class.values_mut()
+                .filter(|sigs| sigs.types.keys().any(|(_, name)| name == &m.name));
+            let first = candidates.next();
+            if candidates.next().is_some() {
+                return Err(format!("method `{}` has ambiguous RBS owners", m.name));
+            }
+            first.and_then(|sigs| sigs.take(m.receiver, &m.name, true))
+                .ok_or_else(|| format!("method `{}` has no matching RBS signature", m.name))?
         };
 
         if let Ty::Fn(fn_ty) = &ty {
@@ -989,17 +990,25 @@ pub fn parse_methods_with_rbs_in_ctx(
         m.signature = Some(ty);
     }
 
-    let mut methods: Vec<_> = parsed.into_iter().map(|(method, _)| method).collect();
-    for (class_key, mut sigs) in sig_by_class {
-        sigs.required.retain(|(_, name)| !flat_matched_names.contains(name));
-        sigs.check(&class_key)?;
+    // The flat typing registry keys classes by their last segment. Keep
+    // qualified owners for namesakes so their local method tables stay
+    // separate, even when both define the same instance method.
+    let mut owners = crate::det::HashMap::default();
+    for (owner, sigs) in &sig_by_class {
+        sigs.check(owner)?;
+        let short = owner.rsplit("::").next().unwrap();
+        owners.entry(short).and_modify(|unique| *unique = false).or_insert(true);
     }
-    // Drop the flat name-keyed map — it's a fallback for top-level
-    // (module-flat) defs only. Runtime RBS files wrap declarations
-    // in classes/modules, so flat_sig_map's residue overlaps with
-    // sig_by_class entries already orphan-checked above; a separate
-    // flat orphan check would double-count.
-    drop(flat_sig_map);
+    let mut methods: Vec<_> = parsed.into_iter().map(|(method, _)| method).collect();
+    for method in &mut methods {
+        if let Some(owner) = &mut method.enclosing_class {
+            if let Some((_, short)) = owner.as_str().rsplit_once("::") {
+                if owners.get(short) == Some(&true) {
+                    *owner = Symbol::new(short);
+                }
+            }
+        }
+    }
 
     // Two-pass flow-sensitive ivar typing, mirroring the model-side
     // analyzer (`src/analyze/mod.rs`):
@@ -1027,8 +1036,7 @@ pub fn parse_methods_with_rbs_in_ctx(
     let build_ctx = |m: &MethodDef,
                      ivars: &crate::det::HashMap<Symbol, Ty>|
      -> crate::analyze::Ctx {
-        let mut ctx = crate::analyze::Ctx::default();
-        ctx.class_side = m.receiver == MethodReceiver::Class;
+        let mut ctx = method_context(m);
         if let Some(Ty::Fn(fn_ty)) = &m.signature {
             for (param, p) in m.params.iter().zip(fn_ty.params.iter()) {
                 ctx.local_bindings.insert(param.name.clone(), (*p.ty).clone());
@@ -1078,7 +1086,7 @@ pub fn parse_methods_with_rbs_in_ctx(
         }
     }
 
-    Ok(methods)
+    Ok(flatten_owners(methods))
 }
 
 /// Forward a method's declared Hash/Array return onto a bare empty
@@ -1268,23 +1276,18 @@ fn collect_from_stmt(
         }
         return Ok(());
     }
-    if let Some(module) = node.as_module_node() {
-        let name_bytes = module.name().as_slice();
-        let name_str = std::str::from_utf8(name_bytes)
-            .map_err(|_| "module name is not UTF-8".to_string())?;
-        if let Some(body) = module.body() {
-            walk_scope(&body, out, Some((name_str, true)))?;
-        }
+    let (path, body, is_module) = if let Some(module) = node.as_module_node() {
+        (module.constant_path(), module.body(), true)
+    } else if let Some(class) = node.as_class_node() {
+        (class.constant_path(), class.body(), false)
+    } else {
         return Ok(());
-    }
-    if let Some(class) = node.as_class_node() {
-        let name_bytes = class.name().as_slice();
-        let name_str = std::str::from_utf8(name_bytes)
-            .map_err(|_| "class name is not UTF-8".to_string())?;
-        if let Some(body) = class.body() {
-            walk_scope(&body, out, Some((name_str, false)))?;
-        }
-        return Ok(());
+    };
+    if let Some(body) = body {
+        let parent = if crate::ingest::util::is_rooted(&path) { "" } else { enclosing.unwrap_or("") };
+        let parts = crate::ingest::util::constant_path_of(&path).ok_or("missing runtime owner")?;
+        let owner = join_owner(parent, &parts.join("::"));
+        walk_scope(&body, out, Some((&owner, is_module)))?;
     }
     Ok(())
 }

@@ -68,6 +68,72 @@ fn runtime_signatures_match_instance_and_singleton_bodies_independently() {
 }
 
 #[test]
+fn runtime_body_calls_use_the_enclosing_receiver() {
+    use roundhouse::dialect::MethodReceiver;
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let instance = "  def value: () -> String\n  def copy: () -> String\n  def explicit: () -> String\n";
+    let singleton = instance.replace("def ", "def self.").replace("String", "Integer");
+    let ruby = r#"class Entry
+  def value = "one"
+  def self.value = 1
+  def copy = value
+  def self.copy = value
+  def explicit = self.value
+  def self.explicit = self.value
+end
+"#;
+    for rbs in [format!("class Entry\n{instance}{singleton}end\n"), format!("class Entry\n{singleton}{instance}end\n")] {
+        let flat = parse_methods_with_rbs(ruby, &rbs).unwrap();
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap();
+        for methods in [&flat, &classes[0].methods] {
+            assert_eq!(methods.len(), 6);
+            for m in methods {
+                let ty = if m.receiver == MethodReceiver::Class { Ty::Int } else { Ty::Str };
+                assert_eq!(m.body.ty, Some(ty), "{:?} {}", m.receiver, m.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn runtime_signatures_keep_same_named_classes_in_separate_namespaces() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = "module Left\n  class Item\n    def one = 1\n  end\nend\nmodule Right\n  class Item\n    def self.one = 'x'\n  end\nend\n";
+    let valid = "module Left\n  class Item\n    def one: () -> Integer\n  end\nend\nmodule Right\n  class Item\n    def self.one: () -> String\n  end\nend\n";
+    let swapped = "module Left\n  class Item\n    def self.one: () -> String\n  end\nend\nmodule Right\n  class Item\n    def one: () -> Integer\n  end\nend\n";
+    assert!(parse_methods_with_rbs("def one = 1\n", valid).unwrap_err().contains("ambiguous RBS owners"));
+    parse_library_with_rbs(ruby.as_bytes(), valid, "item.rb").unwrap();
+    assert!(parse_library_with_rbs(ruby.as_bytes(), &swapped, "item.rb").is_err());
+    for body in [ruby, "class Left::Item\n  def one = 1\nend\nclass Right::Item\n  def self.one = 'x'\nend\n"] {
+        let methods = parse_methods_with_rbs(body, valid).unwrap();
+        assert_eq!(methods.len(), 2);
+        assert!(methods.iter().all(|m| m.enclosing_class.as_ref().unwrap().as_str() == "Item"));
+        assert!(parse_methods_with_rbs(body, &swapped).unwrap_err().contains("no matching RBS signature"));
+    }
+}
+
+#[test]
+fn flat_runtime_calls_stay_with_their_qualified_owner() {
+    let ruby = r#"module Left
+  class Item
+    def one = 1
+    def copy = one
+  end
+  class ::Right::Item
+    def one = "two"
+    def copy = self.one
+  end
+end
+"#;
+    let rbs = "class Left::Item\n  def one: () -> Integer\n  def copy: () -> Integer\nend\nclass Right::Item\n  def one: () -> String\n  def copy: () -> String\nend\n";
+    let methods = parse_methods_with_rbs(ruby, rbs).unwrap();
+    let copies: Vec<_> = methods.iter().filter(|m| m.name.as_str() == "copy").map(|m| m.body.ty.clone()).collect();
+    assert_eq!(copies, [Some(Ty::Int), Some(Ty::Str)]);
+}
+
+#[test]
 fn legacy_module_signatures_do_not_apply_to_classes() {
     use roundhouse::runtime_src::parse_library_with_rbs;
 
