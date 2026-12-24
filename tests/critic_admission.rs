@@ -138,7 +138,7 @@ fn registry_signatures_do_not_supply_missing_runtime() {
         ("Benchmark.realtime { 1 }", "Benchmark"),
         ("{}.to_sentence", "to_sentence"),
     ] { refuses(body, name); }
-    // Its runtime is `ActiveSupport.string_to_date` (tests/emit_and_run/rails_nilable_receivers.rs).
+    // Its runtime is `ActiveSupport.value_to_date` (tests/emit_and_run/rails_nilable_receivers.rs).
     admits("\"2020-01-02\".to_date");
 }
 

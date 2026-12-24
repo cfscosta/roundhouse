@@ -48,7 +48,7 @@ fn missing_string_conversion_runtimes_are_refused() {
     );
     // Not `to_d`: `lower::bigdecimal` spells it through the runtime's `loose_to_d` (tests/emit_and_run/string_to_d.rs).
     // Not `in_time_zone`: the Ruby family parses it in the app's zone, and strict targets report it at emit (tests/emit_and_run/string_in_time_zone.rs).
-    // Not `to_date`: `lower::time_calendar` spells it `string_to_date` (tests/emit_and_run/rails_nilable_receivers.rs).
+    // Not `to_date`: `lower::time_calendar` spells it `value_to_date` (tests/emit_and_run/rails_nilable_receivers.rs).
     assert!(!f.iter().any(|d| d.contains("to_date")), "{f:?}");
     for name in ["to_time", "as_json"] {
         assert!(f.iter().any(|d| d.contains(name)), "missing {name}: {f:?}");

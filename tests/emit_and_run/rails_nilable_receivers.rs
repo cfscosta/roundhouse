@@ -15,7 +15,7 @@ fn a_nilable_numbers_to_fs_is_lowered() {
     let (tree, errors) = app().emit(roundhouse::project::BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");
     let figure = std::fs::read_to_string(tree.join("app/models/figure.rb")).unwrap();
-    assert!(!figure.contains(".to_fs(") && figure.contains("ActiveSupport.string_to_date("), "{figure}");
+    assert!(!figure.contains(".to_fs(") && figure.contains("ActiveSupport.value_to_date("), "{figure}");
 }
 
 /// A String the analysis did not type reaches CRuby's own `to_date`.
@@ -60,6 +60,25 @@ end
 "#,
         )
         .run_test("test/controllers/days_controller_test.rb")
+        .assert_passes();
+}
+
+/// The app's own `String#to_date` answers, not Rails'.
+#[test]
+fn an_apps_own_to_date_is_not_replaced() {
+    super::emit_and_run::real_blog()
+        .write("lib/string_day.rb", "class String\n  def to_date\n    Date.new(2000, 1, 1)\n  end\nend\n")
+        .write("config/initializers/string_day.rb", "require Rails.root.join(\"lib/string_day\").to_s\n")
+        .write("app/models/figure.rb", "class Figure\n  def self.day(text)\n    \"#{text}\".to_date\n  end\nend\n")
+        .run_ruby("raise Figure.day(\"special\").to_s unless Figure.day(\"special\").to_s == \"2000-01-01\"\n")
+        .assert_passes();
+}
+
+#[test]
+fn a_blank_string_of_another_encoding_is_no_day() {
+    super::emit_and_run::real_blog()
+        .write("app/models/figure.rb", "class Figure\n  def self.day\n    \" \".encode(\"UTF-16LE\").to_date\n  end\nend\n")
+        .run_ruby("raise Figure.day.inspect unless Figure.day.nil?\n")
         .assert_passes();
 }
 

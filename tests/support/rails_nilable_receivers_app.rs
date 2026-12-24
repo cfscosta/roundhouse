@@ -42,6 +42,11 @@ pub fn app() -> Overlay {
     "#{text}".to_date
   end
 
+  def self.either(text)
+    given = "#{text}" == "" ? Date.new(2020, 1, 31) : "#{text}"
+    given.to_date
+  end
+
   def self.touch_first
     article = Article.find_by(title: "figures")
     article.increment!(:id, 0)
@@ -62,6 +67,7 @@ check "a mean", Figure.mean("9").to_s, "4.5"
 check "a day", Figure.day("2020-02-29").to_s, "2020-02-29"
 check "a day in words", Figure.day("3rd Feb 2001 04:05").to_s, "2001-02-03"
 check "two digits", Figure.day("20-02-01").to_s, "0020-02-01"
+check "a String or a Date", [Figure.either("2020-02-29").to_s, Figure.either("").to_s], ["2020-02-29", "2020-01-31"]
 check "blank", [Figure.day(""), Figure.day(" \n")], [nil, nil]
 check "no day", (begin; Figure.day("x"); rescue Date::Error => e; e.message; end), "invalid date"
 Article.create!(title: "figures", body: "long enough a body")
