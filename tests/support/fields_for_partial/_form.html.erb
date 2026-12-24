@@ -2,11 +2,12 @@
 <%= form.fields_for :comments do |cf| %>
 <%= render "articles/comment_fields", cf: cf %>
 <% end %>
-<%= form.fields_for :comments, article.comments.first, child_index: "N\"><b>" do |cf| %>
+<%= form.fields_for :comments, article.comments.first, child_index: "N\"><b>]c" do |cf| %>
 <%= render partial: "articles/comment_fields", locals: { cf: cf } %>
 <% end %>
 <% end %>
 <%= form_with(model: article, url: "/z") do |inline| %>
+<%= inline.label :title %><%= inline.fields_for :comments, article.comments.last do |inline| %><%= inline.object.commenter %><%= inline.object_name %><%= inline.text_field :body %><% end %>
 <%= inline.fields_for :comments, article.comments.first, child_index: "I\"<i>" do |ci| %>
 <%= ci.label :commenter %><%= ci.text_field :commenter %><%= ci.object_name %>
 <% end %>

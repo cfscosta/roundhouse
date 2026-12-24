@@ -1889,6 +1889,17 @@ module ActionView
       name.bytes.map { |b| sanitize_id_byte(b) }.join("")
     end
 
+    # A form builder's name in its fields' ids, by `Tags::Base#sanitized_object_name`: a `]` alone is a `_` there,
+    # where `sanitize_to_id` drops it. `object_name_part` is a piece from the middle of one, whose last `_` stays.
+    def self.object_name_part(name)
+      name.gsub("][", "_").bytes.map { |b| b == 93 ? "_" : sanitize_id_byte(b) }.join("")
+    end
+
+    def self.object_name_id(name)
+      id = object_name_part(name)
+      id.end_with?("_") ? id[0, id.length - 1].to_s : id
+    end
+
     # Rails' `sanitized_value`, a value's part of a radio button's or a
     # check box's id. A character past ASCII is kept: Rails drops the
     # ones that are no letter.

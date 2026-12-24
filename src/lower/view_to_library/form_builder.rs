@@ -3240,7 +3240,7 @@ fn emit_nested_collection_fields(
     let (child_attr, child_id) = if given_index {
         let (attr, id) = (format!("rh_{param}_child_attr"), format!("rh_{param}_child_id"));
         loop_body.push(assign(&attr, view_helpers_call("html_escape", vec![var(&child_index)])));
-        loop_body.push(assign(&id, view_helpers_call("sanitize_to_id", vec![var(&child_index)])));
+        loop_body.push(assign(&id, view_helpers_call("object_name_part", vec![var(&child_index)])));
         (var(&attr), var(&id))
     } else {
         (var(&child_index), var(&child_index))

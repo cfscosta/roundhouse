@@ -1462,7 +1462,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             form_builder::mark_text(stmt, form_builder::BUILDER_NAME_MARK, &var(name), &var(&attr));
             form_builder::mark_text(stmt, form_builder::BUILDER_ID_MARK, &var(&id), &var(&id));
         }
-        for (local, helper) in [(&attr, "html_escape"), (&id, "sanitize_to_id")] {
+        for (local, helper) in [(&attr, "html_escape"), (&id, "object_name_id")] {
             let given = send(Some(var(name)), "to_s", Vec::new(), None, false);
             body_stmts.insert(1, Expr::new(
                 Span::synthetic(),
@@ -2446,6 +2446,14 @@ pub(crate) fn insert_framework_stubs(
         fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
     );
     vh.class_methods.insert(
+        Symbol::from("object_name_part"),
+        fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
+        Symbol::from("object_name_id"),
+        fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
         Symbol::from("sanitized_id_value"),
         fn_sig(vec![(Symbol::from("text"), Ty::Str)], Ty::Str),
     );
@@ -3312,17 +3320,23 @@ fn partial_form_bindings_and_conflicts(
                     let mut index_local: Option<String> = None;
                     let mut record_class: Option<String> = None;
                     if let Some(le) = locals {
+                        let builder = le.iter().find_map(|(k, v)| match &*k.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } if simple_ref(v).is_some_and(|n| n == form_param) => Some(value.as_str()),
+                            _ => None,
+                        });
                         for (lk, lv) in le {
                             let ExprNode::Lit { value: Literal::Sym { value: lname } } =
                                 &*lk.node
                             else {
                                 continue;
                             };
-                            if lname.as_str().starts_with("__") && lname.as_str().ends_with("_name") {
+                            // The builder's own, not any local spelled so.
+                            let of_builder = |what: &str| builder.is_some_and(|b| lname.as_str() == format!("__{b}_{what}"));
+                            if of_builder("name") {
                                 name_local = Some(lname.as_str().to_string());
                                 continue;
                             }
-                            if lname.as_str().starts_with("__") && lname.as_str().ends_with("_index") {
+                            if of_builder("index") {
                                 index_local = Some(lname.as_str().to_string());
                                 continue;
                             }

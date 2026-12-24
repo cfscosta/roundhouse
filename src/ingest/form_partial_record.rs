@@ -103,6 +103,12 @@ fn reads(e: &Expr, name: &Symbol) -> bool {
     }
 }
 
+fn mentions(e: &Expr, name: &Symbol) -> bool {
+    let mut found = reads(e, name);
+    e.node.for_each_child(&mut |c| found |= mentions(c, name));
+    found
+}
+
 /// Whether a `form_with` chooses its builder: a nested builder is then that class's object, which its partials call.
 fn own_builder(args: &[Expr]) -> bool {
     args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, _)| {
@@ -145,7 +151,7 @@ fn indexed_partials(app: &App, named: &[(String, Symbol)]) -> Vec<String> {
 
 /// The partials some `fields_for` hands its builder, and those they hand it on to, where the lowering answers all they ask.
 fn named_partials(app: &App) -> Vec<(String, Symbol)> {
-    fn nested(e: &Expr, own_dir: &str, chosen: bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<String>) {
+    fn nested(e: &Expr, own_dir: &str, chosen: bool, accepted: &dyn Fn(&str) -> bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<String>) {
         let mut chosen = chosen;
         if let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node
             && matches!(method.as_str(), "form_with" | "form_for")
@@ -161,12 +167,21 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
                 refused.extend(on.into_iter().map(|(name, _)| name));
             }
         }
-        if let ExprNode::Send { recv: Some(_), method, block: Some(block), .. } = &*e.node
+        if let ExprNode::Send { recv: Some(_), method, args, block: Some(block), .. } = &*e.node
             && method.as_str() == "fields_for"
             && let ExprNode::Lambda { params, body, .. } = &*block.node
             && let Some(param) = params.first()
         {
-            if chosen {
+            // No record behind it: Rails' nested builder holds nil, which only its object answers for.
+            let recordless = match args.as_slice() {
+                [name, ..] if args.len() == 1 || matches!(&*args[1].node, ExprNode::Hash { kwargs: true, .. }) => match &*name.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => !accepted(value.as_str()),
+                    _ => true,
+                },
+                [_, given, ..] => matches!(&*given.node, ExprNode::Lit { value: Literal::Nil }),
+                _ => true,
+            };
+            if chosen || recordless {
                 let mut on = Vec::new();
                 handed(body, param, own_dir, &mut on);
                 refused.extend(on.into_iter().map(|(name, _)| name));
@@ -174,7 +189,7 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
                 handed(body, param, own_dir, out);
             }
         }
-        e.node.for_each_child(&mut |c| nested(c, own_dir, chosen, out, refused));
+        e.node.for_each_child(&mut |c| nested(c, own_dir, chosen, accepted, out, refused));
     }
     fn handed(e: &Expr, param: &Symbol, own_dir: &str, out: &mut Vec<(String, Symbol)>) {
         if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(param)) {
@@ -217,8 +232,10 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
     let dir_of = |name: &str| name.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
     let mut found = Vec::new();
     let mut refused = Vec::new();
+    let associations = crate::lower::view::nested_attribute_associations(app);
+    let accepted = |name: &str| associations.keys().any(|(_, assoc)| assoc == name);
     for view in &app.views {
-        nested(&view.body, &dir_of(view.name.as_str()), false, &mut found, &mut refused);
+        nested(&view.body, &dir_of(view.name.as_str()), false, &accepted, &mut found, &mut refused);
     }
     let mut at = 0;
     while at < found.len() {
@@ -245,7 +262,10 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
             .filter(|(name, local)| {
                 let dir = dir_of(name);
                 app.views.iter().filter(|v| v.name.as_str() == *name).all(|v| {
-                    followed(&v.body, local, &|path, as_local| found.contains(&(partial_name(path, &dir), as_local.clone())))
+                    // Nor one whose `locals:` declare a default that asks the builder: the builder is no parameter by then.
+                    let defaults = v.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref());
+                    defaults.into_iter().all(|d| !mentions(d, local))
+                        && followed(&v.body, local, &|path, as_local| found.contains(&(partial_name(path, &dir), as_local.clone())))
                 })
             })
             .cloned()
