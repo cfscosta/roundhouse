@@ -159,9 +159,29 @@ def serve(server, missing)
     loop do
       client = server.accept
       line = client.gets.to_s
-      while (l = client.gets) && l != "\r\n"; end
+      headers = {}
+      while (l = client.gets) && l != "\r\n"
+        key, value = l.split(':', 2)
+        headers[key.downcase] = value.strip
+      end
+      payload = client.read(headers['content-length'].to_i)
       status = missing && line.include?('/missing') ? '404 Not Found' : '200 OK'
-      client.write "HTTP/1.1 #{status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+      body = case line.split[1]
+      when '/wrong' then missing ? '{"id":2}' : '{"id":1}'
+      when '/redirect' then status = '302 Found'; '{}'
+      when '/unauthorized' then status = '401 Unauthorized'; '{}'
+      when '/api?ids%5B%5D=1&ids%5B%5D=2'
+        status = '401 Unauthorized' unless headers['authorization'] == 'Bearer test-value'
+        missing ? '{"count":2,"ids":[1,2]}' : '{"ids":[1,2],"count":2}'
+      when '/create'
+        status = '400 Bad Request' unless line.start_with?('POST ') && payload == '{"title":"hello"}'
+        '{}'
+      when '/upload'
+        status = '400 Bad Request' unless payload.include?('fixture-bytes') && payload.include?('sample-title')
+        '{}'
+      else 'ok'
+      end
+      client.write "HTTP/1.1 #{status}\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}"
       client.close
     end
   end
@@ -264,5 +284,52 @@ fn measures_in_alternating_pairs_after_a_matching_preflight() {
     assert_eq!(mismatch.status.code(), Some(2));
     let err = String::from_utf8_lossy(&mismatch.stderr);
     assert!(err.contains("reference answered 200, target answered 404"), "{err}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn api_parity_requires_success_authentication_and_matching_rows_before_timing() {
+    let dir = scratch("api");
+    let (mut child, reference, target) = servers(&dir);
+    let cases = dir.join("requests.json");
+    let results = dir.join("result.json");
+    let compare = |json: &str, verify: bool| {
+        fs::write(&cases, json).unwrap();
+        let mut cmd = Command::new("ruby");
+        cmd.arg(script())
+            .env("FIXTURE_AUTH", "Bearer test-value")
+            .args(["--reference", &format!("http://127.0.0.1:{reference}")])
+            .args(["--target", &format!("http://127.0.0.1:{target}")])
+            .arg("--api-cases").arg(&cases);
+        if verify {
+            cmd.arg("--verify-only");
+        } else {
+            cmd.args(["--pairs", "2", "--warmup-pairs", "0", "--retries", "0", "--out"]).arg(&results);
+        }
+        cmd.output().unwrap()
+    };
+    fs::write(dir.join("sample.txt"), "fixture-bytes").unwrap();
+    let writes = r#"[{"path":"/create","method":"POST","json":{"title":"hello"}},
+        {"path":"/upload","method":"POST","fields":{"name":"sample-title"},"uploads":{"file":"sample.txt"}}]"#;
+    let verified = compare(writes, true);
+    let refused = compare(writes, false);
+    let bad: Vec<_> = ["/wrong", "/unauthorized", "/redirect", "/malformed"].iter()
+        .map(|path| compare(&format!(r#"[{{"path":"{path}"}}]"#), false)).collect();
+    let timed = compare(r#"[{"path":"/api","query":{"ids[]":[1,2]},
+        "headers_env":{"Authorization":"FIXTURE_AUTH"},"keys":["ids","count"]}]"#, false);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
+    assert_eq!(refused.status.code(), Some(2));
+    for failure in bad {
+        assert_eq!(failure.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains("warming up"));
+    }
+    assert!(timed.status.success(), "{}", String::from_utf8_lossy(&timed.stderr));
+    let report = fs::read_to_string(results).unwrap();
+    assert!(!report.contains("test-value"));
+    let doc: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(doc["config"]["sampler"], "verified-json-http");
+    assert_eq!(doc["routes"][0]["attempts"][0]["pairs"][1]["order"], "target-first");
     fs::remove_dir_all(dir).unwrap();
 }
