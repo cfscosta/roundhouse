@@ -58,6 +58,10 @@ pub(crate) fn app() -> emit_and_run::Overlay {
     bucket.object(key).delete
   end
 
+  def upload_link(key)
+    bucket.object(key).presigned_url(:put, content_disposition: "inline", acl: "private")
+  end
+
   def refused(key)
     drop(key)
     "sent"
@@ -139,4 +143,6 @@ check "a delete", store.there?("c/1"), false
 plain, signed = store.links("dir/a b.txt")
 check "its URL", plain, "http://127.0.0.1:#{port}/b/dir/a%20b.txt"
 check "a signed one", [signed.start_with?(plain + "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F"), signed.include?("&X-Amz-Expires=60&X-Amz-SignedHeaders=host&X-Amz-Signature=")], [true, true]
+sent = store.upload_link("k")
+check "an upload's: what S3 names in the query, the rest signed", [sent.include?("?x-amz-acl=private&X-Amz-Algorithm="), sent.include?("&X-Amz-SignedHeaders=content-disposition%3Bhost&")], [true, true]
 "##;

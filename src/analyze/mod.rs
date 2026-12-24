@@ -1250,7 +1250,7 @@ impl Analyzer {
         registry::ar::register_action_text(&mut classes);
         registry::ar::register_action_cable(&mut classes);
         if crate::ingest::paperclip::used(app) {
-            registry::ar::register_paperclip(&mut classes, app.paperclip_stores);
+            registry::ar::register_paperclip(&mut classes, app.paperclip_stores, app.paperclip_bucket);
         }
         if crate::lower::aws_s3::locked(app) {
             registry::ar::register_aws_s3(&mut classes);

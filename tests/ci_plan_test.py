@@ -1788,6 +1788,8 @@ class Results(unittest.TestCase):
                         "shard-2": "success",
                         "shard-3": "success",
                         "shard-4": "success",
+                        "shard-5": "success",
+                        "shard-6": "success",
                     },
                 }
                 for j in plan["jobs"]
@@ -1895,11 +1897,11 @@ class Results(unittest.TestCase):
                     self.assertEqual(ci.check_results(plan, needs), ([], False))
 
     def test_each_spinel_toolchain_shard_must_actually_pass_for_completion(self):
-        # The suite is a five-shard matrix; each shard writes its own output
+        # The suite is a matrix of shards; each shard writes its own output
         # key, so one shard's success cannot stand in for the other's.
         plan = ci.select([], spinel_lane=True)
         self.assertIn("spinel-toolchain", plan["jobs"])
-        for shard in ["shard-0", "shard-1", "shard-2", "shard-3", "shard-4"]:
+        for shard in [f"shard-{i}" for i in range(ci.SPINEL_TOOLCHAIN_SHARDS)]:
             for status in ["failure", "cancelled", "", None]:
                 with self.subTest(shard=shard, status=status):
                     needs = self.needs(plan)
@@ -1909,6 +1911,16 @@ class Results(unittest.TestCase):
                     else:
                         outputs[shard] = status
                     self.assertEqual(ci.check_results(plan, needs), ([], False))
+
+    def test_the_workflow_runs_as_many_toolchain_shards_as_the_plan_makes(self):
+        workflow = (Path(__file__).parents[1] / ".github/workflows/ci.yml").read_text()
+        job = re.search(r"\n  spinel-toolchain:\n.*?(?=\n  [a-z][\w-]*:\n)", workflow, re.S).group()
+        last = ci.SPINEL_TOOLCHAIN_SHARDS - 1
+        self.assertIn(f"shard: {list(range(last + 1))}\n", job)
+        self.assertEqual(re.findall(r"\n      shard-(\d+): ", job), [str(i) for i in range(last + 1)])
+        # tiny_api's seconds are planned on the last shard (SPINEL_TOOLCHAIN_TAIL).
+        self.assertEqual(re.findall(r"matrix\.shard(?: }}\")? (?:==|!=) (\d+)", job), [str(last)] * 2)
+        self.assertIn(f"--toolchain-shards {last + 1} ", workflow)
 
     def test_each_spinel_framework_shard_must_actually_pass_for_completion(self):
         plan = ci.select([], spinel_lane=True)
@@ -2340,17 +2352,30 @@ class Results(unittest.TestCase):
 
     def test_a_shards_budget_covers_its_tests_running_in_waves_on_its_threads(self):
         # Five 2000 s tests a shard, on four threads: the fifth starts when one of the first four ends.
-        tests = [f"t{i:02}" for i in range(25)]
+        count = ci.SPINEL_TOOLCHAIN_SHARDS
+        tests = [f"t{i:02}" for i in range(5 * count)]
         timings = {"toolchain": {t: 2000 for t in tests}, "toolchain_cpu": {t: 1000 for t in tests}}
         shards, seconds = ci.spinel_toolchain_plan(tests, timings=timings)
-        self.assertEqual([len(s) for s in shards], [5] * 5)
-        self.assertEqual(seconds, [4000] * 4 + [4000 + ci.SPINEL_TOOLCHAIN_TAIL_SECONDS])
+        self.assertEqual([len(s) for s in shards], [5] * count)
+        self.assertEqual(seconds, [4000] * (count - 1) + [4000 + ci.SPINEL_TOOLCHAIN_TAIL_SECONDS])
         for planned in seconds:
             budget = ci.spinel_budget(planned, ci.SPINEL_TOOLCHAIN_BUDGET, 1)["budget"]
             self.assertGreaterEqual(budget, min(4000 * ci.SPINEL_BUDGET_MARGIN, ci.SPINEL_BUDGET_CAP))
         # Longest first, as the threads start them: a long test listed last would end a wave later.
         timings = {"toolchain": {"a": 1000, "b": 300, "c": 300, "d": 300, "e": 300, "f": 300}}
         self.assertEqual(ci.spinel_toolchain_plan(list("abcdef"), count=1, timings=timings)[1], [1000 + ci.SPINEL_TOOLCHAIN_TAIL_SECONDS])
+
+    def test_a_shard_with_one_long_test_takes_others_beside_it(self):
+        # On one thread of four it leaves three idle. Not as many as elsewhere where it is what ends last: each slows it.
+        tests = ["long", *(f"t{i:02}" for i in range(28))]
+        def beside(long):
+            timings = {"toolchain": {t: 100 for t in tests} | {"long": long}, "toolchain_cpu": {t: 100 for t in tests} | {"long": long}}
+            shards, _ = ci.spinel_toolchain_plan(tests, count=3, timings=timings)
+            return [len(s) - 1 for s in shards if "long" in s][0], max(len(s) for s in shards)
+        few, most = beside(300)
+        self.assertGreater(few, 2)
+        self.assertLess(few, most)
+        self.assertEqual(beside(5000)[0], 0)
 
     def test_missing_timings_keep_the_fixed_budgets(self):
         tests = [f"t{i:02}" for i in range(40)] + list(ci.SPINEL_TOOLCHAIN_SECONDS)
@@ -2366,7 +2391,7 @@ class Results(unittest.TestCase):
                     env={k: v for k, v in os.environ.items() if k not in ("GITHUB_OUTPUT", "CI_SPINEL_TIMINGS_FILE")}
                     | {"CI_SPINEL_TIMINGS": raw},
                 ).stdout
-                self.assertEqual(out, "budgets=" + json.dumps([{"budget": 1440, "timeout_minutes": 25}] * 5, separators=(",", ":")) + "\n")
+                self.assertEqual(out, "budgets=" + json.dumps([{"budget": 1440, "timeout_minutes": 25}] * ci.SPINEL_TOOLCHAIN_SHARDS, separators=(",", ":")) + "\n")
 
     def test_advisory_ledger_extras_never_claim_complete_under_coe(self):
         # continue-on-error makes needs.*.result=success even when a matrix

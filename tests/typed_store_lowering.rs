@@ -122,7 +122,7 @@ fn typed_store_accessors_render_on_the_ruby_tree() {
     // a lie — Rails casts here, and so do we.
     assert!(
         user_src.contains(
-            r#"TypedStore.write(@settings, "email_notifications", value.to_s != "0" && value.to_s != "" && value.to_s != "false", { "prefers_color_scheme" => "system", "email_notifications" => false }, [])"#
+            r#"TypedStore.write(@settings, "email_notifications", value.to_s != "0".freeze && value.to_s != "".freeze && value.to_s != "false".freeze, { "prefers_color_scheme" => "system", "email_notifications" => false }, [])"#
         ),
         "boolean writer must cast rather than store the form value verbatim: {user_src}",
     );

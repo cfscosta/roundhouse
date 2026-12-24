@@ -622,6 +622,10 @@ mod constant_only_files;
 mod concern_class_side_contract;
 #[path = "spinel_toolchain/concern_class_side.rs"]
 mod concern_class_side;
+#[path = "support/inclusion_live_list.rs"]
+mod inclusion_live_list_contract;
+#[path = "spinel_toolchain/inclusion_live_list.rs"]
+mod inclusion_live_list;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "spinel_toolchain/library_concern_included_include.rs"]
@@ -1335,6 +1339,10 @@ mod paperclip;
 mod aws_s3_app;
 #[path = "spinel_toolchain/aws_s3.rs"]
 mod aws_s3;
+#[path = "support/paperclip_s3_app.rs"]
+mod paperclip_s3_app;
+#[path = "spinel_toolchain/paperclip_s3.rs"]
+mod paperclip_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "spinel_toolchain/paperclip_store.rs"]

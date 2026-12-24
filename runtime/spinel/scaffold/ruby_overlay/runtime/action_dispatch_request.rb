@@ -85,9 +85,11 @@ module ActionDispatch
     end
 
     # `request.headers["Accept-Encoding"]` — the shared
-    # `ActionDispatch::Http::Headers` over this request's env.
+    # `ActionDispatch::Http::Headers` over this request's env. One per request,
+    # as Rails keeps it (`@headers ||=`): it holds the env itself, so every
+    # read and write through it is the env's (Campfire asks five times a page).
     def headers
-      ActionDispatch::Http::Headers.new(env)
+      @headers ||= ActionDispatch::Http::Headers.new(env)
     end
 
     # Rack::Request::Env header accessors — see the twin in
@@ -142,8 +144,14 @@ module ActionDispatch
       @path_parameters = RequestPathParameters.new(values)
     end
 
+    # A verb already upper case is the env's own String, as Rack answers it: `get?` and `head?` ask several times a
+    # request, and `upcase` copies.
     def request_method
-      (@env["REQUEST_METHOD"] || "GET").upcase
+      method = @env["REQUEST_METHOD"] || "GET"
+      case method
+      when "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" then method
+      else method.upcase
+      end
     end
 
     def get? = request_method == "GET"
