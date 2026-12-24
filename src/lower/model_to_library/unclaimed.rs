@@ -50,6 +50,34 @@ pub(crate) fn unclaimed_calls(model: &Model, schema: &Schema) -> Vec<Unclaimed> 
     calls(model, schema, None)
 }
 
+/// Each declaration written in a branch of an `if` or a `case` that is a statement of the body: no pass reads one there.
+fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
+    fn branch(e: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
+        match &*e.node {
+            ExprNode::Seq { exprs } => exprs.iter().for_each(|e| branch(e, out)),
+            ExprNode::Send { recv, method, .. }
+                if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                    && !matches!(method.as_str(), "raise" | "require" | "require_relative" | "puts" | "warn" | "private" | "protected" | "public") =>
+            {
+                out.push(Unclaimed {
+                    span: e.span,
+                    name: method.to_string(),
+                    reason: Some("it is written in a condition of the class body".to_string()),
+                });
+            }
+            _ => in_a_condition(e, out),
+        }
+    }
+    match &*statement.node {
+        ExprNode::If { then_branch, else_branch, .. } => {
+            branch(then_branch, out);
+            branch(else_branch, out);
+        }
+        ExprNode::Case { arms, .. } => arms.iter().for_each(|arm| branch(&arm.body, out)),
+        _ => {}
+    }
+}
+
 fn calls(
     model: &Model,
     schema: &Schema,
@@ -89,6 +117,7 @@ fn calls(
             continue;
         }
         let ExprNode::Send { recv, method, args, .. } = &*expr.node else {
+            in_a_condition(expr, &mut out);
             continue;
         };
         let name = method.as_str();

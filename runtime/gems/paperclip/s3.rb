@@ -61,8 +61,9 @@ module Paperclip
       nil
     end
 
+    # The column tells of the file that was given, not of one a style of `original` has made of it.
     def _original_type(data)
-      kept = content_type.to_s
+      kept = styles.key?(:original) ? "" : content_type.to_s
       kept == "" ? Paperclip.detect(original_filename.to_s, data) : kept
     end
 
