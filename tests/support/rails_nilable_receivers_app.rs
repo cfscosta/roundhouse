@@ -18,6 +18,16 @@ pub fn app() -> Overlay {
     [half(text).to_fs(:delimited), whole(text).to_fs(:delimited, delimiter: "."), whole(text).to_fs(:human_size)]
   end
 
+  def self.mixed(text)
+    n = "#{text}".to_i
+    [n + 0.5, n - 0.5, n * 1.5, n / 2.0, n % 1.5, n ** 0.5].map { |x| x.to_s }
+  end
+
+  def self.mean(text)
+    n = "#{text}".to_i
+    n / 2.0
+  end
+
   def self.day(text)
     "#{text}".to_date
   end
@@ -35,6 +45,8 @@ pub const SCRIPT: &str = r##"def check(name, got, want) = got == want || raise("
 check "numbers", Figure.shown("5000"), ["2,500.0", "5.000.000", "4.77 MB"]
 error = begin; Figure.shown("1"); rescue NoMethodError => e; e.message; end
 check "nil", error, "undefined method 'to_fs' for nil"
+check "an Integer with a Float", Figure.mixed("9"), ["9.5", "8.5", "13.5", "4.5", "0.0", "3.0"]
+check "a mean", Figure.mean("9").to_s, "4.5"
 check "a day", Figure.day("2020-02-29").to_s, "2020-02-29"
 check "a day in words", Figure.day("3rd Feb 2001 04:05").to_s, "2001-02-03"
 check "two digits", Figure.day("20-02-01").to_s, "0020-02-01"

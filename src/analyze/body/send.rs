@@ -3765,7 +3765,7 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Int) if method.as_str() == "times" && block_ret.is_none() && args.is_empty() => {
                 Ty::Array { elem: std::sync::Arc::new(Ty::Int) }
             }
-            Some(Ty::Int) => int_method(method),
+            Some(Ty::Int) => int_arithmetic(method, args).unwrap_or_else(|| int_method(method)),
             Some(Ty::Float) => float_method(method, args),
             Some(Ty::Bool) => bool_method(method),
             // Union dispatch: try each concrete (non-Nil, non-Var) variant
@@ -5348,6 +5348,30 @@ pub(super) fn sym_method(method: &Symbol) -> Ty {
         // ActiveSupport `Object#presence_in(list)`: the receiver when the list holds it, else nil.
         "presence_in" => Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() },
         _ => unknown(),
+    }
+}
+
+/// An Integer's arithmetic with a number of another kind takes that kind, as Ruby coerces it.
+fn int_arithmetic(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
+    let [other] = args else { return None };
+    if !matches!(method.as_str(), "+" | "-" | "*" | "/" | "%" | "**") {
+        return None;
+    }
+    let decimal = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "BigDecimal" | "Rational"));
+    match other.ty.as_ref()? {
+        Ty::Float => Some(Ty::Float),
+        other if decimal(other) => Some(other.clone()),
+        // nil raises, so only the numbers are left.
+        Ty::Union { variants } => {
+            let numbers: Vec<Ty> = variants.iter().filter(|v| !matches!(v, Ty::Nil)).cloned().collect();
+            let known = numbers.iter().all(|v| matches!(v, Ty::Int | Ty::Float) || decimal(v));
+            match numbers.as_slice() {
+                [one] if known => Some(one.clone()),
+                [_, _, ..] if known => Some(Ty::Union { variants: numbers.into() }),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
