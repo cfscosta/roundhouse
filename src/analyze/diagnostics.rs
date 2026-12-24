@@ -131,7 +131,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     None,
                     "form builder method",
                     format!(
-                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field/datetime_field, check_box, radio_button, select, collection_select, collection_check_boxes, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
+                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field/datetime_field, date_field, month_field, week_field, time_field, check_box, radio_button, select, collection_select, collection_check_boxes, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
                     ),
                 ));
             } else if let Some(opt) = rewritten_option(m, args) {
@@ -143,8 +143,8 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                         "`form.{m}` with `{opt}:` is not modeled: Rails' field rewrites that option when it renders, and the lowering would write it as a plain attribute"
                     ),
                 ));
-            } else if matches!(m, "datetime_local_field" | "datetime_field")
-                && let Some(reason) = datetime_local_refusal(app, r.ty.as_ref(), args)
+            } else if let Some(kind) = crate::lower::view::temporal_kind(m)
+                && let Some(reason) = datetime_local_refusal(app, r.ty.as_ref(), args, kind)
             {
                 out.push(Diagnostic::unsupported(
                     expr.span,
@@ -181,7 +181,8 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
         let rewritten: &[&'static str] = match method {
             "number_field" | "range_field" => &["in", "within"],
             "search_field" => &["autosave", "onsearch"],
-            "datetime_local_field" | "datetime_field" => &["min", "max", "include_seconds"],
+            // `min:` and `max:` are `datetime_local_refusal`'s.
+            "datetime_local_field" | "datetime_field" | "time_field" => &["include_seconds"],
             _ => return None,
         };
         let (_, opts) = crate::lower::classify_form_builder_args(args);
@@ -382,7 +383,7 @@ fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) ->
     }
 }
 
-fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
+fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], kind: &str) -> Option<String> {
     use crate::expr::Literal;
     use crate::schema::ColumnType;
     let (field, opts) = crate::lower::classify_form_builder_args(args);
@@ -395,17 +396,34 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
     if opts.unwrap_or_default().iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
         return Some("an option keyed by anything but a Symbol literal is applied by Rails at render, which the lowering reads only as a Symbol key".to_string());
     }
-    let value = opts.unwrap_or_default().iter().find_map(|(k, v)| {
-        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "value").then_some(v)
-    });
+    let option = |name: &str| {
+        opts.unwrap_or_default().iter().find_map(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name).then_some(v)
+        })
+    };
+    // A date is one day everywhere; a time is the app zone's, whose wall time `to_s` tells only when that is UTC.
+    let formatted = |v: &Expr| {
+        crate::lower::view::is_temporal(v.ty.as_ref())
+            && (!crate::emit::ruby::app_presents_time_zoned(app) || !holds_time(v.ty.as_ref()))
+    };
+    for name in ["min", "max"] {
+        if let Some(v) = option(name)
+            && !formatted(v)
+            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Nil })
+            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if already_formatted(kind, value))
+        {
+            return Some(format!("a `{name}:` that is not a date, a time or a String in the field's own format is reparsed by Rails at render, which the lowering doesn't model"));
+        }
+    }
+    let value = option("value");
     if let Some(v) = value {
         // A String (or nil) is Rails' value as given (nil writes none), whether literal or read;
         // anything else Rails formats at render.
         let string_or_nil = matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil })
             || matches!(v.ty.as_ref(), Some(Ty::Str))
             || matches!(v.ty.as_ref(), Some(Ty::Union { variants }) if variants.iter().all(|t| matches!(t, Ty::Str | Ty::Nil)));
-        return (!string_or_nil)
-            .then(|| "a `value:` that is not a String (or nil) is formatted by Rails at render, which the lowering doesn't model".to_string());
+        return (!string_or_nil && !formatted(v))
+            .then(|| "a `value:` that is not a String, a date or a time (or nil) is formatted by Rails at render, which the lowering doesn't model".to_string());
     }
     let field = field?;
     let model = match builder {
@@ -420,12 +438,55 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
+        Some(ColumnType::DateTime | ColumnType::Time) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
             "`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored UTC time"
         )),
         Some(ColumnType::DateTime | ColumnType::Date | ColumnType::String { .. } | ColumnType::Text) => None,
+        Some(ColumnType::Time) if kind == "time" => None,
         Some(_) => Some(format!("`{field}` is not a datetime, date or string column, so its value isn't one the lowering formats")),
         None => Some(format!("`{field}` is not a column of {}, so its value isn't one the lowering formats", model.name.0)),
+    }
+}
+
+fn holds_time(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Time) => true,
+        Some(Ty::Union { variants }) => variants.iter().any(|t| matches!(t, Ty::Time)),
+        _ => false,
+    }
+}
+
+/// Whether a written-out `min:` or `max:` is what Rails' reparse would write again: the format's shape, and a day and an
+/// hour there are. Never a month's: `DateTime.parse` reads no `2026-11`, and Rails then writes no bound.
+fn already_formatted(kind: &str, text: &str) -> bool {
+    let shape = match kind {
+        "date" => "0000-00-00",
+        "datetime-local" => "0000-00-00T00:00:00",
+        "week" => "0000-W00",
+        "time" => "00:00:00.000",
+        _ => return false,
+    };
+    if text.len() != shape.len() || !text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s }) {
+        return false;
+    }
+    let number = |at: usize, len: usize| text[at..at + len].parse::<u32>().unwrap_or(0);
+    let clock = |at: usize| number(at, 2) < 24 && number(at + 3, 2) < 60 && number(at + 6, 2) < 60;
+    let day = || {
+        let (year, month) = (number(0, 4), number(5, 2));
+        let last = match month {
+            4 | 6 | 9 | 11 => 30,
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            _ => 31,
+        };
+        (1..=12).contains(&month) && (1..=last).contains(&number(8, 2))
+    };
+    match kind {
+        "date" => day(),
+        "datetime-local" => day() && clock(11),
+        // Not week 53, which only some years have.
+        "week" => (1..=52).contains(&number(6, 2)),
+        _ => clock(0),
     }
 }
 
@@ -434,11 +495,11 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
 /// `ViewHelpers.datetime_local_value_attr` formats from the column's
 /// text. `project::report_datetime_local_reads` refuses them on the
 /// targets whose runtime reads the column as anything else.
-pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<crate::span::Span> {
-    fn visit(app: &App, expr: &Expr, out: &mut Vec<crate::span::Span>) {
+pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<(crate::span::Span, Symbol, bool)> {
+    fn visit(app: &App, expr: &Expr, out: &mut Vec<(crate::span::Span, Symbol, bool)>) {
         if let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
             && !expr.span.is_synthetic()
-            && matches!(method.as_str(), "datetime_local_field" | "datetime_field")
+            && let Some(kind) = crate::lower::view::temporal_kind(method.as_str())
             && let Some(Ty::Class { id, args: model, .. }) = &r.ty
             && (id.0.as_str() == "ActionView::Helpers::FormBuilder"
                 || (descends_from_form_builder(app, id) && !builder_defines(app, id, method.as_str())))
@@ -456,10 +517,17 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<crate::span::Span> {
                     .and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field)),
                 _ => None,
             };
-            if !has_value
-                && column.is_some_and(|c| matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date))
-            {
-                out.push(expr.span);
+            let given = opts.unwrap_or_default().iter().any(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if matches!(value.as_str(), "value" | "min" | "max"))
+                    && crate::lower::view::is_temporal(v.ty.as_ref())
+            });
+            let read = !has_value
+                && column.is_some_and(|c| {
+                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time)
+                });
+            if given || read {
+                // Measured off the ruby family for the first of these alone, and for a column's own value.
+                out.push((expr.span, method.clone(), given || kind != "datetime-local"));
             }
         }
         expr.node.for_each_child(&mut |child| visit(app, child, out));

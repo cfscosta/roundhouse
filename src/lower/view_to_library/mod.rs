@@ -8342,7 +8342,7 @@ fn time_column_names(
         let mut set = crate::det::HashSet::default();
         if let Some(table) = app.schema.tables.get(&m.table.0) {
             for col in &table.columns {
-                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date) {
+                if matches!(col.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time) {
                     set.insert(col.name.as_str().to_string());
                 }
             }

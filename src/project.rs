@@ -1496,7 +1496,7 @@ fn report_roda_form_fields(app: &App, target: BuildTarget) {
             return;
         }
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
-            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field")
+            && matches!(method.as_str(), "color_field" | "datetime_local_field" | "datetime_field" | "date_field" | "month_field" | "week_field" | "time_field")
             && names_builder(recv, builders)
             && !e.span.is_synthetic()
         {
@@ -1533,7 +1533,7 @@ fn report_roda_form_fields(app: &App, target: BuildTarget) {
 /// `form.datetime_local_field` on a datetime or date column formats the
 /// column's text (`ViewHelpers.datetime_local_value_attr`), which starts
 /// `YYYY-MM-DD HH:MM:SS` on the targets measured against Rails 8.1.4:
-/// the ruby family, Crystal, Go and Python (a datetime column; an app with
+/// the ruby family, Spinel, Crystal, Go and Python (a datetime column; an app with
 /// a Date-only column is refused off the ruby family before this, by
 /// `reject_unsupported_dates`). TypeScript's record reads the
 /// column as a `Date`, whose text is not that (`Sun Nov 01 2026 …`, in
@@ -1547,19 +1547,21 @@ fn report_datetime_local_reads(app: &App, target: BuildTarget) {
             | BuildTarget::Ruby
             | BuildTarget::Jruby
             | BuildTarget::Roda
+            | BuildTarget::Spinel
             | BuildTarget::Futamura
-            | BuildTarget::Crystal
-            | BuildTarget::Go
-            | BuildTarget::Python
     ) {
         return;
     }
-    for span in crate::analyze::datetime_local_time_reads(app) {
+    let measured = matches!(target, BuildTarget::Crystal | BuildTarget::Go | BuildTarget::Python);
+    for (span, method, ruby_only) in crate::analyze::datetime_local_time_reads(app) {
+        if measured && !ruby_only {
+            continue;
+        }
         emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
             span,
             Some(crate::ident::Symbol::from(target.as_str())),
             "form builder field",
-            "`form.datetime_local_field` on a datetime or date column: this target's record doesn't read the column as the text the lowering formats into Rails' value",
+            format!("`form.{method}` on a datetime or date column: this target's record doesn't read the column as the text the lowering formats into Rails' value"),
         ));
     }
 }

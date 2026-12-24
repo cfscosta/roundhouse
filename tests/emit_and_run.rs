@@ -102,6 +102,10 @@ mod grouped_aggregates;
 mod form_choice_fields_app;
 #[path = "emit_and_run/form_choice_fields.rs"]
 mod form_choice_fields;
+#[path = "support/temporal_fields_app.rs"]
+mod temporal_fields_app;
+#[path = "emit_and_run/temporal_fields.rs"]
+mod temporal_fields;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
