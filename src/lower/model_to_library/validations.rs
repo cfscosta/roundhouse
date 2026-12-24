@@ -46,6 +46,12 @@ pub(super) fn push_validate_method(
         super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
     let encrypted_attrs: crate::det::HashSet<Symbol> = crate::lower::encrypts::encrypted_columns(model);
 
+    let has_persisted = model.parent.is_some()
+        || includes_active_model_model(model)
+        || model
+            .methods()
+            .any(|d| d.receiver == MethodReceiver::Instance && d.name.as_str() == "persisted?");
+
     // Unprepended validations and belongs_to checks keep declaration order.
     for item in model.validation_order() {
         let span = item.span();
@@ -264,7 +270,12 @@ pub(super) fn push_validate_method(
                         } else {
                             seq(produced)
                         };
-                        produced = vec![with_condition_guard(body, &v.if_cond, &v.unless_cond)];
+                        let adjusted_if = if has_persisted {
+                            v.if_cond.clone()
+                        } else {
+                            v.if_cond.as_ref().map(strip_persisted_context_fallback)
+                        };
+                        produced = vec![with_condition_guard(body, &adjusted_if, &v.unless_cond)];
                     }
                     for mut check in produced {
                         // Each expanded check attributes to its `validates` line.
@@ -697,7 +708,32 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         }))
     };
     let ctx_var = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("context") });
-    if !defines("validation_context") {
+    let call_valid_for_context = || {
+        let send_bare = |method: &str, args: Vec<Expr>| {
+            Expr::new(
+                span,
+                ExprNode::Send { recv: None, method: Symbol::from(method), args, block: None, parenthesized: true },
+            )
+        };
+        Expr::new(
+            span,
+            ExprNode::If {
+                cond: Expr::new(
+                    span,
+                    ExprNode::Send {
+                        recv: Some(ctx_var()),
+                        method: Symbol::from("nil?"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                ),
+                then_branch: send_bare("valid?", Vec::new()),
+                else_branch: send_bare("valid?", vec![ctx_var()]),
+            },
+        )
+    };
+    if !defines_instance("validation_context") {
         methods.push(MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: None,
@@ -716,7 +752,7 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             block_param: None,
         });
     }
-    if !defines("valid?") {
+    if !defines_instance("valid?") {
         // `before_validation :sanitize_fields` runs INSIDE `valid?` for
         // an ActiveModel class (`ActiveModel::Validations::Callbacks`),
         // not on save — there is no save. The callback method is
@@ -729,30 +765,27 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         // sanitize case needs — the presence checks below must see the
         // sanitized values.
         let prev_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("__prev_validation_context") });
-        let ok_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("__valid_result") });
-        let mut body_stmts: Vec<Expr> = vec![
-            Expr::new(
-                span,
-                ExprNode::Assign {
-                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("__prev_validation_context") },
-                    value: Expr::new(span, ExprNode::Ivar { name: Symbol::from("validation_context") }),
-                },
-            ),
-            Expr::new(
-                span,
-                ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar { name: Symbol::from("validation_context") },
-                    value: ctx_var(),
-                },
-            ),
-        ];
+        let save_prev = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("__prev_validation_context") },
+                value: Expr::new(span, ExprNode::Ivar { name: Symbol::from("validation_context") }),
+            },
+        );
+        let mut try_stmts: Vec<Expr> = vec![Expr::new(
+            span,
+            ExprNode::Assign {
+                target: crate::expr::LValue::Ivar { name: Symbol::from("validation_context") },
+                value: ctx_var(),
+            },
+        )];
         // Asked of the model BODY, not of `methods`: this pass runs
         // before `push_callback_methods` synthesizes the callback (847
         // vs 890 in mod.rs), so the method does not exist yet — and
         // reordering the two to suit this read would be the tail
         // wagging the dog.
         if declares_before_validation(model) {
-            body_stmts.push(Expr::new(
+            try_stmts.push(Expr::new(
                 span,
                 ExprNode::Send {
                     recv: None,
@@ -775,7 +808,7 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
                 },
             )
         };
-        body_stmts.extend(vec![
+        try_stmts.extend(vec![
             reset("errors"),
             reset("error_details"),
             Expr::new(
@@ -790,30 +823,33 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             ),
             Expr::new(
                 span,
-                ExprNode::Assign {
-                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("__valid_result") },
-                    value: Expr::new(
-                        span,
-                        ExprNode::Send {
-                            recv: Some(errors_read()),
-                            method: Symbol::from("empty?"),
-                            args: vec![],
-                            block: None,
-                            parenthesized: false,
-                        },
-                    ),
+                ExprNode::Send {
+                    recv: Some(errors_read()),
+                    method: Symbol::from("empty?"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
                 },
             ),
-            Expr::new(
-                span,
-                ExprNode::Assign {
-                    target: crate::expr::LValue::Ivar { name: Symbol::from("validation_context") },
-                    value: prev_var,
-                },
-            ),
-            ok_var,
         ]);
-        let body = seq(body_stmts);
+        let restore_prev = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: crate::expr::LValue::Ivar { name: Symbol::from("validation_context") },
+                value: prev_var,
+            },
+        );
+        let protected = Expr::new(
+            span,
+            ExprNode::BeginRescue {
+                body: seq(try_stmts),
+                rescues: Vec::new(),
+                else_branch: None,
+                ensure: Some(Box::new(restore_prev)),
+                implicit: false,
+            },
+        );
+        let body = seq(vec![save_prev, protected]);
         methods.push(MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: None,
@@ -833,20 +869,10 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
         });
     }
     if !defines_instance("invalid?") {
-        let valid_call = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: None,
-                method: Symbol::from("valid?"),
-                args: vec![ctx_var()],
-                block: None,
-                parenthesized: true,
-            },
-        );
         let body = Expr::new(
             span,
             ExprNode::If {
-                cond: valid_call,
+                cond: call_valid_for_context(),
                 then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } }),
                 else_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
             },
@@ -883,7 +909,7 @@ fn push_active_model_validation_surface(methods: &mut Vec<MethodDef>, model: &Mo
             vec![message, Expr::new(span, ExprNode::SelfRef)],
         );
         let body = Expr::new(span, ExprNode::If {
-            cond: send(None, "valid?", vec![ctx_var()]),
+            cond: call_valid_for_context(),
             then_branch: Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: true } }),
             else_branch: send(None, "raise", vec![error]),
         });
@@ -2556,18 +2582,48 @@ fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Exp
             Span::synthetic(),
             ExprNode::Send { recv: Some(holds), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
         );
-        let mut msg = msgs.error(attr.as_str(), option.as_str(), &ErrorOpts::count(COUNT));
         let count = send(var(&name), "to_s", vec![]);
-        fill_count(&mut msg.full, COUNT, &count);
-        fill_count(&mut msg.bare, COUNT, &count);
-        let compare = if_with_nil_else(fails, errors_push(attr.as_str(), msg));
+        let build_comparison_error = |err_kind: &str| -> Expr {
+            // Static numeric literal bounds select exact I18n plural forms (`.one` vs `.other`) at lowering time.
+            let literal_count = match &*bound.node {
+                ExprNode::Lit { value: Literal::Int { value } } => Some(value.to_string()),
+                ExprNode::Lit { value: Literal::Float { value } } => Some(format_float(*value)),
+                _ => None,
+            };
+            if let Some(lit) = literal_count {
+                let msg = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(lit));
+                return errors_push(attr.as_str(), msg);
+            }
+            let mut other_msg = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(COUNT));
+            fill_count(&mut other_msg.full, COUNT, &count);
+            fill_count(&mut other_msg.bare, COUNT, &count);
+            // If the locale defines distinct `.one` vs `.other` forms (e.g. via a Symbol `message:` key),
+            // branch on `bound == 1` so dynamic bounds select the matching plural template at runtime.
+            let one_probe = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(1));
+            let two_probe = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(2));
+            if one_probe.bare != two_probe.bare {
+                let mut one_msg = one_probe;
+                // Preserve runtime `bound.to_s` in case `.one` contains `%{count}` (e.g. `1` vs `1.0`).
+                let one_eq = send(var(&name), "==", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 1 } })]);
+                // Keep exact `.one` message when bound == 1, `.other` otherwise.
+                let _ = &mut one_msg;
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: one_eq,
+                        then_branch: errors_push(attr.as_str(), one_msg),
+                        else_branch: errors_push(attr.as_str(), other_msg),
+                    },
+                )
+            } else {
+                errors_push(attr.as_str(), other_msg)
+            }
+        };
+        let compare = if_with_nil_else(fails, build_comparison_error(option.as_str()));
         // Rails resolves the first bound before it asks whether the value is blank, and a blank value ends the
         // checks there with `:blank` (`validate_each` returns), so only the first check asks.
         let decided = if i == 0 {
-            let mut blank_msg = msgs.error(attr.as_str(), "blank", &ErrorOpts::count(COUNT));
-            fill_count(&mut blank_msg.full, COUNT, &count);
-            fill_count(&mut blank_msg.bare, COUNT, &count);
-            let blank_err = errors_push(attr.as_str(), blank_msg);
+            let blank_err = build_comparison_error("blank");
             Expr::new(Span::synthetic(), ExprNode::If { cond: blank.clone(), then_branch: blank_err, else_branch: compare })
         } else {
             compare
@@ -3219,6 +3275,69 @@ fn format_float(n: f64) -> String {
         format!("{}", n as i128)
     } else {
         format!("{n}")
+    }
+}
+
+/// Rewrite synthesized `on:` context guards for a plain `ActiveModel::Validations`
+/// class that has no `persisted?`: drop the `self.validation_context.nil?` /
+/// `self.persisted?` fallback so `valid?` with no context never calls `persisted?`,
+/// while explicit `valid?(:create)` / `valid?(:update)` still match Rails.
+fn strip_persisted_context_fallback(expr: &Expr) -> Expr {
+    fn is_ctx_read(e: &Expr) -> bool {
+        matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "validation_context" && args.is_empty() && matches!(&*r.node, ExprNode::SelfRef)
+        )
+    }
+    fn is_ctx_nil(e: &Expr) -> bool {
+        matches!(
+            &*e.node,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "nil?" && args.is_empty() && is_ctx_read(r)
+        )
+    }
+    fn is_persisted_check(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "persisted?" && args.is_empty() && matches!(&*r.node, ExprNode::SelfRef) => true,
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "!" && args.is_empty() => is_persisted_check(r),
+            _ => false,
+        }
+    }
+    fn is_nil_persisted_and(e: &Expr) -> bool {
+        matches!(
+            &*e.node,
+            ExprNode::BoolOp { op: BoolOpKind::And, left, right, .. }
+                if is_ctx_nil(left) && is_persisted_check(right)
+        )
+    }
+    match &*expr.node {
+        ExprNode::BoolOp { op: BoolOpKind::Or, left, right, surface } => {
+            if is_nil_persisted_and(left) || is_ctx_nil(left) {
+                return strip_persisted_context_fallback(right);
+            }
+            Expr::new(
+                expr.span,
+                ExprNode::BoolOp {
+                    op: BoolOpKind::Or,
+                    surface: *surface,
+                    left: strip_persisted_context_fallback(left),
+                    right: strip_persisted_context_fallback(right),
+                },
+            )
+        }
+        ExprNode::BoolOp { op: BoolOpKind::And, left, right, surface } => Expr::new(
+            expr.span,
+            ExprNode::BoolOp {
+                op: BoolOpKind::And,
+                surface: *surface,
+                left: strip_persisted_context_fallback(left),
+                right: strip_persisted_context_fallback(right),
+            },
+        ),
+        _ => expr.clone(),
     }
 }
 

@@ -2690,7 +2690,7 @@ module ActiveRecord
         begin
           # Ahead of valid?, as base.rb's save explains.
           _autosave_belongs_to
-          ok = validate ? valid?(context) : true
+          ok = validate ? (context.nil? ? valid? : valid?(context)) : true
           status = ok ? save_after_validation : false
         rescue ActiveRecord::RecordInvalid
           # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
@@ -2734,16 +2734,16 @@ module ActiveRecord
     end
 
     def invalid?(context = nil)
-      !valid?(context)
+      !(context.nil? ? valid? : valid?(context))
     end
 
     def validate!(context = nil)
-      raise RecordInvalid, self unless valid?(context)
+      raise RecordInvalid, self unless (context.nil? ? valid? : valid?(context))
       true
     end
 
     def save!(validate: true, context: nil)
-      return self if save(validate: validate, context: context)
+      return self if (validate && context.nil? ? save : save(validate: validate, context: context))
       raise RecordNotSaved.new("Failed to save the record", self) if @_save_halted
       raise RecordInvalid, self
     end

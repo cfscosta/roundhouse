@@ -12,6 +12,7 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 1) do
     t.integer "client_id"
     t.date "starts_on"
     t.date "ends_on"
+    t.integer "quota"
     t.string "reason"
   end
 end
@@ -27,6 +28,10 @@ const LOCALES_YML: &str = r#"en:
           attributes:
             ends_on:
               before_start: "cannot be before start (%{count})"
+            quota:
+              min_quota:
+                one: "needs at least %{count} unit"
+                other: "needs at least %{count} units"
   activemodel:
     errors:
       messages:
@@ -34,6 +39,17 @@ const LOCALES_YML: &str = r#"en:
 "#;
 
 const CLIENT_RB: &str = r#"class Client < ApplicationRecord
+  def valid?
+    super
+  end
+
+  def save
+    super
+  end
+
+  def check_surface
+    [!invalid?, validate!]
+  end
 end
 "#;
 
@@ -42,6 +58,7 @@ const PROJECT_RB: &str = r#"class Project < ApplicationRecord
 
   validates :client, presence: { message: :required }
   validates :ends_on, comparison: { greater_than_or_equal_to: :starts_on, message: :before_start }, if: :starts_on?
+  validates :quota, comparison: { greater_than_or_equal_to: 1, message: :min_quota }, allow_nil: true
   validates :reason, presence: true, on: :reason
   validates :starts_on, presence: true, on: :create
 
@@ -58,8 +75,40 @@ const FORM_RB: &str = r#"class RoleForm
 
   attribute :role, :string
   attribute :note, :string
+  attribute :boom, :boolean
   validates :role, inclusion: { in: %w[lead member], message: :blank }
   validates :note, presence: true, on: :audit
+  validate :maybe_boom
+
+  def self.validation_context
+    :class_level
+  end
+
+  def maybe_boom
+    raise "exploded" if boom
+  end
+end
+"#;
+
+const ZERO_ARG_FORM_RB: &str = r#"class ZeroArgForm
+  include ActiveModel::Model
+  attr_accessor :name
+
+  def valid?
+    !name.to_s.empty?
+  end
+
+  def check_surface
+    [!invalid?, validate!]
+  end
+end
+"#;
+
+const VALIDATIONS_ONLY_RB: &str = r#"class PlainCheck
+  include ActiveModel::Validations
+  attr_accessor :code
+
+  validates :code, presence: true, on: :create
 end
 "#;
 
@@ -72,6 +121,8 @@ fn symbol_messages_and_custom_validation_context_run() {
         .write("app/models/client.rb", CLIENT_RB)
         .write("app/models/project.rb", PROJECT_RB)
         .write("app/models/role_form.rb", FORM_RB)
+        .write("app/models/zero_arg_form.rb", ZERO_ARG_FORM_RB)
+        .write("app/models/plain_check.rb", VALIDATIONS_ONLY_RB)
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .run_ruby(
             r#"
@@ -84,9 +135,15 @@ raise "p1 msg=#{p1.errors.inspect}" unless p1.errors.include?("Client must be ch
 raise "p1 kind=#{p1.error_details.first.kind.inspect}" unless p1.error_details.first.kind == "blank"
 
 # Comparison with Symbol message: :before_start interpolates %{count}
-p2 = Project.new(client: client, starts_on: Date.new(2026, 5, 10), ends_on: Date.new(2026, 5, 2))
+p2 = Project.new(client: client, starts_on: Date.new(2026, 5, 10), ends_on: Date.new(2026, 5, 2), quota: 0)
 raise "p2 should be invalid" if p2.valid?
 raise "p2 msg=#{p2.errors.inspect}" unless p2.errors.any? { |m| m.include?("cannot be before start (2026-05-10)") }
+raise "p2 plural msg=#{p2.errors.inspect}" unless p2.errors.any? { |m| m.include?("needs at least 1 unit") && !m.include?("units") }
+
+# Zero-arg valid?/save overrides on ActiveRecord still work through save!/invalid?/validate!
+raise "client surface" unless client.check_surface == [true, true]
+client.name = "Acme 2"
+client.save!
 
 # Custom on: :reason on a new record must NOT trigger on: :create validation
 p_custom_new = Project.new(client: client, starts_on: nil, reason: "manual")
@@ -121,8 +178,58 @@ raise "form2 valid?(:audit) must fail" if f2.valid?(:audit)
 raise "form2 context reset" unless f2.validation_context.nil?
 f2.note = "checked"
 raise "form2 valid?(:audit) with note" unless f2.valid?(:audit)
+
+# Ensure restores validation_context when ActiveModel validate raises
+f_boom = RoleForm.new(role: "lead", note: "ok", boom: true)
+boom_raised = false
+begin
+  f_boom.valid?(:audit)
+rescue RuntimeError
+  boom_raised = true
+end
+raise "boom must raise" unless boom_raised
+raise "form context not restored after raise: #{f_boom.validation_context.inspect}" unless f_boom.validation_context.nil?
+
+# Zero-arg valid? override on ActiveModel::Model works through invalid? and validate!
+zf = ZeroArgForm.new
+zf.name = "ok"
+raise "zf surface" unless zf.check_surface == [true, true]
+
+# Plain ActiveModel::Validations (no persisted?) does not raise NoMethodError on default valid?
+pc = PlainCheck.new
+raise "pc default valid? should skip on: :create" unless pc.valid?
+raise "pc valid?(:create) should run on: :create" if pc.valid?(:create)
 puts "ok"
 "#,
         )
         .assert_passes();
+}
+
+#[test]
+fn roda_preserves_combined_create_and_update_on_context_validation() {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let files = HashMap::from([
+        (PathBuf::from("db/schema.rb"), SCHEMA.as_bytes().to_vec()),
+        (
+            PathBuf::from("app/models/application_record.rb"),
+            b"class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n".to_vec(),
+        ),
+        (
+            PathBuf::from("app/models/client.rb"),
+            b"class Client < ApplicationRecord\n  validates :name, presence: true, on: [:create, :update]\nend\n".to_vec(),
+        ),
+    ]);
+    let app = roundhouse::ingest::ingest_app_from_tree(files).expect("ingest");
+    let emitted = roundhouse::emit::roda::emit(&app);
+    let roda = emitted
+        .iter()
+        .find(|f| f.path.ends_with("client.rb"))
+        .expect("emitted client.rb");
+    assert!(
+        roda.content.contains("validates_presence [:name]"),
+        "Roda must preserve on: [:create, :update]:\n{}",
+        roda.content
+    );
 }

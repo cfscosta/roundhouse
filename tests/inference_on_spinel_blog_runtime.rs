@@ -858,10 +858,10 @@ fn untyped_subexpressions_baseline() {
     // +2 on body-error guards so deferred touch flushes run inside a protected inner `ensure`
     // before outer savepoint release / `COMMIT` cleanup.
     // +3 with `restore_attributes` over a declared default (active_record/).
-    // +7 on validation context options (`save(validate:, context:)`, `save!(validate:, context:)`,
+    // +9 on validation context options (`save(validate:, context:)`, `save!(validate:, context:)`,
     // `valid?(context = nil)`, `invalid?(context = nil)`, `validate!(context = nil)`, `validation_context`)
     // in `active_record/connection.rb`; `connection.rbs` types them for the RBS-paired gate.
-    const CEILING: usize = 1747;
+    const CEILING: usize = 1749;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
