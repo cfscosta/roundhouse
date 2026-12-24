@@ -62,3 +62,12 @@ end
         .run_test("test/controllers/days_controller_test.rb")
         .assert_passes();
 }
+
+/// No strict runtime carries the Date package.
+#[test]
+fn a_strict_target_reports_a_string_read_as_a_day() {
+    let (_, errors) = super::emit_and_run::real_blog()
+        .write("app/models/figure.rb", "class Figure\n  def self.day(text)\n    \"#{text}\".to_date.to_s\n  end\nend\n")
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("Date")), "{errors:#?}");
+}
