@@ -62,6 +62,14 @@ pub fn insert(ran: &mut Vec<BodyStatement>, late: Vec<BodyStatement>) {
     }
 }
 
+/// The expression the list knows a statement by: a constant is its value.
+fn statement_of(expr: &Expr) -> &Expr {
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Const { .. }, value } => value,
+        _ => expr,
+    }
+}
+
 /// What ran on a model: its body, which is in run order already. What a
 /// Concern's block or a macro gave it stands after the `include` or call.
 pub fn of_model(model: &Model) -> Vec<BodyStatement> {
@@ -69,10 +77,7 @@ pub fn of_model(model: &Model) -> Vec<BodyStatement> {
     let items = model.body.iter().map(|item| match item {
         ModelBodyItem::Method { method, .. } => (method.name_span, None),
         ModelBodyItem::Unknown { expr, .. } => {
-            let statement = match &*expr.node {
-                ExprNode::Assign { target: LValue::Const { .. }, value } => value,
-                _ => expr,
-            };
+            let statement = statement_of(expr);
             (statement.span, statement.cold().macro_step)
         }
         _ => (item.span(), None),
@@ -117,10 +122,18 @@ impl ClassBody<'_> {
 
     /// The same for a statement, which a macro's call may have run.
     pub fn place_of(&self, statement: &Expr) -> BodyPlace {
+        let statement = statement_of(statement);
         match statement.cold().macro_step {
             Some(step) => self.find(statement.span, Some(step)).unwrap_or_else(|| self.place(step.at)),
             None => self.place(statement.span),
         }
+    }
+
+    /// Whether `a` runs no later than `b`; none when the list has not both,
+    /// and two files wrote them.
+    pub fn runs_by(&self, a: &Expr, b: &Expr) -> Option<bool> {
+        let (first, second) = (self.place_of(a), self.place_of(b));
+        ((first.listed && second.listed) || a.span.file == b.span.file).then(|| first <= second)
     }
 
     /// Where the class's own statement at `offset` runs; with none there,

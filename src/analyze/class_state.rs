@@ -16,11 +16,11 @@
 //! An instance method's write never reaches the class object's `@x`, nor
 //! a class method's an instance's: they are different variables.
 
+use crate::class_body::ClassBody;
 use crate::det::{HashMap, HashSet};
 use crate::dialect::{MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, OpAssignOp};
 use crate::ident::Symbol;
-use crate::span::Span;
 use crate::ty::Ty;
 
 use super::body::union_of;
@@ -122,6 +122,7 @@ fn names(path: &[Symbol], class: &str) -> bool {
 /// (`subclassed`): a subclass's own `@x` is unset.
 pub(crate) fn class_bindings<'a>(
     class: &str,
+    ran: ClassBody<'_>,
     methods: impl IntoIterator<Item = &'a MethodDef> + Clone,
     class_body: impl IntoIterator<Item = &'a Expr>,
     statements: impl IntoIterator<Item = &'a Expr>,
@@ -131,10 +132,10 @@ pub(crate) fn class_bindings<'a>(
     let mut loaded: HashMap<Symbol, Ty> = HashMap::default();
     let mut set: HashSet<Symbol> = HashSet::default();
     let own: HashSet<&Symbol> = methods.clone().into_iter().filter(|m| m.receiver == MethodReceiver::Class).map(|m| &m.name).collect();
-    let calls: Vec<Span> = statements.into_iter().filter(|e| calls_own(e, class, &own)).map(|e| e.span).collect();
+    let calls: Vec<&Expr> = statements.into_iter().filter(|e| calls_own(e, class, &own)).collect();
     for expr in class_body {
-        // Offsets of two files give no order: such a call may be the earlier.
-        let called = calls.iter().any(|at| at.file != expr.span.file || at.start <= expr.span.start);
+        // With no order known, the call may be the earlier.
+        let called = calls.iter().any(|call| ran.runs_by(call, expr).unwrap_or(true));
         match &*expr.node {
             _ if called => {}
             ExprNode::Assign { target: LValue::Ivar { name }, .. } => drop(set.insert(name.clone())),

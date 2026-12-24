@@ -114,3 +114,16 @@ fn a_class_body_value_is_set_for_a_reader_the_body_does_not_call() {
         assert!(declares(&rbs, "def self.value: () -> Integer?"), "{body}{rbs}");
     }
 }
+
+/// A Concern sets the variable at its `include`, wherever its block is written: above in the same file, or in another.
+#[test]
+fn a_concerns_value_is_set_where_the_class_includes_it() {
+    let concern = |indent: &str| format!("{indent}module Counted\n{indent}  extend ActiveSupport::Concern\n{indent}  included do\n{indent}    @value = 1\n{indent}  end\n{indent}end\n\n");
+    let reader = "  def self.value\n    @value\n  end\n\n";
+    for (outside, inside) in [(String::new(), concern("  ")), (concern(""), String::new())] {
+        for (body, returns) in [("  EARLY = value\n  include Counted\n", "Integer?"), ("  include Counted\n  LATE = value\n", "Integer")] {
+            let rbs = rbs(&format!("{outside}class Store\n{inside}{reader}{body}end\n"));
+            assert!(declares(&rbs, &format!("def self.value: () -> {returns}")), "{outside}{inside}{body}{rbs}");
+        }
+    }
+}
