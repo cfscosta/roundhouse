@@ -5,6 +5,7 @@ module ActionDispatch
       @data: String
       @pos: Integer
       @closed: bool
+      @unlinked: bool
       @path: String
       attr_reader path: String
       def initialize: (String data, String original_filename) -> void

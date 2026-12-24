@@ -24,6 +24,18 @@ file.rewind
 raise "rewind" unless file.pos == 0
 file.close!
 raise "cleanup" unless file.closed? && !File.exist?(path)
+File.binwrite(path, "replacement")
+file.close!
+raise "closed twice" unless File.exist?(path) && File.binread(path) == "replacement"
+File.delete(path)
+second = form.file_parts[1].file.tempfile
+other_path = second.path
+second.unlink
+raise "unlink" if File.exist?(other_path)
+File.binwrite(other_path, "replacement")
+second.close!
+raise "unlink then close" unless second.closed? && File.exist?(other_path)
+File.delete(other_path)
 puts "PASS"
 "##;
 

@@ -44,6 +44,7 @@ module ActionDispatch
         @data = data.dup
         @pos = 0
         @closed = false
+        @unlinked = false
         raw_ext = File.extname(original_filename.to_s)
         prefix = "rh_upload_#{Process.pid}_#{SecureRandom.hex(12)}"
         max_ext = 255 - prefix.bytesize
@@ -118,7 +119,11 @@ module ActionDispatch
       end
 
       def unlink
+        # The path remains readable for callers, but after removal it
+        # can belong to another file. Never delete that replacement.
+        return nil if @unlinked
         File.delete(@path) if File.exist?(@path)
+        @unlinked = true
         nil
       rescue StandardError
         nil
