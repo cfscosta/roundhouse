@@ -1722,8 +1722,55 @@ module ActiveRecord
       def sum(*args, &block)
         return super(*args, &block) if block
         return super() if args.empty?
-        return _relation.sum(*args) if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
+        if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String) || (defined?(Arel::Nodes::Node) && args[0].is_a?(Arel::Nodes::Node)))
+          return _relation.sum(*args)
+        end
         super(*args)
+      end
+
+      def pick(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
+        _relation.pick(*cols)
+      end
+
+      def pluck(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
+        _relation.pluck(*cols)
+      end
+
+      def _in_memory_pluck_columns?(cols)
+        !cols.empty? &&
+          cols.all? { |c| c.is_a?(Symbol) || (c.is_a?(String) && /\A[a-zA-Z_]\w*\z/.match?(c)) } &&
+          any? { |r| r.respond_to?(:new_record?) && r.new_record? }
+      end
+      private :_in_memory_pluck_columns?
+
+      def excluding(*records)
+        _relation.excluding(*records)
+      end
+
+      def without(*records)
+        _relation.without(*records)
+      end
+
+      def sole
+        _relation.sole
+      end
+
+      def find_sole_by(*args, **kwargs)
+        kwargs.empty? ? _relation.find_sole_by(*args) : _relation.find_sole_by(*args, **kwargs)
+      end
+
+      def maximum(expr)
+        _relation.maximum(expr)
+      end
+
+      def minimum(expr)
+        _relation.minimum(expr)
       end
 
       def take(limit = nil)
@@ -1989,6 +2036,13 @@ module ActiveRecord
         return nil if refl.nil?
         refl._target_class_name = _association_class_name(name)
         refl
+      end
+
+      def reflect_on_all_associations(macro = nil)
+        all = _association_names.map { |name| reflect_on_association(name) }.compact
+        return all if macro.nil?
+        want = macro.to_sym
+        all.select { |r| r.macro == want }
       end
     end
   end

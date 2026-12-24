@@ -710,6 +710,16 @@ if defined?(RouteHelpers)
       ActionView::ViewHelpers.current_page?(*args, **kwargs, &block)
     end
 
+    def t(*args, **kwargs, &block)
+      ActionView::ViewHelpers.t(*args, **kwargs, &block)
+    end
+    alias_method :translate, :t
+
+    def l(*args, **kwargs)
+      ActionView::ViewHelpers.l(*args, **kwargs)
+    end
+    alias_method :localize, :l
+
     def method_missing(name, *args, **kwargs, &block)
       if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
         RouteHelpers.public_send(name, *args, **kwargs, &block)
@@ -759,6 +769,24 @@ if defined?(RouteHelpers)
       mod.extend(rh_helper_routes)
     rescue FrozenError
       nil
+    end
+  end
+end
+
+if defined?(ActionController::Base) && !ActionController::Base.respond_to?(:logger=)
+  class ActionController::Base
+    def self.logger
+      return @logger if instance_variable_defined?(:@logger)
+      return superclass.logger if superclass.respond_to?(:logger) && superclass != Object
+      defined?(::Rails) && ::Rails.respond_to?(:logger) ? ::Rails.logger : nil
+    end
+
+    def self.logger=(value)
+      @logger = value
+    end
+
+    def logger
+      self.class.logger
     end
   end
 end

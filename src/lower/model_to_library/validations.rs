@@ -632,6 +632,20 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
             ));
         }
     }
+    // `ActiveModel::API#persisted?` — a tableless model is not persisted
+    // unless the class defines its own predicate (matching `active_model_model`).
+    let defines_persisted = model.body.iter().any(|item| matches!(
+        item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "persisted?"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "persisted?");
+    if !defines_persisted {
+        methods.push(crate::lower::active_model_model::constant_predicate(
+            &model.name,
+            "persisted?",
+            false,
+        ));
+    }
 }
 
 /// Bare `include ActiveModel::<leaf>` in the class body for any of `modules`.
