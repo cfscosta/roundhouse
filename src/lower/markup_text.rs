@@ -120,9 +120,10 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         e.node.for_each_child(&mut |c| found = found || calls_super(c));
         found
     }
-    let defines = |app: &App, owner: &ClassId, name: &str| {
-        app.library_classes.iter().filter(|lc| lc.name == *owner).flat_map(|lc| &lc.methods).any(|m| m.name.as_str() == name)
-            || app.models.iter().filter(|m| m.name == *owner).flat_map(|m| m.methods()).any(|m| m.name.as_str() == name)
+    // Anywhere, not in the class alone: one under it, or a text template's call of another class's, would meet it too.
+    let defines = |app: &App, name: &str| {
+        app.library_classes.iter().flat_map(|lc| &lc.methods).any(|m| m.name.as_str() == name)
+            || app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == name)
     };
     let mut sites = Vec::new();
     // Those of one class that mark, and those that call one of them (`linked_name + title`).
@@ -166,7 +167,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         for site in &sites {
             let (owner, method, host) = site.method(app, &resolver);
             let mut body = Body::of(app, &summaries, &none, owner, method, false);
-            body.host = host;
+            body.hosted(host);
             let kind = body.read_mixed(&mut method.body.clone());
             // A name on both sides of the class: which one a call reaches is not known here.
             next.entry((owner.clone(), method.name.clone())).and_modify(|k| if *k != kind { *k = Kind::Text }).or_insert(kind);
@@ -183,7 +184,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
     let whole = |site: Site, markup: bool| {
         let (owner, method, host) = site.method(app, &resolver);
         let mut body = Body::of(app, &summaries, &none, owner, method, markup);
-        body.host = host;
+        body.hosted(host);
         let mut e = method.body.clone();
         let kind = body.read_mixed(&mut e);
         (kind, e)
@@ -194,7 +195,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         let name = method.name.as_str();
         let copy = twin_name(name);
         let (_, shown) = whole(site, true);
-        (name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.ends_with('=') && !calls_super(&shown) && !defines(app, owner, &copy))
+        (name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.ends_with('=') && !calls_super(&shown) && !defines(app, &copy))
             .then(|| MethodDef { name: Symbol::from(copy), body: shown, ..method.clone() })
     };
     let mut answers = Vec::new();
@@ -277,7 +278,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
             } else if base.params.is_empty()
                 // An override that takes arguments would not get them.
                 && defs_of(definer_name.as_deref().unwrap_or(&class), &key.1, key.2).iter().all(|m| m.params.is_empty() && m.block_param.is_none())
-                && !defines(app, &ClassId(Symbol::from(class.as_str())), &twin_name(&key.1)) && !escaping.iter().any(|(k, _)| *k == own) {
+                && !defines(app, &twin_name(&key.1)) && !escaping.iter().any(|(k, _)| *k == own) {
                 // Whatever answers there (an `attr_reader`, a module's method): its answer, escaped.
                 let span = base.body.span;
                 let send = |recv: Option<Expr>, name: &str| {
@@ -534,6 +535,22 @@ impl<'a> Body<'a> {
         tail.join(std::mem::replace(&mut self.returned, Kind::Empty))
     }
 
+    fn hosted(&mut self, host: Host<'a>) {
+        self.host = host;
+        if !self.framework_call("safe_join") {
+            self.joined.clear();
+        }
+    }
+
+    /// Whether a bare `name` is Action View's.
+    fn framework_call(&self, name: &str) -> bool {
+        match self.host {
+            Host::Helper => self.app_helper(&Symbol::from(name)).is_none(),
+            Host::Model(..) => false,
+            Host::Class(marks, singleton) => marks.reaches_view_helper(self.module.0.as_str(), name, singleton),
+        }
+    }
+
     fn outside_helpers(&self) -> bool {
         !matches!(self.host, Host::Helper)
     }
@@ -691,6 +708,8 @@ impl<'a> Body<'a> {
                     if answers_block(method.as_str())
                         && let ExprNode::Lambda { body, .. } = &mut *block.node
                         && matches!(self.kind(body), Kind::Markup | Kind::Mixed)
+                        // What a model's other callers are given stays as it was.
+                        && (!self.outside_helpers() || self.markup)
                     {
                         self.escape(body);
                     }
@@ -886,6 +905,7 @@ impl<'a> Body<'a> {
                 }
             }
             ExprNode::Send { recv: Some(_), method, block: Some(block), .. } if answers_block(method.as_str()) => match &*block.node {
+                ExprNode::Lambda { body, .. } if self.outside_helpers() && self.kind(body) == Kind::Mixed => Kind::Mixed,
                 ExprNode::Lambda { body, .. } if matches!(self.kind(body), Kind::Markup | Kind::Mixed) => Kind::Markup,
                 _ => Kind::Text,
             },
@@ -996,7 +1016,7 @@ impl<'a> Body<'a> {
     fn escape_operands(&self, e: &mut Expr) {
         let ExprNode::Send { recv, method, args, .. } = &mut *e.node else { return };
         let name = method.as_str();
-        let framework = recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "ViewHelpers")));
+        let framework = recv.as_ref().map_or(!self.outside_helpers() || self.framework_call(name), |r| matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "ViewHelpers")));
         if framework && name == "html_escape" && args.len() == 1 && self.kind(&args[0]) == Kind::Markup {
             let inner = args.pop().expect("checked above");
             *e = inner;

@@ -8264,6 +8264,16 @@ impl HtmlSafeMarks {
         // Read on past it: which names that module has is not known here.
         let mut found = false;
         self.lookup_order(class, singleton, Via::Class, &mut order);
+        // Nor where a class under it, or a module that one mixes in, has the name: the call reaches that one there.
+        let named = |c: &String| self.classes.get(c).is_some_and(|k| k.shadows.contains(method) || k.defines.iter().any(|(m, _)| m == method));
+        let under = |name: &String| {
+            let mut order = Vec::new();
+            self.lookup_order(name, singleton, Via::Class, &mut order);
+            name != class && order.iter().any(|(c, _)| c == class) && order.iter().any(|(c, _)| named(c))
+        };
+        if self.classes.keys().any(under) {
+            return false;
+        }
         for (c, via) in &order {
             let Some(k) = self.classes.get(c) else {
                 if *via == Via::Class {

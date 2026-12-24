@@ -57,6 +57,12 @@ const MODEL: &str = r##"  def m_plus = "<b>x</b>".html_safe + title
     value
   end
   def m_bang! = body.blank? ? title : "<b>a</b>".html_safe
+  def safe_join(parts) = parts.first
+  def m_own_join
+    "".html_safe
+    safe_join([title])
+  end
+  def m_block = self.then { body.present? ? "<b>x</b>".html_safe : title }
 "##;
 
 const PRESENTER: &str = r##"class ArticlePresenter
@@ -188,6 +194,16 @@ class NumberPresenter < BasePresenter
     tag.title
   end
 end
+
+class IconPresenter
+  include ActionView::Helpers::TagHelper
+
+  def initialize(article)
+    @article = article
+  end
+
+  def icon = @article.title.empty? ? "<b>".html_safe : content_tag(:i, "x")
+end
 "##;
 
 const CONTROLLER: &str = r##"class MarkupsController < ApplicationController
@@ -258,6 +274,10 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [part]<%= TitlePartPresenter.new(@article).badge %>
 [written]<%= TitlePartPresenter.new(@article).written %>
 [number]<%= NumberPresenter.new(@article).shown %>
+[icon]<%= IconPresenter.new(@article).icon %>
+[own_join]<%= raw(@article.m_own_join.to_json) %>
+[block]<%= @article.m_block %>
+[block_json]<%= raw(@article.m_block.to_json) %>
 "##;
 
 const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
@@ -321,6 +341,10 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [part]&lt;u&gt;t&lt;/u&gt;
 [written]&lt;u&gt;t&lt;/u&gt;
 [number]&lt;u&gt;t&lt;/u&gt;
+[icon]<i>x</i>
+[own_join]"\u003cu\u003et\u003c/u\u003e"
+[block]&lt;u&gt;t&lt;/u&gt;
+[block_json]"\u003cu\u003et\u003c/u\u003e"
 [plus]<b>x</b>&lt;a
 [shovel]<b>x</b>&lt;a
 [buffer]<i>&lt;a</i>
@@ -382,6 +406,10 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [part]&lt;a
 [written]&lt;a
 [number]&lt;a
+[icon]<i>x</i>
+[own_join]"\u003ca"
+[block]&lt;a
+[block_json]"\u003ca"
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
