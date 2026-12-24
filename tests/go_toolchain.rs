@@ -1360,3 +1360,81 @@ fn or_on_a_string_that_may_be_nil_is_reported() {
     assert_eq!(reports("x = name.length > 2 ? \"\" : nil\n    x || \"none\""), 1);
     assert_eq!(reports("name || \"none\""), 0);
 }
+
+#[test]
+#[ignore]
+fn an_omitted_param_takes_its_computed_default() {
+    let app = emit_and_run::real_blog()
+        .edit(
+            "app/views/articles/index.html.erb",
+            "<% content_for :title, \"Articles\" %>\n",
+            "<% content_for :title, \"Articles\" %>\n<% @articles.each do |a| %><p>C:<%= a.tagline_c %>;<%= a.tagline_c(\"z\") %>;<%= a.reads_const %>;<%= a.lim %>;<%= a.titled %>;<%= a.meth %>;<%= a.pair %>;<%= a.pair(\"q\") %>;<%= a.kw %>;<%= a.long %>;<%= a.rate %>;<%= Article.cm %></p><% end %>\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            r##"  PREFIX = "c"
+  LIMIT = 5
+  RATE = 1.5
+  LONG = "#{PREFIX}x".freeze
+
+  validates :title, presence: true
+
+  def tagline_c(prefix = PREFIX)
+    "#{prefix}-t"
+  end
+
+  def reads_const
+    "#{PREFIX}-#{LIMIT}"
+  end
+
+  def lim(n = LIMIT)
+    "#{n}"
+  end
+
+  def titled(t = title)
+    "#{t}!"
+  end
+
+  def meth(t = tagline_c)
+    "#{t}?"
+  end
+
+  def pair(a = PREFIX, b = "#{a}!")
+    "#{a}#{b}"
+  end
+
+  def kw(prefix: PREFIX, n: LIMIT)
+    "#{prefix}#{n}"
+  end
+
+  def long(t = LONG)
+    "#{t}"
+  end
+
+  def rate(t = RATE)
+    "#{t}"
+  end
+
+  def self.cm(p = PREFIX)
+    "#{p}="
+  end
+"##,
+        );
+    assert_probe_passes(app, "TestComputedDefaults", r#"package v2
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestComputedDefaults(t *testing.T) {
+	setupTest()
+	a := NewArticle(map[string]interface{}{"title": "T", "body": "Valid body content here."})
+	want := "C:c-t;z-t;c-5;5;T!;c-t?;cc!;qq!;c5;cx;1.5;c="
+	if html := ViewsArticles_index([]*Article{a}); !strings.Contains(html, "<p>"+want+"</p>") {
+		t.Errorf("no %q in %s", want, html)
+	}
+}
+"#);
+}

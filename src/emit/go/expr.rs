@@ -208,6 +208,9 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
     match &*e.node {
         ExprNode::Lit { value } => emit_literal(value),
         ExprNode::Const { path } => {
+            if let Some((ident, _)) = class_constant(path) {
+                return ident;
+            }
             path.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(".")
         }
         ExprNode::Var { name, .. } => {
@@ -4826,6 +4829,72 @@ thread_local! {
 }
 
 thread_local! {
+    static CLASS_CONSTANTS: RefCell<Vec<(String, String, String)>> = const { RefCell::new(Vec::new()) };
+    static CONSTANT_SCOPE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+pub(super) fn set_class_constants(classes: &[&crate::dialect::LibraryClass], readers: &[&crate::dialect::LibraryClass]) {
+    fn reads(e: &Expr, scope: &str, out: &mut HashSet<String>) {
+        if let ExprNode::Const { path } = &*e.node {
+            let full = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            out.insert(format!("{scope}::{full}"));
+            out.insert(full);
+        }
+        e.node.for_each_child(&mut |c| reads(c, scope, out));
+    }
+    let mut read: HashSet<String> = HashSet::default();
+    for lc in readers {
+        for m in &lc.methods {
+            reads(&m.body, lc.name.0.as_str(), &mut read);
+            m.params.iter().filter_map(|p| p.default.as_ref()).for_each(|d| reads(d, lc.name.0.as_str(), &mut read));
+        }
+    }
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    loop {
+        let before = out.len();
+        for lc in classes {
+            let class = lc.name.0.as_str();
+            for (name, value) in &lc.constants {
+                let key = format!("{class}::{}", name.as_str());
+                if !read.contains(&key) || out.iter().any(|(k, ..)| *k == key) {
+                    continue;
+                }
+                reads(value, class, &mut read);
+                let ident = format!("{}_{}", super::library::sanitize_type_name(class), name.as_str());
+                out.push((key, ident, constant_go_ty(value)));
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+    CLASS_CONSTANTS.with(|c| *c.borrow_mut() = out);
+}
+
+fn constant_go_ty(value: &Expr) -> String {
+    match &*value.node {
+        ExprNode::Lit { .. } => literal_to_go_ty(value).unwrap_or_default().to_string(),
+        ExprNode::StringInterp { .. } => "string".to_string(),
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } if method.as_str() == "freeze" && args.is_empty() => constant_go_ty(r),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn enter_constant_scope(class: &str) {
+    CONSTANT_SCOPE.with(|c| *c.borrow_mut() = class.to_string());
+}
+
+pub(super) fn class_constant(path: &[crate::ident::Symbol]) -> Option<(String, String)> {
+    let full = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+    let scoped = CONSTANT_SCOPE.with(|c| format!("{}::{full}", c.borrow()));
+    CLASS_CONSTANTS.with(|c| {
+        let c = c.borrow();
+        let found = c.iter().find(|(k, ..)| *k == scoped).or_else(|| c.iter().find(|(k, ..)| *k == full));
+        found.map(|(_, ident, ty)| (ident.clone(), ty.clone()))
+    })
+}
+
+thread_local! {
     static ERROR_CLASSES: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
 }
 
@@ -5014,7 +5083,7 @@ fn any_helper(ptr: &str) -> Option<&'static str> {
 /// slot (nil reads as "", the zero value), `AnyString(..)` into an
 /// `interface{}` slot (nil stays nil). `None` when `v` is no such read
 /// or the slot already holds the pointer.
-fn unbox_nullable_column(v: &Expr, v_s: &str, slot_go: &str) -> Option<String> {
+pub(super) fn unbox_nullable_column(v: &Expr, v_s: &str, slot_go: &str) -> Option<String> {
     let ptr = nullable_read_go_ty(v)?;
     let (scalar, deref, any) = match ptr.as_str() {
         "*string" => ("string", "DerefString", "AnyString"),

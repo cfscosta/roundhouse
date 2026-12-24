@@ -88,6 +88,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
     expr::set_all_nullable_columns(nullable_column_go_tys(app));
     expr::reset_error_classes();
     expr::set_emits_app(false);
+    expr::set_class_constants(&[], &[]);
 
     // Hand-written runtime — copied verbatim under `app/v2/`.
     // Emitted FIRST so the transpiled framework runtime files can
@@ -505,6 +506,9 @@ func main() {\n\
         }
 
         expr::set_emits_app(true);
+        let constant_owners: Vec<_> = lowered_models.iter().chain(&lowered_controllers).collect();
+        let constant_readers: Vec<_> = constant_owners.iter().copied().chain(&lowered_views).collect();
+        expr::set_class_constants(&constant_owners, &constant_readers);
         for lc in &lowered_models {
             let class_text = match library::emit_library_class_with_registry(lc, &variadic_ctors, &ar_chain) {
                 Ok(s) => s,
