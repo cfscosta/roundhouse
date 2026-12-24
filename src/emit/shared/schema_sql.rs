@@ -1124,7 +1124,7 @@ pub(crate) fn schema_expression_supported(sql: &str, table: Option<&Table>, dial
     // Skip quoted data and comments; recognize quoted function names too.
     let tokens = regex::Regex::new(r#"'(?:''|[^'])*'|--[^\n]*|/\*[\s\S]*?\*/|"((?:""|[^"])*)"((?:\s|/\*[\s\S]*?\*/|--[^\n]*\n)*\()?|([a-zA-Z_][a-zA-Z0-9_]*)(?:\s|/\*[\s\S]*?\*/|--[^\n]*\n)*\("#).unwrap();
     !tokens.captures_iter(sql).filter_map(|c| c.get(3).or_else(|| c.get(2).and(c.get(1)))).any(|name| {
-        ["printf", "hex", "randomblob", "json_valid", "substr", "strftime"].iter().any(|f| name.as_str().eq_ignore_ascii_case(f))
+        ["printf", "hex", "randomblob", "json_valid", "substr", "strftime", "instr"].iter().any(|f| name.as_str().eq_ignore_ascii_case(f))
     })
 }
 
@@ -1212,10 +1212,9 @@ fn sql_call_args(after_open_paren: &str) -> Option<Vec<&str>> {
     None
 }
 
-fn unwrap_sql_string_literal(expr: &str) -> Option<String> {
+fn strip_outer_sql_parens(expr: &str) -> &str {
     let mut s = expr.trim();
     while let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-        // Only strip outer parens if they wrap the whole expression (depth never hits 0 before the end).
         let mut depth = 0usize;
         let mut in_single = false;
         let mut in_double = false;
@@ -1255,6 +1254,11 @@ fn unwrap_sql_string_literal(expr: &str) -> Option<String> {
         }
         s = inner.trim();
     }
+    s
+}
+
+fn unwrap_sql_string_literal(expr: &str) -> Option<String> {
+    let s = strip_outer_sql_parens(expr);
     let body = s.strip_prefix('\'')?.strip_suffix('\'')?;
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
@@ -1274,21 +1278,59 @@ fn unwrap_sql_string_literal(expr: &str) -> Option<String> {
     Some(out)
 }
 
-/// SQLite rejects non-deterministic `strftime` calls inside CHECK constraints at INSERT time
-/// (`strftime('%Y')` with no time value, `strftime('%Y', 'now')`, or timezone-dependent
-/// `'localtime'` / `'utc'` modifiers).
-fn strftime_call_is_deterministic(after_open_paren: &str) -> bool {
+fn is_plain_table_column(expr: &str, table: &Table) -> bool {
+    let s = strip_outer_sql_parens(expr);
+    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        let mut name = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    name.push('"');
+                } else {
+                    return false;
+                }
+            } else {
+                name.push(c);
+            }
+        }
+        return table.columns.iter().any(|c| c.name.as_str() == name);
+    }
+    !s.is_empty()
+        && s.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_alphabetic() || b == b'_'
+            } else {
+                b.is_ascii_alphanumeric() || b == b'_'
+            }
+        })
+        && table.columns.iter().any(|c| c.name.as_str().eq_ignore_ascii_case(s))
+}
+
+/// SQLite rejects non-deterministic `strftime` calls inside CHECK/index constraints at write time
+/// (`strftime('%Y')` with no time value, `strftime('%Y', 'now')`, computed clock expressions such
+/// as `'n' || 'ow'` / `trim('now')`, or timezone-dependent `'localtime'` / `'utc'` modifiers).
+/// Require a plain column or fixed non-`'now'` string literal for the time argument and fixed
+/// non-timezone string literals for any modifiers.
+fn strftime_call_is_deterministic(after_open_paren: &str, table: &Table) -> bool {
     let Some(args) = sql_call_args(after_open_paren) else { return false };
     if args.len() < 2 {
         return false;
     }
-    if unwrap_sql_string_literal(args[1]).is_some_and(|s| s.eq_ignore_ascii_case("now")) {
+    let time_ok = if let Some(lit) = unwrap_sql_string_literal(args[1]) {
+        !lit.eq_ignore_ascii_case("now")
+    } else {
+        is_plain_table_column(args[1], table)
+    };
+    if !time_ok {
         return false;
     }
     for modifier in &args[2..] {
-        if unwrap_sql_string_literal(modifier)
-            .is_some_and(|s| s.eq_ignore_ascii_case("localtime") || s.eq_ignore_ascii_case("utc"))
-        {
+        let Some(lit) = unwrap_sql_string_literal(modifier) else {
+            return false;
+        };
+        if lit.eq_ignore_ascii_case("localtime") || lit.eq_ignore_ascii_case("utc") {
             return false;
         }
     }
@@ -1446,8 +1488,14 @@ fn sqlite_expression(predicate: &str, table: Option<&Table>) -> bool {
                 if !known {
                     false
                 } else if word.eq_ignore_ascii_case("strftime") {
-                    let after: String = chars[next + 1..].iter().collect();
-                    strftime_call_is_deterministic(&after)
+                    match table {
+                        Some(tbl) => {
+                            let after: String = chars[next + 1..].iter().collect();
+                            strftime_call_is_deterministic(&after, tbl)
+                        }
+                        // Column defaults (`table.is_none()`) permit clock-reading `strftime` in SQLite.
+                        None => true,
+                    }
                 } else if ["trim", "ltrim", "rtrim"].iter().any(|f| word.eq_ignore_ascii_case(f)) {
                     let after: String = chars[next + 1..].iter().collect();
                     trim_call_storage_compatible(&after, table)
@@ -1540,7 +1588,7 @@ pub(crate) fn sqlite_check_expression(sql: &str, table: &Table, source: crate::s
                 // A column of the name is read as any column is, just below.
                 (literal @ ("TRUE" | "FALSE"), false) if !named(literal) => true,
                 (name, false) if rest.starts_with('(') && FUNCTIONS.contains(&name) => {
-                    if name == "STRFTIME" && !strftime_call_is_deterministic(&rest[1..]) {
+                    if name == "STRFTIME" && !strftime_call_is_deterministic(&rest[1..], table) {
                         return false;
                     }
                     false
@@ -1906,12 +1954,18 @@ end
             "strftime('%Y', 'now') > '2000'",
             "strftime('%Y', 'NOW') > '2000'",
             "strftime('%Y', ('now')) > '2000'",
+            "strftime('%Y', 'n' || 'ow') > '2000'",
+            "strftime('%Y', trim('now')) > '2000'",
             "strftime('%Y', code, 'localtime') > '2000'",
             "strftime('%Y', code, 'UTC') > '2000'",
+            "strftime('%Y', code, trim('localtime')) > '2000'",
         ] {
             assert!(!sqlite_check_expression(clock, &items, Sqlite), "sqlite_check_expression should reject {clock}");
             assert!(!sqlite_expression(clock, Some(&items)), "sqlite_expression should reject {clock}");
         }
+        // Column defaults (`table = None`) still allow clock-reading `strftime`.
+        assert!(sqlite_expression("strftime('%Y', 'now')", None));
+        assert!(!schema_expression_supported("instr(code, 'a') > 0", Some(&items), Postgres));
         let prices = table("prices", vec![column("amount", ColumnType::Decimal { precision: Some(10), scale: Some(2) }, true, false)], vec![]);
         for trim_decimal in ["trim(amount) <> '0'", "ltrim(amount) <> '0'", "rtrim(amount) <> '0'"] {
             assert!(!sqlite_expression(trim_decimal, Some(&prices)), "sqlite_expression should reject {trim_decimal}");

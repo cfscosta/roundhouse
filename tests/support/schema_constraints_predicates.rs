@@ -852,6 +852,27 @@ end
     assert!(!sqlite_ddl(&app_schema(&links, Some(POSTGRES)).unwrap()).contains("CHECK"));
     assert!(render_schema_statements_for(&sqlite_links, Dialect::Postgres).is_err());
 
+    // Dedicated `instr`-only CHECK (without `substr`) must also be rejected for PostgreSQL DDL.
+    let instr_only = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :links, force: :cascade do |t|
+    t.string :url, null: false
+    t.check_constraint "instr(url, char(10)) = 0", name: "links_no_lf"
+  end
+end
+"#;
+    let sqlite_instr_only = app_schema(instr_only, Some(SQLITE)).unwrap();
+    let pg_instr_err = render_schema_statements_for(&sqlite_instr_only, Dialect::Postgres).unwrap_err();
+    assert!(pg_instr_err.to_string().contains("instr(url, char(10)) = 0"), "{pg_instr_err}");
+
+    // Column default with `strftime('%Y', 'now')` stays permitted on SQLite.
+    let strftime_default = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table :years, force: :cascade do |t|
+    t.text :year, default: -> { "strftime('%Y', 'now')" }
+  end
+end
+"#;
+    assert!(app_schema(strftime_default, Some(SQLITE)).is_ok());
+
     // `strftime` is accepted for SQLite CHECKs on date columns and rejected for PostgreSQL DDL.
     let monthly = r#"ActiveRecord::Schema[8.1].define(version: 1) do
   create_table :periods, force: :cascade do |t|
@@ -865,12 +886,15 @@ end
     assert!(periods_ddl.contains("CHECK (strftime('%d', month) = '01')"), "{periods_ddl}");
     assert!(render_schema_statements_for(&sqlite_periods, Dialect::Postgres).is_err());
 
-    // Non-deterministic clock-reading `strftime` calls and trimming over non-Rails-stored decimal
-    // columns stay refused at ingest.
+    // Non-deterministic clock-reading `strftime` calls (literal or computed) and trimming over
+    // non-Rails-stored decimal columns stay refused at ingest.
     for bad in [
         "t.string :code\n    t.check_constraint \"strftime('%Y') > '2000'\", name: \"c\"",
         "t.string :code\n    t.check_constraint \"strftime('%Y', 'now') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', 'n' || 'ow') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', trim('now')) > '2000'\", name: \"c\"",
         "t.string :code\n    t.check_constraint \"strftime('%Y', code, 'localtime') > '2000'\", name: \"c\"",
+        "t.string :code\n    t.check_constraint \"strftime('%Y', code, trim('localtime')) > '2000'\", name: \"c\"",
         "t.decimal :amount\n    t.check_constraint \"trim(amount) <> '0'\", name: \"c\"",
         "t.decimal :amount\n    t.check_constraint \"ltrim(amount) <> '0'\", name: \"c\"",
         "t.decimal :amount\n    t.check_constraint \"rtrim(amount) <> '0'\", name: \"c\"",
