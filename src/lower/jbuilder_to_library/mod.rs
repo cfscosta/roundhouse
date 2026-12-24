@@ -391,6 +391,7 @@ fn build_library_class(
         template: format!("{dir}/{base}"),
         record_sites: std::rc::Rc::new(record_partial::record_sites(&view.body, &app.models)),
         arg_model: arg_model.clone(),
+        item_models: Default::default(),
         span_types: std::rc::Rc::new(record_value::span_types(&view.body)),
         record_shapes: std::rc::Rc::new(RecordShapes::build(app)),
     };
@@ -731,6 +732,8 @@ struct Ctx {
     record_sites: std::rc::Rc<record_partial::RecordSites>,
     /// The model `arg_name` is a record of, when known.
     arg_model: Option<String>,
+    // Not `span_types`: the analyzer types no parameter of a `json` block.
+    item_models: crate::det::HashMap<Symbol, String>,
     /// The analyzer's type of each expression of the template as
     /// written, by span (`record_value::span_types`): the walk reads a
     /// copy whose ivars are locals, which carries no types.
@@ -1514,13 +1517,31 @@ fn emit_pairs(
             JbStmt::Extract { obj, attrs } => {
                 let obj_is_arg = obj_is_named_local(obj, &ctx.arg_name);
                 let obj_model = record_model_of(obj, ctx);
+                let column_model = obj_model.clone().or_else(|| item_model_of(obj, ctx));
+                let bound;
+                let obj: &Expr = if attrs.len() < 2 || receiver_is_plain(obj, ctx) {
+                    obj
+                } else {
+                    let n = ctx.key_marks.get();
+                    ctx.key_marks.set(n + 1);
+                    let name = fresh_local(&format!("jb_record{n}"), ctx);
+                    out.push(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Assign {
+                            target: LValue::Var { id: VarId(0), name: name.clone() },
+                            value: rewrite_h_escape(&rewrite_route_helpers(obj, ctx)),
+                        },
+                    ));
+                    bound = var_ref(name);
+                    &bound
+                };
                 for attr in attrs {
                     push_separator(out, ctx, sep);
                     out.push(io_append_lit(
                         &ctx.accumulator,
                         &format!("\"{}\":", attr.as_str()),
                     ));
-                    out.extend(extract_value(obj, attr, obj_model.as_deref(), obj_is_arg, src.span, ctx));
+                    out.extend(extract_value(obj, attr, obj_model.as_deref(), column_model.as_deref(), obj_is_arg, src.span, ctx));
                     sep = Sep::After;
                 }
             }
@@ -1906,9 +1927,17 @@ fn emit_pairs(
 
 /// The appends that write the value `json.extract!(obj, attr)` writes
 /// under its key: an association's record (or records) as `as_json`
-/// writes them, a temporal column of the template's argument from its
+/// writes them, a temporal column of the record's model from its
 /// stored text, anything else through `encode_value`.
-fn extract_value(obj: &Expr, attr: &Symbol, obj_model: Option<&str>, obj_is_arg: bool, span: Span, ctx: &Ctx) -> Vec<Expr> {
+fn extract_value(
+    obj: &Expr,
+    attr: &Symbol,
+    obj_model: Option<&str>,
+    column_model: Option<&str>,
+    obj_is_arg: bool,
+    span: Span,
+    ctx: &Ctx,
+) -> Vec<Expr> {
     if let Some(record) = obj_model.and_then(|m| ctx.record_shapes.reader(m, attr)) {
         let read = send(Some(obj.clone()), attr.as_str(), Vec::new(), None, false);
         return record_value_or_refusal(read, record.as_ref(), span, ctx);
@@ -1920,9 +1949,28 @@ fn extract_value(obj: &Expr, attr: &Symbol, obj_model: Option<&str>, obj_is_arg:
         .arg_columns
         .get(attr)
         .filter(|_| obj_is_arg)
+        .or_else(|| {
+            // Not where the model defines the reader itself: `<col>_raw` would skip it.
+            let model = column_model.filter(|m| !ctx.record_shapes.defines(m, attr))?;
+            ctx.model_columns.get(model)?.get(attr)
+        })
         .and_then(|t| temporal_column_json(obj, attr, t))
         .unwrap_or_else(|| json_builder_encode(send(Some(obj.clone()), attr.as_str(), Vec::new(), None, false)));
     vec![io_append_call(&ctx.accumulator, encoded)]
+}
+
+fn receiver_is_plain(obj: &Expr, ctx: &Ctx) -> bool {
+    match &*obj.node {
+        ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
+            obj_is_named_local(obj, &ctx.arg_name)
+                || ctx
+                    .partial_key
+                    .as_ref()
+                    .and_then(|k| ctx.partials.params.get(k))
+                    .is_some_and(|params| params.iter().any(|p| p.as_str() == crate::naming::safe_local(method.as_str())))
+        }
+        _ => value_is_plain_read(obj),
+    }
 }
 
 /// What a lowered `json.extract!` with run-time names may write
@@ -2261,7 +2309,7 @@ fn emit_dynamic_extract(
                 let mut body = Vec::new();
                 push_separator(&mut body, ctx, sep);
                 body.push(io_append_lit(&ctx.accumulator, &format!("{}:", json_string_literal(attr.as_str()))));
-                body.extend(extract_value(obj, attr, Some(&info.model), obj_is_arg, span, ctx));
+                body.extend(extract_value(obj, attr, Some(&info.model), Some(&info.model), obj_is_arg, span, ctx));
                 if tracks {
                     body.push(send(Some(var_ref(seen.clone())), "<<", vec![lit_str(attr.as_str().to_string())], None, false));
                 }
@@ -2336,7 +2384,7 @@ fn emit_dynamic_extract(
                 }
                 for attr in info.names.iter().rev() {
                     let mut write = vec![io_append_lit(&ctx.accumulator, &format!("{}:", json_string_literal(attr.as_str())))];
-                    write.extend(extract_value(obj, attr, Some(&info.model), obj_is_arg, span, ctx));
+                    write.extend(extract_value(obj, attr, Some(&info.model), Some(&info.model), obj_is_arg, span, ctx));
                     switch = if_else(
                         send(Some(key_ref()), "==", vec![lit_str(attr.as_str().to_string())], None, false),
                         seq(write),
@@ -3662,6 +3710,11 @@ fn record_model_of(obj: &Expr, ctx: &Ctx) -> Option<String> {
     }
 }
 
+fn item_model_of(obj: &Expr, ctx: &Ctx) -> Option<String> {
+    let ExprNode::Var { name, .. } = &*obj.node else { return None };
+    ctx.item_models.get(name).cloned()
+}
+
 /// The JSON of `value`, a record or records of one model, as Active
 /// Record's `as_json` writes it: the object `json.extract!(record,
 /// *attributes)` builds (`null` for a nil record), or an array of
@@ -4107,6 +4160,10 @@ fn emit_array_block(collection: &Expr, item_var: &Symbol, body: &Expr, ctx: &Ctx
         None => {
             let mut inner = ctx.clone();
             inner.accumulator = format!("{}_{}", ctx.accumulator, item_var.as_str());
+            match pair_record(collection, ctx) {
+                Some(Some(RecordValue::Many(model))) => inner.item_models.insert(item_var.clone(), model),
+                _ => inner.item_models.remove(item_var),
+            };
             let mut exprs = vec![assign_accumulator_string_new(&inner.accumulator)];
             let (object, always) = emit_object_filled(&stmts, &inner);
             filled = always;

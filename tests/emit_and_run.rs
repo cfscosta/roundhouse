@@ -22122,6 +22122,10 @@ mod dynamic_where_forms;
 mod enum_cross_class_mapping;
 #[path = "emit_and_run/jbuilder_record_values.rs"]
 mod jbuilder_record_values;
+#[path = "support/jbuilder_cases.rs"]
+mod jbuilder_cases;
+#[path = "emit_and_run/jbuilder_extract_temporal.rs"]
+mod jbuilder_extract_temporal;
 #[path = "support/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial;
 #[path = "emit_and_run/jbuilder_dynamic_partial.rs"]

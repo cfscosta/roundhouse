@@ -193,6 +193,10 @@ impl RecordShapes {
         Some((names, others))
     }
 
+    pub(super) fn defines(&self, model: &str, name: &Symbol) -> bool {
+        self.methods.get(model).is_some_and(|m| m.contains(name))
+    }
+
     pub(super) fn attributes(&self, model: &str) -> Result<&[Symbol], &'static str> {
         match self.attributes.get(model) {
             Some(Ok(a)) => Ok(a),
