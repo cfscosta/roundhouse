@@ -159,8 +159,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // SameType and Unknown fall through to native infix.
         if matches!(method, "<" | "<=" | ">" | ">=") {
             use crate::emit::shared::cmp::{classify_cmp, CmpCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_cmp(r, arg) {
                 CmpCase::NumericPromote => {
                     let (ls_cast, rs_cast) = match (r.ty.as_ref(), arg.ty.as_ref()) {
@@ -188,8 +188,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // numerics need an explicit cast.
         if method == "+" {
             use crate::emit::shared::add::{classify_add, AddCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_add(r, arg) {
                 AddCase::ArrayConcat { .. } => {
                     return format!("append({ls}, {rs}...)");
@@ -223,8 +223,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // nested loop. Mixed numerics need an explicit cast.
         if method == "-" {
             use crate::emit::shared::sub::{classify_sub, SubCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_sub(r, arg) {
                 SubCase::ArrayDifference { elem } => {
                     let elem_ty = go_ty(elem);
@@ -251,8 +251,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // since Go has no built-in. Mixed numerics need explicit casts.
         if method == "*" {
             use crate::emit::shared::mul::{classify_mul, MulCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_mul(r, arg) {
                 MulCase::StringRepeat => {
                     return format!("strings.Repeat({ls}, int({rs}))");
@@ -290,8 +290,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // `math.Pow` (always float64-typed). Mixed numerics need casts.
         if method == "/" || method == "**" {
             use crate::emit::shared::div_pow::{classify_div_pow, DivPowCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_div_pow(r, arg) {
                 DivPowCase::NumericPromote => {
                     let (ls_cast, rs_cast) = match (r.ty.as_ref(), arg.ty.as_ref()) {
@@ -326,8 +326,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // no direct Go equivalent — emit a runtime panic.
         if method == "%" {
             use crate::emit::shared::modulo::{classify_modulo, ModuloCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_modulo(r, arg) {
                 ModuloCase::NumericPromote => {
                     let (ls_cast, rs_cast) = match (r.ty.as_ref(), arg.ty.as_ref()) {
@@ -357,8 +357,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         if is_go_binop(method) {
             return format!(
                 "{} {method} {}",
-                rt_emit_expr(r),
-                rt_emit_expr(arg)
+                crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r)),
+                crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg))
             );
         }
     }

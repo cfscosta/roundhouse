@@ -22089,6 +22089,8 @@ mod helper_render_partial;
 mod interpolated_partial;
 #[path = "emit_and_run/deep_hash_transforms.rs"]
 mod deep_hash_transforms;
+#[path = "emit_and_run/arithmetic_grouping.rs"]
+mod arithmetic_grouping;
 #[path = "emit_and_run/indifferent_ivar.rs"]
 mod indifferent_ivar;
 #[path = "emit_and_run/library_class_state.rs"]
