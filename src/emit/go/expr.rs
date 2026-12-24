@@ -946,6 +946,7 @@ fn emit_case(
             crate::expr::Pattern::Lit { value } => {
                 let pat_s = match value {
                     // Not the bare literal: it would box as Go's `int`, which equals no int64
+                    Literal::Int { .. } if boxed == Some("AnyFloat64") => format!("float64({})", emit_literal(value)),
                     Literal::Int { .. } if boxed.is_some() => format!("int64({})", emit_literal(value)),
                     _ => emit_literal(value),
                 };

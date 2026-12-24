@@ -70,6 +70,18 @@ json.rows([1, 2]) do |n|
   json.c c
 end
 "#, r#"{"rows":[{"c":"x"},{"c":"y"}]}"#),
+    ("shifted_integer", r#"n = 1
+json.k do
+  json.n n
+end
+json.shifted n << 2
+"#, r#"{"k":{"n":1},"shifted":4}"#),
+    ("part_of_a_string", r#"s = +"ab"
+json.k do
+  json.s s
+end
+s[0].upcase!
+"#, r#"{"k":{"s":"ab"}}"#),
     ("after_a_next", r#"codes = [0]
 json.k do
   next if @widget.size

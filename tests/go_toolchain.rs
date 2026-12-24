@@ -1065,12 +1065,16 @@ class ArticlePublishedTest < ActiveSupport::TestCase
   test "reads the datetime a fixture stores" do
     article = articles(:one)
     assert_not_nil article.published_at
+    published = article.published_at
+    assert_not_nil published
     assert_equal "live", article.published_state
   end
 
   test "keeps an unset datetime nil" do
     article = articles(:two)
     assert_nil article.published_at
+    published = article.published_at
+    assert_nil published
     assert_equal "draft", article.published_state
   end
 end
@@ -1159,7 +1163,7 @@ fn a_nullable_column_in_a_case_builds() {
         .edit(
             "db/schema.rb",
             "  create_table \"articles\"",
-            "  create_table \"users\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"type\"\n    t.integer \"age\"\n  end\n\n  create_table \"articles\"",
+            "  create_table \"users\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"type\"\n    t.integer \"age\"\n    t.float \"score\"\n  end\n\n  create_table \"articles\"",
         )
         .write("app/models/admin.rb", "class Admin < User\nend\n")
         .write(
@@ -1182,6 +1186,14 @@ fn a_nullable_column_in_a_case_builds() {
     when 0 then "zero"
     when 7 then "seven"
     else "other"
+    end
+  end
+
+  def scored
+    case score
+    when 0 then "none"
+    when 1.5 then "some"
+    else "more"
     end
   end
 
@@ -1215,6 +1227,11 @@ func TestNullableCase(t *testing.T) {
 		got := u.DomPrefix() + " " + u.Role() + " " + u.Ager() + " " + u.Kind()
 		if got != c.want || u.ShortNamePred() != c.short {
 			t.Errorf("%v: got %q %v, want %q %v", c.attrs, got, u.ShortNamePred(), c.want, c.short)
+		}
+	}
+	for score, want := range map[float64]string{0: "none", 1.5: "some", 2: "more"} {
+		if got := NewUser(map[string]interface{}{"score": score}).Scored(); got != want {
+			t.Errorf("score %v: got %q, want %q", score, got, want)
 		}
 	}
 }

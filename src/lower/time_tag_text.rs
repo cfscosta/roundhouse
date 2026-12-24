@@ -62,7 +62,7 @@ fn rewrite(e: &mut Expr, formats: &Formats) {
 
 /// Not a clone of a computed time: Rails evaluates the argument once.
 fn read_twice(time: &mut Expr, span: Span) -> Expr {
-    if is_read(time) {
+    if matches!(&*time.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) {
         return time.clone();
     }
     let name = Symbol::from(format!("_time_tag_{}", span.start));
@@ -73,16 +73,6 @@ fn read_twice(time: &mut Expr, span: Span) -> Expr {
     let mut read = Expr::new(span, ExprNode::Var { id: VarId(0), name });
     read.ty = ty;
     read
-}
-
-fn is_read(e: &Expr) -> bool {
-    match &*e.node {
-        ExprNode::Var { .. } | ExprNode::Ivar { .. } => true,
-        ExprNode::Send { recv: Some(r), method, args, block: None, .. } => {
-            args.is_empty() && method.as_str().ends_with("_at") && is_read(r)
-        }
-        _ => false,
-    }
 }
 
 fn always_present(ty: Option<&Ty>) -> bool {

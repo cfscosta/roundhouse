@@ -81,6 +81,7 @@ pub(crate) fn emit_go_tests(tm: &TestModule, app: &App) -> EmittedFile {
                 // fixtures loaded — Rails' transactional-fixture shape.
                 writeln!(s, "\tsetupTest()").unwrap();
             }
+            TIME_LOCALS.with(|t| t.borrow_mut().clear());
             let body = emit_test_body_go(&test.body, ctx);
             for line in body.lines() {
                 writeln!(s, "\t{line}").unwrap();
@@ -122,10 +123,26 @@ fn emit_test_body_go(body: &Expr, ctx: GoTestCtx) -> String {
 fn emit_test_stmt_go(e: &Expr, ctx: GoTestCtx) -> String {
     match &*e.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
-            format!("{} := {}", name, emit_test_expr_go(value, ctx))
+            let value = emit_test_expr_go(value, ctx);
+            TIME_LOCALS.with(|t| {
+                let mut t = t.borrow_mut();
+                t.remove(name.as_str());
+                if value.starts_with("AnyTime(") || t.contains(&value) {
+                    t.insert(name.to_string());
+                }
+            });
+            format!("{name} := {value}")
         }
         _ => emit_test_expr_go(e, ctx),
     }
+}
+
+thread_local! {
+    static TIME_LOCALS: std::cell::RefCell<std::collections::BTreeSet<String>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+fn is_boxed_time(emitted: &str) -> bool {
+    emitted.starts_with("AnyTime(") || TIME_LOCALS.with(|t| t.borrow().contains(emitted))
 }
 
 fn emit_test_expr_go(e: &Expr, ctx: GoTestCtx) -> String {
@@ -284,10 +301,10 @@ fn emit_test_send_go(
                     cond = args_s[0]
                 );
             }
-            ("assert_nil", 1) if args_s[0].starts_with("AnyTime(") => {
+            ("assert_nil", 1) if is_boxed_time(&args_s[0]) => {
                 return format!("if v := {}; v != nil {{ t.Errorf(\"expected nil, got %v\", v) }}", args_s[0]);
             }
-            ("assert_not_nil", 1) if args_s[0].starts_with("AnyTime(") => {
+            ("assert_not_nil", 1) if is_boxed_time(&args_s[0]) => {
                 return format!("if {} == nil {{ t.Errorf(\"expected non-nil\") }}", args_s[0]);
             }
             ("assert_nil", 1) => {

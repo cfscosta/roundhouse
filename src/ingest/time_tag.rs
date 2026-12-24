@@ -63,7 +63,10 @@ fn given_format(call: &Expr) -> Option<Literal> {
     let ExprNode::Send { args, .. } = &*call.node else { return None };
     let ExprNode::Hash { entries, .. } = &*args.last()?.node else { return None };
     entries.iter().find_map(|(k, v)| match (&*k.node, &*v.node) {
-        (ExprNode::Lit { value: Literal::Sym { value } }, ExprNode::Lit { value: format }) if value.as_str() == "format" => Some(format.clone()),
+        (ExprNode::Lit { value: Literal::Sym { value } }, ExprNode::Lit { value: format }) if value.as_str() == "format" => {
+            // Not a nil or false one: Rails reads `options.delete(:format) || :long`.
+            (!matches!(format, Literal::Nil | Literal::Bool { value: false })).then(|| format.clone())
+        }
         _ => None,
     })
 }

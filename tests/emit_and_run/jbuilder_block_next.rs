@@ -51,6 +51,28 @@ json.l do
   json.y 2
 end
 "#, r#"{"k":{"x":1},"l":{"x":1,"z":9,"y":2}}"#),
+    ("both_branches_go_on", r#"json.array!([1, 2, 3, 4]) do |n|
+  if n > 1
+    json.a n
+    if n > 2
+      next if n == 3
+      json.b n
+    end
+    json.c n
+  else
+    json.d n
+  end
+  next if n == 4
+  json.e n
+end
+"#, r#"[{"d":1,"e":1},{"a":2,"c":2,"e":2},{"a":3},{"a":4,"b":4,"c":4}]"#),
+    ("array_after_both", r#"json.k do
+  if @widget.size
+    next if @widget.kind
+  end
+  json.array! [1, 2]
+end
+"#, r#"{"k":[1,2]}"#),
     ("with_a_value", r#"json.k do
   next json.none(true) if @widget.kind.nil?
   json.v 1
@@ -105,4 +127,20 @@ fn other_block_exits_are_refused() {
         ],
         "jbuilder block exit",
     );
+}
+
+/// Each `if` whose branches both go on would double the statements after it, were they written into both.
+#[test]
+fn repeated_exits_do_not_multiply_the_statements_after_them() {
+    let template = |exits: usize| {
+        let body: String = (0..exits).map(|i| format!("  if @widget.size == {i}\n    next if @widget.kind\n    json.a{i} 1\n  end\n")).collect();
+        format!("json.k do\n{body}  json.last 1\nend\n")
+    };
+    let lines = |exits: usize| {
+        let (tree, errors) = super::jbuilder_cases::app(&[("many", &template(exits))], &[]).emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.is_empty(), "{errors:#?}");
+        std::fs::read_to_string(tree.join("app/views/widgets/many_json.rb")).expect("the view").lines().count()
+    };
+    let (four, eight) = (lines(4), lines(8));
+    assert!(eight < four * 2 + 10, "{four} lines for 4, {eight} for 8");
 }

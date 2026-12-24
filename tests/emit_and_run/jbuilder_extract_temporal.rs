@@ -1,6 +1,6 @@
 //! #2531: a temporal column of any record of a known model, not only the template argument.
 
-use super::jbuilder_cases::{assert_renders, Case};
+use super::jbuilder_cases::{app, assert_renders, Case};
 
 const CASES: &[Case] = &[
     ("local", r#"g = @widget
@@ -35,4 +35,21 @@ json.extract!(runs.push(1).then { Widget.find(runs.size) }, :id, :name, :size)
 #[test]
 fn a_temporal_column_of_any_known_record_renders_as_rails_does() {
     assert_renders(CASES, &[]);
+}
+
+/// A module's reader answers ahead of the column's, whether the model includes or prepends it.
+#[test]
+fn a_reader_a_module_defines_is_the_one_read() {
+    let reader = |module: &str, column: &str| {
+        format!("module {module}\n  extend ActiveSupport::Concern\n\n  def {column}\n    \"{module}\"\n  end\nend\n")
+    };
+    app(&[("masked", "json.extract!(Widget.find(1), :created_at)\njson.extract!(@gadget, :made_at)\n")], &[])
+        .write("app/models/concerns/shown.rb", &reader("Shown", "created_at"))
+        .write("app/models/concerns/ahead.rb", &reader("Ahead", "made_at"))
+        .edit("app/models/widget.rb", "  has_many :gadgets\n", "  include Shown\n  has_many :gadgets\n")
+        .edit("app/models/gadget.rb", "  belongs_to :widget\n", "  prepend Ahead\n  belongs_to :widget\n")
+        .run_ruby(
+            "at = Time.at(1796637670).utc\nWidget.create!(name: \"alpha\", created_at: at)\ngadget = Gadget.create!(name: \"g1\", widget_id: 1, made_at: at)\ngot = Views::Widgets.masked_json(gadget)\nraise got unless got == '{\"created_at\":\"Shown\",\"made_at\":\"Ahead\"}'\n",
+        )
+        .assert_passes();
 }

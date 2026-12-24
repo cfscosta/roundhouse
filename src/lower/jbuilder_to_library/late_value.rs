@@ -2,7 +2,7 @@ use super::{
     branch_stmts, classify, conditional_array, flatten_cache_blocks, mentions_json, plain_array_value, stmts_of, JbStmt,
 };
 use crate::det::{HashMap, HashSet};
-use crate::expr::{Expr, ExprNode, LValue};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::Symbol;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,11 +33,28 @@ pub(super) fn plan(body: &Expr) -> HashMap<usize, Late> {
                 for r in refs(value) {
                     plan.link(name, &r);
                 }
+                plan.kinds.entry(name.clone()).and_modify(|k| *k = (*k).min(kind(value))).or_insert(kind(value));
             }
         });
         plan.list(&flatten_cache_blocks(stmts_of(body)), true, &Around::default());
     }
     plan.out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Other,
+    Text,
+    Integer,
+}
+
+fn kind(value: &Expr) -> Kind {
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Int { .. } } => Kind::Integer,
+        ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. } => Kind::Text,
+        ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "+@" && args.is_empty() => kind(r),
+        _ => Kind::Other,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -49,6 +66,8 @@ struct Around<'a> {
 #[derive(Default)]
 struct Plan {
     links: Vec<(Place, Place)>,
+    // Not the receiver's type: the analyzer leaves a template's local without one here.
+    kinds: HashMap<Symbol, Kind>,
     out: HashMap<usize, Late>,
 }
 
@@ -80,6 +99,12 @@ impl Plan {
             let more: Vec<Place> =
                 self.links.iter().filter(|(a, b)| out.contains(a) && !out.contains(b)).map(|(_, b)| b.clone()).collect();
             if more.is_empty() {
+                // Not an Integer's `<<`, a shift, nor a part of a String, which is a String of its own.
+                out.retain(|p| match self.kinds.get(&p.name) {
+                    Some(Kind::Integer) => false,
+                    Some(Kind::Text) => !p.element,
+                    _ => true,
+                });
                 return out;
             }
             out.extend(more);
