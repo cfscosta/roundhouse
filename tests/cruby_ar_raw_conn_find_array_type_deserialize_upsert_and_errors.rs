@@ -144,6 +144,36 @@ class ArRuntimeParityTest < ActiveSupport::TestCase
     # 7. errors.generate_message resolves model/attribute I18n
     assert_equal "No external account is configured.", m1.missing_account_message
   end
+
+  # Read by a name the compiler does not know: a reader it knows has its `reset` lowered to a new relation's.
+  test "an association held and reset has the rows of now" do
+    meeting = Meeting.create!(title: "Held")
+    meeting.attendees.create!(email: "a@example.com")
+    held = meeting.public_send([ "attend", "ees" ].join)
+    assert_equal [ "a@example.com" ], held.map(&:email)
+    Attendee.insert_all([ { meeting_id: meeting.id, email: "b@example.com" } ])
+    assert held.reset.equal?(held)
+    assert_equal [ "a@example.com", "b@example.com" ], held.map(&:email).sort
+    assert_equal 2, [ *held ].size
+    assert_equal 2, meeting.attendees.size
+
+    unsaved = Meeting.new(title: "Unsaved")
+    assert_equal 0, unsaved.public_send([ "attend", "ees" ].join).reset.size
+  end
+
+  test "upsert_all takes no rows of differing columns" do
+    meeting = Meeting.create!(title: "Columns")
+    [
+      [ { email: "a@example.com" }, { email: "b@example.com", response: "accepted" } ],
+      [ { email: "a@example.com", response: "accepted" }, { email: "b@example.com" } ]
+    ].each do |rows|
+      error = assert_raises(ArgumentError) { meeting.attendees.upsert_all(rows, unique_by: [ :meeting_id, :email ]) }
+      assert_equal "All objects being inserted must have the same keys", error.message
+    end
+    assert_equal 0, Attendee.where(meeting_id: meeting.id).count
+    Attendee.upsert_all([ { meeting_id: meeting.id, email: "a@example.com" }, { email: "b@example.com", meeting_id: meeting.id } ], unique_by: [ :meeting_id, :email ])
+    assert_equal 2, Attendee.where(meeting_id: meeting.id).count
+  end
 end
 "#;
 
