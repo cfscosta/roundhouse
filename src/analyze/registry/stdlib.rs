@@ -1709,7 +1709,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "Net::HTTPGatewayTimeout",
     ] {
         register_stdlib_class(classes, response, &[], &[
-            ("code", Ty::Str), ("body", Ty::Str), ("message", Ty::Str),
+            ("code", Ty::Str), ("body", str_or_nil.clone()), ("message", Ty::Str),
             ("http_version", Ty::Str),
             ("content_type", str_or_nil.clone()),
             ("[]", str_or_nil.clone()),

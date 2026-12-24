@@ -194,4 +194,67 @@ end
         ts_errors.iter().any(|e| e.contains("BigDecimal::ROUND_HALF_UP")),
         "Object::BigDecimal::ROUND_HALF_UP must be refused on TypeScript: {ts_errors:#?}"
     );
+
+    // 1. Recomputed Symbol-keyed splat forwarding (`def self.build(opts); KwBox.new(**opts); end`)
+    //    and empty splat (`KwBox.new(**{})`) both pass without stale refusal.
+    let (_, splat_errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/kw_box.rb",
+            "class KwBox < Struct.new(:title, :count, keyword_init: true)\nend\n",
+        )
+        .write(
+            "app/models/builder.rb",
+            r#"class Builder
+  def self.build(opts)
+    KwBox.new(**opts)
+  end
+
+  def self.empty
+    KwBox.new(**{})
+  end
+
+  def self.run
+    build({ title: "a", count: 1 })
+  end
+end
+"#,
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        splat_errors.is_empty(),
+        "inferred Symbol-keyed splat and empty splat must pass: {splat_errors:#?}"
+    );
+
+    // 2. Reopened keyword Struct with custom `def initialize(attrs)` allows positional Hash construction.
+    let (_, reopen_errors) = emit_and_run::empty_app()
+        .write(
+            "app/models/kw_box.rb",
+            "class KwBox < Struct.new(:title, keyword_init: true)\nend\n",
+        )
+        .write(
+            "app/models/kw_box_ext.rb",
+            "class KwBox\n  def initialize(attrs)\n    self.title = attrs[\"title\"]\n  end\nend\n",
+        )
+        .write(
+            "app/models/caller.rb",
+            "class Caller\n  def self.go\n    KwBox.new({ \"title\" => \"x\" })\n  end\nend\n",
+        )
+        .emit(BuildTarget::Ruby);
+    assert!(
+        reopen_errors.is_empty(),
+        "reopened Struct with custom initialize must accept positional Hash: {reopen_errors:#?}"
+    );
+
+    // 3. App-owned `Loofah::VERSION` is not refused via `Object::Loofah::VERSION` on TypeScript.
+    let (_, app_loofah_errors) = emit_and_run::empty_app()
+        .write("app/models/loofah.rb", "module Loofah\n  VERSION = \"1.0\"\nend\n")
+        .write(
+            "app/models/reader.rb",
+            "class Reader\n  def self.ver\n    Object::Loofah::VERSION\n  end\nend\n",
+        )
+        .emit(BuildTarget::Typescript);
+    assert!(
+        !app_loofah_errors.iter().any(|e| e.contains("Loofah::VERSION")),
+        "app-defined Loofah::VERSION must not be refused as bundled constant: {app_loofah_errors:#?}"
+    );
 }

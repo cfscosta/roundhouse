@@ -1393,17 +1393,30 @@ impl Analyzer {
                 info.app_declared = true;
             }
         }
-        let by_name: HashMap<&ClassId, &crate::dialect::LibraryClass> =
-            app.library_classes.iter().map(|lc| (&lc.name, lc)).collect();
+        let mut by_name: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
         for lc in &app.library_classes {
-            let mut current = Some(lc);
+            by_name.entry(&lc.name).or_default().push(lc);
+        }
+        for name in by_name.keys() {
+            let mut current: Option<&ClassId> = Some(*name);
             for _ in 0..32 {
-                let Some(class) = current else { break };
-                // A class-side `new` of its own decides what `new` takes.
-                if class.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == crate::dialect::MethodReceiver::Class) {
+                let Some(cur_id) = current else { break };
+                let Some(defs) = by_name.get(cur_id) else { break };
+                // A class-side `new` in any reopening decides what `new` takes.
+                if defs.iter().any(|class| {
+                    class.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == crate::dialect::MethodReceiver::Class)
+                }) {
                     break;
                 }
-                match class.origin {
+                // Not the struct's constructor any more: a subclass or reopening's own `initialize` decides what `new` takes.
+                if defs.iter().any(|class| {
+                    class.origin.is_none()
+                        && class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
+                }) {
+                    break;
+                }
+                let struct_origin = defs.iter().find_map(|class| class.origin.as_ref());
+                match struct_origin {
                     Some(
                         crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: false, .. }
                             // Omitted `keyword_init`, Ruby binds keywords by member name; written
@@ -1411,7 +1424,7 @@ impl Analyzer {
                             // binds them by name either way, so both stay refused.
                             | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: false, .. }
                     ) => {
-                        if let Some(info) = classes.get_mut(&lc.name) {
+                        if let Some(info) = classes.get_mut(*name) {
                             info.positional_struct = true;
                         }
                         break;
@@ -1420,18 +1433,14 @@ impl Analyzer {
                         crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: true, .. }
                             | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: true, .. }
                     ) => {
-                        if let Some(info) = classes.get_mut(&lc.name) {
+                        if let Some(info) = classes.get_mut(*name) {
                             info.keyword_struct = true;
                         }
                         break;
                     }
                     _ => {}
                 }
-                // Not the struct's constructor any more: a subclass's own `initialize` (campfire's `Sound::Image`) decides what `new` takes.
-                if class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
-                    break;
-                }
-                current = class.parent.as_ref().and_then(|p| by_name.get(p).copied());
+                current = defs.iter().find_map(|class| class.parent.as_ref());
             }
         }
         // Not wholly the app's: declaring a constant an unmodeled gem defines reopens it.

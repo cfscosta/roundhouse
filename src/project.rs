@@ -11901,9 +11901,17 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         // and Spinel (`spinel-nokogiri`), while `Loofah::VERSION` and
         // `Rails::HTML::Sanitizer::VERSION` exist only on Ruby/JRuby.
         if let crate::expr::ExprNode::Const { path } = &*expr.node {
+            let rooted = matches!(path.first().map(|s| s.as_str()), Some("" | "Object"));
+            let app_defines_const = |owner: &str, name: &str| -> bool {
+                let suffix = format!("::{owner}");
+                let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
+                app.library_classes
+                    .iter()
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+            };
             let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
-                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") => {
+                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") && !app_defines_const("Nokogiri", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
@@ -11911,7 +11919,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         format!("Nokogiri::VERSION is a gem version constant, which the {target} runtime does not supply"),
                     );
                 }
-                ["Loofah", "VERSION"] if target != "jruby" => {
+                ["Loofah", "VERSION"] if target != "jruby" && !app_defines_const("Loofah", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
@@ -11919,7 +11927,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         format!("Loofah::VERSION is a gem version constant, which the {target} runtime does not supply"),
                     );
                 }
-                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" => {
+                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" && !app_defines_const("Rails::HTML::Sanitizer", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
@@ -11936,7 +11944,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     | "ROUND_CEILING"
                     | "ROUND_FLOOR"
                     | "ROUND_MODE"
-                )] if target != "jruby" => {
+                )] if target != "jruby" && !app_defines_const("BigDecimal", mode) => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
