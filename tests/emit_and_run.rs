@@ -17238,6 +17238,8 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "emit_and_run/helper_text_methods.rs"]
+mod helper_text_methods;
 #[path = "emit_and_run/pluralize_words.rs"]
 mod pluralize_words;
 #[path = "emit_and_run/current_delegate_method.rs"]
@@ -23236,6 +23238,8 @@ mod rails_settings_cached;
 mod simple_form;
 #[path = "emit_and_run/classvar_block_initializers.rs"]
 mod classvar_block_initializers;
+#[path = "emit_and_run/conditional_model_declaration.rs"]
+mod conditional_model_declaration;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
@@ -23408,6 +23412,8 @@ mod has_many_add_remove_callbacks;
 mod has_many_as_inverse_of_belongs_to;
 #[path = "emit_and_run/has_many_create_then_update.rs"]
 mod has_many_create_then_update;
+#[path = "emit_and_run/has_many_list_answers.rs"]
+mod has_many_list_answers;
 #[path = "emit_and_run/has_many_load_merges_held_records.rs"]
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]

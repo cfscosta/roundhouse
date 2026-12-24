@@ -172,6 +172,10 @@ impl LabelData {
                 .iter()
                 .filter_map(|m| {
                     let mut rows = m.i18n.error_overrides();
+                    for (attr, fmt) in m.i18n.custom_full_message_formats() {
+                        let key = if attr.is_empty() { "__format".to_string() } else { format!("__format.{attr}") };
+                        rows.push((key, fmt));
+                    }
                     let scope = m.i18n.error_scope().to_string();
                     if rows.is_empty() && scope == "activerecord" {
                         return None;
@@ -752,8 +756,12 @@ fn rewrite_import(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnostic>)
     }
     let span = expr.span;
     let (before, between, after) = pieces.expect("checked above");
-    let names: Vec<(Expr, Expr)> =
+    let mut names: Vec<(Expr, Expr)> =
         i18n.translated_attribute_names().into_iter().map(|(attr, name)| (str_lit(span, &attr), str_lit(span, &name))).collect();
+    for (attr, fmt) in i18n.custom_full_message_formats() {
+        let key = if attr.is_empty() { "__format".to_string() } else { format!("__format.{attr}") };
+        names.push((str_lit(span, &key), str_lit(span, &fmt)));
+    }
     let mut names = Expr::new(span, ExprNode::Hash { entries: names, kwargs: false });
     names.ty = Some(crate::ty::Ty::Hash { key: std::sync::Arc::new(crate::ty::Ty::Str), value: std::sync::Arc::new(crate::ty::Ty::Str) });
     let mut errors = reader.clone();
@@ -966,12 +974,28 @@ fn baked_message(
     if let ExprNode::Lit { value: Literal::Str { value } } = &*msg.node {
         return lit(i18n.full_message(field, value));
     }
-    // A dynamic message splices into the format where `%{message}` stands.
-    let format = i18n.errors_format().replace("%{attribute}", &i18n.human_attribute_name(field));
-    let (before, after) = format.split_once("%{message}").unwrap_or((format.as_str(), ""));
-    let mut parts = vec![InterpPart::Text { value: before.to_string() }, InterpPart::Expr { expr: msg }];
-    if !after.is_empty() {
-        parts.push(InterpPart::Text { value: after.to_string() });
+    // A dynamic message splices into the active format where `%{message}` stands.
+    let fmt = i18n.errors_format_for(field);
+    let attr_name = i18n.full_message_attribute_name(field);
+    let parsed = crate::i18n::pieces(fmt).unwrap_or_else(|_| vec![crate::i18n::Piece::Text(fmt.to_string())]);
+    let msg_count = parsed.iter().filter(|p| matches!(p, crate::i18n::Piece::Name(n) if n == "message")).count();
+    if msg_count == 0 {
+        return lit(crate::i18n::format_full(fmt, &attr_name, ""));
+    }
+    let mut msg_opt = Some(msg);
+    let mut parts = Vec::new();
+    for piece in parsed {
+        match piece {
+            crate::i18n::Piece::Text(t) if !t.is_empty() => parts.push(InterpPart::Text { value: t }),
+            crate::i18n::Piece::Name(n) if n == "attribute" => parts.push(InterpPart::Text { value: attr_name.clone() }),
+            crate::i18n::Piece::Name(n) if n == "message" => {
+                if let Some(m) = msg_opt.take() {
+                    parts.push(InterpPart::Expr { expr: m });
+                }
+            }
+            crate::i18n::Piece::Name(n) => parts.push(InterpPart::Text { value: format!("%{{{n}}}") }),
+            crate::i18n::Piece::Text(_) => {}
+        }
     }
     Expr::new(span, ExprNode::StringInterp { parts })
 }
