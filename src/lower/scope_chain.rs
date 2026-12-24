@@ -4594,13 +4594,15 @@ fn owner_repeats_safely(owner: &Expr) -> bool {
     matches!(&*owner.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
 }
 
-/// Every subexpression of `e` that is `owner` becomes `with`.
-fn replace_owner(e: &mut Expr, owner: &Expr, with: &Expr) {
-    if *e == *owner {
-        *e = with.clone();
-        return;
+/// The owner's key (`<owner>.id`, or `self`'s ivar) read off `with` instead.
+fn with_owner(key: &Expr, owner: &Expr, with: &Expr) -> Expr {
+    let mut key = key.clone();
+    if let ExprNode::Send { recv: Some(recv), .. } = &mut *key.node
+        && *recv == *owner
+    {
+        *recv = with.clone();
     }
-    e.node.for_each_child_mut(&mut |c| replace_owner(c, owner, with));
+    key
 }
 
 /// The relation-chain form of `owner_repeats_safely`: a constant, local,
@@ -4689,7 +4691,7 @@ fn build_association_seed(
     owner: &Expr,
     name: &Symbol,
     scope_attributes: bool,
-    inversed: bool,
+    owned: bool,
 ) -> Expr {
     // An owner key other than `id` can be NULL, and
     // `where(fk: nil)` would match the child rows
@@ -4805,11 +4807,12 @@ fn build_association_seed(
             },
         );
     }
-    // The rows it loads hold the owner through the association's
-    // automatic inverse, as an `AssociationRelation`'s do
-    // (`Relation#_inversed_from`), the create-scope spelling's too: a
-    // class method reached through the association queries on it.
-    if inversed {
+    // The relation knows whose list it is, as an `AssociationRelation` does
+    // (`Relation#_inversed_from`): the rows it loads hold the owner through
+    // the association's automatic inverse, and it creates only while the
+    // owner is saved. The create-scope spelling's too: a class method
+    // reached through the association queries on it.
+    if owned {
         seed = syn(
             span,
             ExprNode::Send {
@@ -5342,8 +5345,8 @@ fn lower_condition_finder(
     };
     let where_name = Symbol::from("where");
     let after_where = match method.as_str() {
-        "find_by" => Some("first"),
-        "find_by!" => Some("first!"),
+        "find_by" => Some("take"),
+        "find_by!" => Some("take!"),
         "find_sole_by" => Some("sole"),
         "destroy_by" => Some("destroy_all"),
         "delete_by" => Some("delete_all"),
@@ -6929,6 +6932,15 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             _ => None,
                         };
                         if let Some(ctor_name) = ctor {
+                            let holds = held
+                                && (ctor_name == "new"
+                                    || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)));
+                            // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
+                            // (`RecordNotSaved`) rather than saving the owner first.
+                            let guard_unsaved = matches!(ctor_name, "create" | "create!") && (ctx.owner_objects || owner_repeats_safely(ir));
+                            // The owner is named to ask it that, or to hold the record, and again as the record's key.
+                            let (owner_first, owner_again) =
+                                if holds || guard_unsaved { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
                             // With an automatic inverse the OWNER goes in
                             // under the `belongs_to` name (`room: room`),
                             // as Rails sets the inverse: the record's
@@ -6941,7 +6953,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                         span,
                                         ExprNode::Lit { value: Literal::Sym { value: bt.clone() } },
                                     ),
-                                    ir.clone(),
+                                    owner_again.clone(),
                                 ),
                                 None => (
                                     syn(
@@ -6950,7 +6962,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                             value: Literal::Sym { value: fk.clone() },
                                         },
                                     ),
-                                    owner_id.clone(),
+                                    with_owner(&owner_id, ir, &owner_again),
                                 ),
                             };
                             let preset: Vec<(Expr, Expr)> = std::iter::once(fk_entry).chain(type_entry.clone()).collect();
@@ -7100,20 +7112,13 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 // owner read once. A built record is always
                                 // held: the owner saves it, so a memoized
                                 // owner reader (`current_shelf.books.build`)
-                                // must hold it (KNOWN GAP: that owner is read
-                                // twice).
-                                // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
-                                // (`RecordNotSaved`) rather than saving the owner first. Only an owner that reads the same twice.
-                                let guard_unsaved = matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir);
-                                if held
-                                    && (ctor_name == "new"
-                                        || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)))
-                                {
+                                // must hold it, read once into a local.
+                                if holds {
                                     let ty = expr.ty.clone();
                                     let built = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
                                     *expr = put(
                                         span,
-                                        Some(ir.clone()),
+                                        Some(if guard_unsaved { owner_again.clone() } else { owner_first.clone() }),
                                         Symbol::from(format!("__hold_{aname}")),
                                         vec![built],
                                         None,
@@ -7124,7 +7129,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 if guard_unsaved {
                                     let ty = expr.ty.clone();
                                     let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
-                                    let owner_new = put(span, Some(ir.clone()), Symbol::from("new_record?"), vec![], None, false);
+                                    let owner_new = put(span, Some(owner_first), Symbol::from("new_record?"), vec![], None, false);
                                     let refusal = put(
                                         span,
                                         None,
@@ -7197,10 +7202,18 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             // `foreign_key: :parent` names the other side's association, and `where` asks its column:
                             // the seed's guard looks for the key under that name.
                             let fk = ctx.assocs.belongs_to_fk(&target, &fk).cloned().unwrap_or(fk);
-                            let seed = build_association_seed(
-                                span, &target, fk, owner_id, type_entry.clone(), ir, aname,
-                                assoc_cm.is_some(), inverse.is_some(),
-                            );
+                            // The seed names the owner in its key first, then to read its loaded target. An owner
+                            // that is a call runs once, at whichever mention Ruby reaches first: the key, or the
+                            // receiver of a call the seed is handed to.
+                            let (first, rest) =
+                                if ctx.owner_objects { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
+                            let seed_keyed_by = |key_owner: &Expr| {
+                                build_association_seed(
+                                    span, &target, fk.clone(), with_owner(&owner_id, ir, key_owner), type_entry.clone(), &rest, aname,
+                                    assoc_cm.is_some(), ctx.owner_objects,
+                                )
+                            };
+                            let seed = seed_keyed_by(&first);
                             if let Some(leading) = assoc_cm {
                                 let new_args = thread_rel(args, seed, Some(leading), span);
                                 *expr = put(
@@ -7233,7 +7246,6 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             if let Some(model) = counted_model {
                                 let ty = expr.ty.clone();
                                 // The condition's first operand, which always runs, is the owner's first mention.
-                                let (first, rest) = owner_read_once(ir, aname, span);
                                 let read = |m: String| put(span, Some(rest.clone()), Symbol::from(m), vec![], None, false);
                                 let either = |op, left, right| {
                                     syn(span, ExprNode::BoolOp { op, surface: crate::expr::BoolOpSurface::Symbol, left, right })
@@ -7252,8 +7264,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 };
                                 let from_reader = either(crate::expr::BoolOpKind::Or, in_hand, replaced);
                                 let own = put(span, Some(read(aname.to_string())), method.clone(), vec![], None, false);
-                                let mut seed = seed;
-                                replace_owner(&mut seed, ir, &rest);
+                                let seed = seed_keyed_by(&rest);
                                 let asked = if held {
                                     put(span, Some(rest.clone()), Symbol::from(format!("__{aname}_{method}")), vec![seed], None, true)
                                 } else {
@@ -7277,9 +7288,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             {
                                 *expr = put(
                                     span,
-                                    Some(ir.clone()),
+                                    Some(first),
                                     Symbol::from(format!("__{aname}_{method}")),
-                                    vec![seed],
+                                    vec![seed_keyed_by(&rest)],
                                     None,
                                     true,
                                 );
@@ -7290,10 +7301,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 && let Some(counted) = counted_terminal(&method, &args, block.as_ref())
                                 && matches!(counted.as_str(), "first_n" | "last_n")
                             {
-                                let (first, rest) = owner_read_once(ir, aname, span);
-                                let mut seed = seed;
-                                replace_owner(&mut seed, ir, &rest);
-                                let with_count = std::iter::once(seed).chain(args).collect();
+                                let with_count = std::iter::once(seed_keyed_by(&rest)).chain(args).collect();
                                 *expr = put(span, Some(first), Symbol::from(format!("__{aname}_{counted}")), with_count, None, true);
                                 return None;
                             }
@@ -7389,8 +7397,8 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Hash { .. }))
                             {
                                 match method.as_str() {
-                                    "find_by" => Some("first"),
-                                    "find_by!" => Some("first!"),
+                                    "find_by" => Some("take"),
+                                    "find_by!" => Some("take!"),
                                     _ => None,
                                 }
                             } else { None };

@@ -649,7 +649,7 @@ module ActiveRecord
       refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(attributes || {}))
       yield created if block_given?
-      created.save!
+      save_in_list(created, true)
       created
     end
 
@@ -997,6 +997,15 @@ module ActiveRecord
       self
     end
 
+    # A list read through its reader's proxy is given its owner here.
+    def list_owner
+      @inverse_owner || @__assoc_owner
+    end
+
+    def list_name
+      @inverse_name || @__assoc_name
+    end
+
     # Collection-proxy builders/creators with optional args, block, and `<<`.
     def build(conditions = {}, &block)
       if conditions.is_a?(Array)
@@ -1046,14 +1055,11 @@ module ActiveRecord
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
       refuse_unsaved_owner
-      if @__assoc_owner && @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
-        raise ActiveRecord::RecordNotSaved, "You cannot call create unless the parent is saved"
-      end
       rec = build(conditions, &block)
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
       begin
-        saved = bang ? (rec.save!; true) : !!rec.save
+        saved = save_in_list(rec, bang)
       ensure
         rec.remove_instance_variable(:@__rh_creating_through_assoc) if rec.instance_variable_defined?(:@__rh_creating_through_assoc)
         if saved && @__assoc_owner && @__assoc_name
@@ -1723,6 +1729,12 @@ module ActiveRecord
       def take(limit = nil)
         return self[0] if limit.nil?
         super(limit)
+      end
+
+      # `Array#first` raises for a count below zero, where Rails' `first` answers none.
+      def first(limit = nil)
+        return self[0] if limit.nil?
+        super(limit < 0 ? 0 : limit)
       end
 
       def as_json(options = nil)

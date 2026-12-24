@@ -7051,12 +7051,15 @@ fn through_owner_type_predicate(table: &str, as_interface: &Option<Symbol>, owne
 /// and for "never loaded". A caller that chains on further clears that
 /// memo and re-queries, which is what every chain method here does and
 /// what Rails does to a loaded relation.
+///
+/// The relation knows whose list it is (`_inversed_from`): it creates
+/// only while its owner is saved.
 fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
     let span = Span::synthetic;
     // Last in the chain, after any scope graft: the scope's conditions
     // belong to the QUERY, and this hands the finished relation the
     // records an eager load already fetched.
-    Expr::new(
+    let preloaded = Expr::new(
         span(),
         ExprNode::Send {
             recv: Some(relation),
@@ -7070,6 +7073,19 @@ fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
                     span(),
                     ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) },
                 ),
+            ],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    Expr::new(
+        span(),
+        ExprNode::Send {
+            recv: Some(preloaded),
+            method: Symbol::from("_inversed_from"),
+            args: vec![
+                Expr::new(span(), ExprNode::SelfRef),
+                Expr::new(span(), ExprNode::Lit { value: Literal::Sym { value: name.clone() } }),
             ],
             block: None,
             parenthesized: true,

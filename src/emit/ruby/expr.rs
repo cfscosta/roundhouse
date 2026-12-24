@@ -856,7 +856,9 @@ fn emit_node(n: &ExprNode) -> String {
         }
         ExprNode::Raise { value } => format!("raise {}", emit_expr(value)),
         ExprNode::RescueModifier { expr, fallback } => {
-            format!("{} rescue {}", emit_expr(expr), emit_expr(fallback))
+            // Bare, `a` newline `b rescue nil` rescues `b` alone, and an assignment takes `a`.
+            let side = |e: &Expr| if is_multi_seq(e) { format!("({})", emit_expr(e)) } else { emit_expr(e) };
+            format!("{} rescue {}", side(expr), side(fallback))
         }
         ExprNode::Return { value } => {
             // `return nil` round-trips as bare `return` for source fidelity.
