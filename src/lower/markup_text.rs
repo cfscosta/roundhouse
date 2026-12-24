@@ -480,7 +480,7 @@ impl<'a> Body<'a> {
             || (joins && self.app_helper(&Symbol::from("safe_join")).is_none());
         if marks {
             self.flow(shown, false);
-            text_or_markup(shown, |e| self.kind(e));
+            text_or_markup(shown, &|e| self.kind(e));
             self.escape(shown);
             raw_marks(shown);
             let span = shown.span;
@@ -825,11 +825,16 @@ fn writable(e: &mut Expr) {
 
 /// `title.presence || tag.i("none")` with its text escaped alone: `escaped_or_nil(title.presence) || tag.i("none")`.
 /// Not an `if` over the text, which would read it twice.
-fn text_or_markup(e: &mut Expr, kind: impl Fn(&Expr) -> Kind) {
+fn text_or_markup(e: &mut Expr, kind: &dyn Fn(&Expr) -> Kind) {
     let e = match &mut *e.node {
         ExprNode::Seq { exprs } if exprs.len() == 1 => &mut exprs[0],
         _ => e,
     };
+    if let ExprNode::If { then_branch, else_branch, .. } = &mut *e.node {
+        text_or_markup(then_branch, kind);
+        text_or_markup(else_branch, kind);
+        return;
+    }
     if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &mut *e.node
         && !matches!(kind(left), Kind::Markup | Kind::Empty | Kind::Mixed)
         && kind(right) == Kind::Markup

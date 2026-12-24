@@ -63,13 +63,18 @@ const VIEW: &str = r##"[0]<%= tag.div data: { c: [1, 2] } %>
 [50]<%= link_to("/") { nil } %>
 [51]<%= tag.p { @article.title.present? && true } %>
 [52]<%= tag.p { @article.title.presence || tag.i("x") } %>
-[53]<%= tag.p { (@article.title = "z").size } %>
-[54]<%= tag.p { @article.title } %>
+[53]<%= tag.div data: { "foo bar" => @article.title, "a<b" => "x" } %>
+[54]<%= @article.title != "q" ? (@article.title.presence || tag.b("none")) : "x" %>
+[55]<%= @article.title != "q" ? (@article.body.presence || tag.b("none")) : "x" %>
+[56]<%= tag.p { (@article.title = "z").size } %>
+[57]<%= tag.p { @article.title } %>
+[58]<%= tag.p { (@article.title = "y").present? && true } %>
+[59]<%= tag.p { @article.title } %>
 <%= form_with(url: "/x") do |f| %>
-[55]<%= f.button(type: "button") { "<x>" } %>
-[56]<%= f.label(:title, class: "k") { "<L>" } %>
-[57]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
-[58]<%= f.text_field :q, data: { optional: nil, off: false }, aria: { label: nil } %>
+[60]<%= f.button(type: "button") { "<x>" } %>
+[61]<%= f.label(:title, class: "k") { "<L>" } %>
+[62]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
+[63]<%= f.text_field :q, data: { optional: nil, off: false }, aria: { label: nil } %>
 <% end %>
 "##;
 
@@ -127,12 +132,17 @@ x</textarea>
 [50]<a href="/"></a>
 [51]<p></p>
 [52]<p>&lt;i&gt;abc&lt;/i&gt;</p>
-[53]<p></p>
-[54]<p>z</p>
-[55]<button name="button" type="button">&lt;x&gt;</button>
-[56]<label class="k" for="title">&lt;L&gt;</label>
-[57]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
-[58]<input data-off="false" type="text" name="q" id="q" />
+[53]<div data-foo_bar="&lt;i&gt;abc&lt;/i&gt;" data-a_b="x"></div>
+[54]&lt;i&gt;abc&lt;/i&gt;
+[55]<b>none</b>
+[56]<p></p>
+[57]<p>z</p>
+[58]<p></p>
+[59]<p>y</p>
+[60]<button name="button" type="button">&lt;x&gt;</button>
+[61]<label class="k" for="title">&lt;L&gt;</label>
+[62]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
+[63]<input data-off="false" type="text" name="q" id="q" />
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -144,8 +154,8 @@ pub fn app() -> emit_and_run::Overlay {
 
 pub fn script() -> String {
     format!(
-        "page = Views::DataAttributes.show(Article.new(title: \"<i>abc</i>\", body: \"A body long enough.\"))\nwant = {WANT:?}\n\
-         page = page[0...page.index(\"<form\")] + page[page.index(\"[55]\")...page.index(\"</form>\")]\n\
+        "page = Views::DataAttributes.show(Article.new(title: \"<i>abc</i>\", body: \"\"))\nwant = {WANT:?}\n\
+         page = page[0...page.index(\"<form\")] + page[page.index(\"[60]\")...page.index(\"</form>\")]\n\
          page.lines.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }}\n\
          raise \"size\" unless page.lines.size == want.lines.size\nputs \"data attributes passed\"\n"
     )

@@ -138,7 +138,9 @@ pub(crate) fn push_escaped_attr(parts: &mut Vec<InterpPart>, key: &str, value: &
 /// The same for a value inside a `data:` or `aria:` Hash, which Rails writes by another rule than one keyed
 /// `"data-items"` in full.
 pub(crate) fn push_nested_attr(parts: &mut Vec<InterpPart>, key: &str, value: &Expr) {
-    push_attr_by(parts, key, value, "nested_tag_attr");
+    // Rails' `xml_name_escape` of the whole name, which starts with a letter here; settled now, as the key is written out.
+    let name: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '@') { c } else { '_' }).collect();
+    push_attr_by(parts, &name, value, "nested_tag_attr");
 }
 
 fn push_attr_by(parts: &mut Vec<InterpPart>, key: &str, value: &Expr, at_run_time: &str) {
