@@ -5925,8 +5925,14 @@ pub(super) fn params_as_hash() -> Ty {
 /// The request-params value a nested read answers: a scalar, a hash or an array, whichever the request carried.
 pub(crate) const PARAM_VALUE: &str = "Roundhouse::ParamValue";
 
-fn is_param_value(ty: &Ty) -> bool {
-    matches!(ty, Ty::Class { id, .. } if id.0.as_str() == PARAM_VALUE)
+pub(crate) fn is_param_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, .. } => id.0.as_str() == PARAM_VALUE,
+        Ty::Union { variants } => {
+            variants.iter().any(is_param_value) && variants.iter().all(|v| matches!(v, Ty::Nil) || is_param_value(v))
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn param_value_ty() -> Ty {
@@ -5960,7 +5966,8 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_d" => Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() },
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
-        "tap" | "dup" | "freeze" => pv(),
+        "tap" | "dup" | "freeze" | "compact_blank" => pv(),
+        "pluck" => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,

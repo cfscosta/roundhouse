@@ -555,7 +555,9 @@ fn ground_untyped_pluck(expr: &mut Expr) -> bool {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, parenthesized, .. } = &mut *expr.node else { return false };
     let Some(receiver) = recv.as_ref() else { return false };
-    if args.is_empty() || !matches!(receiver.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) {
+    if args.is_empty()
+        || !(matches!(receiver.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) || receiver.ty.as_ref().is_some_and(crate::analyze::is_param_value))
+    {
         return false;
     }
     let receiver = recv.take().expect("checked above");

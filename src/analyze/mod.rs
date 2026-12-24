@@ -88,7 +88,7 @@ pub use diagnostics::{diagnose, diagnose_helper_modules, diagnose_with_coverage,
 pub use forwarding::dedup_keyword_refusals;
 
 pub use body::{stamp_expected_on_empty_return_tail, BodyTyper, ClassInfo, ConstScope, Ctx};
-pub(crate) use body::PARAM_VALUE;
+pub(crate) use body::{PARAM_VALUE, is_param_value};
 use render::{
     collect_action_render_views, collect_content_partial_literals,
     collect_dynamic_render_ivars, content_partial_view_name,

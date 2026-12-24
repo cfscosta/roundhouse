@@ -807,6 +807,14 @@ module ActiveSupport
     list.map { |element| element[keys[0]] }
   end
 
+  # `compact_blank` on a request parameter, an Array or a Hash as the request had it.
+  def self.compact_blank(value)
+    return value.reject { |item| blank?(item) } if value.is_a?(Array)
+    return value.reject { |_key, item| blank?(item) } if value.is_a?(Hash)
+
+    raise NoMethodError, "undefined method 'compact_blank' for #{value.nil? ? "nil" : "an instance of #{value.class}"}"
+  end
+
   # The receiver-first forms of ActiveSupport's Array, String, Hash and Integer methods (`lower::core_ext_calls`).
   def self.array_from(list, position)
     list[position, list.length] || []
