@@ -82,3 +82,26 @@ fn rails_record_identifier_defines_no_action() {
         .ingest_warnings();
     assert!(warnings.iter().any(|w| w.contains("`notes/orphan` is rendered by no action, route or render call")), "{warnings:#?}");
 }
+
+/// #1689: the guard left the template's body a synthetic span, so nothing matched its errors to the template.
+#[test]
+fn an_unreachable_jbuilder_template_with_a_leading_guard_has_warnings() {
+    let orphan = |source: &str| emit_and_run::real_blog().write("app/views/articles/orphan.json.jbuilder", source);
+    for source in [
+        "json.x Nope.zap\njson.title \"orphan\"\n",
+        "return if @skip\njson.x Nope.zap\njson.title \"orphan\"\n",
+        "return if @skip\njson.x Nope.zap\n",
+        "return unless @show\n\njson.x Nope.zap\njson.title \"orphan\"\n",
+    ] {
+        let errors = orphan(source).check_errors();
+        assert!(errors.is_empty(), "{source}: {errors:#?}");
+        let diagnostics = orphan(source).ingest_diagnostics();
+        let unreached = diagnostics.iter().find(|d| d.message.contains("`articles/orphan` is rendered by no action")).expect("the warning");
+        assert!(!unreached.span.is_synthetic(), "{source}: {unreached:?}");
+        // The same template behind a route keeps its error.
+        let errors = orphan(source)
+            .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"orphan\", to: \"articles#orphan\"\n")
+            .check_errors();
+        assert!(errors.iter().any(|e| e.contains("zap")), "{source}: {errors:#?}");
+    }
+}

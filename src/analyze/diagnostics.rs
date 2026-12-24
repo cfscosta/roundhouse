@@ -1012,9 +1012,7 @@ fn unlowered_time_tags(app: &App) -> Vec<Diagnostic> {
         expr.node.for_each_child(&mut |child| visit(child, unreachable, out));
     }
     let mut out = Vec::new();
-    // A template no request reaches keeps its errors as warnings, found by
-    // its name: its body's own span can be synthetic (a Jbuilder template's
-    // leading `return if …` guard), which the downgrade below misses (#1689).
+    // A template no request reaches keeps its errors as warnings, found by its name.
     for view in &app.views {
         visit(&view.body, app.unreachable_views.contains(&view.name), &mut out);
     }
