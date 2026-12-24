@@ -87,6 +87,7 @@ use crate::expr::{Expr, ExprNode, InterpPart, IrHint, LValue, Literal, RescueCla
 use crate::ident::{ClassId, Symbol, VarId};
 use crate::span::Span;
 
+mod block_exit;
 mod record_partial;
 mod record_value;
 
@@ -334,6 +335,10 @@ fn build_library_class(
     // the caller did not pass it — the ERB lowering's reading.
     if is_partial {
         crate::lower::view_to_library::rewrite_local_assigns_to_locals(&mut rewritten, &[]);
+    }
+
+    if let Some(resolved) = block_exit::resolve_next(&rewritten) {
+        rewritten = resolved;
     }
 
     // The record the template's temporal columns are read from: the
@@ -1120,8 +1125,9 @@ fn emit_object_filled(raw_stmts: &[&Expr], ctx: &Ctx) -> (Vec<Expr>, bool) {
 /// the walker refuses or writes as an empty append (`JbStmt::Unknown`).
 fn has_unlowered(stmts: &[&Expr], ctx: &Ctx) -> bool {
     stmts.iter().any(|s| match classify(s) {
-        JbStmt::Unknown
-        | JbStmt::ArrayPartial { .. }
+        // Not every unknown statement: one that never reaches `json` sets nothing under Jbuilder either.
+        JbStmt::Unknown => mentions_json(s) || leaves_block(s),
+        JbStmt::ArrayPartial { .. }
         | JbStmt::ArrayBlock { .. }
         | JbStmt::ArrayExtract { .. } => true,
         JbStmt::PartialRecord { arg, as_name, locals, .. } => {
@@ -1368,10 +1374,10 @@ fn array_valued_block(body: &Expr) -> bool {
 }
 
 /// Whether `stmt` leaves the key block early: a `next`, `break` or `redo`
-/// outside a block of its own, or a `return` anywhere. Under Jbuilder a
-/// `next` ends the key's block alone; written into the lowered code it
-/// would end whatever encloses it there (an `array!` element's block, or
-/// no block at all), so a block holding one keeps the old path.
+/// outside a block or loop of its own, or a `return` anywhere. Under
+/// Jbuilder a `next` ends the key's block alone; written into the lowered
+/// code it would end whatever encloses it there (an `array!` element's
+/// block, or no block at all), so one `block_exit` leaves is refused.
 fn leaves_block(stmt: &Expr) -> bool {
     fn walk(e: &Expr, in_block: bool) -> bool {
         match &*e.node {
@@ -1379,12 +1385,33 @@ fn leaves_block(stmt: &Expr) -> bool {
             ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Redo if !in_block => return true,
             _ => {}
         }
-        let in_block = in_block || matches!(&*e.node, ExprNode::Lambda { .. });
+        let in_block = in_block || matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::While { .. });
         let mut found = false;
         e.node.for_each_child(&mut |c| found |= walk(c, in_block));
         found
     }
     walk(stmt, false)
+}
+
+fn statement_leaves_block(classified: &JbStmt<'_>, stmt: &Expr) -> bool {
+    match classified {
+        JbStmt::Cond { cond, .. } => leaves_block(cond),
+        JbStmt::PairBlock { collection, .. } | JbStmt::ArrayBlock { collection, .. } => leaves_block(collection),
+        JbStmt::Guarded { .. } | JbStmt::Nested { .. } | JbStmt::Around { .. } => false,
+        _ => leaves_block(stmt),
+    }
+}
+
+fn refuse_block_exit(span: Span) -> Expr {
+    crate::ingest::survey::record(&crate::ingest::IngestError::Unsupported {
+        file: String::new(),
+        message: "jbuilder: a `next`, `break`, `redo` or `return` the lowering cannot follow".to_string(),
+    });
+    unsupported_stmt(
+        span,
+        "jbuilder block exit",
+        "only a `next` that is a statement of a block `json` is given, or of a condition in it, is lowered",
+    )
 }
 
 /// The statements of an [`array_valued_block`], in order: each array as
@@ -1513,6 +1540,10 @@ fn emit_pairs(
         // back to it. The `{` / `}` wrappers belong to the template as
         // a whole and ride the method-level catch-all instead.
         let start = out.len();
+        if statement_leaves_block(stmt, src) {
+            out.push(refuse_block_exit(src.span));
+            continue;
+        }
         match stmt {
             JbStmt::Extract { obj, attrs } => {
                 let obj_is_arg = obj_is_named_local(obj, &ctx.arg_name);
@@ -3095,6 +3126,9 @@ fn emit_guarded(
 /// `h`): the value is read by pairs later, and the emitted view has no
 /// `_url` helpers.
 fn emit_local(stmt: &Expr, ctx: &Ctx) -> Expr {
+    if leaves_block(stmt) {
+        return refuse_block_exit(stmt.span);
+    }
     let ExprNode::Assign { target, value } = &*stmt.node else {
         return stmt.clone();
     };
@@ -4862,7 +4896,8 @@ fn partial_params(app: &App) -> PartialParams {
             }
             ivars.push((iv.clone(), param));
         }
-        if template_always_filled(&flatten_cache_blocks(stmts_of(&v.body))) {
+        let resolved = block_exit::resolve_next(&v.body);
+        if template_always_filled(&flatten_cache_blocks(stmts_of(resolved.as_ref().unwrap_or(&v.body)))) {
             out.filled.insert(key.clone());
         }
         let mut mentioned = crate::det::HashSet::default();
