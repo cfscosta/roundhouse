@@ -55,6 +55,8 @@ mod active_model_serializer_08;
 mod respond_to_core_class;
 #[path = "emit_and_run/deep_stringify_keys.rs"]
 mod deep_stringify_keys;
+#[path = "emit_and_run/deep_merge_untyped_receiver.rs"]
+mod deep_merge_untyped_receiver;
 #[path = "emit_and_run/fixture_explicit_id.rs"]
 mod fixture_explicit_id;
 #[path = "emit_and_run/controller_content_type_writer.rs"]
