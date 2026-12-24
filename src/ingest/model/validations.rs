@@ -14,6 +14,7 @@ use crate::Symbol;
 use crate::dialect::{Comment, ModelBodyItem};
 use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, Literal};
 use crate::span::Span;
+use crate::ty::Ty;
 
 use super::super::IngestError;
 use super::super::util::{string_value, symbol_value};
@@ -690,7 +691,7 @@ pub(super) fn context_guard(value: &Node<'_>) -> Option<Option<Expr>> {
         return None;
     }
     let read_ctx = || {
-        Expr::new(
+        let mut read = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
                 recv: Some(Expr::new(Span::synthetic(), ExprNode::SelfRef)),
@@ -699,7 +700,10 @@ pub(super) fn context_guard(value: &Node<'_>) -> Option<Option<Expr>> {
                 block: None,
                 parenthesized: false,
             },
-        )
+        );
+        // Not left for the analyzer: untyped, Rust compares the getter's `Option` with a bare string, which does not compile.
+        read.ty = Some(Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() });
+        read
     };
     let ctx_nil = || {
         Expr::new(

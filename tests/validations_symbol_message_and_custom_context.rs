@@ -261,7 +261,7 @@ end
         "Rust model shim must provide validation_context:\n{client_rs}"
     );
     assert!(
-        client_rs.contains("self.validation_context()"),
-        "Rust validate method should call self.validation_context():\n{client_rs}"
+        client_rs.contains(r#"self.validation_context().as_deref() == Some("create")"#),
+        "a bare `Option<String> == &str` does not compile:\n{client_rs}"
     );
 }
