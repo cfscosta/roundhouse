@@ -23582,6 +23582,8 @@ mod serializable_resource_as_json;
 mod belongs_to_target;
 #[path = "emit_and_run/has_one_writer.rs"]
 mod has_one_writer;
+#[path = "emit_and_run/seed_helpers.rs"]
+mod seed_helpers;
 #[path = "emit_and_run/has_one_attribute.rs"]
 mod has_one_attribute;
 #[path = "emit_and_run/has_one_validate.rs"]
