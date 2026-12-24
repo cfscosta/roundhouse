@@ -151,7 +151,7 @@ fn a_missing_key_is_named_in_the_error() {
     // member, at the one place where knowing which would help.
     let emitted = emitted(ENUM, "mode.rb");
     assert!(
-        emitted.contains(r#""Enum Mode key not found: " + value.inspect"#),
+        emitted.contains(r#""Enum Mode key not found: ".freeze + value.inspect"#),
         "got:\n{emitted}"
     );
 }

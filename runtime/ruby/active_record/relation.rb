@@ -194,6 +194,8 @@ module ActiveRecord
       @null = false
       # `none` itself, apart from the `(1 = 0)` it adds: `unscope(:where)` keeps it, as Rails' NullRelation does.
       @none = false
+      # The list of an owner with no id (`_null_without`), through which nothing is created.
+      @unsaved_owner = false
       @records = nil
       @scope_attributes = {}
       @opaque_wheres = false
@@ -2289,6 +2291,22 @@ module ActiveRecord
       self
     end
 
+    # An owner's list, just asked `where(key => owner.id)`: with no id it has no
+    # rows (`null_scope?` in Rails), where `key: nil` finds the rows whose key is
+    # NULL. The key is read off this relation, not off the owner again: an owner
+    # that is a call (`Cart.create!.items`) runs once. A key `where` did not
+    # record says nothing of the owner.
+    def _null_without(key)
+      return self unless @scope_attributes.fetch(key, true).nil?
+      @unsaved_owner = true
+      none!
+    end
+
+    # Rails creates nothing through the list of an owner that is not saved.
+    def refuse_unsaved_owner
+      raise RecordNotSaved, "You cannot call create unless the parent is saved" if @unsaved_owner
+    end
+
     # A relation built off `owner`'s has_many `name` (`owner.items.where(…)`)
     # seats `owner` on each row it loads, through the association's inverse,
     # and leaves the owner's own target alone, as Rails' `AssociationRelation`
@@ -3147,10 +3165,17 @@ module ActiveRecord
     # `first` and `pick` already do — and the one-page load is not
     # left memoized. Otherwise a relation that is paged and then
     # counted carries the page size into the count.
+    #
+    # Loaded: the head of the rows in hand. A smaller `limit` the chain
+    # already has stays (`limit(1).first(2)` is one record).
     def first_n(n)
       n = sql_limit(n)
+      loaded = @records
+      unless loaded.nil?
+        return loaded_head(loaded, n)
+      end
       prior = @limit
-      @limit = n
+      @limit = capped_limit(prior, n)
       rows = to_a
       @limit = prior
       unload_records
@@ -3201,6 +3226,23 @@ module ActiveRecord
         i -= 1
       end
       out
+    end
+
+    # The first n of an already-loaded page.
+    def loaded_head(loaded, n)
+      out = []
+      i = 0
+      while i < n && i < loaded.length
+        out << loaded[i]
+        i += 1
+      end
+      out
+    end
+
+    # `n` rows of a page that already has a limit: the smaller of the two.
+    def capped_limit(limit, n)
+      return n if limit.nil?
+      limit < n ? limit : n
     end
 
     # The last n of an already-loaded page, still in relation order.
@@ -4566,6 +4608,7 @@ module ActiveRecord
     def find_or_create_by(conditions, &block)
       record = find_by(conditions)
       return record if !record.nil?
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
@@ -4574,12 +4617,14 @@ module ActiveRecord
     end
 
     def create(conditions = {})
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       created.save
       created
     end
 
     def create!(conditions = {})
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       created.save!
       created
@@ -4591,6 +4636,7 @@ module ActiveRecord
     def find_or_create_by!(conditions, &block)
       record = find_by(conditions)
       return record if !record.nil?
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
       # Rails' `create(attributes, &block)`: the new record handed to the block before it is saved.
       yield created if block_given?
@@ -4949,12 +4995,13 @@ module ActiveRecord
         # runtime dispatch: hash values from untyped scope params can
         # be a record OR a collection, and only the runtime knows.
         # On a uuid column the id casts as any other value there does; an
-        # unsaved record's is nil (`uuid_record_key`), which is `IS NULL`.
+        # unsaved record's is nil (`record_key`), which is `IS NULL`.
         if uuid_query_column?(col)
-          key = uuid_record_key(val)
+          key = record_key(val)
           return key.nil? ? "#{qcol} IS NULL" : uuid_value_predicate(qcol, key)
         end
-        "#{qcol} = #{bind_literal(val._primary_key_value)}"
+        key = record_key(val)
+        key.nil? ? "#{qcol} IS NULL" : "#{qcol} = #{bind_literal(key)}"
       elsif enum_column?(own)
         # An enum label held in a variable (the literal ones were cast
         # when the app was lowered): its stored value, and a label no
@@ -4995,10 +5042,10 @@ module ActiveRecord
     # Range its own arm; one other value is an Equality (`= NULL` when it
     # is no uuid), and several a HomogeneousIn, which drops the values
     # that are no uuid and writes `IN (NULL)` when none is left.
-    # A record's id under a uuid column. An unsaved record has none, which
+    # A record's id. An unsaved record has none, which
     # Rails writes `IS NULL` (alone or as an IN list's nil arm); its
     # emitted id is "", which the cast would drop, so it reads as nil.
-    def uuid_record_key(record)
+    def record_key(record)
       key = record._primary_key_value
       record.new_record? && key.to_s.empty? ? nil : key
     end
@@ -5144,7 +5191,7 @@ module ActiveRecord
     def list_predicate(col, qcol, val)
       uuid = uuid_query_column?(col)
       own = own_column_name(col)
-      ids = val.map { |x| x.is_a?(Base) ? (uuid ? uuid_record_key(x) : x._primary_key_value) : column_bound_value(own, x) }
+      ids = val.map { |x| x.is_a?(Base) ? record_key(x) : column_bound_value(own, x) }
       limit = integer_query_limit(col)
       if ids.empty?
         "1=0"

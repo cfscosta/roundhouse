@@ -324,7 +324,7 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
         }
     }
 
-    let sums = super::sum_symbol::SumContext::of(app);
+    let sums = super::sum_symbol::SumContext::of(app, ruby_family);
     super::for_each_sided_hook_body(app, &mut |owner, side, body| {
         // `self` is a record in a model's instance method.
         let record = owner.filter(|_| side == Some(crate::dialect::MethodReceiver::Instance));

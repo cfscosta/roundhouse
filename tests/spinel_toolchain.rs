@@ -62,6 +62,10 @@ mod array_excluding_native;
 mod haml_class_shortcut_merge;
 #[path = "spinel_toolchain/haml_class_shortcut_merge.rs"]
 mod haml_class_shortcut_merge_native;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "spinel_toolchain/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
 #[path = "support/loaded_framework_branch_app.rs"]
@@ -198,6 +202,10 @@ mod core_ext_calendar;
 mod core_ext_calls_app;
 #[path = "spinel_toolchain/core_ext_calls.rs"]
 mod core_ext_calls;
+#[path = "support/form_choice_fields_app.rs"]
+mod form_choice_fields_app;
+#[path = "spinel_toolchain/form_choice_fields.rs"]
+mod form_choice_fields;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
@@ -622,6 +630,10 @@ mod constant_only_files;
 mod concern_class_side_contract;
 #[path = "spinel_toolchain/concern_class_side.rs"]
 mod concern_class_side;
+#[path = "support/inclusion_live_list.rs"]
+mod inclusion_live_list_contract;
+#[path = "spinel_toolchain/inclusion_live_list.rs"]
+mod inclusion_live_list;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "spinel_toolchain/library_concern_included_include.rs"]
@@ -1335,6 +1347,10 @@ mod paperclip;
 mod aws_s3_app;
 #[path = "spinel_toolchain/aws_s3.rs"]
 mod aws_s3;
+#[path = "support/paperclip_s3_app.rs"]
+mod paperclip_s3_app;
+#[path = "spinel_toolchain/paperclip_s3.rs"]
+mod paperclip_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "spinel_toolchain/paperclip_store.rs"]

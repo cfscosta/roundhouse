@@ -71,10 +71,7 @@ pub(crate) fn attachments(app: &App) -> Vec<crate::span::Span> {
         .iter()
         .flat_map(|(_, replaced)| replaced)
         .filter_map(|(declaration, _)| match declaration {
-            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                ExprNode::Send { method, .. } if method.as_str() == "has_attached_file" => Some(expr.span),
-                _ => None,
-            },
+            ModelBodyItem::Unknown { expr, .. } => attachment(expr).map(|_| expr.span),
             _ => None,
         })
         .collect()
@@ -111,15 +108,17 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         let Some(program) = root.as_program_node() else { continue };
         defaults.extend(program.statements().body().iter().filter_map(|stmt| super::ingest_expr(&stmt, "<paperclip_defaults>").ok()));
     }
+    // Its client is the bucket's way in and out.
+    let bucket = crate::lower::aws_s3::locked(app);
     let mut unstored = Vec::new();
     for expr in &defaults {
-        options_beyond_storing(expr, &mut unstored);
+        options_beyond_storing(expr, bucket, &mut unstored);
     }
     let schema = app.schema.clone();
     let mut declared = Declared::default();
     for model in &mut app.models {
         let mut replaced = Vec::new();
-        expand_model(model, &schema, &unstored, &mut declared, &mut replaced);
+        expand_model(model, &schema, bucket, &unstored, &mut declared, &mut replaced);
         if !replaced.is_empty() {
             app.paperclip_sources.push((model.name.clone(), replaced));
         }
@@ -128,6 +127,7 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
         return;
     }
     app.paperclip_stores = declared.stores;
+    app.paperclip_bucket = declared.stores && (declared.bucket || defaults.iter().any(in_bucket));
     app.paperclip_attachments = declared.unstored;
     app.paperclip_attachments.extend(unread);
     // Ahead of the initializers, which may read an attachment.
@@ -138,6 +138,8 @@ pub(crate) fn expand<V: Vfs + ?Sized>(app: &mut App, vfs: &V, dir: &Path) {
 struct Declared {
     /// Some attachment's files are written here, so the storing half ships.
     stores: bool,
+    /// One of those is kept in a bucket.
+    bucket: bool,
     /// What each other declaration does not do, as its error.
     unstored: Vec<Diagnostic>,
 }
@@ -168,10 +170,15 @@ fn style_options_beyond_storing(styles: &Expr, out: &mut Vec<String>) {
 
 /// Each option in a Hash of them that the storing half does not carry: another storage, a processor or a command line
 /// of the app's own.
-fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
+fn options_beyond_storing(expr: &Expr, bucket: bool, out: &mut Vec<String>) {
     const CARRIED: &[&str] = &[
         "styles", "path", "url", "default_url", "default_style", "hash_secret", "hash_data", "hash_digest", "use_timestamp", "escape_url",
         "preserve_files", "keep_old_files", "validate_media_type",
+    ];
+    /// Of a bucket (`runtime/gems/paperclip/s3.rb`).
+    const BUCKET: &[&str] = &[
+        "bucket", "s3_acl_enabled", "s3_credentials", "s3_headers", "s3_host_alias", "s3_host_name", "s3_metadata", "s3_options", "s3_permissions",
+        "s3_prefixes_in_alias", "s3_protocol", "s3_region", "s3_server_side_encryption", "s3_storage_class", "s3_url_options",
     ];
     if let ExprNode::Hash { entries, .. } = &*expr.node {
         for (key, value) in entries {
@@ -180,8 +187,8 @@ fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
                 continue;
             };
             let here = name.as_str() == "storage"
-                && matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem");
-            if !here && !CARRIED.contains(&name.as_str()) {
+                && matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem" || bucket && value.as_str() == "s3");
+            if !here && !CARRIED.contains(&name.as_str()) && !(bucket && BUCKET.contains(&name.as_str())) {
                 out.push(format!("`{}:`", name.as_str()));
             }
             if name.as_str() == "styles" {
@@ -190,7 +197,15 @@ fn options_beyond_storing(expr: &Expr, out: &mut Vec<String>) {
         }
         return;
     }
-    expr.node.for_each_child(&mut |child| options_beyond_storing(child, out));
+    expr.node.for_each_child(&mut |child| options_beyond_storing(child, bucket, out));
+}
+
+/// Whether `storage: :s3` is written anywhere in the options.
+fn in_bucket(options: &Expr) -> bool {
+    let mut found = matches!(&*options.node, ExprNode::Hash { .. })
+        && given(options, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "s3"));
+    options.node.for_each_child(&mut |child| found |= in_bucket(child));
+    found
 }
 
 /// A Hash written here, or such ones merged: anything else may hold an option no check sees.
@@ -207,7 +222,8 @@ fn written_out(options: &Expr) -> bool {
 /// The value of one literal option.
 fn given<'a>(options: &'a Expr, name: &str) -> Option<&'a Expr> {
     let ExprNode::Hash { entries, .. } = &*options.node else { return None };
-    entries.iter().find_map(|(key, value)| match &*key.node {
+    // The last, as Ruby keeps of a key written twice.
+    entries.iter().rev().find_map(|(key, value)| match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value: key } } if key.as_str() == name => Some(value),
         _ => None,
     })
@@ -250,19 +266,47 @@ fn with_constants_written_out(mut options: Expr, model: &Model) -> Expr {
     options
 }
 
-fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[String], declared: &mut Declared, replaced: &mut Vec<Replaced>) {
+/// The attachment a statement of the class body declares, and its options: a `has_attached_file`, or an `if` with one of
+/// the same attachment in each branch (`if Rails.env.test?`), whose options are then that `if` over theirs.
+fn attachment(expr: &Expr) -> Option<(String, Option<Expr>)> {
+    match &*expr.node {
+        ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "has_attached_file" && args.len() <= 2 => {
+            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*args.first()?.node else { return None };
+            is_ident(name.as_str()).then(|| (name.as_str().to_string(), args.get(1).cloned()))
+        }
+        ExprNode::Seq { exprs } if exprs.len() == 1 => attachment(&exprs[0]),
+        ExprNode::If { cond, then_branch, else_branch } => {
+            let (name, one) = attachment(then_branch)?;
+            let (other_name, other) = attachment(else_branch)?;
+            let hash = |options: Option<Expr>| {
+                let mut options = options.unwrap_or_else(|| Expr::new(expr.span, ExprNode::Hash { entries: Vec::new(), kwargs: false }));
+                if let ExprNode::Hash { kwargs, .. } = &mut *options.node {
+                    *kwargs = false;
+                }
+                options
+            };
+            (name == other_name).then(|| (name, Some(Expr::new(expr.span, ExprNode::If { cond: cond.clone(), then_branch: hash(one), else_branch: hash(other) }))))
+        }
+        _ => None,
+    }
+}
+
+/// Each value the options may have.
+fn branches(options: &Expr) -> Vec<&Expr> {
+    match &*options.node {
+        ExprNode::If { then_branch, else_branch, .. } => [branches(then_branch), branches(else_branch)].concat(),
+        _ => vec![options],
+    }
+}
+
+fn expand_model(model: &mut Model, schema: &crate::schema::Schema, bucket: bool, unstored: &[String], declared: &mut Declared, replaced: &mut Vec<Replaced>) {
     let calls: Vec<(usize, String, Option<Expr>, crate::span::Span)> = model
         .body
         .iter()
         .enumerate()
         .filter_map(|(at, item)| {
             let ModelBodyItem::Unknown { expr, .. } = item else { return None };
-            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return None };
-            if method.as_str() != "has_attached_file" || args.len() > 2 {
-                return None;
-            }
-            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*args.first()?.node else { return None };
-            is_ident(name.as_str()).then(|| (at, name.as_str().to_string(), args.get(1).cloned(), expr.span))
+            attachment(expr).map(|(name, options)| (at, name, options, expr.span))
         })
         .collect();
     let mut additions: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
@@ -275,18 +319,20 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[S
             },
             None => Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
         };
-        let mut beyond = Vec::new();
         let seen = with_constants_written_out(options.clone(), model);
-        if !written_out(&seen) {
-            beyond.push("options not written out in it".to_string());
-        }
-        options_beyond_storing(&seen, &mut beyond);
-        // A default the declaration gives again is not in force.
-        beyond.extend(unstored.iter().filter(|name| given(&seen, name.trim_matches('`').trim_end_matches(':')).is_none()).cloned());
-        if given(&seen, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem")) {
-            beyond.retain(|name| !name.starts_with("`s3_") && name != "`bucket:`");
-        }
-        let beyond = beyond.into_iter().next();
+        let beyond = branches(&seen).into_iter().find_map(|options| {
+            let mut beyond = Vec::new();
+            if !written_out(options) {
+                beyond.push("options not written out in it".to_string());
+            }
+            options_beyond_storing(options, bucket, &mut beyond);
+            // A default the declaration gives again is not in force.
+            beyond.extend(unstored.iter().filter(|name| given(options, name.trim_matches('`').trim_end_matches(':')).is_none()).cloned());
+            if given(options, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem")) {
+                beyond.retain(|name| !name.starts_with("`s3_") && name != "`bucket:`");
+            }
+            beyond.into_iter().next()
+        });
         // The gem's callbacks, where the declaration stands: the files go with the save, and with the commit of a destroy.
         let hooks = format!(
             "  validate :_validate_{name}_file\n  after_save :_save_{name}_file\n  before_destroy :_let_{name}_file_go\n  after_commit :_delete_{name}_file, on: :destroy\n\n",
@@ -322,7 +368,10 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, unstored: &[S
         }
         additions.push((at, items));
         match beyond {
-            None => declared.stores = true,
+            None => {
+                declared.stores = true;
+                declared.bucket |= in_bucket(&seen);
+            }
             Some(option) => declared.unstored.push(Diagnostic::unsupported(
                 span,
                 None,
@@ -681,7 +730,41 @@ fn with_locals_written_out(mut options: Expr, model: &Model, at: usize) -> Optio
         bound.truncate(bound.len() - added);
         whole
     }
-    replace(&mut options, model, at, &mut Vec::new(), 0).then_some(options)
+    /// The locals the options assign themselves, in a lambda of theirs (`a.type&.start_with?` is one too).
+    fn own(expr: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Lambda { params, .. } = &*expr.node {
+            let mut inside = Vec::new();
+            expr.node.for_each_child(&mut |child| own(child, &mut inside));
+            out.extend(inside.into_iter().filter(|name| !params.contains(name)));
+            return;
+        }
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*expr.node {
+            out.push(name.clone());
+        }
+        expr.node.for_each_child(&mut |child| own(child, out));
+    }
+    /// Whether a statement assigns the class body's own local: one a lambda or a block assigns is that one's.
+    fn assigns(expr: &Expr, name: &Symbol) -> bool {
+        match &*expr.node {
+            ExprNode::Lambda { .. } => return false,
+            ExprNode::Assign { target: LValue::Var { name: to, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: to, .. }, .. } if to == name => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(|t| matches!(t, LValue::Var { name: to, .. } if to == name)) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found |= assigns(child, name));
+        found
+    }
+    let mut bound = Vec::new();
+    own(&options, &mut bound);
+    // One the class body assigns too would be that body's, which the method cannot write.
+    let elsewhere = |name: &Symbol| {
+        model.body.iter().enumerate().any(|(i, item)| matches!(item, ModelBodyItem::Unknown { expr, .. } if i != at && assigns(expr, name)))
+    };
+    if bound.iter().any(elsewhere) {
+        return None;
+    }
+    replace(&mut options, model, at, &mut bound, 0).then_some(options)
 }
 
 fn config_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<(std::path::PathBuf, Option<String>)> {

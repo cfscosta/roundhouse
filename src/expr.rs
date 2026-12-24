@@ -437,6 +437,22 @@ pub struct ExprCold {
     /// may replace (`**coins.presence`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyword_splat: bool,
+    /// Where a class macro's call ran this statement of the class body.
+    /// Its `span` is where it is written, which in a macro says nothing of
+    /// when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macro_step: Option<MacroStep>,
+}
+
+/// The place of one statement among all that one macro call ran. A class
+/// body keeps constants, class variables and calls in lists apart, so
+/// their order across the lists is this alone. See `app::BodyPosition`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MacroStep {
+    /// The end of the macro's call.
+    pub at: Span,
+    /// From 1.
+    pub index: u32,
 }
 
 static EMPTY_COLD: ExprCold = ExprCold {
@@ -444,11 +460,12 @@ static EMPTY_COLD: ExprCold = ExprCold {
     hint: None,
     nested_def: None,
     keyword_splat: false,
+    macro_step: None,
 };
 
 impl ExprCold {
     fn is_empty(&self) -> bool {
-        self.diagnostic.is_none() && self.hint.is_none() && self.nested_def.is_none() && !self.keyword_splat
+        self.diagnostic.is_none() && self.hint.is_none() && self.nested_def.is_none() && !self.keyword_splat && self.macro_step.is_none()
     }
 
     /// Apply `f` to the annotations in `slot` (an [`Expr::cold`] field),

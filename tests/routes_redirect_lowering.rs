@@ -413,7 +413,7 @@ fn a_path_option_replaces_a_positional_location() {
     // `/login#step` plus `x=1` is `/login?x=1#step`.
     assert!(
         emitted.contains("q = query_string")
-            && emitted.contains("\"/login?\" + q + \"#step\""),
+            && emitted.contains("\"/login?\".freeze + q + \"#step\".freeze"),
         "the options form keeps the query and puts it before a fragment; got:\n{emitted}"
     );
     assert!(

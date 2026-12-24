@@ -43,6 +43,8 @@ require_relative "active_support_number_helper"
 #
 # Other objects use Rails' optional `empty?` protocol. Their `to_s`
 # says nothing about blankness and may even return nil.
+# Not left to whichever file loads first: `module JSON` below reads to the require pass as the program's own JSON, so it writes `require "json"` nowhere (project.rs `bundled_require_gaps`).
+require "json"
 require_relative "json_builder"
 
 module ActiveSupport
@@ -432,7 +434,24 @@ module ActiveSupport
     full = error.message
     unless name == "base"
       human = names.key?(name) ? names[name].to_s : humanize(name.tr(".", "_"))
-      full = before + human + between + error.message + after
+      key = name.include?("[") ? name.gsub(/\[\d+\]/, "") : name
+      dot = key.rindex(".")
+      if !dot.nil?
+        ns_key = "__format." + key[0, dot].to_s + ".*"
+        if names.key?("__format." + key)
+          full = interpolate(names["__format." + key].to_s, { "attribute" => human, "message" => error.message })
+        elsif names.key?(ns_key)
+          full = interpolate(names[ns_key].to_s, { "attribute" => human, "message" => error.message })
+        else
+          full = before + human + between + error.message + after
+        end
+      elsif names.key?("__format." + key)
+        full = interpolate(names["__format." + key].to_s, { "attribute" => human, "message" => error.message })
+      elsif names.key?("__format")
+        full = interpolate(names["__format"].to_s, { "attribute" => human, "message" => error.message })
+      else
+        full = before + human + between + error.message + after
+      end
     end
     errors << full
     details << ActiveRecord::ErrorDetail.new(name, error.kind, error.message, full, error.symbolic, error.optionless)
@@ -485,7 +504,24 @@ module ActiveSupport
     implied += 1 if options.key?("__value")
     full = text
     unless name == "base"
-      full = before + human + between + text + after
+      key = name.include?("[") ? name.gsub(/\[\d+\]/, "") : name
+      dot = key.rindex(".")
+      if !dot.nil?
+        ns_key = "__format." + key[0, dot].to_s + ".*"
+        if overrides.key?("__format." + key)
+          full = interpolate(overrides["__format." + key].to_s, { "attribute" => human, "message" => text })
+        elsif overrides.key?(ns_key)
+          full = interpolate(overrides[ns_key].to_s, { "attribute" => human, "message" => text })
+        else
+          full = before + human + between + text + after
+        end
+      elsif overrides.key?("__format." + key)
+        full = interpolate(overrides["__format." + key].to_s, { "attribute" => human, "message" => text })
+      elsif overrides.key?("__format")
+        full = interpolate(overrides["__format"].to_s, { "attribute" => human, "message" => text })
+      else
+        full = before + human + between + text + after
+      end
     end
     ActiveRecord::ErrorDetail.new(name, kind.nil? ? text : kind, text, full, !kind.nil?, options.length == implied)
   end

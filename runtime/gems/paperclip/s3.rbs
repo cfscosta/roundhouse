@@ -1,0 +1,11 @@
+module Paperclip
+  class Attachment
+    def s3_region: () -> String
+    def s3_permissions: (?untyped style) -> String
+    def _by_style: (untyped given, untyped style) -> untyped
+    def _original_type: (String data) -> String
+    def _object: (String key) -> Aws::S3::Object
+    def _s3_client: () -> Aws::S3::Client
+    def _new_s3_client: () -> Aws::S3::Client
+  end
+end

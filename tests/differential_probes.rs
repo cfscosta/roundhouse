@@ -224,6 +224,173 @@ fn view_probes_answer_as_actionview_on_ruby() {
     differential_probes::check_views(KNOWN_RUBY_VIEW);
 }
 
+/// Why a `has_many` answers otherwise than ActiveRecord 8.1.4 in some state of
+/// its list (`differential_probes::associations`): each cause, on the
+/// operations it reaches.
+const BUILT_ON_A_LOADED_LIST: &str = "a loaded list answers from the rows it loaded: a record built on it since is not among them";
+const UNSAVED_COUNTED: &str =
+    "takes in the unsaved records in hand, where ActiveRecord queries a list it has not loaded";
+const FROM_LOADED_ROWS: &str = "answered from the rows a loaded list has in hand, where ActiveRecord queries again";
+const SUMMED_IN_HAND: &str =
+    "where the app defines a method of the list's name, `sum(:id)` on the model's own read sums the records in hand, the unsaved among them";
+
+const KNOWN_RUBY_ASSOCIATION: &[Known] = &[
+    known("assoc:size#namesake", BUILT_ON_A_LOADED_LIST),
+    known("assoc:length#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:many?#namesake", BUILT_ON_A_LOADED_LIST),
+    known("assoc:last#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:first(2)#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:last(1)#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:last(2)#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:take(2)#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:to_a#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:map#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:map(&)#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:pluck#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:ids#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:sum{}#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:sum(10){}#*", BUILT_ON_A_LOADED_LIST),
+    known("assoc:many?#*", UNSAVED_COUNTED),
+    known("assoc:pluck#*", UNSAVED_COUNTED),
+    known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
+    known("assoc:exists?#*", FROM_LOADED_ROWS),
+    known("assoc:order.*#*", FROM_LOADED_ROWS),
+];
+
+/// Why a right answer takes another number of SELECTs than ActiveRecord's: more,
+/// then fewer.
+const NOT_KEPT: &str = "a list read once is not kept: unless `includes` loaded it, the next read queries again";
+const READ_BESIDE_BUILT: &str = "a record built on the list settles the answer, and the rows are read all the same";
+const FROM_BUILT: &str = "answered from the records built on the list without reading its rows, which ActiveRecord loads";
+const WITHOUT_A_KEY: &str =
+    "an unsaved owner's list answers without a query, where ActiveRecord asks one that finds nothing";
+
+const KNOWN_RUBY_ASSOCIATION_SELECTS: &[Known] = &[
+    known("assoc:size#*", NOT_KEPT),
+    known("assoc:count#*", NOT_KEPT),
+    known("assoc:length#*", NOT_KEPT),
+    known("assoc:empty?#*", NOT_KEPT),
+    known("assoc:any?#*", NOT_KEPT),
+    known("assoc:none?#*", NOT_KEPT),
+    known("assoc:many?#*", NOT_KEPT),
+    known("assoc:first#*", NOT_KEPT),
+    known("assoc:last#*", NOT_KEPT),
+    known("assoc:first(2)#*", NOT_KEPT),
+    known("assoc:last(1)#*", NOT_KEPT),
+    known("assoc:last(2)#*", NOT_KEPT),
+    known("assoc:take(2)#*", NOT_KEPT),
+    known("assoc:to_a#*", NOT_KEPT),
+    known("assoc:map#*", NOT_KEPT),
+    known("assoc:map(&)#*", NOT_KEPT),
+    known("assoc:pluck#*", NOT_KEPT),
+    known("assoc:ids#*", NOT_KEPT),
+    known("assoc:sum{}#*", NOT_KEPT),
+    known("assoc:sum(10){}#*", NOT_KEPT),
+    known("assoc:include?(*)#*", NOT_KEPT),
+    known("assoc:where+last(1)#*", NOT_KEPT),
+    known("assoc:count#*", "`count` on the list reads its rows, then counts them with a SELECT of its own"),
+    known("assoc:none?#*", READ_BESIDE_BUILT),
+    known("assoc:any?#namesake", READ_BESIDE_BUILT),
+    known("assoc:empty?#namesake", READ_BESIDE_BUILT),
+    known("assoc:exists?#*", FROM_LOADED_ROWS),
+    known("assoc:order.*#*", FROM_LOADED_ROWS),
+    known("assoc:sum(:id)#namesake", SUMMED_IN_HAND),
+    known("assoc:last#concern", FROM_BUILT),
+    known("assoc:last#inline", FROM_BUILT),
+    known("assoc:last(1)#concern", FROM_BUILT),
+    known("assoc:last(1)#inline", FROM_BUILT),
+    known("assoc:last(2)#concern", FROM_BUILT),
+    known("assoc:last(2)#inline", FROM_BUILT),
+    known("assoc:where+last(1)#*", FROM_BUILT),
+    known("assoc:exists?#*", WITHOUT_A_KEY),
+    known("assoc:ids#*", WITHOUT_A_KEY),
+];
+
+#[test]
+fn association_probes_answer_as_activerecord_on_ruby() {
+    differential_probes::associations::check_associations(KNOWN_RUBY_ASSOCIATION, KNOWN_RUBY_ASSOCIATION_SELECTS);
+}
+
+/// The states are what their names say, by ActiveRecord's own account: whether the
+/// list is loaded, how many records it holds, how many of those are unsaved.
+#[test]
+fn every_association_state_is_what_its_name_says_under_activerecord() {
+    use differential_probes::associations::{STATES, activerecord, association_cells};
+    let held = "[{r}.loaded?, {r}.target.size, {r}.target.count(&:new_record?)]";
+    let cells = association_cells(&[("held", "untyped", held)], 3_500_000);
+    let own = cells.iter().find(|p| p.cell == "assoc:held#self").expect("a cell at `self`").clone();
+    let Some(expected) = activerecord(&[own.clone()]) else { return };
+    let seen: Vec<(&str, &str)> =
+        expected[&own.id].tuples.iter().map(|t| t[0].as_str()).zip(expected[&own.id].answers.iter().map(String::as_str)).collect();
+    let said = [
+        ("read", "[false, 0, 0]"),
+        ("again", "[false, 0, 0]"),
+        ("loaded", "[true, 3, 0]"),
+        ("listed", "[true, 3, 0]"),
+        ("built", "[false, 2, 2]"),
+        ("built+again", "[false, 1, 1]"),
+        ("loaded+built", "[true, 4, 1]"),
+        ("loaded+late", "[true, 3, 0]"),
+        ("new", "[false, 0, 0]"),
+        ("new+built", "[false, 2, 2]"),
+        ("empty", "[false, 0, 0]"),
+        ("empty+loaded", "[true, 0, 0]"),
+        ("empty+loaded+late", "[true, 0, 0]"),
+        ("empty+built", "[false, 1, 1]"),
+        ("one+built", "[false, 1, 1]"),
+        ("one+loaded+built", "[true, 2, 1]"),
+    ];
+    assert_eq!(seen, said);
+    assert_eq!(seen.len(), STATES.len(), "a state with no line here");
+}
+
+/// The association run's own paths: a refused cell, a cell whose every ask
+/// raises, a cell that raises on some states (those are the ones it answers
+/// otherwise on), one ActiveRecord raises on for some states (they leave the
+/// cell), and one that answers.
+#[test]
+fn the_association_run_settles_a_refused_a_raising_and_a_dropped_state_cell() {
+    use differential_probes::associations::{
+        SELECTS, activerecord, association_cells, association_controls, settle_associations,
+    };
+    let cells = association_cells(
+        &[
+            // As the view run's: a String method the emit does not know today.
+            ("refused", "String", "{o}name.crypt(\"ab\")"),
+            ("raises", "Integer", "{r}.to_a.fetch(99).id"),
+            ("title", "String?", "{r}.to_a.fetch(0).title"),
+            ("name", "String?", "{o}name"),
+        ],
+        3_500_000,
+    );
+    let own: Vec<_> = cells.into_iter().filter(|p| p.cell.ends_with("#self")).collect();
+    let Some(mut expected) = activerecord(&[own.clone(), association_controls()].concat()) else { return };
+    let cell = |name: &str| own.iter().find(|p| p.cell == format!("assoc:{name}#self")).expect(name).clone();
+    assert!(!expected.contains_key(&cell("raises").id), "ActiveRecord raises on every state");
+    let states = |id: usize, e: &std::collections::BTreeMap<usize, differential_probes::Expected>| -> Vec<String> {
+        e[&id].tuples.iter().map(|t| t[0].clone()).collect()
+    };
+    let titled = states(cell("title").id, &expected);
+    assert!(titled.contains(&"read".to_string()) && !titled.contains(&"empty".to_string()), "{titled:?}");
+    // As if ActiveRecord had answered where it raises: the target's own raise is then an answer that differs.
+    let every = |answer: &str| differential_probes::Expected {
+        tuples: cell("name").tuples,
+        answers: vec![answer.to_string(); cell("name").tuples.len()],
+    };
+    for (name, answer) in [("raises", "1"), ("title", "\"b\"")] {
+        expected.insert(cell(name).id, every(answer));
+        expected.insert(cell(name).id + SELECTS, every("1"));
+    }
+    let Some(outcome) = settle_associations(own.clone(), expected).map(|run| run.answers) else { return };
+    let verdict = |name: &str| &outcome.verdicts[&cell(name).id];
+    assert_eq!(verdict("refused").kind(), "refused", "{:?}", verdict("refused"));
+    assert_eq!(verdict("raises").kind(), "panic", "{:?}", verdict("raises"));
+    assert_eq!(verdict("name").kind(), "ok", "{:?}", verdict("name"));
+    let differential_probes::Verdict::Wrong { got, .. } = verdict("title") else { panic!("{:?}", verdict("title")) };
+    let raised = |state: &str| got[cell("title").tuples.iter().position(|t| t[0] == state).unwrap()].starts_with("raised ");
+    assert!(raised("empty") && !raised("read"), "{got:?}");
+}
+
 #[test]
 fn a_view_page_is_read_back_into_its_fragments_with_only_the_tokens_hidden() {
     use differential_probes::{mask_tokens, view_fragments};

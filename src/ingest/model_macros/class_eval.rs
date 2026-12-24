@@ -110,6 +110,42 @@ pub(super) fn expand(
     (!methods.is_empty() || !items.is_empty()).then_some(Expansion { methods, items })
 }
 
+/// Bind macro parameter reads in one statement (e.g. `before_save :refresh_key`)
+/// and ingest it as model body items. Fails closed (`None`) if it produces a
+/// method definition or any unmodeled `Unknown` item (other than a mixin).
+pub(super) fn ingest_bound_statement(
+    src: &str,
+    def: &MethodDef,
+    bindings: &HashMap<crate::ident::Symbol, crate::expr::Expr>,
+    owner: &ClassId,
+    file: &str,
+    items: &mut Vec<ModelBodyItem>,
+) -> Option<()> {
+    let mut idents = HashMap::default();
+    for (k, v) in bindings {
+        idents.insert(k.as_str().to_string(), interned_name(v)?.as_str().to_string());
+    }
+    let param_names: HashSet<String> = def
+        .params
+        .iter()
+        .map(|p| p.name.as_str().to_string())
+        .collect();
+    let rewritten = bind_local_reads(src, &idents, &param_names)?;
+    let mut extra_methods = Vec::new();
+    let mut extra_items = Vec::new();
+    ingest_rewritten_body(&rewritten, owner, file, &mut extra_methods, &mut extra_items)?;
+    if !extra_methods.is_empty()
+        || extra_items.is_empty()
+        || extra_items.iter().any(|item| {
+            matches!(item, ModelBodyItem::Unknown { expr, .. } if super::mixin_args(expr).is_none())
+        })
+    {
+        return None;
+    }
+    items.extend(extra_items);
+    Some(())
+}
+
 fn ingest_rewritten_body(
     src: &str,
     owner: &ClassId,

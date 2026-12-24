@@ -2319,6 +2319,15 @@ fn inclusion_call(
         {
             return Some(InclusionSpec::Call(expr));
         }
+        // Another owner's list the app may change, or reach by reflection: no fixed copy, but the object itself.
+        ExprNode::Const { path }
+            if class_consts.is_some_and(|cc| {
+                let written: Vec<&str> = path.iter().map(|s| s.as_str()).collect();
+                cc.live_foreign_lists.contains(written.join("::").as_str())
+            }) =>
+        {
+            return Some(InclusionSpec::Call(expr));
+        }
         _ => return None,
     };
     let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. } = &*lambda.node else {

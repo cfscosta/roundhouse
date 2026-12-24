@@ -2712,7 +2712,12 @@ fn includes_active_model_attributes(model: &Model) -> bool {
 /// redefinitions can't be checked here.
 fn inherited_forwarder(model: &Model, old: &Symbol) -> Option<MethodDef> {
     crate::catalog::lookup(old.as_str(), crate::catalog::ReceiverContext::Instance)?;
-    if model_defines_instance_method(model, old) {
+    // Not one that needs an argument or a block: the forwarder takes neither.
+    let needs_more = matches!(
+        old.as_str(),
+        "[]" | "[]=" | "increment!" | "decrement!" | "read_attribute" | "write_attribute" | "update" | "update!" | "slice" | "with_lock"
+    );
+    if needs_more || model_defines_instance_method(model, old) {
         return None;
     }
     Some(MethodDef {
