@@ -118,6 +118,11 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("Encoding", "BINARY", encoding_ty),
     ("Encoding", "ASCII_8BIT", encoding_ty),
     ("Encoding", "US_ASCII", encoding_ty),
+    ("Encoding", "UTF_16BE", encoding_ty),
+    ("Encoding", "UTF_16LE", encoding_ty),
+    ("Encoding", "UTF_32BE", encoding_ty),
+    ("Encoding", "UTF_32LE", encoding_ty),
+    ("Encoding", "ISO_8859_1", encoding_ty),
     // `http.verify_mode = OpenSSL::SSL::VERIFY_PEER` — lobsters' Sponge.
     // The openssl library's on the ruby family, spinel's
     // `packages/openssl` (same values) on spinel.
@@ -144,6 +149,14 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("Zlib", "BEST_COMPRESSION", || Ty::Int),
     ("Zlib", "MAX_WBITS", || Ty::Int),
     ("Zlib", "FINISH", || Ty::Int),
+    ("BigDecimal", "ROUND_UP", || Ty::Int),
+    ("BigDecimal", "ROUND_DOWN", || Ty::Int),
+    ("BigDecimal", "ROUND_HALF_UP", || Ty::Int),
+    ("BigDecimal", "ROUND_HALF_DOWN", || Ty::Int),
+    ("BigDecimal", "ROUND_HALF_EVEN", || Ty::Int),
+    ("BigDecimal", "ROUND_CEILING", || Ty::Int),
+    ("BigDecimal", "ROUND_FLOOR", || Ty::Int),
+    ("BigDecimal", "ROUND_MODE", || Ty::Int),
     ("Nokogiri", "VERSION", || Ty::Str),
     ("Loofah", "VERSION", || Ty::Str),
     ("Rails::HTML::Sanitizer", "VERSION", || Ty::Str),
@@ -200,6 +213,7 @@ const CORE_VALUE_CLASSES: &[(&str, &str)] = &[
     ("Socket", "IO"),
     ("Regexp", "Object"),
     ("Date", "Object"),
+    ("BigDecimal", "Numeric"),
     ("URI::MailTo", "Object"),
     ("Rails::HTML::Sanitizer", "Object"),
 ];

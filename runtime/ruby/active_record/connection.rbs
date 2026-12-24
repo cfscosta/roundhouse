@@ -302,6 +302,8 @@ module ActiveRecord
     NO_TYPED_STORE_STORED: Hash[String, String?]
     def _typed_store_stored: () -> Hash[String, String?]
     def _settle_held_columns: () -> nil
+    def _dirty_baseline: () -> Hash[String, untyped]?
+    def _clear_lazy_dirty: () -> nil
     def _note_hydrated: () -> void
     def initialize_dup: (Base other) -> nil
     def _note_reloaded: () -> nil

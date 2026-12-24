@@ -22,9 +22,15 @@ fn holds(source: &[u8], text: &str) -> bool {
 
 impl Exceptions {
     pub(super) fn record(&mut self, source: &[u8]) {
+        // The whole name: `def self.column_names_for_export` answers nothing here.
+        let whole = |text: String| {
+            source.windows(text.len()).enumerate().any(|(at, w)| {
+                w == text.as_bytes() && !source.get(at + text.len()).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'?' | b'!' | b'='))
+            })
+        };
         self.overridden |= ["column_names", "columns_hash", "table_exists?"]
             .iter()
-            .any(|name| holds(source, &format!("def {name}")) || holds(source, &format!("def self.{name}")) || holds(source, &format!("define_method(:{name}")));
+            .any(|name| ["def ", "def self.", "define_method(:"].iter().any(|before| whole(format!("{before}{name}"))));
         if holds(source, "ignored_columns") {
             struct Names<'a>(&'a mut crate::det::HashSet<String>);
             impl<'pr> ruby_prism::Visit<'pr> for Names<'_> {
@@ -41,17 +47,26 @@ impl Exceptions {
         }
     }
 
-    fn touch(&self, ancestry: &crate::det::HashSet<String>) -> bool {
+    fn touch(&self, ancestry: Option<crate::det::HashSet<String>>) -> bool {
+        let Some(ancestry) = ancestry else { return true };
         self.overridden || ancestry.iter().any(|name| self.ignoring.contains(name.rsplit("::").next().unwrap_or(name)))
     }
 }
 
 /// `source` with each settled condition taken out and its branch left where it stood, or None where the body has none.
 // Not the statements picked out of the tree: a dozen readers of the body flatten it themselves, and all would have to be told.
-pub(super) fn settled(source: &[u8], body: Node<'_>, table: &Table, class: &str, constants: &super::model::EnumConstants) -> Option<Vec<u8>> {
+/// `named_at`: where the body sets `self.table_name`; a condition before it asks another table.
+pub(super) fn settled(
+    source: &[u8],
+    body: Node<'_>,
+    table: &Table,
+    named_at: Option<usize>,
+    class: &str,
+    constants: &super::model::EnumConstants,
+) -> Option<Vec<u8>> {
     if !["column_names", "columns_hash", "table_exists?"].iter().any(|name| holds(source, name))
         || holds(source, "ignored_columns")
-        || constants.column_exceptions.touch(&constants.ancestry_of(class))
+        || constants.column_exceptions.touch(constants.ancestry_of(class))
     {
         return None;
     }
@@ -60,6 +75,9 @@ pub(super) fn settled(source: &[u8], body: Node<'_>, table: &Table, class: &str,
     for statement in flatten_statements(body) {
         let Some(kept) = branch(&statement, table) else { continue };
         let at = statement.location();
+        if named_at.is_some_and(|named| at.start_offset() < named) {
+            continue;
+        }
         // A heredoc's lines stand after the statement that opens it, and would be left as code.
         if kept.is_none() && source[at.start_offset()..at.end_offset()].windows(2).any(|w| w == b"<<") {
             continue;

@@ -17,6 +17,19 @@ public static partial class RuntimeConstants { }
 // no direct C# operator: `Hash#merge` and the `rescue` modifier.
 public static class RhRuntime
 {
+    // Ruby's Integer#/ and #%: the quotient is floored and the remainder takes the divisor's sign; C#'s own truncate.
+    public static long FloorDiv(long a, long b)
+    {
+        long q = a / b;
+        return a % b != 0 && (a < 0) != (b < 0) ? q - 1 : q;
+    }
+
+    public static long FloorMod(long a, long b)
+    {
+        long m = a % b;
+        return m != 0 && (m < 0) != (b < 0) ? m + b : m;
+    }
+
     // Ruby's `str[start, length]`: a negative start counts from the end,
     // and the slice is CLAMPED to the string (`"abc"[1, 10]` is "bc"),
     // where `Substring` throws. Ruby answers nil for a start past the

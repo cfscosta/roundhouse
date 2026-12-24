@@ -133,6 +133,7 @@ require_relative "runtime/active_model_name"
 # value is already JSON-native; the shared walk otherwise.
 require_relative "runtime/active_support_json_cruby"
 require_relative "runtime/action_view_number_helper"
+require_relative "runtime/active_support_number_helper_i18n_cruby"
 require_relative "runtime/action_view_form_builder_extras"
 # A builder the form lowering does not expand (an app's subclass, a gem's) runs at request time.
 require_relative "runtime/action_view_form_builder"

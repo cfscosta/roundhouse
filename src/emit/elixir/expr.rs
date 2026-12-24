@@ -1821,18 +1821,20 @@ fn emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
                 AddCase::Incompatible => {
                     r#"raise "roundhouse: + with incompatible operand types""#.to_string()
                 }
-                _ => format!("{ls} + {rs}"),
+                _ => format!("{} + {}", crate::emit::shared::operand::grouped_operand("+", r, false, ls), crate::emit::shared::operand::grouped_operand("+", arg, true, rs)),
             };
         }
         if method == "-" {
             use crate::emit::shared::sub::{classify_sub, SubCase};
             let (ls, rs) = (emit_expr(r), emit_expr(arg));
             return match classify_sub(r, arg) {
+                // Elixir's `--` groups to the right, Ruby's `-` to the left.
+                SubCase::ArrayDifference { .. } if ls.contains(" -- ") => format!("({ls}) -- {rs}"),
                 SubCase::ArrayDifference { .. } => format!("{ls} -- {rs}"),
                 SubCase::Incompatible => {
                     r#"raise "roundhouse: - with incompatible operand types""#.to_string()
                 }
-                _ => format!("{ls} - {rs}"),
+                _ => format!("{} - {}", crate::emit::shared::operand::grouped_operand("-", r, false, ls), crate::emit::shared::operand::grouped_operand("-", arg, true, rs)),
             };
         }
         if method == "*" {
@@ -1845,7 +1847,7 @@ fn emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
                 MulCase::Incompatible => {
                     r#"raise "roundhouse: * with incompatible operand types""#.to_string()
                 }
-                _ => format!("{ls} * {rs}"),
+                _ => format!("{} * {}", crate::emit::shared::operand::grouped_operand("*", r, false, ls), crate::emit::shared::operand::grouped_operand("*", arg, true, rs)),
             };
         }
         if method == "%" {
@@ -1883,7 +1885,9 @@ fn emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
             return format!("Integer.floor_div({}, {})", emit_expr(r), emit_expr(arg));
         }
         if is_infix(method) {
-            return format!("{} {method} {}", emit_expr(r), emit_expr(arg));
+            let left = crate::emit::shared::operand::grouped_operand(method, r, false, emit_expr(r));
+            let right = crate::emit::shared::operand::grouped_operand(method, arg, true, emit_expr(arg));
+            return format!("{left} {method} {right}");
         }
     }
 

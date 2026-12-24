@@ -21,6 +21,7 @@ fn the_branch_the_schema_picks_is_the_bodys_own() {
   acts_as_nothing unless self.column_names.include?("title")
 
   def self.found = line_of_this
+  def self.column_names_for_export = []
   def self.line_of_this = __LINE__
 "#,
     )
@@ -28,7 +29,7 @@ fn the_branch_the_schema_picks_is_the_bodys_own() {
         r#"note = Note.create!(title: "a", body: "short")
 raise "enum" unless note.body_short? && !note.body_long? && Note.shorts.count == 1
 raise "validation" if Note.new(title: "c", body: "short").valid?
-raise Note.found.to_s unless Note.found == 15
+raise Note.found.to_s unless Note.found == 16
 "#,
     )
     .assert_passes();
@@ -41,6 +42,7 @@ fn a_condition_the_schema_does_not_settle_stays_reported() {
         "  validates :title, presence: true if column_names.include?(\"title\") && ENV[\"STRICT\"]\n",
         "  validates :title, presence: { message: <<~TEXT } if column_names.include?(\"missing\")\n    is needed\n  TEXT\n",
         "  def self.table_exists? = false\n  validates :title, presence: true if table_exists?\n",
+        "  include Module.new\n  validates :title, presence: true if column_names.include?(\"title\")\n",
         // Rails' list leaves the ignored one out.
         "  self.ignored_columns = [\"title\"]\n  validates :title, presence: true if column_names.include?(\"title\")\n",
     ] {
@@ -53,6 +55,15 @@ fn a_condition_the_schema_does_not_settle_stays_reported() {
 fn a_column_a_parent_ignores_is_not_the_schemas_to_answer() {
     let errors = app("  validates :title, presence: true if column_names.include?(\"title\")\n")
         .edit("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n", "class ApplicationRecord < ActiveRecord::Base\n  self.ignored_columns = [\"title\"]\n")
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("validates")), "{errors:#?}");
+}
+
+/// `notes` is asked there, not the table named below it.
+#[test]
+fn a_condition_before_the_table_name_stays_reported() {
+    let errors = real_blog()
+        .write("app/models/note.rb", "class Note < ApplicationRecord\n  validates :title, presence: true if column_names.include?(\"title\")\n  self.table_name = \"articles\"\n\n  def self.column_names_for_export = []\nend\n")
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("validates")), "{errors:#?}");
 }

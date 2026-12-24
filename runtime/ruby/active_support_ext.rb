@@ -808,10 +808,14 @@ module ActiveSupport
   end
 
   def self.pluck_param(list, *keys)
-    names = keys.map { |key| key.is_a?(Symbol) ? key.to_s : key }
-    return list.map { |element| names.map { |name| element[name] } } if names.length > 1
+    raise NoMethodError, "undefined method 'pluck' for #{list.nil? ? "nil" : "an instance of #{list.class}"}" unless list.is_a?(Array)
+    return list.map { |element| keys.map { |key| param_item(element, key) } } if keys.length > 1
 
-    list.map { |element| element[names[0]] }
+    list.map { |element| param_item(element, keys[0]) }
+  end
+
+  def self.param_item(element, key)
+    element.is_a?(Hash) && key.is_a?(Symbol) ? element[key.to_s] : element[key]
   end
 
   # `compact_blank` on a request parameter, an Array or a Hash as the request had it.

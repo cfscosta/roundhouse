@@ -1397,36 +1397,92 @@ impl Analyzer {
                 info.app_declared = true;
             }
         }
-        let by_name: HashMap<&ClassId, &crate::dialect::LibraryClass> =
-            app.library_classes.iter().map(|lc| (&lc.name, lc)).collect();
+        let mut by_name: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
         for lc in &app.library_classes {
-            let mut current = Some(lc);
+            by_name.entry(&lc.name).or_default().push(lc);
+        }
+        fn has_included_initialize(
+            defs: &[&crate::dialect::LibraryClass],
+            by_name: &HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>>,
+            seen: &mut crate::det::HashSet<ClassId>,
+        ) -> bool {
+            for class in defs {
+                for inc in &class.includes {
+                    if !seen.insert(inc.clone()) {
+                        continue;
+                    }
+                    if let Some(mod_defs) = by_name.get(inc) {
+                        if mod_defs.iter().any(|m| {
+                            m.methods.iter().any(|md| {
+                                md.name.as_str() == "initialize"
+                                    && md.receiver == crate::dialect::MethodReceiver::Instance
+                            })
+                        }) || has_included_initialize(mod_defs, by_name, seen)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        for name in by_name.keys() {
+            let mut current: Option<&ClassId> = Some(*name);
             for _ in 0..32 {
-                let Some(class) = current else { break };
-                // A class-side `new` of its own decides what `new` takes.
-                if class.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == crate::dialect::MethodReceiver::Class) {
+                let Some(cur_id) = current else { break };
+                let Some(defs) = by_name.get(cur_id) else { break };
+                // A class-side `new` in any reopening decides what `new` takes.
+                if defs.iter().any(|class| {
+                    class.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == crate::dialect::MethodReceiver::Class)
+                }) {
                     break;
                 }
-                if matches!(
-                    class.origin,
+                // Not the struct's constructor any more: a subclass, reopening, or
+                // included module's own `initialize` decides what `new` takes.
+                if defs.iter().any(|class| {
+                    class.origin.is_none()
+                        && class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
+                }) || has_included_initialize(defs, &by_name, &mut crate::det::HashSet::default())
+                {
+                    break;
+                }
+                let struct_origin = defs.iter().find_map(|class| class.origin.as_ref());
+                match struct_origin {
                     Some(
-                        crate::dialect::LibraryClassOrigin::StructSuperclass { .. }
+                        crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: false, .. }
                             // Omitted `keyword_init`, Ruby binds keywords by member name; written
                             // `false`, it passes them as one Hash to the first member. Inference
                             // binds them by name either way, so both stay refused.
                             | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: false, .. }
-                    )
-                ) {
-                    if let Some(info) = classes.get_mut(&lc.name) {
-                        info.positional_struct = true;
+                    ) => {
+                        if let Some(info) = classes.get_mut(*name) {
+                            info.positional_struct = true;
+                        }
+                        break;
                     }
-                    break;
+                    Some(
+                        crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: true, .. }
+                            | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: true, .. }
+                    ) => {
+                        // Predicate-member structs synthesize `def initialize(**attrs)`
+                        // which already accepts String keys and arbitrary kwargs.
+                        let takes_kwrest = defs.iter().any(|class| {
+                            class.methods.iter().any(|m| {
+                                m.name.as_str() == "initialize"
+                                    && m.receiver == crate::dialect::MethodReceiver::Instance
+                                    && m.params.iter().any(|p| p.from_kwrest || (p.keyword && p.rest))
+                            })
+                        });
+                        if !takes_kwrest
+                            && let Some(info) = classes.get_mut(*name)
+                        {
+                            info.keyword_struct = true;
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
-                // Not the struct's constructor any more: a subclass's own `initialize` (campfire's `Sound::Image`) decides what `new` takes.
-                if class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
-                    break;
-                }
-                current = class.parent.as_ref().and_then(|p| by_name.get(p).copied());
+                current = defs.iter().find_map(|class| class.parent.as_ref());
             }
         }
         // Not wholly the app's: declaring a constant an unmodeled gem defines reopens it.
@@ -2689,7 +2745,16 @@ impl Analyzer {
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
             for (name, value) in &lc.constants {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
-                let id = declaration_id(name, value);
+                let id = declaration_id(name, value).or_else(|| {
+                    matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }))
+                        .then(|| {
+                            rubydex::model::ids::declaration_id_from_lookup_name(&format!(
+                                "{}::{}",
+                                owner.0.as_str(),
+                                name.as_str()
+                            ))
+                        })
+                });
                 entries.push((self_ty, name.clone(), id, value.clone(), true));
             }
         }
@@ -5507,6 +5572,28 @@ impl Analyzer {
             }
             self.body_typer().analyze_expr(&mut view.body, &view_ctx);
         };
+        // A local a render passes is that local, even where no site types
+        // it: Rails mixes the view context's readers beneath a template's
+        // locals. Left unbound, a partial's `request` typed as the helper's
+        // `ActionDispatch::Request`, and the rounds below handed that on as
+        // a known type whenever one partial forwarded `request:` to another.
+        // Bound untyped until a call site types it.
+        {
+            let mut passed: HashMap<Symbol, HashMap<Symbol, Ty>> = HashMap::default();
+            for view in app.views.iter() {
+                extract_partial_render_sites(&view.body, &view.name, &mut passed, &mut Vec::new());
+            }
+            for (partial, locals) in passed {
+                if !is_partial_view_name(&partial) {
+                    continue;
+                }
+                for local in locals.into_keys() {
+                    if matches!(local.as_str(), "request" | "params" | "session" | "cookies" | "flash" | "controller") {
+                        partial_locals_by_name.entry(partial.clone()).or_default().entry(local).or_insert(Ty::Untyped);
+                    }
+                }
+            }
+        }
         // Each partial types against the registry and the seeds above alone, so the partials are typed side by side.
         let mut partials: Vec<&mut crate::dialect::View> = app.views.iter_mut().filter(|view| is_partial_view_name(&view.name)).collect();
         parallel::map(&mut partials, |view| type_partial(view, &partial_locals_by_name));
@@ -5569,7 +5656,6 @@ impl Analyzer {
                 type_partial(view, &partial_locals_by_name)
             });
         }
-
         // Record the render-site local types on the App. They already
         // seeded each partial's body typing above; persisting them is
         // what lets the view LOWERER stamp the same fact into the
@@ -8494,10 +8580,17 @@ impl Analyzer {
                     // `StoriesPaginator.new(scope, …)` passed a typed
                     // `Relation[Story]` and the paginator's `@scope`
                     // still answered `Array[untyped]` to every caller.
-                    // Only a CONSTANT receiver: an instance answering
-                    // `new` is some other method entirely.
+                    // A CONSTANT receiver, or the class itself: a bare
+                    // `new(…)` / `self.new(…)` in a class method (a value
+                    // object's own `def self.parse = new(…)` factory) is the
+                    // same `Class#new`. An instance answering `new` is some
+                    // other method entirely, and a module has no constructor.
+                    let class_side_new = class_body
+                        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                        && self_class.is_some_and(|id| self.classes.get(id).is_some_and(|c| !c.is_module));
                     let record_initialize = method.as_str() == "new"
-                        && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }));
+                        && (class_side_new
+                            || recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. })));
                     let sent = match args.first().map(|a| &*a.node) {
                         Some(ExprNode::Lit { value: Literal::Sym { value } })
                             if matches!(method.as_str(), "send" | "__send__" | "public_send") =>

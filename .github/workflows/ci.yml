@@ -645,7 +645,7 @@ jobs:
           packages: libvips42 imagemagick
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
-          gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn
+          gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn net-ssh ed25519 bcrypt_pbkdf
           # net-smtp: the emitted ActionMailer's `:smtp` delivery (tests/emit_and_run/action_mailer_smtp.rs); a bundled gem the hosted Ruby leaves out.
           gem install --no-document net-smtp
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
@@ -4723,10 +4723,57 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Not left to Full validation: Campfire's build is advisory there, and a pin that broke it was found by people reading red jobs hours later (850ed611, #3074's successor).
+  spinel-roll-campfire:
+    name: spinel-roll (Campfire build)
+    needs: [plan, build-roundhouse, spinel-build, spinel-build-baseline]
+    if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' && needs.build-roundhouse.outputs.roundhouse-bin-artifact-id != '' && needs.spinel-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    # Two builds of up to 50 minutes when the candidate's fails, and apt before them.
+    timeout-minutes: 130
+    env:
+      MAKEFLAGS: "-j4"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: roundhouse-debug-bin
+          path: roundhouse-debug-bin
+      - *stage-roundhouse-debug-bin
+      - uses: actions/download-artifact@v8
+        with:
+          name: spinel-dist
+          path: spinel-dist
+      - uses: actions/download-artifact@v8
+        # Not fatal: without the pinned compiler a failure on the candidate is reported as undecided, not lost.
+        continue-on-error: true
+        with:
+          name: spinel-dist-baseline
+          path: spinel-dist-baseline
+      - name: System libvips + libsqlite3-dev + libjemalloc-dev
+        timeout-minutes: 20
+        uses: ./.github/actions/ci-apt-install-cached
+        with:
+          packages: libvips-dev libsqlite3-dev libjemalloc-dev sqlite3
+      - name: Fetch pinned once-campfire
+        timeout-minutes: 5
+        run: |
+          curl -fsSL "https://codeload.github.com/basecamp/once-campfire/tar.gz/${CAMPFIRE_SHA}" -o /tmp/campfire.tar.gz
+          mkdir -p /tmp/campfire && tar -xzf /tmp/campfire.tar.gz -C /tmp/campfire --strip-components=1
+      - name: Build Campfire with the candidate, and with the pinned Spinel if that fails
+        run: scripts/ci-spinel-roll-campfire.sh /tmp/campfire "$PWD/spinel-dist" "$PWD/spinel-dist-baseline" "$RUNNER_TEMP/spinel-roll-campfire"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: spinel-roll-campfire
+          path: ${{ runner.temp }}/spinel-roll-campfire
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Not the lanes' own results: a test that fails on both revisions must not hold the pin.
   spinel-roll-verdict:
     name: spinel-roll (verdict)
-    needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare, spinel-roll-work]
+    needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare, spinel-roll-work, spinel-roll-campfire]
     if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -4752,7 +4799,7 @@ jobs:
           python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 7 \
             --framework-shards "$FRAMEWORK_SHARDS" --candidate "$CANDIDATE" --baseline "$BASELINE" \
             --lane "spinel-build=$BUILD" --lane "spinel-build (pinned compiler)=$BUILD_BASELINE" --lane "spinel-compare=$COMPARE" \
-            --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"
+            --campfire --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: spinel-roll-verdict
@@ -5143,7 +5190,7 @@ jobs:
   # Informational validation summary; no branch-protection or merge policy.
   ci-summary:
     name: CI summary
-    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-verdict, spinel-objects]
+    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-campfire, spinel-roll-verdict, spinel-objects]
     # Report selected failures and expected skips; stop on workflow cancellation.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest

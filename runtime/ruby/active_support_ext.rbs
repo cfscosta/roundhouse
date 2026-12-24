@@ -109,6 +109,7 @@ module ActiveSupport
   def self.extract_options!: (untyped list) -> Hash[untyped, untyped]
   def self.compact_blank: (untyped value) -> untyped
   def self.pluck_param: (untyped list, *(Symbol | String | Integer) keys) -> Array[untyped]
+  def self.param_item: (untyped element, Symbol | String | Integer key) -> untyped
   def self.pluck: (untyped list, *(Symbol | String | Integer) keys) -> Array[untyped]
   def self.array_from: (untyped list, Integer position) -> untyped
   def self.array_to: (untyped list, Integer position) -> untyped

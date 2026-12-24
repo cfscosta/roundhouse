@@ -1620,9 +1620,16 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1360 with `pick`, `indent`, `advance_time` and the quarter and weekday readers (active_support_ext.rb).
     // MEASURED 1378 with `Params.indifferent_merge` and its siblings (+18, in params.rb): Parameters hold values of any
     // class, under a String or a Symbol, as `indifferent_read` beside them reads. The ceiling is the measure.
+<<<<<<< HEAD
     // MEASURED 1393 with `compact_blank` and `pluck_param` on a request parameter (+15, in active_support_ext.rb): it is an
     // Array or a Hash of whatever the request held, as `pluck`'s list beside them is.
     const CEILING: usize = 1393;
+||||||| 6cfbc698152
+    const CEILING: usize = 1378;
+=======
+    // MEASURED 1380 with `temporal_attr` (+2, view_helpers.rb): a field's value is a date, a time or a column's text.
+    const CEILING: usize = 1380;
+>>>>>>> origin/main
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
