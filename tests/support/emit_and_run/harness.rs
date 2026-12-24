@@ -1665,6 +1665,12 @@ pub mod bundle {
             .collect()
     }
 
+    /// The end of what a refused build printed, its warnings aside, on one line.
+    pub fn last_lines(output: &str) -> String {
+        let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("warning:")).collect();
+        lines[lines.len().saturating_sub(3)..].join(" | ").chars().take(400).collect()
+    }
+
     /// Whether a refusal names a file the case writes or the test it runs.
     pub fn refusal_names(lines: &[&str], paths: &[&str], script: &str) -> bool {
         let test = Path::new(script).file_stem().filter(|_| script.ends_with("_test.rb")).map(|stem| {
@@ -1729,7 +1735,7 @@ pub mod bundle {
         let _ = std::fs::write(emitted.join("compile.stderr"), &compiled.stderr);
         if !compiled.status.success() {
             remove_scratch(&emitted);
-            return Built::Refused(String::from_utf8_lossy(&compiled.stderr).into_owned());
+            return Built::Refused(format!("{}\n{}", String::from_utf8_lossy(&compiled.stderr), compiled.status));
         }
         Built::Tree(emitted)
     }
@@ -1916,6 +1922,11 @@ pub mod bundle {
                 return build_apart(&cases, apart, out, name, manifest, seconds);
             }
         }
+        // Not only the lines `cases_refused` shows: a compiler that was killed prints no error, and this said nothing of why.
+        let why = match &built {
+            Built::Refused(output) => last_lines(output),
+            _ => "no build to show for it".to_string(),
+        };
         if let Built::Tree(tree) = built {
             let dest = out.join(name);
             let _ = std::fs::remove_dir_all(&dest);
@@ -1929,7 +1940,7 @@ pub mod bundle {
             eprintln!("spinel bundle {name}: {} cases", cases.len());
             return;
         }
-        eprintln!("spinel bundle {name}: {} cases do not combine; halving", cases.len());
+        eprintln!("spinel bundle {name}: {} cases do not combine; halving ({why})", cases.len());
         let mid = cases.len() / 2;
         let (a, b) = cases.split_at(mid);
         build_split(a.to_vec(), out, &format!("{name}a"), manifest, seconds);

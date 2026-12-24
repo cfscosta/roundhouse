@@ -2377,6 +2377,21 @@ class Results(unittest.TestCase):
         self.assertLess(few, most)
         self.assertEqual(beside(5000)[0], 0)
 
+    def test_a_test_the_kept_seconds_lack_takes_the_committed_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kept, committed = Path(tmp) / "kept.json", Path(tmp) / "committed.json"
+            committed.write_text(json.dumps({"framework": {"a": 900, "b": 50}, "toolchain": {"t": 70}}))
+            self.assertEqual(
+                ci.spinel_timings_over_committed(kept, committed), {"framework": {"a": 900, "b": 50}, "toolchain": {"t": 70}}
+            )
+            kept.write_text(json.dumps({"framework": {"b": 60, "c": 5}}))
+            self.assertEqual(
+                ci.spinel_timings_over_committed(kept, committed), {"framework": {"a": 900, "b": 60, "c": 5}, "toolchain": {"t": 70}}
+            )
+        seeds = ci.spinel_timings_over_committed("missing")
+        self.assertGreater(len(seeds["framework"]), 90)
+        self.assertGreater(len(seeds["toolchain"]), 250)
+
     def test_missing_timings_keep_the_fixed_budgets(self):
         tests = [f"t{i:02}" for i in range(40)] + list(ci.SPINEL_TOOLCHAIN_SECONDS)
         for raw in ["", "not json", "[]", '{"framework": [], "toolchain": "slow"}']:

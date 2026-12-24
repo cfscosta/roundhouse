@@ -504,3 +504,10 @@ mod objects {
         assert_eq!(here, key("rev-a", &there, f.compiler(), &[]).unwrap());
     }
 }
+
+#[test]
+fn a_build_that_does_not_combine_says_how_it_ended() {
+    let killed = "a.rb:1: warning: --rbs: ignored\n\nspinel: compiling\nsignal: 9 (SIGKILL)";
+    assert_eq!(emit_and_run::bundle::last_lines(killed), "spinel: compiling | signal: 9 (SIGKILL)");
+    assert_eq!(emit_and_run::bundle::last_lines(""), "");
+}
