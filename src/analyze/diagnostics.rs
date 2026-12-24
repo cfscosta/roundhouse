@@ -95,7 +95,8 @@ fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
     fn given_builder(options: &Expr) -> Option<&Expr> {
         match &*options.node {
             ExprNode::KeywordSplat { value } => given_builder(value),
-            ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| match &*k.node {
+            // The last of two `builder:` keys is the Hash's.
+            ExprNode::Hash { entries, .. } => entries.iter().rev().find_map(|(k, v)| match &*k.node {
                 ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "builder" => Some(v),
                 _ => None,
             }),
@@ -116,6 +117,8 @@ fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
         if let ExprNode::Send { recv, method, args, .. } = &*expr.node
             && matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields")
             && on_a_form(recv)
+            // An app's own `fields` is no form's.
+            && !(recv.is_none() && (app.helper_method_index.contains_key(method) || app.view_visible_controller_methods.contains(method)))
         {
             for arg in args {
                 let chosen = given_builder(arg).filter(|v| !matches!(&*v.node, ExprNode::Const { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil }));

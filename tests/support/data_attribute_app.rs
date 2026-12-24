@@ -63,7 +63,7 @@ const VIEW: &str = r##"[0]<%= tag.div data: { c: [1, 2] } %>
 [50]<%= link_to("/") { nil } %>
 [51]<%= tag.p { @article.title.present? && true } %>
 [52]<%= tag.p { @article.title.presence || tag.i("x") } %>
-[53]<%= tag.div data: { on: Date.new(2020, 1, 2), at: Time.utc(2020, 1, 2, 3, 4, 5), span: 1..3, n: 1.5, y: true } %>
+[53]<%= tag.div data: { on: Date.new(2020, 1, 2), at: Time.utc(2020, 1, 2, 3, 4, 5), span: 1..3, text: ("a\\b".."z<"), n: 1.5, y: true } %>
 [54]<%= tag.div "data-on": Date.new(2020, 1, 2) %>
 [55]<%= tag.div data: { "foo bar" => @article.title, "a<b" => "x" } %>
 [56]<%= tag.div data: { "caf\u00e9" => "ok" } %>
@@ -137,7 +137,7 @@ x</textarea>
 [50]<a href="/"></a>
 [51]<p></p>
 [52]<p>&lt;i&gt;abc&lt;/i&gt;</p>
-[53]<div data-on="&quot;2020-01-02&quot;" data-at="&quot;2020-01-02T03:04:05.000Z&quot;" data-span="&quot;1..3&quot;" data-n="1.5" data-y="true"></div>
+[53]<div data-on="&quot;2020-01-02&quot;" data-at="&quot;2020-01-02T03:04:05.000Z&quot;" data-span="&quot;1..3&quot;" data-text="&quot;a\\b..z\u003c&quot;" data-n="1.5" data-y="true"></div>
 [54]<div data-on="2020-01-02"></div>
 [55]<div data-foo_bar="&lt;i&gt;abc&lt;/i&gt;" data-a_b="x"></div>
 [56]<div data-café="ok"></div>
