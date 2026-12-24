@@ -11,7 +11,7 @@
 //! It stands beside those lists and points at their items by span. A pass that
 //! drops an item has nothing to keep in step, as it is not asked for. One that
 //! adds an item calls [`record`], or [`record_at`] for what an `include`
-//! brought. Left unrecorded, the item is placed by its own offset, wrong for
+//! brought, or [`record_before`] for what runs ahead of another statement. Left unrecorded, the item is placed by its own offset, wrong for
 //! one another file wrote; the `emit_and_run` harness fails on it
 //! ([`unrecorded`]). A class a pass puts together may have no list, and is
 //! ordered by offsets alone.
@@ -62,17 +62,22 @@ pub fn insert(ran: &mut Vec<BodyStatement>, late: Vec<BodyStatement>) {
     }
 }
 
-/// What ran on a model, whose body is in order already. What its Concerns'
-/// blocks gave it stands after the `include`.
+/// The expression the list knows a statement by: a constant is its value.
+fn statement_of(expr: &Expr) -> &Expr {
+    match &*expr.node {
+        ExprNode::Assign { target: LValue::Const { .. }, value } => value,
+        _ => expr,
+    }
+}
+
+/// What ran on a model: its body, which is in run order already. What a
+/// Concern's block or a macro gave it stands after the `include` or call.
 pub fn of_model(model: &Model) -> Vec<BodyStatement> {
     let mut at = 0;
     let items = model.body.iter().map(|item| match item {
         ModelBodyItem::Method { method, .. } => (method.name_span, None),
         ModelBodyItem::Unknown { expr, .. } => {
-            let statement = match &*expr.node {
-                ExprNode::Assign { target: LValue::Const { .. }, value } => value,
-                _ => expr,
-            };
+            let statement = statement_of(expr);
             (statement.span, statement.cold().macro_step)
         }
         _ => (item.span(), None),
@@ -80,13 +85,9 @@ pub fn of_model(model: &Model) -> Vec<BodyStatement> {
     let mut ran: Vec<BodyStatement> = Vec::new();
     for (span, step) in items.filter(|(span, _)| !span.is_synthetic()) {
         let own = step.map_or(span, |step| step.at);
-        if own.file == model.span.file && own.start < at {
-            // A macro call's own argument, which Ruby evaluates ahead of all the call runs.
-            insert(&mut ran, vec![BodyStatement { span, step, at: own.start }]);
-            continue;
-        }
+        // One written above where the body has come to is what an `include` or a call ran there.
         if own.file == model.span.file {
-            at = own.start;
+            at = at.max(own.start);
         }
         ran.push(BodyStatement { span, step, at });
     }
@@ -121,10 +122,18 @@ impl ClassBody<'_> {
 
     /// The same for a statement, which a macro's call may have run.
     pub fn place_of(&self, statement: &Expr) -> BodyPlace {
+        let statement = statement_of(statement);
         match statement.cold().macro_step {
             Some(step) => self.find(statement.span, Some(step)).unwrap_or_else(|| self.place(step.at)),
             None => self.place(statement.span),
         }
+    }
+
+    /// Whether `a` runs no later than `b`; none when the list has not both,
+    /// and two files wrote them.
+    pub fn runs_by(&self, a: &Expr, b: &Expr) -> Option<bool> {
+        let (first, second) = (self.place_of(a), self.place_of(b));
+        ((first.listed && second.listed) || a.span.file == b.span.file).then(|| first <= second)
     }
 
     /// Where the class's own statement at `offset` runs; with none there,
@@ -160,6 +169,15 @@ pub fn record(lc: &mut LibraryClass) {
 pub fn record_at(lc: &mut LibraryClass, at: u32) {
     let late = unrecorded(lc).map(|(_, s)| BodyStatement { at, ..s }).collect();
     insert(&mut lc.ran, late);
+}
+
+/// The same for what runs right ahead of `next`, a statement `lc` has, and
+/// where `next` does, whichever file wrote it.
+pub fn record_before(lc: &mut LibraryClass, next: Span) {
+    let Some(index) = lc.ran.iter().position(|s| s.span == next) else { return record(lc) };
+    let at = lc.ran[index].at;
+    let late: Vec<_> = unrecorded(lc).map(|(_, s)| BodyStatement { at, ..s }).collect();
+    lc.ran.splice(index..index, late);
 }
 
 /// What `lc` holds and `ran` does not have, with its kind. Not what no source

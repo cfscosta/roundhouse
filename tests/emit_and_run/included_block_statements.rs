@@ -325,11 +325,11 @@ fn an_alias_reads_the_method_its_name_has_there() {
     }
 }
 
-/// A plain module answers no `before_action`, so the guarded call runs nothing there; it answers `include`, whose
-/// statement is one the output lacks.
+/// A plain module answers no `before_action`, so the guarded call runs nothing there; it answers `include`
+/// and `autoload`, whose statements the output lacks.
 #[test]
 fn a_guard_a_plain_module_does_not_pass_leaves_nothing_out() {
-    for (guarded, dropped) in [("before_action :check if respond_to?(:before_action)", false), ("include Rest.new if respond_to?(:include)", true)] {
+    for (guarded, dropped) in [("before_action :check if respond_to?(:before_action)", false), ("include Rest.new if respond_to?(:include)", true), ("autoload :Rest, \"rest\" if respond_to?(:autoload)", true)] {
         let errors = emit_and_run::empty_app()
             .write("app/models/rest.rb", "class Rest < Module\nend\n")
             .write("app/models/concerns/guarded.rb", &concern("Guarded", &format!("  included do\n    {guarded}\n  end\n")))
@@ -350,4 +350,31 @@ fn a_block_takes_its_steps_in_order() {
         .write("app/models/host.rb", "class Host\n  def value\n    :original\n  end\n\n  def other\n    :other\n  end\n\n  include Stepped\nend\n")
         .run_ruby("host = Host.new\ngot = [host.before, host.between, host.after, host.value, Host.unit]\nraise got.inspect unless got == [:original, nil, :other, :other, 7]\nputs \"ok\"\n")
         .assert_passes();
+}
+
+/// A Concern nested in the model that includes it runs its block at the `include`, after what the model wrote above.
+#[test]
+fn a_nested_concerns_block_runs_after_the_models_statements_above_the_include() {
+    let nested = "  module Counted\n    extend ActiveSupport::Concern\n\n    included do\n      @count = 10\n    end\n  end\n\n";
+    for (body, want) in [("  @count = 1\n  include Counted\n", 10), ("  include Counted\n  @count = 1\n", 1)] {
+        emit_and_run::real_blog()
+            .write("app/models/tally.rb", &format!("class Tally < ApplicationRecord\n  self.table_name = \"articles\"\n\n{nested}{body}\n  def self.count_now\n    @count\n  end\nend\n"))
+            .run_ruby(&format!("raise Tally.count_now.inspect unless Tally.count_now == {want}\nputs \"ok\"\n"))
+            .assert_passes();
+    }
+}
+
+/// `delegate(*Registry.defaults.keys, …)` reads the names at the `include`, however long either file is above it.
+#[test]
+fn a_blocks_delegate_reads_its_names_at_the_include() {
+    let filler = "  # Moves what is below it down the file.\n".repeat(20);
+    for (in_concern, in_class) in [("", ""), (filler.as_str(), ""), ("", filler.as_str())] {
+        emit_and_run::empty_app()
+            .write("app/models/registry.rb", "class Registry\n  def self.log\n    @log ||= []\n  end\n\n  def self.defaults(extra = log.push(:read))\n    { name: 1 }\n  end\nend\n")
+            .write("app/models/source.rb", "class Source\n  def name\n    \"n\"\n  end\nend\n")
+            .write("app/models/concerns/carried.rb", &concern("Carried", &format!("{in_concern}  included do\n    delegate(*Registry.defaults.keys, to: :source)\n  end\n")))
+            .write("app/models/holder.rb", &format!("class Holder\n{in_class}  @above = Registry.log.size\n  include Carried\n  @below = Registry.log.size\n\n  def self.seen\n    [@above, @below]\n  end\n\n  def source\n    Source.new\n  end\nend\n"))
+            .run_ruby("got = [Holder.seen, Holder.new.name]\nraise got.inspect unless got == [[0, 1], \"n\"]\nputs \"ok\"\n")
+            .assert_passes();
+    }
 }
