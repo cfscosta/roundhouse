@@ -96,6 +96,8 @@ mod scheduled_jobs;
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/broadcasts_to_record.rs"]
+mod broadcasts_to_record;
 #[path = "emit_and_run/grouped_aggregates.rs"]
 mod grouped_aggregates;
 #[path = "support/form_choice_fields_app.rs"]
