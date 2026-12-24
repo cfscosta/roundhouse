@@ -1654,7 +1654,9 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
                 rb.content.push_str(
                     "\nmodule RouteHelpers\n\
                      \x20\x20def self._append_extra_query(path, extra, handle_anchor)\n\
-                     \x20\x20\x20\x20return path if extra.nil? || extra.empty?\n\
+                     \x20\x20\x20\x20return path if extra.nil?\n\
+                     \x20\x20\x20\x20raise ArgumentError, \"wrong number of arguments\" unless extra.is_a?(Hash)\n\
+                     \x20\x20\x20\x20return path if extra.empty?\n\
                      \x20\x20\x20\x20anchor_val = nil\n\
                      \x20\x20\x20\x20filtered = {}\n\
                      \x20\x20\x20\x20extra.each do |k, v|\n\

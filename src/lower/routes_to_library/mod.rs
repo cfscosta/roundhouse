@@ -2768,9 +2768,17 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
     out
 }
 
-/// On CRuby, accept arbitrary extra keyword query options (`**__rh_extra`) on
-/// every generated route helper so dynamic callers and tests passing query keys
-/// unseen by the static survey still work like Rails' route helpers.
+/// On CRuby, accept arbitrary extra keyword query options on every generated
+/// route helper so dynamic callers and tests passing query keys unseen by the
+/// static survey still work like Rails' route helpers.
+///
+/// When all preceding parameters are required positional parameters (~95% of
+/// routes), append an optional positional `__rh_extra = nil` instead of
+/// `**__rh_extra`: Ruby packs trailing keyword arguments into `__rh_extra` when
+/// passed, and leaves `__rh_extra` as `nil` with zero `Hash` allocation when
+/// omitted. When optional positional or explicit keyword parameters precede it,
+/// keep `**__rh_extra` so argument binding stays exact, and skip calling
+/// `_append_extra_query` when empty.
 fn append_cruby_extra_query(
     path: Expr,
     params: &mut Vec<Param>,
@@ -2781,32 +2789,63 @@ fn append_cruby_extra_query(
     if params.iter().any(|p| p.name == extra_sym || (p.keyword && p.rest)) {
         return path;
     }
-    params.push(Param {
-        name: extra_sym.clone(),
-        default: None,
-        keyword: true,
-        rest: true,
-        forwarding: false,
-        from_keyword: false,
-        from_kwrest: false,
-    });
-    with_ty(
+    let all_required_positional = params.iter().all(|p| !p.keyword && !p.rest && p.default.is_none());
+    let span = Span::synthetic();
+    if all_required_positional {
+        params.push(Param {
+            name: extra_sym.clone(),
+            default: Some(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil })),
+            keyword: false,
+            rest: false,
+            forwarding: false,
+            from_keyword: false,
+            from_kwrest: false,
+        });
+    } else {
+        params.push(Param {
+            name: extra_sym.clone(),
+            default: None,
+            keyword: true,
+            rest: true,
+            forwarding: false,
+            from_keyword: false,
+            from_kwrest: false,
+        });
+    }
+    let path_sym = Symbol::from("__rh_path");
+    let path_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: path_sym.clone() });
+    let extra_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: extra_sym });
+    let bind_path = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: path_sym },
+            value: path,
+        },
+    );
+    let skip_cond = Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(extra_var.clone()),
+            method: Symbol::from(if all_required_positional { "nil?" } else { "empty?" }),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let append_call = with_ty(
         Expr::new(
-            Span::synthetic(),
+            span,
             ExprNode::Send {
                 recv: Some(Expr::new(
-                    Span::synthetic(),
+                    span,
                     ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] },
                 )),
                 method: Symbol::from("_append_extra_query"),
                 args: vec![
-                    path,
+                    path_var.clone(),
+                    extra_var,
                     Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Var { id: crate::ident::VarId(0), name: extra_sym },
-                    ),
-                    Expr::new(
-                        Span::synthetic(),
+                        span,
                         ExprNode::Lit { value: crate::expr::Literal::Bool { value: handle_anchor } },
                     ),
                 ],
@@ -2815,7 +2854,19 @@ fn append_cruby_extra_query(
             },
         ),
         Ty::Str,
-    )
+    );
+    let choose = with_ty(
+        Expr::new(
+            span,
+            ExprNode::If {
+                cond: skip_cond,
+                then_branch: path_var,
+                else_branch: append_call,
+            },
+        ),
+        Ty::Str,
+    );
+    with_ty(Expr::new(span, ExprNode::Seq { exprs: vec![bind_path, choose] }), Ty::Str)
 }
 
 /// Append `#tag` for the `anchor:` a call site passes, skipping it when

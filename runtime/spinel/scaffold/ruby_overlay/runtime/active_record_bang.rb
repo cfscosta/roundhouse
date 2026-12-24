@@ -15,6 +15,51 @@ end
 
 module ActiveRecord
   class Base
+    EMPTY_SCHEMA_SYMBOLS = [].freeze
+    EMPTY_SCHEMA_HASH = {}.freeze
+
+    def self.schema_coded_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_enum_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_uuid_query_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_json_coder_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_column_types
+      EMPTY_SCHEMA_HASH
+    end
+
+    def self.schema_integer_query_limits
+      EMPTY_SCHEMA_HASH
+    end
+
+    def self._rh_assoc_proxy_slots(name)
+      cache = (@_rh_assoc_slots ||= {})
+      slots = cache[name]
+      return slots unless slots.nil?
+      sname = name.to_s
+      # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
+      slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
+        attr = sname.delete_prefix("rich_text_")
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname].freeze
+      elsif method_defined?(:"rich_text_#{sname}_loaded?")
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}"].freeze
+      else
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname].freeze
+      end
+      key = name.is_a?(Symbol) ? name : -sname
+      cache[key] = slots
+    end
+
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
@@ -1735,8 +1780,10 @@ module ActiveRecord
     class AssociationProxy
       def initialize(owner, name)
         @owner = owner
-        @name = name.to_s
-        @loaded_ivar, @cache_ivar, @reader_name = resolve_slots(@owner, @name)
+        slots = owner.class._rh_assoc_proxy_slots(name)
+        @loaded_ivar = slots[0]
+        @cache_ivar = slots[1]
+        @reader_name = slots[2]
       end
 
       def loaded?
@@ -1760,19 +1807,6 @@ module ActiveRecord
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
         nil
-      end
-
-      private
-
-      def resolve_slots(owner, name)
-        # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
-        if name.start_with?("rich_text_") && owner.class.method_defined?(:"#{name}_loaded?")
-          attr = name.delete_prefix("rich_text_")
-          return [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", name]
-        elsif owner.class.method_defined?(:"rich_text_#{name}_loaded?")
-          return [:"@__rich_text_#{name}_loaded", :"@__rich_text_#{name}", "rich_text_#{name}"]
-        end
-        [:"@#{name}_loaded", :"@#{name}_cache", name]
       end
     end
   end
@@ -1978,6 +2012,11 @@ if defined?(ActiveSupport)
   end
 
   module ActiveSupport
+    # Store non-UTC explicit zones for Time objects in a WeakMap instead of
+    # attaching ivars to `Time` instances (which allocates a `FL_EXIVAR` global
+    # side-table slot on every hydrated timestamp).
+    RH_TIME_ZONES = ObjectSpace::WeakMap.new
+
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
       guess = Time.utc(y, mo, d, h, mi, s).to_i
       epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
@@ -2003,18 +2042,14 @@ if defined?(ActiveSupport)
 
     def self.present_in_zone(t, zone)
       if ActiveSupport::JSON.utc_zone_name?(zone.name)
-        if t.utc? &&
-           t.instance_variable_defined?(:@__rh_zone) &&
-           t.instance_variable_get(:@__rh_zone).equal?(zone) &&
-           t.instance_variable_defined?(:@__rh_time_zone_name) &&
-           t.instance_variable_get(:@__rh_time_zone_name) == zone.name
-          return t
-        end
-        res = t.getutc
-      else
-        res = t.getlocal(zone.offset_at(t.to_i))
+        res = t.utc? ? (t.frozen? ? t.dup : t) : t.getutc
+        RH_TIME_ZONES[res] = zone if zone.name != "UTC"
+        return res
       end
-      res.instance_variable_set(:@__rh_zone, zone) unless res.frozen?
+      existing = RH_TIME_ZONES[t]
+      return (t.frozen? ? t.dup : t) if existing.equal?(zone) && t.utc_offset == zone.offset_at(t.to_i)
+      res = t.getlocal(zone.offset_at(t.to_i))
+      RH_TIME_ZONES[res] = zone
       res
     end
 
@@ -2022,14 +2057,16 @@ if defined?(ActiveSupport)
       return nil if t.nil?
       zone = current_zone
       return t.getlocal if zone.nil?
-      if ActiveSupport::JSON.utc_zone_name?(zone.name) && t.utc? &&
-         t.instance_variable_defined?(:@__rh_zone) &&
-         t.instance_variable_get(:@__rh_zone).equal?(zone) &&
-         t.instance_variable_defined?(:@__rh_time_zone_name) &&
-         t.instance_variable_get(:@__rh_time_zone_name) == zone.name
-        return t
+      if ActiveSupport::JSON.utc_zone_name?(zone.name)
+        res = t.utc? ? (t.frozen? ? t.dup : t) : t.getutc
+        RH_TIME_ZONES[res] = zone if zone.name != "UTC"
+        return res
       end
-      present_in_zone(t, zone)
+      existing = RH_TIME_ZONES[t]
+      return (t.frozen? ? t.dup : t) if existing.equal?(zone) && t.utc_offset == zone.offset_at(t.to_i)
+      res = t.getlocal(zone.offset_at(t.to_i))
+      RH_TIME_ZONES[res] = zone
+      res
     end
 
     def self.in_time_zone(t, zone)
@@ -2047,7 +2084,8 @@ if defined?(ActiveSupport)
     end
 
     def self.time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
-      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      zone = RH_TIME_ZONES[t]
+      zone = find_zone!(zone) if zone.is_a?(String)
       return local_time_in_zone(zone, y, mo, d, h, mi, s, nsec) unless zone.nil?
       if t.utc?
         return Time.at(Time.utc(y, mo, d, h, mi, s).to_i, nsec, :nsec).getutc
@@ -2066,7 +2104,8 @@ if defined?(ActiveSupport)
     def self.elapsed(t, seconds)
       return t if seconds == 0
       moved = t + seconds
-      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      zone = RH_TIME_ZONES[t]
+      zone = find_zone!(zone) if zone.is_a?(String)
       return present_in_zone(moved, zone) unless zone.nil?
       zone = current_zone
       return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
@@ -2176,7 +2215,9 @@ if defined?(ActiveSupport)
       def local(*args)
         res = super
         data = instance_variable_get(:@data)
-        res.instance_variable_set(:@__rh_zone, data) if res.is_a?(Time) && !res.frozen? && data
+        if res.is_a?(Time) && data && !ActiveSupport::JSON.utc_zone_name?(data.name)
+          ActiveSupport::RH_TIME_ZONES[res] = data
+        end
         res
       end
     end
@@ -2397,6 +2438,11 @@ module ActiveRecord
     @__rh_prepend_epoch = 0
 
     class << self
+      def method_added(method_name)
+        @_rh_assoc_slots = nil if instance_variable_defined?(:@_rh_assoc_slots)
+        super
+      end
+
       def _rh_prepend_epoch
         ActiveRecord::Base.instance_variable_get(:@__rh_prepend_epoch)
       end

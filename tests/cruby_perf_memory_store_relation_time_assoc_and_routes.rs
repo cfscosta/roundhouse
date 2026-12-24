@@ -1,0 +1,249 @@
+//! Regression tests for CRuby performance hotpaths:
+//! 1. `Rails::MemoryStore` zero-copy frozen immutable fast-path, plain mutable
+//!    graph copy isolation (no Marshal), and Marshal fallback for ActiveRecord
+//!    models / custom classes, plus cached `false`/`nil` fidelity.
+//! 2. Frozen schema lists & schema hashes (`schema_coded_columns`,
+//!    `schema_enum_columns`, `schema_uuid_query_columns`,
+//!    `schema_json_coder_columns`, `schema_column_types`,
+//!    `schema_integer_query_limits`), O(1) `Model#[]` via `_rh_index_ivars`
+//!    (still honoring partial-select `_missing_attribute`), inline `has_many`
+//!    `CollectionProxy` fast-path (including `dup` owner isolation),
+//!    `Db._current_scopes` zero-depth fast-path (`ScopeStack`), and single-pass
+//!    `Relation#where` condition resolution.
+//! 3. `ActiveSupport.present_db` / `present_in_zone` / `time_in_zone_of` using
+//!    `WeakMap` (zero `FL_EXIVAR` ivars on `Time`) while preserving explicit
+//!    non-UTC timezone across calendar arithmetic and in-place `.utc` safety.
+//! 4. Per-class cached `AssociationProxy` slot resolution.
+//! 5. `RouteHelpers.*_path` optional `__rh_extra = nil` on required-only routes
+//!    (zero Hash allocation when omitted, kwargs & empty `**{}` parity,
+//!    `ArgumentError` on stray non-Hash positional args) while keeping
+//!    `**__rh_extra` on routes with optional/keyword parameters.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
+  create_table :groups do |t|
+    t.string :name, null: false
+  end
+  create_table :wide_items do |t|
+    t.integer :group_id, null: false
+    t.string :c1, null: false
+    t.string :c2, null: false
+    t.string :c3, null: false
+    t.string :c4, null: false
+    t.string :c5, null: false
+    t.string :c6, null: false
+    t.string :c7, null: false
+    t.string :c8, null: false
+    t.string :c9, null: false
+    t.integer :status, null: false, default: 0
+    t.datetime :occurred_at
+  end
+end
+"#;
+
+const ROUTES: &str = r#"Rails.application.routes.draw do
+  resources :groups, only: [:index, :show]
+  get "/top(/:span)", to: "groups#index", as: :top
+end
+"#;
+
+const APPLICATION_RECORD: &str =
+    "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
+
+const GROUP_MODEL: &str = r#"class Group < ApplicationRecord
+  has_many :wide_items
+end
+"#;
+
+const WIDE_ITEM_MODEL: &str = r#"class WideItem < ApplicationRecord
+  belongs_to :group
+  enum :status, { draft: 0, live: 1 }
+end
+"#;
+
+const GROUPS_CONTROLLER: &str = r##"class GroupsController < ApplicationController
+  def index
+    render plain: "#{groups_path}|#{group_path(1)}|#{top_path}"
+  end
+
+  def show
+    render plain: group_path(params[:id])
+  end
+end
+"##;
+
+#[test]
+fn cruby_perf_memory_store_relation_time_assoc_and_routes() {
+    let run = emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write("config/routes.rb", ROUTES)
+        .write("app/models/application_record.rb", APPLICATION_RECORD)
+        .write("app/models/group.rb", GROUP_MODEL)
+        .write("app/models/wide_item.rb", WIDE_ITEM_MODEL)
+        .write("app/controllers/groups_controller.rb", GROUPS_CONTROLLER)
+        .write(
+            "test/models/perf_phase4_test.rb",
+            r##"require "test_helper"
+
+class PerfPhase4Test < ActiveSupport::TestCase
+  test "Rails::MemoryStore zero-copy frozen fast-path, plain mutable copy isolation, and Marshal fallback" do
+    store = Rails::MemoryStore.new
+
+    # Deeply frozen graph returns exact object identity (zero-copy, zero Marshal.load)
+    frozen_payload = {
+      counts: [1, 2, 3].freeze,
+      label: "cached".freeze,
+      ts: Time.utc(2026, 6, 1, 12, 0, 0).freeze
+    }.freeze
+    marshal_loads = 0
+    orig_load = Marshal.method(:load)
+    Marshal.define_singleton_method(:load) do |*args|
+      marshal_loads += 1
+      orig_load.call(*args)
+    end
+    begin
+      store.write("frozen_key", frozen_payload)
+      hit1 = store.read("frozen_key")
+      hit2 = store.fetch("frozen_key") { raise "should not recompute" }
+      assert_same frozen_payload, hit1
+      assert_same frozen_payload, hit2
+      assert_equal 0, marshal_loads, "expected deeply frozen graph to skip Marshal.load"
+
+      # Plain mutable graph bypasses Marshal.load while preserving full mutation isolation
+      mutable_payload = { list: [10, 20], nested: { tag: +"orig" } }
+      store.write("mut_key", mutable_payload)
+      mutable_payload[:list] << 99
+      mutable_payload[:nested][:tag] << "!"
+      out1 = store.read("mut_key")
+      assert_equal [10, 20], out1[:list]
+      assert_equal "orig", out1[:nested][:tag]
+      out1[:list] << 77
+      out2 = store.read("mut_key")
+      assert_equal [10, 20], out2[:list]
+      assert_equal 0, marshal_loads, "expected plain mutable Hash/Array graph to bypass Marshal.load"
+
+      # Cached false & nil stay distinguishable from cache miss
+      store.write("false_key", false)
+      assert store.exist?("false_key")
+      assert_equal false, store.read("false_key")
+      assert_equal false, store.fetch("false_key") { :miss }
+
+      # ActiveRecord models still round-trip through Marshal
+      g = Group.create!(name: "MarshalGroup")
+      store.write("record_key", g)
+      loaded_g = store.read("record_key")
+      assert_equal g.id, loaded_g.id
+      assert_equal "MarshalGroup", loaded_g.name
+      assert_operator marshal_loads, :>=, 1
+    ensure
+      Marshal.define_singleton_method(:load, orig_load)
+    end
+  end
+
+  test "frozen schema metadata, O(1) Model#[], inline has_many proxy, ScopeStack, and single-pass where" do
+    assert WideItem.schema_coded_columns.frozen?
+    assert WideItem.schema_enum_columns.frozen?
+    assert WideItem.schema_uuid_query_columns.frozen?
+    assert WideItem.schema_json_coder_columns.frozen?
+    assert WideItem.schema_column_types.frozen?
+    assert WideItem.schema_integer_query_limits.frozen?
+    assert_same WideItem.schema_column_types, WideItem.schema_column_types
+    assert_same WideItem.schema_integer_query_limits, WideItem.schema_integer_query_limits
+    assert_same Group.schema_coded_columns, Group.schema_coded_columns
+
+    g = Group.create!(name: "G1")
+    w = WideItem.create!(
+      group: g,
+      c1: "v1", c2: "v2", c3: "v3", c4: "v4", c5: "v5",
+      c6: "v6", c7: "v7", c8: "v8", c9: "v9",
+      status: :live,
+      occurred_at: Time.utc(2026, 7, 1, 10, 0, 0)
+    )
+
+    # O(1) Model#[] reads ivars and falls through for enum/temporal/unloaded checks
+    assert WideItem.respond_to?(:_rh_index_ivars)
+    reloaded = WideItem.find(w.id)
+    assert_equal "v1", reloaded[:c1]
+    assert_equal "v9", reloaded["c9"]
+    assert_equal "live", reloaded[:status]
+    partial = WideItem.select(:id, :c1).find(w.id)
+    assert_equal "v1", partial[:c1]
+    assert_raises(ActiveModel::MissingAttributeError) { partial[:c9] }
+
+    # Inline has_many CollectionProxy fast-path preserves dup owner isolation
+    loaded_g = Group.includes(:wide_items).find(g.id)
+    proxy1 = loaded_g.wide_items
+    proxy2 = loaded_g.wide_items
+    assert_same proxy1, proxy2
+    duped_g = loaded_g.dup
+    refute_same proxy1, duped_g.wide_items
+
+    # ScopeStack keeps Db._current_scopes nil outside scoping blocks and active inside
+    assert_nil Db._current_scopes
+    WideItem.where(c1: "v1").scoping do
+      refute_nil Db._current_scopes
+      assert_equal [w.id], WideItem.pluck(:id)
+    end
+    assert_nil Db._current_scopes
+
+    # Single-pass where resolves both plain columns and belongs_to association names
+    assert_equal [w.id], WideItem.where(group_id: g.id, c1: "v1").pluck(:id)
+    assert_equal [w.id], WideItem.where(group: g, c2: "v2").pluck(:id)
+    assert_equal [w.id], WideItem.where.not(c1: "other").where(group: g).pluck(:id)
+
+    # Per-class AssociationProxy slot cache returns frozen slots across calls
+    p_a = loaded_g.association(:wide_items)
+    p_b = loaded_g.association(:wide_items)
+    assert p_a.loaded?
+    assert p_b.loaded?
+    assert_same Group._rh_assoc_proxy_slots(:wide_items), Group._rh_assoc_proxy_slots(:wide_items)
+  end
+
+  test "present_db and time_in_zone_of avoid FL_EXIVAR ivars on Time while preserving non-UTC zones" do
+    sp = ActiveSupport.find_zone!("America/Sao_Paulo")
+    utc = ActiveSupport.find_zone!("UTC")
+
+    t_utc = ActiveSupport.present_in_zone(Time.utc(2026, 6, 15, 12, 0, 0), utc)
+    assert_empty t_utc.instance_variables
+    assert t_utc.utc?
+    assert_same t_utc, ActiveSupport.present_in_zone(t_utc, utc)
+
+    t_sp = ActiveSupport.present_in_zone(Time.utc(2026, 6, 15, 12, 0, 0), sp)
+    assert_empty t_sp.instance_variables, "expected WeakMap zone storage without FL_EXIVAR ivars on Time"
+    assert_equal(-10800, t_sp.utc_offset)
+    assert_same t_sp, ActiveSupport.present_in_zone(t_sp, sp)
+    bod = ActiveSupport.beginning_of_day(t_sp)
+    assert_equal 0, bod.hour
+    assert_equal(-10800, bod.utc_offset)
+
+    # In-place .utc mutation must not trick present_in_zone into keeping wrong offset
+    mut = t_sp.dup
+    ActiveSupport::RH_TIME_ZONES[mut] = sp
+    mut.utc
+    re_sp = ActiveSupport.present_in_zone(mut, sp)
+    assert_equal(-10800, re_sp.utc_offset)
+  end
+
+  test "RouteHelpers optional __rh_extra avoids empty Hash allocation while preserving kwargs and optional routes" do
+    assert_equal "/groups", RouteHelpers.groups_path
+    assert_equal "/groups", RouteHelpers.groups_path(**{})
+    assert_equal "/groups?page=2&q=abc", RouteHelpers.groups_path(page: 2, q: "abc")
+    assert_equal "/groups/42", RouteHelpers.group_path(42)
+    assert_equal "/groups/42?tab=info#top", RouteHelpers.group_path(42, tab: "info", anchor: "top")
+    assert_raises(ArgumentError) { RouteHelpers.group_path(42, "stray-positional") }
+
+    # Route with optional positional param keeps **__rh_extra so keyword args never bind to :span
+    assert_equal "/top", RouteHelpers.top_path
+    assert_equal "/top/week", RouteHelpers.top_path("week")
+    assert_equal "/top?q=fast", RouteHelpers.top_path(q: "fast")
+    assert_equal "/top/week?q=fast", RouteHelpers.top_path("week", q: "fast")
+  end
+end
+"##,
+        )
+        .run_test("test/models/perf_phase4_test.rb");
+
+    run.assert_passes();
+}

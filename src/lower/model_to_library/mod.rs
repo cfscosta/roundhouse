@@ -1155,6 +1155,80 @@ fn wrap_has_many_returns(
             *body = make_proxy(inner);
         }
     }
+
+    // Inline fast-path: once a preloaded/loaded `has_many` cache slot already
+    // holds a `CollectionProxy`, return it directly without re-entering
+    // `ActiveRecord::Relation._association_proxy`.
+    let loaded_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from(format!("{assoc_name}_loaded")) });
+    let cache_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from(format!("{assoc_name}_cache")) });
+    let proxy_const = Expr::new(
+        Span::synthetic(),
+        ExprNode::Const {
+            path: vec![
+                Symbol::from("ActiveRecord"),
+                Symbol::from("Associations"),
+                Symbol::from("CollectionProxy"),
+            ],
+        },
+    );
+    let is_proxy = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(cache_ivar.clone()),
+            method: Symbol::from("is_a?"),
+            args: vec![proxy_const],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let owner_matches = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(cache_ivar.clone()),
+                    method: Symbol::from("_assoc_owner"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("equal?"),
+            args: vec![Expr::new(Span::synthetic(), ExprNode::SelfRef)],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let fast_guard = Expr::new(
+        Span::synthetic(),
+        ExprNode::If {
+            cond: loaded_ivar,
+            then_branch: Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: is_proxy,
+                    then_branch: Expr::new(
+                        Span::synthetic(),
+                        ExprNode::If {
+                            cond: owner_matches,
+                            then_branch: Expr::new(Span::synthetic(), ExprNode::Return { value: cache_ivar }),
+                            else_branch: nil_lit(),
+                        },
+                    ),
+                    else_branch: nil_lit(),
+                },
+            ),
+            else_branch: nil_lit(),
+        },
+    );
+    match &mut *body.node {
+        ExprNode::Seq { exprs } => exprs.insert(0, fast_guard),
+        _ => {
+            let orig = std::mem::replace(body, nil_lit());
+            *body = Expr::new(orig.span, ExprNode::Seq { exprs: vec![fast_guard, orig] });
+        }
+    }
 }
 
 /// Build a `ClassInfo` for a lowered LibraryClass — used to feed

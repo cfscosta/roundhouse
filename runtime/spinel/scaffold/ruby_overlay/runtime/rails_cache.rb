@@ -55,6 +55,27 @@ module Rails
     # Cap per-shard entries (32,768 total) so ephemeral keys (e.g., per-IP
     # rate-limit counters) cannot grow process RSS without bound.
     MAX_ENTRIES_PER_SHARD = 1024
+    # Depth cap for zero-copy immutable / plain-graph copy fast-paths; deeper or
+    # cyclic/custom graphs fall back cleanly to Marshal.
+    FAST_PATH_MAX_DEPTH = 32
+
+    # Wrapper for deeply-immutable values (primitives, frozen Strings/Times/Dates,
+    # deeply frozen plain Arrays/Hashes/Data) returned zero-copy on read.
+    class ImmutableBox
+      attr_reader :value
+      def initialize(value)
+        @value = value
+      end
+    end
+
+    # Wrapper for acyclic plain mutable Ruby graphs (Array/Hash/String/Time/Date/primitives)
+    # duplicated directly without Marshal.dump/Marshal.load overhead.
+    class CopyBox
+      attr_reader :value
+      def initialize(value)
+        @value = value
+      end
+    end
 
     def initialize
       @shards = []
@@ -169,11 +190,11 @@ module Rails
       expires_at = nil
       ttl = opts[:expires_in]
       expires_at = monotonic_now + ttl.to_f if ttl
-      # Freeze the stored String so `read_str` can hand it back without
-      # a copy. `read` still dups (decode), so an untyped caller that
-      # mutates what it fetched cannot corrupt the store — the same
-      # contract `write_str` already keeps.
-      encoded = value.is_a?(String) ? value.dup.freeze : [Marshal.dump(value)]
+      # Freeze plain Strings so `read_str` can hand them back without a copy
+      # while `read` still dups. Deeply immutable graphs avoid Marshal and
+      # read zero-copy; plain mutable graphs copy directly without Marshal;
+      # records and custom classes stay on Marshal for full fidelity.
+      encoded = encode(value)
       k = key.to_s
       s = shard_of(k)
       if opts[:unless_exist]
@@ -289,11 +310,137 @@ module Rails
       encoded
     end
 
-    # Entry = [encoded_value, expires_at_or_nil]; a Marshal'd payload is
-    # boxed in a 1-elem Array so a cached String and a Marshal String
-    # can't be confused.
+    # Entry = [encoded_value, expires_at_or_nil].
+    # - Plain String: frozen String copy (shared zero-copy by `read_str`, dup'd by `read`).
+    # - ImmutableBox: deeply frozen/primitive value returned zero-copy.
+    # - CopyBox: acyclic plain Ruby graph copied on write and on read.
+    # - 1-elem Array: Marshal'd payload for records and custom classes.
+    def encode(value)
+      return value.dup.freeze if value.instance_of?(String)
+      return ImmutableBox.new(value) if deeply_immutable?(value, 0)
+      if plain_copyable?(value, 0, nil)
+        return CopyBox.new(deep_copy_plain(value))
+      end
+      [Marshal.dump(value)]
+    end
+
     def decode(encoded)
-      encoded.is_a?(Array) ? Marshal.load(encoded[0]) : encoded.dup
+      if encoded.is_a?(ImmutableBox)
+        encoded.value
+      elsif encoded.is_a?(CopyBox)
+        deep_copy_plain(encoded.value)
+      elsif encoded.is_a?(Array)
+        Marshal.load(encoded[0])
+      else
+        encoded.dup
+      end
+    end
+
+    def deeply_immutable?(val, depth)
+      return true if val.nil? || val.equal?(true) || val.equal?(false) ||
+                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+      return false if depth >= FAST_PATH_MAX_DEPTH
+      return false unless val.frozen?
+      if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+        return true
+      end
+      if val.instance_of?(Array)
+        i = 0
+        n = val.length
+        while i < n
+          return false unless deeply_immutable?(val[i], depth + 1)
+          i += 1
+        end
+        return true
+      end
+      if val.instance_of?(Hash)
+        return false if val.compare_by_identity? || !val.default_proc.nil?
+        return false unless deeply_immutable?(val.default, depth + 1)
+        val.each do |k, v|
+          return false unless deeply_immutable?(k, depth + 1) && deeply_immutable?(v, depth + 1)
+        end
+        return true
+      end
+      if defined?(::Data) && val.is_a?(::Data)
+        val.to_h.each_value do |v|
+          return false unless deeply_immutable?(v, depth + 1)
+        end
+        return true
+      end
+      false
+    end
+
+    def plain_copyable?(val, depth, ancestors)
+      return true if val.nil? || val.equal?(true) || val.equal?(false) ||
+                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol) ||
+                     val.instance_of?(String) || val.instance_of?(Time) ||
+                     (defined?(Date) && val.instance_of?(Date))
+      return false if depth >= FAST_PATH_MAX_DEPTH
+      if val.instance_of?(Array)
+        anc = ancestors || []
+        return false if anc.any? { |a| a.equal?(val) }
+        anc.push(val)
+        i = 0
+        n = val.length
+        while i < n
+          unless plain_copyable?(val[i], depth + 1, anc)
+            anc.pop
+            return false
+          end
+          i += 1
+        end
+        anc.pop
+        return true
+      end
+      if val.instance_of?(Hash)
+        return false if val.compare_by_identity? || !val.default_proc.nil?
+        anc = ancestors || []
+        return false if anc.any? { |a| a.equal?(val) }
+        anc.push(val)
+        unless plain_copyable?(val.default, depth + 1, anc)
+          anc.pop
+          return false
+        end
+        val.each do |k, v|
+          unless plain_copyable?(k, depth + 1, anc) && plain_copyable?(v, depth + 1, anc)
+            anc.pop
+            return false
+          end
+        end
+        anc.pop
+        return true
+      end
+      false
+    end
+
+    def deep_copy_plain(val)
+      return val if val.nil? || val.equal?(true) || val.equal?(false) ||
+                    val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+      if val.instance_of?(String)
+        return val.frozen? ? val : val.dup
+      end
+      if val.instance_of?(Time)
+        return val.frozen? ? val : val.dup
+      end
+      if defined?(Date) && val.instance_of?(Date)
+        return val.frozen? ? val : val.dup
+      end
+      if val.instance_of?(Array)
+        out = Array.new(val.length)
+        i = 0
+        n = val.length
+        while i < n
+          out[i] = deep_copy_plain(val[i])
+          i += 1
+        end
+        return val.frozen? ? out.freeze : out
+      end
+      if val.instance_of?(Hash)
+        out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default))
+        val.each { |k, v| out[deep_copy_plain(k)] = deep_copy_plain(v) }
+        return val.frozen? ? out.freeze : out
+      end
+      val
     end
 
     def expired?(entry)

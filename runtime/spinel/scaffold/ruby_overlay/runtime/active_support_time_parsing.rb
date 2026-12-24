@@ -405,10 +405,15 @@ class Time
 
   unless method_defined?(:time_zone)
     def time_zone
-      name = instance_variable_defined?(:@__rh_time_zone_name) ? @__rh_time_zone_name : nil
-      if name.nil? && ActiveSupport.respond_to?(:current_zone)
-        cur = ActiveSupport.current_zone
-        name = cur.name unless cur.nil?
+      z = ActiveSupport.const_defined?(:RH_TIME_ZONES) ? ActiveSupport::RH_TIME_ZONES[self] : nil
+      name = if !z.nil?
+        z.is_a?(String) ? z : z.name
+      elsif utc?
+        "UTC"
+      elsif ActiveSupport.respond_to?(:current_zone) && (cur = ActiveSupport.current_zone)
+        cur.name
+      else
+        "UTC"
       end
       ActiveSupport::TimeZone.lookup(name || "UTC") || ActiveSupport::TimeZone.lookup("UTC")
     end
