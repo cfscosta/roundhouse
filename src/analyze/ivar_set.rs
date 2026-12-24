@@ -254,15 +254,7 @@ fn fold_send(
         // segment is not an ivar ident — `is_ivar_ident` fails closed
         // rather than flattening to `_` and seeding the wrong name.
         "underscore" if args.is_empty() => naming::underscore(s),
-        // Fold only when `naming` agrees with the regular suffixes: an
-        // app's own inflection is not in the runtime's table (inv. 6).
-        "singularize" if args.is_empty() => {
-            let named = naming::singularize(s);
-            if named != runtime_singularize(s) {
-                return None;
-            }
-            named
-        }
+        "singularize" if args.is_empty() => folded_singular(s)?,
         "camelize" | "camelcase" if args.is_empty() => naming::camelize(s),
         "downcase" if args.is_empty() => s.to_ascii_lowercase(),
         "upcase" if args.is_empty() => s.to_ascii_uppercase(),
@@ -294,10 +286,18 @@ fn fold_send(
     Some(Folded::Str(out))
 }
 
+/// The singular where `naming` agrees with the regular suffixes: an app's own inflection is not in the runtime's table (inv. 6).
+/// Asked of the lowercase word too: `naming` reads `People` as regular, and the runtime answers `Person`.
+fn folded_singular(s: &str) -> Option<String> {
+    let named = naming::singularize(s);
+    let agrees = named == regular_singular(s) && naming::singularize(&s.to_lowercase()) == named.to_lowercase();
+    agrees.then_some(named)
+}
+
 /// The regular suffixes alone. Not the runtime's whole table: it does not
 /// read an app's own inflections, and `naming` does, so a name is folded
 /// only where no rule beyond these had a say.
-fn runtime_singularize(s: &str) -> String {
+fn regular_singular(s: &str) -> String {
     if s.is_empty() {
         return s.to_string();
     }
@@ -462,6 +462,16 @@ mod tests {
 
     fn class(name: &str) -> Ty {
         Ty::Class { id: ClassId(Symbol::from(name)), args: vec![].into() }
+    }
+
+    #[test]
+    fn a_singular_is_folded_only_where_the_runtime_answers_the_same() {
+        for (word, one) in [("widgets", "widget"), ("LeafRecords", "LeafRecord"), ("Categories", "Category")] {
+            assert_eq!(folded_singular(word).as_deref(), Some(one));
+        }
+        for word in ["people", "People", "Children", "Movies"] {
+            assert_eq!(folded_singular(word), None, "{word}");
+        }
     }
 
     #[test]
