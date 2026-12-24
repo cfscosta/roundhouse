@@ -271,13 +271,14 @@ fn a_block_run_on_a_plain_module_defines_an_ancestors_method() {
 }
 
 /// One the model reaches through another Concern runs its block on the model too.
+/// The model defines `title`: Rails has no method yet for a column, and `undef_method` would raise.
 #[test]
 fn a_dropped_statement_of_a_concerns_concern_is_an_error_on_the_model() {
     for include in ["Inner", "Outer"] {
         let errors = emit_and_run::real_blog()
             .write("app/models/concerns/inner.rb", &concern("Inner", "  included do\n    undef_method :title\n  end\n"))
             .write("app/models/concerns/outer.rb", &concern("Outer", "  include Inner\n"))
-            .write("app/models/story.rb", &format!("class Story < ApplicationRecord\n  self.table_name = \"articles\"\n  include {include}\nend\n"))
+            .write("app/models/story.rb", &format!("class Story < ApplicationRecord\n  self.table_name = \"articles\"\n\n  def title\n    \"own\"\n  end\n\n  include {include}\nend\n"))
             .check_errors();
         assert!(errors.iter().any(|e| e.contains("`undef_method :title`") && e.contains("Story")), "{include}: {errors:#?}");
     }
