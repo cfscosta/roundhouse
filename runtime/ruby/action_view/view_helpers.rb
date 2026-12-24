@@ -210,7 +210,7 @@ module ActionView
 
     # The text side of `<%= text || tag %>`, escaped where there is one.
     def self.escaped_or_nil(value)
-      value.nil? || value == false ? nil : html_escape(value.to_s)
+      value.nil? || value.is_a?(FalseClass) ? nil : html_escape(value.to_s)
     end
 
     # The same for a value inside a `data:` or `aria:` Hash.
