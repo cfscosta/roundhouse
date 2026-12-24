@@ -151,6 +151,10 @@ mod create_block;
 mod active_model_attribute_alias;
 #[path = "emit_and_run/frozen_view_literals.rs"]
 mod frozen_view_literals;
+#[path = "emit_and_run/frozen_compared_literals.rs"]
+mod frozen_compared_literals;
+#[path = "emit_and_run/request_path_allocations.rs"]
+mod request_path_allocations;
 #[path = "emit_and_run/active_model_attributes.rs"]
 mod active_model_attributes;
 #[path = "emit_and_run/active_model_attributes_form.rs"]
@@ -17202,6 +17206,10 @@ mod paperclip;
 mod aws_s3_app;
 #[path = "emit_and_run/aws_s3.rs"]
 mod aws_s3;
+#[path = "support/paperclip_s3_app.rs"]
+mod paperclip_s3_app;
+#[path = "emit_and_run/paperclip_s3.rs"]
+mod paperclip_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "emit_and_run/paperclip_store.rs"]
@@ -17226,6 +17234,8 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "emit_and_run/pluralize_words.rs"]
+mod pluralize_words;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 
@@ -23296,6 +23306,10 @@ mod mime_extension_lookup;
 mod self_class_argument;
 #[path = "emit_and_run/form_for_record.rs"]
 mod form_for_record;
+#[path = "support/inclusion_live_list.rs"]
+mod inclusion_live_list_contract;
+#[path = "emit_and_run/inclusion_live_list.rs"]
+mod inclusion_live_list;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "emit_and_run/library_concern_included_include.rs"]

@@ -123,7 +123,7 @@ fn every_emitted_view_parses() {
 fn only_an_element_that_may_set_nothing_is_checked() {
     let files = emitted();
     let src = view(&files, "widgets/blank_element_json.rb");
-    assert!(src.contains(".reject { |__el| __el == \"{}\" }"), "empty elements are dropped:\n{src}");
+    assert!(src.contains(".reject { |__el| __el == \"{}\".freeze }"), "empty elements are dropped:\n{src}");
     let src = view(&files, "widgets/filled_element_json.rb");
     assert!(!src.contains("reject"), "an element that always sets a pair has no check:\n{src}");
 }

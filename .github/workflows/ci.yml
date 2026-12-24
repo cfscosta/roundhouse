@@ -2151,23 +2151,25 @@ jobs:
     # (spinel-advisory=false).
     needs: [generate-fixture, spinel-build, spinel-build-baseline, spinel-toolchain-build, spinel-toolchain-plan, plan]
     if: ${{ !cancelled() && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') && needs.generate-fixture.result == 'success' && needs.spinel-build.outputs.artifact-id != '' && needs.spinel-toolchain-build.outputs.artifact-id != '' && needs.spinel-toolchain-plan.outputs.artifact-id != '' }}
-    # Five shards, balanced by `ci-plan.py toolchain-shard` on recorded
+    # Seven shards, balanced by `ci-plan.py toolchain-shard` on recorded
     # seconds: a new test lands on the lightest shard instead of growing a
     # hand-kept catch-all one (two such shards reached 25 of 25 minutes).
     # Not every-third-by-name: three tests take two to three times the rest,
     # and two of them shared the slowest shard. Each shard reports its own
-    # output key (ci-plan.py requires all five), since a matrix's shared
+    # output key (ci-plan.py requires all seven), since a matrix's shared
     # output would let one shard's success hide another's failure.
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2, 3, 4, 5, 6]
     outputs:
       shard-0: ${{ steps.result.outputs.shard-0 }}
       shard-1: ${{ steps.result.outputs.shard-1 }}
       shard-2: ${{ steps.result.outputs.shard-2 }}
       shard-3: ${{ steps.result.outputs.shard-3 }}
       shard-4: ${{ steps.result.outputs.shard-4 }}
+      shard-5: ${{ steps.result.outputs.shard-5 }}
+      shard-6: ${{ steps.result.outputs.shard-6 }}
     runs-on: ubuntu-latest
     # The plan's, a minute past this shard's deadline (24m and 25m without recorded seconds).
     timeout-minutes: ${{ fromJSON(needs.spinel-toolchain-plan.outputs.budgets)[matrix.shard].timeout_minutes }}
@@ -2347,7 +2349,7 @@ jobs:
       # after an open issue (#163) is not selected.
       # Not any shard: spinel_toolchain_shard counts tiny_api's seconds on the last one (loads[-1]).
       - name: run tiny_api spinel_gate_ --ignored
-        if: ${{ !cancelled() && matrix.shard == 4 }}
+        if: ${{ !cancelled() && matrix.shard == 6 }}
         env:
           CI_SPINEL_TIMINGS_OUT: ${{ runner.temp }}/spinel-timings/toolchain-${{ matrix.shard }}.jsonl
         run: |
@@ -2367,7 +2369,7 @@ jobs:
         run: |
           # Not a list without this shard's tests: tiny_api alone would read as a shard with nothing else to pass.
           test -s "$RUNNER_TEMP/planned.txt"
-          { cat "$RUNNER_TEMP/planned.txt"; [ "${{ matrix.shard }}" != 4 ] || echo tiny_api; } |
+          { cat "$RUNNER_TEMP/planned.txt"; [ "${{ matrix.shard }}" != 6 ] || echo tiny_api; } |
             scripts/ci-spinel-roll-recheck.sh toolchain ${{ matrix.shard }} "$RUNNER_TEMP/spinel-timings/toolchain-${{ matrix.shard }}.jsonl"
       - name: Upload the roll's records
         if: ${{ always() && inputs.spinel_baseline != '' }}
@@ -4741,7 +4743,7 @@ jobs:
           BUILD_BASELINE: ${{ needs.spinel-build-baseline.outputs.execution }}
           COMPARE: ${{ needs.spinel-compare.outputs.execution }}
         run: |
-          python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 5 \
+          python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 7 \
             --framework-shards "$FRAMEWORK_SHARDS" --candidate "$CANDIDATE" --baseline "$BASELINE" \
             --lane "spinel-build=$BUILD" --lane "spinel-build (pinned compiler)=$BUILD_BASELINE" --lane "spinel-compare=$COMPARE" \
             --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"

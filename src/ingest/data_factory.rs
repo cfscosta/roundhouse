@@ -27,6 +27,9 @@ pub(super) fn declaration<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
         .any(|statement| {
             visibility::definition(statement).is_some()
                 || statement
+                    .as_singleton_class_node()
+                    .is_some_and(|sc| sc.expression().as_self_node().is_some())
+                || statement
                     .as_call_node()
                     .is_some_and(|call| visibility::marker(&call) || constant_include(&call).is_some())
         })
@@ -179,6 +182,28 @@ pub(super) fn collect(
                 // also apply to singleton methods.
                 visibility.apply(&statement, &mut method);
                 methods.push(method);
+            } else if let Some(sc) = statement.as_singleton_class_node()
+                && sc.expression().as_self_node().is_some()
+            {
+                let Some(sc_body) = sc.body() else { continue };
+                for sc_stmt in flatten_statements(sc_body) {
+                    if let Some(def) = visibility::definition(&sc_stmt) {
+                        if def.receiver().is_some() {
+                            return Err(unsupported());
+                        }
+                        let mut method = ingest_library_method_with_keywords(&def, &id, file, true)?;
+                        method.receiver = crate::dialect::MethodReceiver::Class;
+                        visibility.apply(&sc_stmt, &mut method);
+                        methods.push(method);
+                    } else if !sc_stmt.as_call_node().is_some_and(|call| {
+                        visibility::marker(&call)
+                            && call.receiver().is_none()
+                            && call.block().is_none()
+                            && matches!(constant_id_str(&call.name()), "public" | "protected" | "private")
+                    }) {
+                        return Err(unsupported());
+                    }
+                }
             } else if statement.as_call_node().is_some_and(|call| {
                 call.receiver().is_none() && call.block().is_none()
                     && constant_id_str(&call.name()) == "delegate"
