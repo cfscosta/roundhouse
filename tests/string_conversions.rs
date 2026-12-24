@@ -79,7 +79,7 @@ fn a_collection_answers_as_json() {
 #[test]
 fn a_durations_sum_with_a_value_of_no_known_type_is_no_unknown_method() {
     let f = failures(
-        "  def index\n    from = params[:q].presence || other\n    render plain: (from + 1.year - 1.day).to_s\n  end\n\n  def moved(from)\n    from + 1.year - 1.day\n  end",
+        "  def index\n    from = params[:q].presence || other\n    render plain: (from + 1.year - 1.day).strftime('%Y')\n  end\n\n  def moved(from)\n    from + 1.year - 1.day\n  end",
     );
-    assert!(!f.iter().any(|d| d.contains("Duration")), "{f:?}");
+    assert!(!f.iter().any(|d| d.contains("Duration") || d.contains("strftime")), "{f:?}");
 }

@@ -578,9 +578,10 @@ fn duration_call(span: crate::span::Span, method: &str, args: Vec<Expr>) -> Expr
     ExprNode::Send { recv: Some(duration), method: Symbol::from(method), args, block: None, parenthesized: true }
 }
 
-// Not left unknown: a check of the lowered tree reads that as a method `Duration` lacks.
+// Not the unknown the source's sum had: a check of the lowered tree reads that as a method `Duration` lacks. Not `Untyped`
+// either, which would say it of what is called on the sum.
 fn known(ty: Option<Ty>) -> Option<Ty> {
-    ty.filter(|t| !matches!(t, Ty::Var { .. })).or(Some(Ty::Untyped))
+    ty.filter(|t| !matches!(t, Ty::Var { .. }))
 }
 
 fn is_typed_duration(expr: &Expr) -> bool {
