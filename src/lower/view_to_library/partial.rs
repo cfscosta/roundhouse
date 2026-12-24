@@ -472,6 +472,11 @@ fn bind_effectful_locals(
         .collect()
 }
 
+/// A form's builder: its partial is bound without it, so nothing here holds one to read into a temp.
+fn is_form_builder(e: &Expr, ctx: &ViewCtx) -> bool {
+    super::form_with::form_param_ref_name(e).is_some_and(|n| ctx.form_records.iter().any(|f| f.form_param == n))
+}
+
 /// Every `locals:` value but a literal, bound to a temp in order (see
 /// `bind_effectful_locals`, which binds only the ones that run code).
 fn bind_local_values(entries: &[(Expr, Expr)], site: Span, ctx: &ViewCtx, binds: &mut Vec<Expr>) -> Vec<(Expr, Expr)> {
@@ -479,9 +484,7 @@ fn bind_local_values(entries: &[(Expr, Expr)], site: Span, ctx: &ViewCtx, binds:
         .iter()
         .enumerate()
         .map(|(i, (k, v))| {
-            // Nor a form's builder: the partial is bound without it, so no local of that name may be read here.
-            let builder = matches!(&*v.node, ExprNode::Var { name, .. } if ctx.form_records.iter().any(|f| f.form_param == name.as_str()));
-            if builder || matches!(&*v.node, ExprNode::Lit { .. }) {
+            if is_form_builder(v, ctx) || matches!(&*v.node, ExprNode::Lit { .. }) {
                 return (k.clone(), v.clone());
             }
             let key = local_key_name(k)
@@ -557,6 +560,9 @@ fn call_position<'a>(
 /// local: here one is a read only when the view knows the name as a
 /// local, so `advance!` is not.
 fn reads_without_effect(v: &Expr, ctx: &ViewCtx) -> bool {
+    if is_form_builder(v, ctx) {
+        return true;
+    }
     match &*v.node {
         ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } => true,
         ExprNode::Send { recv: None, method, args, block: None, .. } => {
