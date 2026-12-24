@@ -53,6 +53,11 @@ pub(crate) fn unclaimed_calls(model: &Model, schema: &Schema) -> Vec<Unclaimed> 
 /// Each declaration written in a branch of an `if` or a `case` that is a statement of the body: no pass reads one there.
 fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
     fn branch(e: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
+        use crate::expr::{BODY_STATEMENT, CONCERN_PREPEND, INHERITED_VISIBILITY, REPLAYED_CLASS_BODY};
+        let claimed = e.decisions & (BODY_STATEMENT | CONCERN_PREPEND | INHERITED_VISIBILITY | REPLAYED_CLASS_BODY) != 0;
+        if claimed || e.diagnostic().is_some() || crate::ingest::database_ownership::claims_model_statement(e) {
+            return;
+        }
         match &*e.node {
             ExprNode::Seq { exprs } => exprs.iter().for_each(|e| branch(e, out)),
             ExprNode::Send { recv, method, .. }
