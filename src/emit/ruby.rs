@@ -2112,21 +2112,34 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // match Ruby.
             let mut companion_block = String::new();
             if !lowered.inner_classes.is_empty() {
+                let inner_classes_scope: Option<Vec<LibraryClass>> = lowered
+                    .inner_classes
+                    .iter()
+                    .any(|c| c.name.0.as_str().contains("::"))
+                    .then(|| {
+                        let mut combined = Vec::with_capacity(app.library_classes.len() + lowered.inner_classes.len() + 1);
+                        combined.extend(app.library_classes.iter().cloned());
+                        combined.push(lc_for_emit.clone());
+                        combined.extend(lowered.inner_classes.iter().cloned());
+                        combined
+                    });
+                let classes_for_inner = inner_classes_scope.as_deref().unwrap_or(&app.library_classes);
                 for inner in &lowered.inner_classes {
                     let inner_rb_path = PathBuf::from("test")
                         .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
-                    let inner_emitted = library::emit_library_class_decl_with_synthesized(
+                    let inner_emitted = library::emit_library_class_decl_with_synthesized_in(
                         inner,
                         app,
+                        classes_for_inner,
                         inner_rb_path.clone(),
                         &fixture_siblings,
                     );
                     let stripped = strip_require_headers(&inner_emitted.content);
+                    let root_name = inner.name.0.as_str().split("::").next().unwrap_or("");
                     let keep_nested = cruby
                         && !inner.is_module
-                        && !inner.name.0.as_str().contains("::")
                         && tm_opt.is_some_and(|tm| {
-                            tm.body_classes.contains(&inner.name)
+                            tm.body_classes.iter().any(|b| b.0.as_str() == root_name)
                                 && !tm.prepends.iter().any(|(_, m, _)| m == &inner.name)
                         });
                     if keep_nested {

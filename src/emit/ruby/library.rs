@@ -14634,6 +14634,29 @@ fn emit_library_class_decl_in(
     synthesized_siblings: &[(String, String)],
     nested: &[NestedBlock],
 ) -> EmittedFile {
+    emit_library_class_decl_in_with_requires(
+        lc,
+        app,
+        classes,
+        classes,
+        factories,
+        out_path,
+        synthesized_siblings,
+        nested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_library_class_decl_in_with_requires(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    require_classes: &[LibraryClass],
+    factories: &[DataFactoryOwner],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+    nested: &[NestedBlock],
+) -> EmittedFile {
     RENDERED.with(|rendered| {
         if let Some(rendered) = rendered.borrow_mut().as_mut() {
             rendered.push(lc.clone());
@@ -14646,7 +14669,16 @@ fn emit_library_class_decl_in(
     let path = out_path.clone();
     super::expr::with_emitted_file(&path, || {
         super::expr::with_core_class_reopen(is_core_class_name(lc.name.0.as_str()), || {
-            emit_library_class_decl_inner(lc, app, classes, factories, out_path, synthesized_siblings, nested)
+            emit_library_class_decl_inner(
+                lc,
+                app,
+                classes,
+                require_classes,
+                factories,
+                out_path,
+                synthesized_siblings,
+                nested,
+            )
         })
     })
 }
@@ -14665,6 +14697,29 @@ pub(super) fn emit_library_class_decl_with_synthesized(
     synthesized_siblings: &[(String, String)],
 ) -> EmittedFile {
     emit_library_class_decl_with_nested(lc, app, out_path, synthesized_siblings, &[])
+}
+
+pub(super) fn emit_library_class_decl_with_synthesized_in(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+) -> EmittedFile {
+    // Keep the widened `classes` scope for constant and nesting resolution
+    // (e.g. `FakeService::Connection`), while restricting emitted `app/models/`
+    // requires and `subclass_requires` to classes that actually have emitted
+    // files (`app.library_classes`).
+    emit_library_class_decl_in_with_requires(
+        lc,
+        app,
+        classes,
+        &app.library_classes,
+        &[],
+        out_path,
+        synthesized_siblings,
+        &[],
+    )
 }
 
 fn emit_library_class_decl_with_nested(
@@ -14867,10 +14922,12 @@ fn rewrite_renamed_concern_super(
 /// Assemble a library class's Ruby file with its requires and declarations.
 /// Reattach lifted Data methods by declaration span, preserving the factory's
 /// position and including dependencies from its methods and parameter defaults.
+#[allow(clippy::too_many_arguments)]
 fn emit_library_class_decl_inner(
     lc: &LibraryClass,
     app: &App,
     classes: &[LibraryClass],
+    require_classes: &[LibraryClass],
     factories: &[DataFactoryOwner],
     out_path: PathBuf,
     synthesized_siblings: &[(String, String)],
@@ -15145,7 +15202,7 @@ fn emit_library_class_decl_inner(
             }
             let guarded = read_statement_cleanup(module);
             let rendered = super::expr::with_emitted_file(&path, || {
-                emit_library_class_decl_inner(guarded.as_ref(), app, classes, factories, path.clone(), &[], &[])
+                emit_library_class_decl_inner(guarded.as_ref(), app, classes, require_classes, factories, path.clone(), &[], &[])
             });
             rendered.content.lines().map(str::trim_start).filter(|l| l.starts_with("require")).all(|line| {
                 line.strip_prefix("require_relative ")
@@ -15247,7 +15304,7 @@ fn emit_library_class_decl_inner(
             .iter()
             .find(|(n, _)| n == first)
             .map(|(_, a)| a.clone())
-            .or_else(|| require_path_for_body_const(path, app, classes, name))?;
+            .or_else(|| require_path_for_body_const(path, app, require_classes, name))?;
         if !load_time && !load_time_bodies && anchor.starts_with("app/models/") {
             return None;
         }
@@ -15466,7 +15523,7 @@ fn emit_library_class_decl_inner(
     // A subclass's file requires this one as it loads (its superclass): a method body naming the subclass
     // (ApplicationController's `devise_controller?`, `is_a?(::DeviseController)`) requires it after the class, where
     // the cycle finds this class defined.
-    let parents: HashMap<&str, &str> = classes
+    let parents: HashMap<&str, &str> = require_classes
         .iter()
         .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::"))))
         .chain(app.controllers.iter().filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::")))))
