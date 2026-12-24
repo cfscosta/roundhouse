@@ -102,12 +102,93 @@ pub enum OpaqueItem {
     Nil,
 }
 
+/// A structured YAML value inside a sequence-of-mappings translation entry
+/// (`rows: [{ name: "A", score: 0.97 }, ...]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OpaqueValue {
+    Str(String),
+    Sym(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Nil,
+    Array(Vec<OpaqueValue>),
+    Map(Vec<(String, OpaqueValue)>),
+}
+
+impl OpaqueValue {
+    fn from_yaml(value: &Value, colons: &Colons) -> Option<OpaqueValue> {
+        match value {
+            Value::Null => Some(OpaqueValue::Nil),
+            Value::Bool(b) => Some(OpaqueValue::Bool(*b)),
+            Value::Number(n) if n.is_f64() => n.as_f64().map(OpaqueValue::Float),
+            Value::Number(n) => n.as_i64().map(OpaqueValue::Int),
+            Value::String(s) if s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => None,
+            Value::String(s) if s.chars().count() > 1 && s.starts_with(':') => {
+                match (colons.quoted.contains(s), colons.plain.contains(s)) {
+                    (true, true) => None,
+                    (true, false) => Some(OpaqueValue::Str(s.clone())),
+                    _ => Some(OpaqueValue::Sym(s[1..].to_string())),
+                }
+            }
+            Value::String(s) => Some(OpaqueValue::Str(s.clone())),
+            Value::Sequence(items) => items
+                .iter()
+                .map(|i| Self::from_yaml(i, colons))
+                .collect::<Option<Vec<_>>>()
+                .map(OpaqueValue::Array),
+            Value::Mapping(map) => Self::map_from_yaml(map, colons).map(OpaqueValue::Map),
+            _ => None,
+        }
+    }
+
+    fn map_from_yaml(map: &serde_yaml_ng::Mapping, colons: &Colons) -> Option<Vec<(String, OpaqueValue)>> {
+        let mut entries = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            let key = match k {
+                Value::String(s) if !s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => s.clone(),
+                _ => return None,
+            };
+            entries.push((key, Self::from_yaml(v, colons)?));
+        }
+        Some(entries)
+    }
+
+    fn push_tokens(&self, out: &mut Vec<String>) {
+        match self {
+            OpaqueValue::Str(s) => out.push(format!("s{s}")),
+            OpaqueValue::Sym(s) => out.push(format!("y{s}")),
+            OpaqueValue::Int(n) => out.push(format!("i{n}")),
+            OpaqueValue::Float(f) => out.push(format!("f{f}")),
+            OpaqueValue::Bool(b) => out.push(format!("b{b}")),
+            OpaqueValue::Nil => out.push("n".to_string()),
+            OpaqueValue::Array(items) => {
+                out.push("[".to_string());
+                for item in items {
+                    item.push_tokens(out);
+                }
+                out.push("]".to_string());
+            }
+            OpaqueValue::Map(entries) => {
+                out.push("{".to_string());
+                for (k, v) in entries {
+                    out.push(format!("k{k}"));
+                    v.push_tokens(out);
+                }
+                out.push("}".to_string());
+            }
+        }
+    }
+}
+
 /// A non-String value as I18n answers it: an Array of Strings, Symbols, and
 /// nulls (`date.order: [:year, :month, :day]`, `date.month_names: [~, Jan, …]`),
-/// a number or a boolean.
+/// a sequence of YAML mappings (`rows: [{ name: ..., score: ... }]`), a number
+/// or a boolean.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Opaque {
     Array(Vec<OpaqueItem>),
+    Hashes(Vec<Vec<(String, OpaqueValue)>>),
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -120,25 +201,40 @@ impl Opaque {
             Value::Number(n) if n.is_f64() => n.as_f64().map(Opaque::Float),
             // Not `as_f64` for one past i64: a Float would not be the Integer I18n answers.
             Value::Number(n) => n.as_i64().map(Opaque::Int),
-            Value::Sequence(items) => items.iter().map(|i| match i {
-                Value::Null => Some(OpaqueItem::Nil),
-                // The run-time table separates its fields and records with these.
-                Value::String(s) if s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => None,
-                Value::String(s) if s.chars().count() > 1 && s.starts_with(':') => match (colons.quoted.contains(s), colons.plain.contains(s)) {
-                    (true, true) => None,
-                    (true, false) => Some(OpaqueItem::Str(s.clone())),
-                    // A plain `:year` loads as a Symbol in Psych; serde's YAML keeps it a String with the colon.
-                    _ => Some(OpaqueItem::Sym(s[1..].to_string())),
-                },
-                Value::String(s) => Some(OpaqueItem::Str(s.clone())),
-                _ => None,
-            }).collect::<Option<_>>().map(Opaque::Array),
+            Value::Sequence(items) => {
+                if let Some(arr) = items.iter().map(|i| match i {
+                    Value::Null => Some(OpaqueItem::Nil),
+                    // The run-time table separates its fields and records with these.
+                    Value::String(s) if s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => None,
+                    Value::String(s) if s.chars().count() > 1 && s.starts_with(':') => match (colons.quoted.contains(s), colons.plain.contains(s)) {
+                        (true, true) => None,
+                        (true, false) => Some(OpaqueItem::Str(s.clone())),
+                        // A plain `:year` loads as a Symbol in Psych; serde's YAML keeps it a String with the colon.
+                        _ => Some(OpaqueItem::Sym(s[1..].to_string())),
+                    },
+                    Value::String(s) => Some(OpaqueItem::Str(s.clone())),
+                    _ => None,
+                }).collect::<Option<Vec<_>>>() {
+                    return Some(Opaque::Array(arr));
+                }
+                if !items.is_empty() && items.iter().all(|i| matches!(i, Value::Mapping(_))) {
+                    return items
+                        .iter()
+                        .map(|i| match i {
+                            Value::Mapping(m) => OpaqueValue::map_from_yaml(m, colons),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .map(Opaque::Hashes);
+                }
+                None
+            }
             _ => None,
         }
     }
 
     /// The run-time table's kind letter, then the value's fields (`y` for a
-    /// Symbol, `s` for a String, `n` for nil).
+    /// Symbol, `s` for a String, `n` for nil, or prefixed tokens for `H`).
     pub fn fields(&self) -> Vec<String> {
         match self {
             Opaque::Array(items) => std::iter::once("A".to_string())
@@ -148,6 +244,18 @@ impl Opaque {
                     OpaqueItem::Nil => "n".to_string(),
                 }))
                 .collect(),
+            Opaque::Hashes(maps) => {
+                let mut out = vec!["H".to_string()];
+                for entries in maps {
+                    out.push("{".to_string());
+                    for (k, v) in entries {
+                        out.push(format!("k{k}"));
+                        v.push_tokens(&mut out);
+                    }
+                    out.push("}".to_string());
+                }
+                out
+            }
             Opaque::Int(n) => vec!["I".into(), n.to_string()],
             Opaque::Float(f) => vec!["F".into(), f.to_string()],
             Opaque::Bool(b) => vec!["B".into(), b.to_string()],

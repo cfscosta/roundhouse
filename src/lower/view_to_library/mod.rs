@@ -1335,6 +1335,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // it).
     let mut rewritten = rewritten;
     let mut prelude: Vec<Expr> = Vec::new();
+    let mut bound_form_info: Option<(String, String, Symbol, bool, Option<String>, Vec<(Symbol, Literal)>)> = None;
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
@@ -1344,6 +1345,14 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             .and_then(|class| ctx.model_param_keys.get(class))
             .cloned()
             .unwrap_or_else(|| binding.model_name.clone());
+        bound_form_info = Some((
+            binding.form_local.clone(),
+            model_name.clone(),
+            record_var.clone(),
+            binding.recordless,
+            binding.builder.clone(),
+            binding.builder_options.clone(),
+        ));
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
@@ -1447,7 +1456,68 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     }
     body_stmts.extend(prelude);
     stamp_view_string_locals(&mut rewritten, &ctx.locals);
-    body_stmts.extend(walk_counting(&rewritten, &ctx));
+    let walked_stmts = walk_counting(&rewritten, &ctx);
+    // If a bound form partial still forwards its builder local (`f`) to an
+    // unbound child partial or helper, materialize a matching FormBuilder
+    // instance so the local resolves instead of raising NameError.
+    if let Some((form_local, model_name, record_var, recordless, builder_name, builder_options)) = bound_form_info
+        && walked_stmts.iter().any(|s| self::form_with::expr_references_form_param(s, &form_local))
+    {
+        let builder_const = match builder_name {
+            Some(ref b) => Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: b.split("::").map(Symbol::from).collect() },
+            ),
+            None => Expr::new(
+                Span::synthetic(),
+                ExprNode::Const {
+                    path: vec![
+                        Symbol::from("ActionView"),
+                        Symbol::from("Helpers"),
+                        Symbol::from("FormBuilder"),
+                    ],
+                },
+            ),
+        };
+        let record_arg = if recordless {
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+        } else {
+            var_ref(record_var)
+        };
+        let template_arg = send(
+            Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] },
+            )),
+            "new",
+            Vec::new(),
+            None,
+            true,
+        );
+        let mut opt_entries: Vec<(Expr, Expr)> = builder_options
+            .into_iter()
+            .map(|(k, v)| (lit_sym(k), Expr::new(Span::synthetic(), ExprNode::Lit { value: v })))
+            .collect();
+        opt_entries.push((
+            lit_sym(Symbol::from("allow_method_names_outside_object")),
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+        ));
+        let options_arg = Expr::new(Span::synthetic(), ExprNode::Hash { entries: opt_entries, kwargs: false });
+        body_stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from(form_local.as_str()) },
+                value: send(
+                    Some(builder_const),
+                    "new",
+                    vec![lit_str(model_name), record_arg, template_arg, options_arg],
+                    None,
+                    true,
+                ),
+            },
+        ));
+    }
+    body_stmts.extend(walked_stmts);
     body_stmts.push(accumulator_result_ref(&ctx.accumulator));
 
     let mut body = seq(body_stmts);
@@ -2692,6 +2762,18 @@ pub(crate) fn insert_framework_stubs(
             Ty::Str,
         ),
     );
+    bc.class_methods.insert(
+        Symbol::from("turbo_stream_fragment_with"),
+        crate::lower::typing::fn_sig(
+            vec![
+                (Symbol::from("action"), Ty::Str),
+                (Symbol::from("target"), Ty::Str),
+                (Symbol::from("html"), Ty::Str),
+                (Symbol::from("attributes"), Ty::Str),
+            ],
+            Ty::Str,
+        ),
+    );
     tag_all_method(&mut bc);
     classes.insert(ClassId(Symbol::from("Broadcasts")), bc);
 
@@ -3303,8 +3385,9 @@ fn partial_form_bindings_and_conflicts(
                     if let (Some(p), Some(form_local), Some(record_local)) =
                         (partial, form_local, record_local)
                     {
-                        // `ingest::form_partial_record`'s local is no model's name: the form's record names it.
-                        let model_name = if record_local.starts_with("__") { form.model_name.clone() } else { Some(record_local.clone()) };
+                        // `ingest::form_partial_record`'s local is no model's name, and an explicit
+                        // `scope:` on `form_with` governs the parameter prefix over the record local's name.
+                        let model_name = if record_local.starts_with("__") || form.scoped { form.model_name.clone() } else { Some(record_local.clone()) };
                         if let Some(key) = partial_name_to_key_from(&p, own_dir, stems)
                             && let Some(model_name) = model_name
                         {

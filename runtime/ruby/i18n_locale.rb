@@ -313,6 +313,7 @@ module I18n
         return translate_nullable_items(matched_full, options) if fields.any? { |f| f == "n" }
         return translate_items(matched_full, options)
       end
+      return translate_hashes(matched_full, options) if kind == "H"
       return translate_integer(matched_full, options) if kind == "I"
       return translate_float(matched_full, options) if kind == "F"
       return translate_boolean(matched_full, options) if kind == "B"
@@ -403,6 +404,66 @@ module I18n
 
   def self.translate_boolean(full, options)
     opaque_fields(full, options)[1].to_s == "true"
+  end
+
+  def self.translate_hashes(full, options)
+    found = opaque_fields(full, options)
+    return [] if found.length < 2
+    cursor = [1]
+    out = []
+    while cursor[0] < found.length
+      if found[cursor[0]] == "{"
+        cursor[0] = cursor[0] + 1
+        out << decode_opaque_map(found, cursor, options)
+      else
+        cursor[0] = found.length
+      end
+    end
+    out
+  end
+
+  def self.decode_opaque_map(fields, cursor, options)
+    out = {}
+    while cursor[0] < fields.length && fields[cursor[0]] != "}"
+      raw_key = fields[cursor[0]].to_s
+      key = raw_key[1, raw_key.length - 1].to_s.to_sym
+      cursor[0] = cursor[0] + 1
+      out[key] = decode_opaque_value(fields, cursor, options)
+    end
+    cursor[0] = cursor[0] + 1 if cursor[0] < fields.length && fields[cursor[0]] == "}"
+    out
+  end
+
+  def self.decode_opaque_array(fields, cursor, options)
+    out = []
+    while cursor[0] < fields.length && fields[cursor[0]] != "]"
+      out << decode_opaque_value(fields, cursor, options)
+    end
+    cursor[0] = cursor[0] + 1 if cursor[0] < fields.length && fields[cursor[0]] == "]"
+    out
+  end
+
+  def self.decode_opaque_value(fields, cursor, options)
+    return nil if cursor[0] >= fields.length
+    token = fields[cursor[0]].to_s
+    cursor[0] = cursor[0] + 1
+    if token == "{"
+      decode_opaque_map(fields, cursor, options)
+    elsif token == "["
+      decode_opaque_array(fields, cursor, options)
+    elsif token == "n"
+      nil
+    elsif token.start_with?("y")
+      token[1, token.length - 1].to_s.to_sym
+    elsif token.start_with?("i")
+      token[1, token.length - 1].to_s.to_i
+    elsif token.start_with?("f")
+      token[1, token.length - 1].to_s.to_f
+    elsif token.start_with?("b")
+      token[1, token.length - 1].to_s == "true"
+    else
+      interpolate_runtime(token[1, token.length - 1].to_s, options, false)
+    end
   end
 
   # An empty mapping in the files (`feed: {}`), which I18n answers as `{}`.

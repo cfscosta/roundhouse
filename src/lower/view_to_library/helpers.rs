@@ -53,13 +53,52 @@ pub(super) fn is_turbo_stream_builder(recv: Option<&Expr>) -> bool {
 }
 
 /// `turbo_stream.<action> target, partial: "…"` with optional `locals:`,
-/// `collection:` and `as:`: the option form, rendering a partial.
+/// `collection:`, `as:`, and `method:` (`:morph` / `:replace` on `replace` /
+/// `update`): the option form, rendering a partial.
 pub(super) struct TurboStreamPartial<'a> {
     pub target: &'a Expr,
     pub partial: &'a str,
     pub locals: Option<&'a [(Expr, Expr)]>,
     pub collection: Option<&'a Expr>,
     pub as_name: Option<&'a str>,
+    pub method: Option<&'a str>,
+}
+
+/// Parse a Turbo 8 stream `method:` option (`:morph` / `:replace`, Symbol or
+/// String literal), allowed on `replace` and `update`.
+pub(super) fn turbo_stream_method_opt<'a>(action: &str, v: &'a Expr) -> Option<&'a str> {
+    if !matches!(action, "replace" | "update") {
+        return None;
+    }
+    let val = match &*v.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+        _ => return None,
+    };
+    matches!(val, "morph" | "replace").then_some(val)
+}
+
+/// Parse arguments of a block-form `turbo_stream.<action>(target[, method: :morph]) do … end`.
+/// Returns `Some(None)` for `[target]`, `Some(Some("morph"))` for `[target, { method: :morph }]`,
+/// or `None` when any unrecognized option or extra positional argument is present.
+pub(super) fn turbo_stream_block_method<'a>(action: &str, args: &'a [Expr]) -> Option<Option<&'a str>> {
+    match args {
+        [_] => Some(None),
+        [_, opts] => {
+            let ExprNode::Hash { entries, .. } = &*opts.node else { return None };
+            let mut found = None;
+            for (k, v) in entries {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
+                if key.as_str() == "method" {
+                    found = Some(turbo_stream_method_opt(action, v)?);
+                } else {
+                    return None;
+                }
+            }
+            Some(found)
+        }
+        _ => None,
+    }
 }
 
 /// The option form the walker lowers, for it and for the render graph
@@ -78,7 +117,7 @@ pub(super) fn turbo_stream_partial<'a>(
     }
     let [target, opts] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*opts.node else { return None };
-    let (mut partial, mut locals, mut collection, mut as_name) = (None, None, None, None);
+    let (mut partial, mut locals, mut collection, mut as_name, mut turbo_method) = (None, None, None, None, None);
     for (k, v) in entries {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
         match (key.as_str(), &*v.node) {
@@ -87,13 +126,14 @@ pub(super) fn turbo_stream_partial<'a>(
             ("collection", _) => collection = Some(v),
             ("as", ExprNode::Lit { value: Literal::Sym { value } }) => as_name = Some(value.as_str()),
             ("as", ExprNode::Lit { value: Literal::Str { value } }) => as_name = Some(value.as_str()),
+            ("method", _) => turbo_method = Some(turbo_stream_method_opt(method, v)?),
             _ => return None,
         }
     }
     if as_name.is_some() && collection.is_none() {
         return None;
     }
-    Some(TurboStreamPartial { target, partial: partial?, locals, collection, as_name })
+    Some(TurboStreamPartial { target, partial: partial?, locals, collection, as_name, method: turbo_method })
 }
 
 /// The `<turbo-stream target=…>` value for a `turbo_stream.<action>`
@@ -130,6 +170,32 @@ pub(super) fn turbo_stream_fragment_call(action: &str, target: Expr, html: Expr)
         None,
         true,
     )
+}
+
+pub(super) fn turbo_stream_fragment_with_method_call(
+    action: &str,
+    target: Expr,
+    html: Expr,
+    turbo_method: Option<&str>,
+) -> Expr {
+    match turbo_method {
+        None => turbo_stream_fragment_call(action, target, html),
+        Some(m) => send(
+            Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("Broadcasts")] },
+            )),
+            "turbo_stream_fragment_with",
+            vec![
+                lit_str(action.to_string()),
+                target,
+                html,
+                lit_str(format!(" method=\"{m}\"")),
+            ],
+            None,
+            true,
+        ),
+    }
 }
 
 pub(super) fn emit_turbo_stream_fragment(

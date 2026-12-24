@@ -95,8 +95,21 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         .chain(app.models.iter().map(|m| m.name.0.as_str().to_string()))
         .collect();
     for model_index in 0..app.models.len() {
-        let ancestors = ancestors(&named, &parents, &app.models[model_index].name);
+        let model_name = app.models[model_index].name.clone();
+        let ancestors = ancestors(&named, &parents, &model_name);
         let mut table = class_method_table(app, &named, &ancestors);
+        // Include concern-spliced class methods (`class_methods do ... end` /
+        // `module ClassMethods`) that `model_macros` left unexpanded (e.g.
+        // macros delegating to helper methods or mixing `define_method` with
+        // block-form `validate`/`after_save` declarations).
+        if let Some(origins) = app.concern_spliced_class_methods.get(&model_name) {
+            for m in app.models[model_index]
+                .methods()
+                .filter(|m| m.receiver == MethodReceiver::Class && origins.contains_key(&m.name))
+            {
+                table.insert(m.name.clone(), m.clone());
+            }
+        }
         // Not the model's own: the `on_load` reopen of ActiveRecord::Base carries the hook's very definitions (audited's Concern).
         let own_names: HashSet<Symbol> =
             table.iter().filter(|(name, def)| hooks.get(*name).is_none_or(|hook| hook.name_span != def.name_span)).map(|(name, _)| name.clone()).collect();
@@ -2073,7 +2086,10 @@ impl Run<'_> {
                     {
                         Err(format!("it declares a `{}` whose name is built from its arguments", method.as_str()))
                     }
-                    name if CLASS_BODY_DECLARATIONS.contains(&name) && block.is_none() && self.method_def(method).is_none() => {
+                    name if CLASS_BODY_DECLARATIONS.contains(&name)
+                        && (block.is_none() || BLOCK_CLASS_BODY_DECLARATIONS.contains(&name))
+                        && self.method_def(method).is_none() =>
+                    {
                         let declared = self.substitute(st, env, &HashSet::default())?;
                         if matches!(name, "cattr_accessor" | "cattr_reader" | "mattr_accessor" | "mattr_reader")
                             && let ExprNode::Send { args, .. } = &*declared.node
@@ -3291,6 +3307,19 @@ fn blank(e: &Expr) -> Option<bool> {
         _ => return None,
     })
 }
+
+/// Subset of `CLASS_BODY_DECLARATIONS` whose block form (`validate do ... end`,
+/// `after_save { ... }`) is valid ActiveModel/ActiveRecord DSL and can be
+/// substituted and replayed into the calling class body.
+const BLOCK_CLASS_BODY_DECLARATIONS: &[&str] = &[
+    "validate",
+    "before_validation", "after_validation",
+    "before_save", "after_save", "around_save",
+    "before_create", "after_create",
+    "before_update", "after_update",
+    "before_destroy", "after_destroy",
+    "after_commit", "after_touch",
+];
 
 /// What a macro may declare on its caller, replayed in the caller's body.
 const CLASS_BODY_DECLARATIONS: &[&str] = &[

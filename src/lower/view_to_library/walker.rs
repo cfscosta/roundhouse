@@ -1307,9 +1307,10 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             // one nested expression: the walker arms already return a
             // statement list, and a `Seq` in argument position renders as
             // newline-joined statements on the ruby family.
-            if let (1, Some(ExprNode::Lambda { params, extra_params, body, .. })) =
-                (sa.len(), block.as_ref().map(|b| &*b.node))
-            {
+            if let (Some(turbo_method), Some(ExprNode::Lambda { params, extra_params, body, .. })) = (
+                super::helpers::turbo_stream_block_method(method.as_str(), sa),
+                block.as_ref().map(|b| &*b.node),
+            ) {
                 let cap = "_ts_cap";
                 let cap_ctx = ViewCtx {
                     accumulator: cap.to_string(),
@@ -1320,10 +1321,11 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 let mut out = vec![assign_accumulator_string_new(cap)];
                 out.extend(walk_body(body, &cap_ctx));
                 out.push(accumulator_append_call(
-                    super::helpers::turbo_stream_fragment_call(
+                    super::helpers::turbo_stream_fragment_with_method_call(
                         method.as_str(),
                         super::helpers::turbo_stream_target(&sa[0], ctx),
                         accumulator_result_ref(cap),
+                        turbo_method,
                     ),
                     ctx,
                 ));
@@ -1363,6 +1365,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         rewrite_helpers_in_expr(coll, ctx),
                         ts.as_name,
                         locals.as_deref(),
+                        ts.method,
                         ctx,
                     ) {
                         return out;
@@ -1374,10 +1377,11 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     &ctx.in_formats(&["html"]),
                 ) {
                     return vec![accumulator_append_call(
-                        super::helpers::turbo_stream_fragment_call(
+                        super::helpers::turbo_stream_fragment_with_method_call(
                             method.as_str(),
                             super::helpers::turbo_stream_target(ts.target, ctx),
                             html,
+                            ts.method,
                         ),
                         ctx,
                     )];
@@ -1869,6 +1873,7 @@ fn turbo_stream_collection_fragment(
     collection: Expr,
     as_name: Option<&str>,
     locals: Option<&[(Expr, Expr)]>,
+    turbo_method: Option<&str>,
     ctx: &ViewCtx,
 ) -> Option<Vec<Expr>> {
     let base = match partial.rsplit_once('/') {
@@ -1948,10 +1953,11 @@ fn turbo_stream_collection_fragment(
     out.push(assign_accumulator_string_new(cap));
     out.push(each);
     out.push(accumulator_append_call(
-        super::helpers::turbo_stream_fragment_call(
+        super::helpers::turbo_stream_fragment_with_method_call(
             action,
             super::helpers::turbo_stream_target(target, ctx),
             accumulator_result_ref(cap),
+            turbo_method,
         ),
         ctx,
     ));

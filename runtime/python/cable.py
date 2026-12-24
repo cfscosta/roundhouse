@@ -29,13 +29,15 @@ from typing import Any
 # ── Turbo Streams rendering ────────────────────────────────────
 
 
-def turbo_stream_html(action: str, target: str, content: str) -> str:
+def turbo_stream_html(action: str, target: str, content: str, attributes: str = "") -> str:
+    if action == "remove":
+        return f'<turbo-stream{attributes} action="remove" target="{target}"></turbo-stream>'
     if content:
         return (
-            f'<turbo-stream action="{action}" target="{target}">'
+            f'<turbo-stream{attributes} action="{action}" target="{target}">'
             f'<template>{content}</template></turbo-stream>'
         )
-    return f'<turbo-stream action="{action}" target="{target}"></turbo-stream>'
+    return f'<turbo-stream{attributes} action="{action}" target="{target}"></turbo-stream>'
 
 
 # ── Subscriber registry + dispatch ─────────────────────────────
@@ -183,6 +185,16 @@ class Broadcasts:
     `html`); each method wraps the html in a `<turbo-stream>` frame
     and pushes it to the stream's subscribers. Matches the
     go/rust/ts `Broadcasts` twins."""
+
+    @staticmethod
+    def turbo_stream_fragment(action: str, target: str, html: str, attributes: str = "") -> str:
+        if action == "remove":
+            return f'<turbo-stream{attributes} action="remove" target="{target}"></turbo-stream>'
+        return f'<turbo-stream{attributes} action="{action}" target="{target}"><template>{html}</template></turbo-stream>'
+
+    @staticmethod
+    def turbo_stream_fragment_with(action: str, target: str, html: str, attributes: str) -> str:
+        return Broadcasts.turbo_stream_fragment(action, target, html, attributes)
 
     @staticmethod
     def prepend(*, stream: str, target: str, html: str) -> None:

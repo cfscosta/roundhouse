@@ -1,0 +1,300 @@
+//! End-to-end CRuby parity tests for:
+//! 1. `turbo_stream.replace` / `update` with `method: :morph` (partial form, block form,
+//!    and controller `render turbo_stream:`) emitting `<turbo-stream method="morph" ...>`.
+//! 2. Bound form-builder partials preserving explicit `form_with scope:` field names
+//!    and materializing `f` when forwarded to an unbound child partial.
+//! 3. I18n YAML sequences of mappings (`t("sample.rows")`) returning symbolized Hashes
+//!    with String, Symbol, Integer, Float, Boolean, Nil, and nested Array/Hash values.
+//! 4. Concern `class_methods` macros combining `define_method` with block-form
+//!    `validate do ... end` and `after_save { ... }` declarations.
+//! 5. Test class constants referencing earlier `Struct.new(...) do ... end` constants
+//!    and nested constants under dynamically required migrations.
+
+#[path = "support/emit_and_run.rs"]
+mod emit_and_run;
+
+const SCHEMA: &str = r#"
+ActiveRecord::Schema[8.1].define(version: 2026_01_03_000001) do
+  create_table "widgets", force: :cascade do |t|
+    t.string "title", null: false
+    t.integer "price_cents"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+  end
+end
+"#;
+
+const MIGRATION_RB: &str = r#"
+class BackfillWidgetTags < ActiveRecord::Migration[8.1]
+  class MigrationWidget < ActiveRecord::Base
+    self.table_name = "widgets"
+  end
+
+  def up
+    MigrationWidget.where(title: "Legacy").update_all(title: "Migrated")
+  end
+
+  def down
+    MigrationWidget.where(title: "Migrated").update_all(title: "Legacy")
+  end
+end
+"#;
+
+const DECIMAL_PRICE_CONCERN_RB: &str = r##"
+module DecimalPrice
+  extend ActiveSupport::Concern
+
+  PATTERN = /\A(\d+)(?:\.(\d{1,2}))?\z/
+
+  def self.cents_from(text)
+    m = PATTERN.match(text.to_s.strip)
+    return nil unless m
+    (m[1].to_i * 100) + m[2].to_s.ljust(2, "0").to_i
+  end
+
+  def self.text_from(cents)
+    return "" if cents.nil?
+    format("%d.%02d", cents / 100, cents % 100)
+  end
+
+  class_methods do
+    def decimal_price(*names)
+      names.each { |name| define_decimal_price(name) }
+    end
+
+    private
+
+    def define_decimal_price(name)
+      column = "#{name}_cents"
+      typed = "@#{name}_typed"
+
+      define_method(name) do
+        instance_variable_defined?(typed) ? instance_variable_get(typed) : DecimalPrice.text_from(self[column])
+      end
+
+      define_method("#{name}=") do |text|
+        instance_variable_set(typed, text.to_s)
+        self[column] = text.to_s.strip.empty? ? nil : DecimalPrice.cents_from(text)
+      end
+
+      validate do
+        typed_text = instance_variable_get(typed) if instance_variable_defined?(typed)
+        errors.add(name, :invalid) if typed_text.present? && DecimalPrice.cents_from(typed_text).nil?
+      end
+
+      after_save { remove_instance_variable(typed) if instance_variable_defined?(typed) }
+    end
+  end
+end
+"##;
+
+const WIDGET_RB: &str = r#"
+class Widget < ApplicationRecord
+  include DecimalPrice
+
+  decimal_price :price
+  validates :title, presence: true
+end
+"#;
+
+const LOCALE_EN_YML: &str = r#"
+en:
+  sample:
+    rows:
+      - name: Alpha
+        score: 0.97
+        count: 3
+        active: true
+        note: ~
+        tags:
+          - first
+          - :beta
+        meta:
+          owner: Ada
+      - name: Beta
+        score: 0.81
+        count: 1
+        active: false
+        note: "ok"
+        tags: []
+        meta:
+          owner: Lin
+"#;
+
+const ROUTES_RB: &str = r#"
+Rails.application.routes.draw do
+  resources :widgets, only: [:new, :create, :update] do
+    post :inline_morph, on: :member
+  end
+end
+"#;
+
+const WIDGETS_CONTROLLER_RB: &str = r#"
+class WidgetsController < ApplicationController
+  def new
+    @widget = Widget.new(title: "Starter")
+  end
+
+  def create
+    @widget = Widget.new(title: params.dig(:custom_widget, :title).to_s)
+    render plain: @widget.title
+  end
+
+  def update
+    @widget = Widget.find(params[:id])
+    respond_to do |format|
+      format.turbo_stream
+      format.html { render plain: @widget.title }
+    end
+  end
+
+  def inline_morph
+    @widget = Widget.find(params[:id])
+    respond_to do |format|
+      format.turbo_stream do
+        render turbo_stream: turbo_stream.replace("inline_panel", method: :morph, partial: "widgets/panel", locals: { widget: @widget })
+      end
+    end
+  end
+end
+"#;
+
+const WIDGET_PANEL_PARTIAL: &str = r#"<div class="panel"><%= widget.title %></div>"#;
+
+const WIDGET_UPDATE_TURBO_STREAM: &str = r#"<%= turbo_stream.replace "widget_panel", method: :morph, partial: "widgets/panel", locals: { widget: @widget } %>
+<%= turbo_stream.update "widget_banner", method: :morph do %>
+  <span>Banner: <%= @widget.title %></span>
+<% end %>
+"#;
+
+const WIDGET_NEW_HTML: &str = r#"<%= form_with model: @widget, scope: :custom_widget, url: widgets_path do |f| %>
+  <%= render "widgets/fields", f: f, widget: @widget %>
+<% end %>
+"#;
+
+const WIDGET_FIELDS_PARTIAL: &str = r#"<%# locals: (f:, widget:) -%>
+<%= render "shared/field_row", form: f, attribute: :title %>
+<%= f.hidden_field :price %>
+"#;
+
+const SHARED_FIELD_ROW_PARTIAL: &str = r#"<%# locals: (form:, attribute:) -%>
+<div class="row"><%= form.text_field attribute %></div>
+"#;
+
+const TEST_HELPER_RB: &str = r#"
+ENV["RAILS_ENV"] ||= "test"
+require_relative "../config/environment"
+require "rails/test_help"
+
+class ActiveSupport::TestCase
+  parallelize(workers: 1)
+end
+"#;
+
+const SUITE_TEST_RB: &str = r##"
+require "test_helper"
+require Rails.root.join("db/migrate/20260103000001_backfill_widget_tags")
+
+class ParityBatchHTest < ActionDispatch::IntegrationTest
+  Snapshot = Struct.new(:code, :label, keyword_init: true) do
+    def healthy?
+      code == :ok
+    end
+  end
+  HEALTHY = Snapshot.new(code: :ok, label: "Green")
+  MigrationWidget = BackfillWidgetTags::MigrationWidget
+
+  test "turbo_stream method: :morph renders in template partial, template block, and controller render" do
+    widget = Widget.create!(title: "Gear")
+
+    patch widget_path(widget), as: :turbo_stream
+    assert_response :success
+    assert_includes response.body, '<turbo-stream method="morph" action="replace" target="widget_panel">'
+    assert_includes response.body, '<div class="panel">Gear</div>'
+    assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_banner">'
+    assert_includes response.body, "<span>Banner: Gear</span>"
+
+    post inline_morph_widget_path(widget), as: :turbo_stream
+    assert_response :success
+    assert_includes response.body, '<turbo-stream method="morph" action="replace" target="inline_panel">'
+    assert_includes response.body, '<div class="panel">Gear</div>'
+  end
+
+  test "bound form partial keeps explicit scope and materializes f for unbound child partials" do
+    get new_widget_path
+    assert_response :success
+    assert_includes response.body, 'name="custom_widget[title]"'
+    assert_includes response.body, 'name="custom_widget[price]"'
+  end
+
+  test "I18n YAML sequence of mappings returns symbolized Hashes with typed values" do
+    rows = I18n.t("sample.rows")
+    assert_equal 2, rows.length
+    first = rows.first
+    assert_equal "Alpha", first[:name]
+    assert_equal 0.97, first[:score]
+    assert_equal 3, first[:count]
+    assert_equal true, first[:active]
+    assert_nil first[:note]
+    assert_equal ["first", :beta], first[:tags]
+    assert_equal({ owner: "Ada" }, first[:meta])
+    assert_equal false, rows.last[:active]
+  end
+
+  test "concern class_methods macro expands define_method alongside block validate and after_save" do
+    widget = Widget.new(title: "Bolt", price: "12.50")
+    assert widget.valid?
+    widget.save!
+    assert_equal 1250, widget.price_cents
+    assert_equal "12.50", widget.price
+
+    bad = Widget.new(title: "Broken", price: "not-a-number")
+    refute bad.valid?
+    assert bad.errors[:price].any?
+  end
+
+  test "test class constants resolve earlier Struct.new constants and nested migration constants" do
+    assert_equal true, HEALTHY.healthy?
+    assert_equal "Green", HEALTHY.label
+
+    Widget.create!(title: "Legacy")
+    BackfillWidgetTags.new.up
+    assert_equal ["Migrated"], MigrationWidget.order(:id).pluck(:title)
+  end
+end
+"##;
+
+#[test]
+fn cruby_turbo_morph_form_partials_i18n_hashes_class_macros_and_test_consts() {
+    let app = || {
+        emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write("db/migrate/20260103000001_backfill_widget_tags.rb", MIGRATION_RB)
+            .write(
+                "app/controllers/application_controller.rb",
+                "class ApplicationController < ActionController::Base\nend\n",
+            )
+            .write(
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+            )
+            .write("app/models/concerns/decimal_price.rb", DECIMAL_PRICE_CONCERN_RB)
+            .write("app/models/widget.rb", WIDGET_RB)
+            .write("config/locales/en.yml", LOCALE_EN_YML)
+            .write("config/routes.rb", ROUTES_RB)
+            .write("app/controllers/widgets_controller.rb", WIDGETS_CONTROLLER_RB)
+            .write("app/views/widgets/_panel.html.erb", WIDGET_PANEL_PARTIAL)
+            .write("app/views/widgets/update.turbo_stream.erb", WIDGET_UPDATE_TURBO_STREAM)
+            .write("app/views/widgets/new.html.erb", WIDGET_NEW_HTML)
+            .write("app/views/widgets/_fields.html.erb", WIDGET_FIELDS_PARTIAL)
+            .write("app/views/shared/_field_row.html.erb", SHARED_FIELD_ROW_PARTIAL)
+            .write("test/test_helper.rb", TEST_HELPER_RB)
+            .write("test/models/parity_batch_h_test.rb", SUITE_TEST_RB)
+    };
+
+    let errors = app().check_errors();
+    assert!(errors.is_empty(), "unexpected check errors: {errors:#?}");
+    app()
+        .run_tests(&["test/models/parity_batch_h_test.rb"])
+        .assert_passes();
+}
