@@ -95,6 +95,7 @@ module ActionView
       end
 
       def link_to_unless(condition, name, options = {}, html_options = {}, &block)
+        return h(block.arity <= 1 ? block.call(name) : block.call(name, options, html_options)) if condition && block
         # Not escaped here for a name left bare: `link_to_if` has done it.
         SafeString.new(link_to_if(!condition, name, options, html_options, &block))
       end

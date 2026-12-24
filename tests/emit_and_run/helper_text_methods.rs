@@ -23,6 +23,7 @@ const HELPERS: &str = r##"module ArticlesHelper
   def v_cdata(text) = cdata_section("x")
   def v_unless(text) = link_to_unless(true, "x", "/")
   def v_unless_not(text) = link_to_unless(false, text, "/")
+  def v_unless_block(text) = link_to_unless(true, "x", "/") { |name| "<#{name}>" }
   def v_striplinks(text) = strip_links("<a href='/'>x</a>")
   def v_strip_text(text) = strip_links(text)
   def v_fav(text) = favicon_link_tag("/x.ico")
@@ -49,6 +50,7 @@ const VIEW: &str = r##"[truncate]<%= v_truncate(@article.title) %>
 [cdata]<%= v_cdata(@article.title) %>
 [unless]<%= v_unless(@article.title) %>
 [unless_not]<%= v_unless_not(@article.title) %>
+[unless_block]<%= v_unless_block(@article.title) %>
 [striplinks]<%= v_striplinks(@article.title) %>
 [strip_text]<%= v_strip_text(@article.title) %>
 [fav]<%= v_fav(@article.title) %>
@@ -79,6 +81,7 @@ ccc
 [cdata]<![CDATA[x]]>
 [unless]x
 [unless_not]<a href="/">&lt;i&gt;abc</a>
+[unless_block]&lt;x&gt;
 [striplinks]x
 [strip_text]&lt;i&gt;abc&lt;/i&gt;
 [fav]<link rel="icon" type="image/x-icon" href="/x.ico" />
@@ -132,9 +135,10 @@ fn a_template_calls_them_too() {
 /// A name the analyzer types and nothing answers was silent on every target, and the page raised.
 #[test]
 fn a_helper_without_a_runtime_is_reported() {
-    let page = "<%= sanitize_css \"color: red\" %><%= time_zone_options_for_select %>\n";
+    let page = "<%= sanitize_css \"color: red\" %><%= auto_discovery_link_tag :rss, { action: \"feed\" } %><%= time_zone_options_for_select %>\n";
     let app = emit_and_run::real_blog().write("app/views/articles/show.html.erb", page);
     let (_, errors) = app.emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.iter().any(|e| e.contains("not `url_for` options")), "{errors:#?}");
     for name in ["sanitize_css", "time_zone_options_for_select"] {
         assert!(errors.iter().any(|e| e.contains(&format!("`{name}` has no runtime"))), "{name}: {errors:#?}");
     }

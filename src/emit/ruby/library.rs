@@ -9643,10 +9643,15 @@ fn rewrite_helper_calls(
                 Some(vec![Symbol::from("RouteHelpers")])
             } else if let Some((_, runtime)) = text_helper(method.as_str()).filter(|_| VIEW_CONTEXT.with(|v| v.get())) {
                 let cruby = MARKS_AT_RUN_TIME.with(|m| m.get());
-                if runtime == Runtime::Shared || runtime == Runtime::Overlay && cruby {
+                // `{ action: "feed" }` in the address's place, or none, is `url_for`'s to resolve from the request.
+                let routed = method.as_str() == "auto_discovery_link_tag"
+                    && args.get(1).is_none_or(|url| matches!(&*url.node, ExprNode::Hash { .. }));
+                if !routed && (runtime == Runtime::Shared || runtime == Runtime::Overlay && cruby) {
                     Some(view_helpers_path())
                 } else {
-                    let why = if runtime == Runtime::None {
+                    let why = if routed {
+                        format!("`{method}` takes a path or URL here, not `url_for` options")
+                    } else if runtime == Runtime::None {
                         format!("`{method}` has no runtime yet")
                     } else {
                         format!("`{method}` has a runtime on CRuby and JRuby only")
