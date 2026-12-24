@@ -1443,3 +1443,7 @@ mod view_text_values;
 mod params_named_multiparameter_app;
 #[path = "spinel_toolchain/params_named_multiparameter.rs"]
 mod params_named_multiparameter;
+#[path = "support/typed_store_dates_app.rs"]
+mod typed_store_dates_app;
+#[path = "spinel_toolchain/typed_store_dates.rs"]
+mod typed_store_dates;

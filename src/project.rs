@@ -1904,7 +1904,8 @@ fn app_uses_date(app: &App) -> bool {
             || lc.unknown_calls.iter().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
-        table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Date));
+        table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Date))
+        || app.models.iter().any(crate::lower::typed_store::declares_date);
     crate::lower::for_each_hook_body_ref(app, &mut |e| has_date |= expr_has_date(e));
     for view in &app.views {
         has_date |= expr_has_date(&view.body);
@@ -1985,6 +1986,23 @@ fn inject_date_package_into_boot(boot: &mut String) -> Result<(), String> {
                 .into(),
         )
     }
+}
+
+// Not in every tree: a date-free Spinel app cannot name `Date`.
+fn settle_typed_store_dates(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const FILE: &str = "runtime/typed_store_dates.rb";
+    const ANCHOR: &str = "require_relative \"runtime/typed_store\"\n";
+    const REQUIRE: &str = "require_relative \"runtime/typed_store_dates\"\n";
+    if !app.models.iter().any(crate::lower::typed_store::declares_date) {
+        files.retain(|(path, _)| path != FILE);
+        return Ok(());
+    }
+    let (_, boot) = files.iter_mut().find(|(path, _)| path == "boot.rb").ok_or("boot.rb missing for the typed_store date require")?;
+    if !boot.contains(REQUIRE) {
+        let at = boot.find(ANCHOR).ok_or("boot.rb missing the typed_store require (typed_store_dates anchor)")?;
+        boot.insert_str(at + ANCHOR.len(), REQUIRE);
+    }
+    Ok(())
 }
 
 /// CRuby/JRuby overlay boot replaces Spinel's boot wholesale, wiping
@@ -6910,6 +6928,7 @@ fn ruby_family_runtime_files(
     if app_needs_date_package(app) {
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
+    settle_typed_store_dates(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
@@ -13417,6 +13436,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     } else {
         files.retain(|(p, _)| !DATE_PACKAGE_FILES.contains(&p.as_str()));
     }
+    settle_typed_store_dates(&mut files, app)?;
 
     // Always-on AR JSON entrypoint signatures (date rewrite RBS is gated above).
     {

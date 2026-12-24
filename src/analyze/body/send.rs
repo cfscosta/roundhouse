@@ -4355,8 +4355,9 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
             date()
         }
         // Date → time-of-day / zone conversions (Rails returns TimeWithZone).
-        // `to_fs` / `to_formatted_s` / `after?` / `before?` stay unmodeled
-        // until runtime + lowering exist (invariant 6).
+        // `after?` / `before?` stay unmodeled until runtime + lowering
+        // exist (invariant 6), and so do the `to_fs` formats
+        // `lower::time_current` does not read.
         "to_time" | "beginning_of_day" | "end_of_day" | "midnight" | "at_midnight"
         | "at_beginning_of_day" | "at_end_of_day" | "noon" | "at_noon" | "middle_of_day"
         | "at_middle_of_day" if zero => time(),
@@ -4376,6 +4377,7 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         "year" | "month" | "mon" | "day" | "mday" | "wday" | "yday" | "cweek" | "cwyear" | "cwday" if zero => Ty::Int,
         "<=>" if args.len() == 1 => Ty::Int,
         "iso8601" | "xmlschema" | "to_s" | "strftime" | "inspect" => Ty::Str,
+        "to_fs" | "to_formatted_s" if crate::lower::time_current::date_format_answered(args) => Ty::Str,
         // `between?` / `after?` / `before?` stay
         // unmodeled until runtime + lowering exist (invariant 6).
         "<" | ">" | "<=" | ">=" if args.len() == 1 => Ty::Bool,

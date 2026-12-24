@@ -1238,6 +1238,34 @@ fn unlowered_turbo_refresh_tags(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+// Not left to `lower::time_current`'s own report, which is dropped outside an emit.
+fn registered_date_formats(app: &App) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if app.date_format_names.is_empty() {
+        return out;
+    }
+    fn visit(expr: &Expr, app: &App, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "to_fs" | "to_formatted_s")
+            && matches!(recv.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Date))
+        {
+            let name = match args.first() {
+                None => Some("default".to_string()),
+                Some(format) => crate::lower::time_current::format_name(format),
+            };
+            if name.is_some_and(|name| app.date_format_names.contains(&Symbol::from(name))) {
+                out.push(Diagnostic::unsupported(expr.span, None, "Date#to_fs", "the app registers this format in `Date::DATE_FORMATS`, which is not lowered"));
+            }
+        }
+        expr.node.for_each_child(&mut |child| visit(child, app, out));
+    }
+    crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, app, &mut out));
+    for view in &app.views {
+        visit(&view.body, app, &mut out);
+    }
+    out
+}
+
 /// A `simple_format` the view lowering leaves as written: any form but
 /// `sanitize: false` in a template (`lower::view::simple_format_form`
 /// gives the reason), and every call in a library class, which nothing
@@ -1776,6 +1804,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(unlowered_time_tags(app));
     out.extend(unrenderable_association_joins(app));
     out.extend(unlowered_simple_format(app));
+    out.extend(registered_date_formats(app));
     out.extend(unlowered_turbo_refresh_tags(app));
     out.extend(unanswered_grouped_calculations(app));
     out.extend(controller_shadowed_view_helpers(app));

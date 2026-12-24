@@ -24797,3 +24797,7 @@ fn a_source_gems_shipped_sig_declares_its_reader_on_spinel() {
 mod params_named_multiparameter_app;
 #[path = "emit_and_run/params_named_multiparameter.rs"]
 mod params_named_multiparameter;
+#[path = "support/typed_store_dates_app.rs"]
+mod typed_store_dates_app;
+#[path = "emit_and_run/typed_store_dates.rs"]
+mod typed_store_dates;

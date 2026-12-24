@@ -13830,7 +13830,7 @@ fn register_ar_attributes(body: &[ModelBodyItem], methods: &mut HashMap<Symbol, 
     for (name, ty) in crate::lower::model_to_library::markers::attribute_api_decls(body) {
         let ty = ty
             .as_ref()
-            .and_then(|t| typed_store_ty(t.as_str()))
+            .and_then(|t| api_attribute_ty(t.as_str()))
             .unwrap_or(Ty::Untyped);
         methods.entry(name.clone()).or_insert(ar_attribute_reader_ty(&ty));
         let setter = Symbol::from(format!("{}=", name.as_str()));
@@ -13857,7 +13857,7 @@ fn synthesized_reader_ty(item: &ModelBodyItem, name: &Symbol) -> Ty {
     crate::lower::model_to_library::markers::attribute_api_decls(std::slice::from_ref(item))
         .into_iter()
         .find(|(declared, _)| declared == name)
-        .map(|(_, ty)| ar_attribute_reader_ty(&ty.as_ref().and_then(|t| typed_store_ty(t.as_str())).unwrap_or(Ty::Untyped)))
+        .map(|(_, ty)| ar_attribute_reader_ty(&ty.as_ref().and_then(|t| api_attribute_ty(t.as_str())).unwrap_or(Ty::Untyped)))
         .unwrap_or(Ty::Untyped)
 }
 
@@ -14013,7 +14013,7 @@ fn register_typed_store_decls(expr: &Expr, methods: &mut HashMap<Symbol, Ty>) {
 }
 
 /// A `typed_store` column type → its Roundhouse `Ty`. `any` is the
-/// untyped escape (`Ty::Untyped`); `datetime`/`time`/`date` fold into the
+/// untyped escape (`Ty::Untyped`); `datetime`/`time` fold into the
 /// first-class `Ty::Time`. Anything unrecognized returns `None` and
 /// stays unregistered.
 pub(crate) fn typed_store_ty(type_method: &str) -> Option<Ty> {
@@ -14023,9 +14023,15 @@ pub(crate) fn typed_store_ty(type_method: &str) -> Option<Ty> {
         "integer" | "big_integer" => Ty::Int,
         "float" | "decimal" => Ty::Float,
         "any" => Ty::Untyped,
-        "datetime" | "time" | "date" => Ty::Time,
+        "datetime" | "time" => Ty::Time,
+        "date" => Ty::Date,
         _ => return None,
     })
+}
+
+// Not `typed_store_ty`'s `Date`: an `attribute :x, :date` reader is still typed `Time`.
+fn api_attribute_ty(type_name: &str) -> Option<Ty> {
+    if type_name == "date" { Some(Ty::Time) } else { typed_store_ty(type_name) }
 }
 
 /// True when a `typed_store` declaration carries `array: true` — the
