@@ -55,7 +55,9 @@ fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
     fn branch(e: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
         use crate::expr::{BODY_STATEMENT, CONCERN_PREPEND, INHERITED_VISIBILITY, REPLAYED_CLASS_BODY};
         let claimed = e.decisions & (BODY_STATEMENT | CONCERN_PREPEND | INHERITED_VISIBILITY | REPLAYED_CLASS_BODY) != 0;
-        if claimed || e.diagnostic().is_some() || crate::ingest::database_ownership::claims_model_statement(e) {
+        // `encrypts` under a condition is refused at ingest, which would name it twice.
+        let refused = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "encrypts");
+        if claimed || refused || e.diagnostic().is_some() || crate::ingest::database_ownership::claims_model_statement(e) {
             return;
         }
         match &*e.node {
