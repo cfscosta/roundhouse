@@ -450,6 +450,12 @@ fn type_of_literal_node(node: &Node<'_>) -> Option<Ty> {
 /// Parse Ruby source and extract every `def` it finds (at top level
 /// and one level inside module/class bodies) as a `MethodDef`.
 pub fn parse_methods(source: &str) -> Result<Vec<MethodDef>, String> {
+    Ok(parse_methods_with_owners(source)?.into_iter().map(|(method, _)| method).collect())
+}
+
+/// Retain whether each method belongs to a Ruby module until its
+/// signature is bound. A nested class has its own receiver rules.
+fn parse_methods_with_owners(source: &str) -> Result<Vec<(MethodDef, bool)>, String> {
     let result = crate::ingest::prism::parse_silent(source.as_bytes());
 
     let errors: Vec<String> = result
@@ -492,11 +498,11 @@ struct RuntimeSignatures {
 }
 
 impl RuntimeSignatures {
-    fn take(&mut self, receiver: MethodReceiver, name: &Symbol) -> Option<Ty> {
+    fn take(&mut self, receiver: MethodReceiver, name: &Symbol, is_module: bool) -> Option<Ty> {
         // A legacy sidecar may describe just one side of a module
         // function. Permit that unique declaration to bind once. A
         // consumed exact match must never fall back to the other side.
-        let receiver = if self.types.contains_key(&(receiver, name.clone())) {
+        let receiver = if !is_module || self.types.contains_key(&(receiver, name.clone())) {
             receiver
         } else {
             match receiver {
@@ -596,7 +602,7 @@ pub fn parse_library_with_rbs(
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 project_runtime_keywords(default);
             }
-            let sig = class_sigs.take(m.receiver, &m.name).ok_or_else(|| {
+            let sig = class_sigs.take(m.receiver, &m.name, lc.is_module).ok_or_else(|| {
                 format!(
                     "class `{}` method `{}` has no matching RBS signature",
                     class_name, m.name
@@ -913,7 +919,7 @@ pub fn parse_methods_with_rbs_in_ctx(
     rbs_src: &str,
     classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
 ) -> Result<Vec<MethodDef>, String> {
-    let mut methods = parse_methods(ruby_src)?;
+    let mut parsed = parse_methods_with_owners(ruby_src)?;
 
     // MethodDef.enclosing_class uses the last segment. Keep a flat
     // fallback for top-level defs emitted without their module wrapper.
@@ -930,7 +936,7 @@ pub fn parse_methods_with_rbs_in_ctx(
     let mut flat_matched_names: crate::det::HashSet<Symbol> =
         crate::det::HashSet::default();
 
-    for m in &mut methods {
+    for (m, is_module) in &mut parsed {
         let ty = if let Some(enclosing) = &m.enclosing_class {
             let class_key = enclosing.as_str();
             let class_sigs = sig_by_class.get_mut(class_key).ok_or_else(|| {
@@ -939,7 +945,7 @@ pub fn parse_methods_with_rbs_in_ctx(
                     class_key, m.name
                 )
             })?;
-            class_sigs.take(m.receiver, &m.name).ok_or_else(|| {
+            class_sigs.take(m.receiver, &m.name, *is_module).ok_or_else(|| {
                 format!(
                     "class `{}` method `{}` has no matching RBS signature",
                     class_key, m.name
@@ -983,6 +989,7 @@ pub fn parse_methods_with_rbs_in_ctx(
         m.signature = Some(ty);
     }
 
+    let mut methods: Vec<_> = parsed.into_iter().map(|(method, _)| method).collect();
     for (class_key, mut sigs) in sig_by_class {
         sigs.required.retain(|(_, name)| !flat_matched_names.contains(name));
         sigs.check(&class_key)?;
@@ -1084,11 +1091,13 @@ fn stamp_sig_return_on_empty_tail(m: &mut MethodDef) {
     }
 }
 
+/// Return indices of methods declared directly in this scope so a
+/// singleton block can promote them without changing nested classes.
 fn walk_scope(
     node: &Node<'_>,
-    out: &mut Vec<MethodDef>,
-    enclosing: Option<&str>,
-) -> Result<(), String> {
+    out: &mut Vec<(MethodDef, bool)>,
+    scope: Option<(&str, bool)>,
+) -> Result<Vec<usize>, String> {
     // `module_function` (called bare in a module body) flips
     // subsequent `def`s in the same body into module-functions:
     // both an instance method AND a class method. For our targets
@@ -1105,10 +1114,10 @@ fn walk_scope(
     // applied once the whole scope has been walked, which makes it
     // order-independent and keeps the two forms from interleaving
     // awkwardly.
-    let scope_start = out.len();
+    let mut direct = Vec::new();
     let mut named: Vec<String> = Vec::new();
     let mut module_function_active = false;
-    let mut visit = |stmt: &Node<'_>, out: &mut Vec<MethodDef>| -> Result<(), String> {
+    let mut visit = |stmt: &Node<'_>, out: &mut Vec<(MethodDef, bool)>| -> Result<(), String> {
         if is_module_function_marker(stmt) {
             module_function_active = true;
             return Ok(());
@@ -1119,9 +1128,14 @@ fn walk_scope(
         }
         let is_direct_def = stmt.as_def_node().is_some();
         let before = out.len();
-        collect_from_stmt(stmt, out, enclosing)?;
+        collect_from_stmt(stmt, out, scope)?;
+        // A def or an attr_* call contributes methods to this scope.
+        // Recursive walks own their results, even with identical names.
+        if is_direct_def || stmt.as_call_node().is_some() {
+            direct.extend(before..out.len());
+        }
         if module_function_active && is_direct_def {
-            for m in &mut out[before..] {
+            for (m, _) in &mut out[before..] {
                 m.receiver = MethodReceiver::Class;
             }
         }
@@ -1136,17 +1150,15 @@ fn walk_scope(
             visit(&stmt, out)?;
         }
     }
-    // Only this scope's own methods: `out` carries earlier siblings and
-    // nested-scope results, and a name collision across scopes must not
-    // promote someone else's method.
     if !named.is_empty() {
-        for m in &mut out[scope_start..] {
+        for &idx in &direct {
+            let m = &mut out[idx].0;
             if named.iter().any(|n| n == m.name.as_str()) {
                 m.receiver = MethodReceiver::Class;
             }
         }
     }
-    Ok(())
+    Ok(direct)
 }
 
 /// True when `node` is a bare `module_function` call (no receiver,
@@ -1196,11 +1208,13 @@ pub(crate) fn module_function_arg_names(node: &Node<'_>) -> Option<Vec<String>> 
 
 fn collect_from_stmt(
     node: &Node<'_>,
-    out: &mut Vec<MethodDef>,
-    enclosing: Option<&str>,
+    out: &mut Vec<(MethodDef, bool)>,
+    scope: Option<(&str, bool)>,
 ) -> Result<(), String> {
+    let enclosing = scope.map(|(name, _)| name);
+    let is_module = scope.is_some_and(|(_, is_module)| is_module);
     if let Some(def) = node.as_def_node() {
-        out.push(method_def_from(&def, enclosing)?);
+        out.push((method_def_from(&def, enclosing)?, is_module));
         return Ok(());
     }
     // attr_reader / attr_writer / attr_accessor lower at parse time
@@ -1228,10 +1242,10 @@ fn collect_from_stmt(
                             let attr_name = std::str::from_utf8(loc.as_slice())
                                 .map_err(|_| "attr name not UTF-8".to_string())?;
                             if mk_reader {
-                                out.push(synthesize_reader(attr_name, enclosing));
+                                out.push((synthesize_reader(attr_name, enclosing), is_module));
                             }
                             if mk_writer {
-                                out.push(synthesize_writer(attr_name, enclosing));
+                                out.push((synthesize_writer(attr_name, enclosing), is_module));
                             }
                         }
                     }
@@ -1241,17 +1255,15 @@ fn collect_from_stmt(
         }
     }
     // `class << self ... end` — singleton-class block. Recurse into
-    // its body in the same enclosing scope, then promote every method
-    // collected inside to `MethodReceiver::Class`. Covers both
+    // its body in the same enclosing scope, then promote direct methods
+    // and accessors to `MethodReceiver::Class`. Covers both
     // `def self.x` (already Class) and `attr_*` lowerings (default
     // Instance), so e.g. `class << self; attr_accessor :adapter; end`
     // produces module-level `adapter` / `adapter=` class methods.
     if let Some(sc) = node.as_singleton_class_node() {
         if let Some(body) = sc.body() {
-            let before = out.len();
-            walk_scope(&body, out, enclosing)?;
-            for m in &mut out[before..] {
-                m.receiver = MethodReceiver::Class;
+            for idx in walk_scope(&body, out, scope)? {
+                out[idx].0.receiver = MethodReceiver::Class;
             }
         }
         return Ok(());
@@ -1261,7 +1273,7 @@ fn collect_from_stmt(
         let name_str = std::str::from_utf8(name_bytes)
             .map_err(|_| "module name is not UTF-8".to_string())?;
         if let Some(body) = module.body() {
-            walk_scope(&body, out, Some(name_str))?;
+            walk_scope(&body, out, Some((name_str, true)))?;
         }
         return Ok(());
     }
@@ -1270,7 +1282,7 @@ fn collect_from_stmt(
         let name_str = std::str::from_utf8(name_bytes)
             .map_err(|_| "class name is not UTF-8".to_string())?;
         if let Some(body) = class.body() {
-            walk_scope(&body, out, Some(name_str))?;
+            walk_scope(&body, out, Some((name_str, false)))?;
         }
         return Ok(());
     }

@@ -67,6 +67,78 @@ fn runtime_signatures_match_instance_and_singleton_bodies_independently() {
     assert!(parse_library_with_rbs(ruby.as_bytes(), &missing, "entry.rb").is_err());
 }
 
+#[test]
+fn legacy_module_signatures_do_not_apply_to_classes() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    for (body, declaration) in [("self.label", "label"), ("label", "self.label")] {
+        let ruby = format!("class Entry\n  def {body}\n    true\n  end\nend\n");
+        let rbs = format!("class Entry\n  def {declaration}: () -> bool\nend\n");
+        for (ruby, rbs) in [
+            (ruby.clone(), rbs.clone()),
+            (format!("module Helpers\n{ruby}end\n"), format!("module Helpers\n{rbs}end\n")),
+        ] {
+            let flat = parse_methods_with_rbs(&ruby, &rbs).unwrap_err();
+            let library = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap_err();
+            for message in [flat, library] {
+                assert!(message.contains("label") && message.contains("no matching RBS signature"), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_named_module_function_does_not_promote_a_nested_class_method() {
+    use roundhouse::dialect::MethodReceiver;
+
+    let ruby = r#"module Helpers
+  def label
+    true
+  end
+  module_function :label
+
+  class Entry
+    def label
+      true
+    end
+  end
+end
+"#;
+    let rbs = r#"module Helpers
+  def self.label: () -> bool
+  class Entry
+    def label: () -> bool
+  end
+end
+"#;
+    let methods = parse_methods_with_rbs(ruby, rbs).unwrap();
+    assert_eq!(methods[0].receiver, MethodReceiver::Class);
+    assert_eq!(methods[1].receiver, MethodReceiver::Instance);
+}
+
+#[test]
+fn singleton_blocks_promote_only_their_own_methods_and_accessors() {
+    use roundhouse::dialect::MethodReceiver::{Class, Instance};
+
+    let ruby = r#"class Registry
+  class << self
+    attr_reader :label
+    def ready
+      true
+    end
+    class Entry
+      def label
+        true
+      end
+    end
+  end
+end
+"#;
+    let methods = roundhouse::runtime_src::parse_methods(ruby).unwrap();
+    let receivers: Vec<_> = methods.iter().map(|m| (m.name.as_str(), m.receiver)).collect();
+    assert_eq!(receivers, [("label", Class), ("ready", Class), ("label", Instance)]);
+}
+
 fn load_typed(name: &str) -> Vec<MethodDef> {
     let ruby = fs::read_to_string(Path::new("runtime/ruby").join(format!("{name}.rb")))
         .expect("runtime/ruby/<name>.rb exists");
