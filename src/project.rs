@@ -7802,11 +7802,16 @@ fn apply_app_initializers(files: &mut [(String, String)], app: &App, target: Req
     // above it, at its indentation.
     let sites: &[(&str, &str, bool)] = match target {
         // Both lines are in `Main.start`, the body of the server's entry.
-        RequireTarget::Spinel => &[("main.rb", "      SidekiqWorker.cli(argv)", false), ("main.rb", "    Thread.new do", true)],
+        RequireTarget::Spinel => &[
+            ("main.rb", "      SidekiqWorker.cli(argv)", false),
+            ("main.rb", "    Thread.new do", true),
+            ("test/test_helper.rb", "module SchemaSetup", false),
+        ],
         RequireTarget::RubyFamily => &[
             ("main.rb", "  env = {", false),
             ("config.ru", "use ThrusterCache::Middleware", true),
             ("sidekiq.rb", "SidekiqWorker.cli(ARGV)", false),
+            ("test/test_helper.rb", "module SchemaSetup", false),
         ],
     };
     let runner = crate::app::AFTER_INITIALIZE_RUNNER;

@@ -161,6 +161,7 @@ fn fixtures_reached_by_variable(app: &App) -> crate::det::HashSet<Symbol> {
             .iter()
             .map(|t| &t.body)
             .chain(tm.helpers.iter().map(|h| &h.body))
+            .chain(tm.helpers.iter().flat_map(|h| h.params.iter().filter_map(|p| p.default.as_ref())))
             .chain(tm.setup.iter());
         for body in bodies {
             collect_variable_fixture_calls(body, &names, &mut out);

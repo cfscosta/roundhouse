@@ -14219,6 +14219,16 @@ pub(super) fn emit_library_class_decl_with_synthesized(
     emit_library_class_decl_with_nested(lc, app, out_path, synthesized_siblings, &[])
 }
 
+pub(super) fn emit_library_class_decl_with_synthesized_in(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+) -> EmittedFile {
+    emit_library_class_decl_in(lc, app, classes, &[], out_path, synthesized_siblings, &[])
+}
+
 fn emit_library_class_decl_with_nested(
     lc: &LibraryClass,
     app: &App,

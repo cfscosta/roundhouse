@@ -14,7 +14,7 @@ module ActiveRecord
       end
     end
 
-    def self.__register_runtime_callback(kind, names, options, block)
+    def self.__register_runtime_callback(kind, names, options, block, prepend: false)
       unknown = options.keys - %i[if unless]
       raise ArgumentError, "roundhouse: #{kind} option #{unknown.inspect} is not supported at run time" unless unknown.empty?
       entries = names.map { |name| [name, options] }
@@ -22,7 +22,14 @@ module ActiveRecord
       @__runtime_callbacks ||= Hash.new { |h, k| h[k] = [] }
       # Rails replaces a symbol registered again, with the later options.
       @__runtime_callbacks[kind].reject! { |callback, _| callback.is_a?(Symbol) && names.include?(callback) }
-      @__runtime_callbacks[kind].concat(entries)
+      if @__skipped_runtime_callbacks && @__skipped_runtime_callbacks[kind]
+        @__skipped_runtime_callbacks[kind].reject! { |cb| entries.any? { |e, _| e == cb } }
+      end
+      if prepend
+        @__runtime_callbacks[kind].unshift(*entries)
+      else
+        @__runtime_callbacks[kind].concat(entries)
+      end
       ActiveRecord::Base.__bump_runtime_callbacks_version!
       __runtime_callbacks_module.module_eval do
         next if method_defined?(kind == :after_initialize ? :initialize : kind, false)
@@ -46,6 +53,58 @@ module ActiveRecord
           end
         end
       end
+    end
+
+    def self.__normalize_callback_kind(name, type)
+      t = type.to_sym
+      n = name.to_sym
+      kind = (t == :before && n == :validate) ? :validate : :"#{t}_#{n}"
+      raise ArgumentError, "roundhouse: callback #{name.inspect} (#{type.inspect}) is not supported at run time" unless RUNTIME_CALLBACKS.include?(kind)
+      kind
+    end
+
+    def self.set_callback(name, *filter_list, **options, &block)
+      type = if filter_list.first.is_a?(Symbol) && %i[before after around].include?(filter_list.first)
+        filter_list.shift
+      else
+        :before
+      end
+      kind = __normalize_callback_kind(name, type)
+      return nil if filter_list.empty? && block.nil?
+      prepend_entry = options.delete(:prepend)
+      __register_runtime_callback(kind, filter_list, options, block, prepend: !!prepend_entry)
+      nil
+    end
+
+    def self.skip_callback(name, *filter_list, **options)
+      unknown = options.keys - %i[raise]
+      raise ArgumentError, "roundhouse: skip_callback option #{unknown.inspect} is not supported at run time" unless unknown.empty?
+      type = if filter_list.first.is_a?(Symbol) && %i[before after around].include?(filter_list.first)
+        filter_list.shift
+      else
+        :before
+      end
+      kind = __normalize_callback_kind(name, type)
+      changed = false
+      if @__runtime_callbacks && @__runtime_callbacks[kind]
+        before_len = @__runtime_callbacks[kind].length
+        if filter_list.empty?
+          @__runtime_callbacks[kind].clear
+        else
+          @__runtime_callbacks[kind].reject! { |callback, _| filter_list.include?(callback) }
+        end
+        changed = @__runtime_callbacks[kind].length != before_len
+      end
+      if !filter_list.empty? && superclass.respond_to?(:__runtime_callbacks_for)
+        inherited = superclass.__runtime_callbacks_for(kind)
+        matched = filter_list.select { |f| inherited.any? { |cb, _| cb == f } }
+        unless matched.empty?
+          ((@__skipped_runtime_callbacks ||= {})[kind] ||= []).concat(matched)
+          changed = true
+        end
+      end
+      ActiveRecord::Base.__bump_runtime_callbacks_version! if changed
+      nil
     end
 
     # Rails' `scope`: the body runs on the class, and a nil or false answer is the whole table.
@@ -106,7 +165,9 @@ module ActiveRecord
 
     def self.__runtime_callbacks_for(kind)
       own = @__runtime_callbacks ? @__runtime_callbacks[kind] : []
-      superclass.respond_to?(:__runtime_callbacks_for) ? superclass.__runtime_callbacks_for(kind) + own : own
+      base = superclass.respond_to?(:__runtime_callbacks_for) ? superclass.__runtime_callbacks_for(kind) + own : own
+      skipped = @__skipped_runtime_callbacks && @__skipped_runtime_callbacks[kind]
+      skipped && !skipped.empty? ? base.reject { |cb, _| skipped.include?(cb) } : base
     end
 
     def self.__resolved_runtime_callbacks_for(kind)
@@ -153,7 +214,7 @@ module ActiveRecord
     # Rails hands a Proc that takes an argument the record, runs one that takes none on it, and calls a callback
     # object's method of the callback's name with the record.
     def __call_runtime_callback(callback, kind = nil)
-      return send(callback) if callback.is_a?(Symbol)
+      return send(callback) if callback.is_a?(Symbol) || callback.is_a?(String)
       return callback.public_send(kind, self) unless callback.is_a?(Proc) || kind.nil?
       callback.arity.zero? ? instance_exec(&callback) : instance_exec(self, &callback)
     end

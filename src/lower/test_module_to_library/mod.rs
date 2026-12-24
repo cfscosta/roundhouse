@@ -305,6 +305,11 @@ pub fn lower_test_modules_with_inner_full(
         .map(|tm| build_library_class(tm, test_modules, route_id_segments))
         .map(|mut lc| {
             for m in &mut lc.methods {
+                for p in &mut m.params {
+                    if let Some(default) = &mut p.default {
+                        *default = crate::lower::rewrite_fixture_calls(default, &fixture_names);
+                    }
+                }
                 m.body = crate::lower::rewrite_fixture_calls(&m.body, &fixture_names);
             }
             lc
