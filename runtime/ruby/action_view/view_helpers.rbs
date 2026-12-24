@@ -276,6 +276,8 @@ module ActionView
     def self.form_with: (?Hash[Symbol, untyped] opts) -> String
     def self.sanitize_id_byte: (Integer b) -> String
     def self.sanitize_to_id: (String name) -> String
+    def self.sanitized_id_value: (String text) -> String
+    def self.id_value_char: (String c) -> String
     # Schema column union (plus nil). Bodies nil-check and stringify.
     def self.name_attr: (String | Symbol | Integer | Float | bool | nil name) -> String
     def self.value_attr: (String | Symbol | Integer | Float | bool | nil value) -> String
