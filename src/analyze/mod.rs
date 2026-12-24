@@ -3241,12 +3241,13 @@ impl Analyzer {
             }
             let model_name = model.name.clone();
             for method in model.methods_mut() {
-                // A default is part of the parameter's type. Typed before
-                // seeding so `value = nil` is `Nil` when no call site has
-                // said otherwise, and a later site can union with it.
-                for param in &mut method.params {
-                    if let Some(default) = &mut param.default {
-                        self.body_typer().analyze_expr(default, &class_ctx);
+                // Defaults run on the method's self and can read earlier
+                // arguments (`id, label = format(id)`). Seed again afterwards
+                // so the body sees any newly inferred default values.
+                if method.params.iter().any(|p| p.default.is_some()) {
+                    let defaults = self.seed_method_params(&class_ctx, &model_name, method, true);
+                    for default in method.params.iter_mut().filter_map(|p| p.default.as_mut()) {
+                        self.body_typer().analyze_expr(default, &defaults);
                     }
                 }
                 let mctx = self.seed_method_params(&class_ctx, &model_name, method, true);
@@ -7249,6 +7250,18 @@ impl Analyzer {
         struct Work<'a> {
             owner: Option<&'a ClassId>, roots: Vec<(&'a Expr, bool)>, params: Vec<Symbol>, caller: Option<&'a Symbol>,
         }
+        impl<'a> Work<'a> {
+            // A sibling may have its only caller in a positional or keyword
+            // default. Keep these sends on the same side of self as the body,
+            // including their dependencies for incremental retyping.
+            fn method(owner: &'a ClassId, method: &'a crate::dialect::MethodDef) -> Self {
+                let class_body = method.receiver == MethodReceiver::Class;
+                let roots = method.params.iter().filter_map(|p| p.default.as_ref())
+                    .chain(std::iter::once(&method.body)).map(|expr| (expr, class_body)).collect();
+                let params = method.params.iter().map(|p| p.name.clone()).collect();
+                Self { owner: Some(owner), roots, params, caller: Some(&method.name) }
+            }
+        }
         let mut work = Vec::new();
         let tables = self.unify_memo.tables(|| (Self::param_shapes(app), Self::defined_methods(app)));
         let (params_by_method, defined) = (&tables.0, &tables.1);
@@ -7259,8 +7272,7 @@ impl Analyzer {
         self.callers_by_target.clear();
         for model in &app.models {
             for method in model.methods() {
-                let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&model.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
+                work.push(Work::method(&model.name, method));
             }
             for scope_item in model.scopes() {
                 let roots = vec![(&scope_item.body, true)];
@@ -7293,8 +7305,7 @@ impl Analyzer {
         }
         for lc in &app.library_classes {
             for method in &lc.methods {
-                let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&lc.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
+                work.push(Work::method(&lc.name, method));
             }
         }
         for controller in &app.controllers {
@@ -7308,12 +7319,7 @@ impl Analyzer {
                 work.push(Work { owner: Some(&controller.name), roots, params, caller: Some(&action.name) });
             }
             for method in controller.class_methods() {
-                let mut roots = Vec::new();
-                for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
-                    roots.push((default, true));
-                }
-                roots.push((&method.body, true));
-                work.push(Work { owner: Some(&controller.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
+                work.push(Work::method(&controller.name, method));
             }
             // A class-body macro call (`preload_site_configs %w[a], only:
             // :show`) is the call site that types the class method.
