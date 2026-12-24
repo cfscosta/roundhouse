@@ -743,11 +743,23 @@ fn with_locals_written_out(mut options: Expr, model: &Model, at: usize) -> Optio
         }
         expr.node.for_each_child(&mut |child| own(child, out));
     }
+    /// Whether a statement assigns the class body's own local: one a lambda or a block assigns is that one's.
+    fn assigns(expr: &Expr, name: &Symbol) -> bool {
+        match &*expr.node {
+            ExprNode::Lambda { .. } => return false,
+            ExprNode::Assign { target: LValue::Var { name: to, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: to, .. }, .. } if to == name => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(|t| matches!(t, LValue::Var { name: to, .. } if to == name)) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found |= assigns(child, name));
+        found
+    }
     let mut bound = Vec::new();
     own(&options, &mut bound);
     // One the class body assigns too would be that body's, which the method cannot write.
     let elsewhere = |name: &Symbol| {
-        model.body.iter().enumerate().any(|(i, item)| matches!(item, ModelBodyItem::Unknown { expr, .. } if i != at && writes(expr, name) > 0))
+        model.body.iter().enumerate().any(|(i, item)| matches!(item, ModelBodyItem::Unknown { expr, .. } if i != at && assigns(expr, name)))
     };
     if bound.iter().any(elsewhere) {
         return None;

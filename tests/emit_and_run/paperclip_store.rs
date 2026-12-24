@@ -111,6 +111,10 @@ end
     let shadowed = "class Doc < ApplicationRecord\n  LIMIT = 10\n  private_constant :LIMIT if ENV[\"HIDE_LIMIT\"]\n  a = :unrelated\n  puts a if ENV[\"SHOW\"]\n  has_attached_file :file, styles: ->(a) { a = a.to_s; {} }\nend\n";
     let errors = app().write("app/models/doc.rb", shadowed).check_errors();
     assert!(errors.is_empty(), "{errors:#?}");
+    // Each lambda's `sizes` is its own.
+    let twice = "class Doc < ApplicationRecord\n  has_attached_file :file, styles: ->(a) { sizes = {}; sizes }\n  has_attached_file :scan, styles: ->(a) { sizes = {}; sizes }\nend\n";
+    let errors = app().write("app/models/doc.rb", twice).check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
     let both = "class Doc < ApplicationRecord\n  if Rails.env.test?\n    has_attached_file :file\n  else\n    has_attached_file :file, path: \"/files/:id\"\n  end\nend\n";
     let (_, errors) = app().write("app/models/doc.rb", both).emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("has_attached_file")), "{errors:#?}");

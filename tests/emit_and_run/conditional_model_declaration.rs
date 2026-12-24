@@ -6,7 +6,7 @@ const GEM: &str = "vendor/bundle/ruby/3.4.0/gems/flag_gem-0.1.0/lib/flag_gem.rb"
 
 #[test]
 fn an_apps_conditional_declaration_is_reported_and_a_statement_that_changes_nothing_is_not() {
-    let model = "class Flag < ApplicationRecord\n  self.table_name = \"articles\"\n  self.strict_loading_by_default = false if respond_to?(:strict_loading_by_default)\n  LIMIT = 1\n  private_constant :LIMIT if ENV[\"HIDE\"]\nend\n";
+    let model = "class Flag < ApplicationRecord\n  self.table_name = \"articles\"\n  self.strict_loading_by_default = false if respond_to?(:strict_loading_by_default)\n  LIMIT = 1\n  private_constant :LIMIT if ENV[\"HIDE\"]\n  abstract! if respond_to?(:abstract!)\nend\n";
     let errors = real_blog().write("app/models/flag.rb", model).check_errors();
     assert!(errors.is_empty(), "{errors:#?}");
     let scoped = model.replace("  LIMIT = 1\n", "  LIMIT = 1\n  scope :titled, -> { where(title: \"a\") } if ENV[\"TITLED\"]\n");
