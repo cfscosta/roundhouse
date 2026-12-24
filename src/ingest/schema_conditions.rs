@@ -7,10 +7,13 @@ use super::prism_api::PrismLocation;
 use super::util::{constant_id_str, flatten_statements, string_value};
 use crate::schema::Table;
 
+/// The settings that make `column_names` and `columns_hash` other than the table's own list.
+const FILTERS: [&str; 2] = ["ignored_columns", "only_columns"];
+
 /// What the app's files do to Rails' own answers.
 #[derive(Default)]
 pub(super) struct Exceptions {
-    /// Classes and modules, by their last name, of the files that write `ignored_columns`, which `column_names` leaves out.
+    /// Classes and modules, by their last name, of the files that write one of [`FILTERS`].
     ignoring: crate::det::HashSet<String>,
     /// A file defines one of the questions itself, for whatever class.
     overridden: bool,
@@ -31,7 +34,7 @@ impl Exceptions {
         self.overridden |= ["column_names", "columns_hash", "table_exists?"]
             .iter()
             .any(|name| ["def ", "def self.", "define_method(:"].iter().any(|before| whole(format!("{before}{name}"))));
-        if holds(source, "ignored_columns") {
+        if FILTERS.iter().any(|name| holds(source, name)) {
             struct Names<'a>(&'a mut crate::det::HashSet<String>);
             impl<'pr> ruby_prism::Visit<'pr> for Names<'_> {
                 fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
@@ -44,7 +47,7 @@ impl Exceptions {
                 }
                 // `ApplicationRecord.ignored_columns = …`, from an initializer.
                 fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-                    if constant_id_str(&node.name()).starts_with("ignored_columns")
+                    if FILTERS.iter().any(|name| constant_id_str(&node.name()).starts_with(name))
                         && let Some(receiver) = node.receiver()
                     {
                         if let Some(name) = receiver.as_constant_read_node() {
@@ -82,7 +85,7 @@ pub(super) fn settled(
     constants: &super::model::EnumConstants,
 ) -> Option<Vec<u8>> {
     if !["column_names", "columns_hash", "table_exists?"].iter().any(|name| holds(source, name))
-        || holds(source, "ignored_columns")
+        || FILTERS.iter().any(|name| holds(source, name))
         || constants.column_exceptions.touch(constants.ancestry_of(class))
     {
         return None;

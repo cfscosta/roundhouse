@@ -45,6 +45,7 @@ fn a_condition_the_schema_does_not_settle_stays_reported() {
         "  if column_names.include?(\"title\")\n    validates :title, presence: { message: <<~TEXT }\n      is needed\n    TEXT\n  end\n",
         "  include Module.new\n  validates :title, presence: true if column_names.include?(\"title\")\n",
         // Rails' list leaves the ignored one out.
+        "  self.only_columns = [\"id\"]\n  validates :title, presence: true if column_names.include?(\"title\")\n",
         "  self.ignored_columns = [\"title\"]\n  validates :title, presence: true if column_names.include?(\"title\")\n",
     ] {
         let errors = app(body).check_errors();

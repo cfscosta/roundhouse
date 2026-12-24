@@ -2126,8 +2126,13 @@ impl<'a> BodyTyper<'a> {
                 // Each a value of the request again, whose own reads take a Symbol; a row of them for several keys.
                 if method.as_str() == "pluck" && !args.is_empty() {
                     let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
-                    let several = args.len() > 1 || matches!(&*args[0].node, ExprNode::Splat { .. });
-                    let elem = if several { Ty::Array { elem: std::sync::Arc::new(value) } } else { value };
+                    let splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
+                    let elem = match args.len() {
+                        // How many keys a splat holds is known when it runs.
+                        _ if splat => Ty::Untyped,
+                        1 => value,
+                        _ => Ty::Array { elem: std::sync::Arc::new(value) },
+                    };
                     return Ty::Array { elem: std::sync::Arc::new(elem) };
                 }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
