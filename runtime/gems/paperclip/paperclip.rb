@@ -114,6 +114,7 @@ module Paperclip
 
     # A file on S3 has a signed URL here, which needs the credentials: refused rather than answered without them.
     def expiring_url(_time = 3600, style_name = nil)
+      raise NotImplementedError, "Paperclip's S3 storage is not in this program" if s3? && file?
       url(style_name)
     end
 

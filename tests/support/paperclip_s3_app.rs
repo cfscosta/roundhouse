@@ -20,7 +20,7 @@ pub(crate) fn app() -> emit_and_run::Overlay {
         .write(
             "app/models/doc.rb",
             r#"class Doc < ApplicationRecord
-  has_attached_file :file, path: "k/:id/:style/:filename", s3_permissions: :private, s3_headers: { "Cache-Control" => "max-age=9", "Expires" => Time.at(1_800_000_000).utc.httpdate }, s3_options: { endpoint: ENV["S3_ENDPOINT"], force_path_style: true }
+  has_attached_file :file, path: "k/:id/:style/:filename", s3_permissions: :private, bucket: ->(kept) { kept.instance.file_content_type == "text/csv" ? "tables" : "b" }, s3_credentials: { credentials: Aws::Credentials.new("AK", "SK") }, s3_url_options: ->(doc) { { response_content_type: doc.file_content_type } }, s3_headers: { "Cache-Control" => "max-age=9", "Expires" => Time.at(1_800_000_000).utc.httpdate }, s3_options: { endpoint: ENV["S3_ENDPOINT"], force_path_style: true }
   do_not_validate_attachment_file_type :file
 
   def self.keep(name, text)
@@ -107,11 +107,14 @@ check "as asked", [kinds["/b/k/1/original/a_b.txt"], sent["/b/k/1/original/a_b.t
 check "its URL", doc.file.url(:original, timestamp: false), "https://h.example.com/b/k/1/original/a_b.txt"
 check "its bytes", Doc.find(doc.id).bytes, "hello"
 check "there", doc.there?, true
-check "a signed URL", doc.link.start_with?("http://127.0.0.1:#{port}/b/k/1/original/a_b.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256"), true
+check "a signed URL, with what the record asks for", doc.link.start_with?("http://127.0.0.1:#{port}/b/k/1/original/a_b.txt?response-content-type=text%2Fplain&X-Amz-Algorithm=AWS4-HMAC-SHA256"), true
+table = Doc.keep("t.csv", "a,b")
+check "another bucket for another record", kept["/tables/k/#{table.id}/original/t.csv"], "a,b"
+table.destroy
 other = doc.copied
-check "a copy", kept["/b/k/2/original/a_b.txt"], "hello"
+check "a copy", kept["/b/k/3/original/a_b.txt"], "hello"
 doc.swap("c.txt", "bye")
-check "a replacement", [kept.keys.sort, doc.bytes], [["/b/k/1/original/c.txt", "/b/k/2/original/a_b.txt"], "bye"]
+check "a replacement", [kept.keys.sort, doc.bytes], [["/b/k/1/original/c.txt", "/b/k/3/original/a_b.txt"], "bye"]
 other.destroy
 check "a destroy", kept.keys, ["/b/k/1/original/c.txt"]
 doc.file = nil

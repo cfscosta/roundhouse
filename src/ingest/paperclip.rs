@@ -225,7 +225,8 @@ fn written_out(options: &Expr) -> bool {
 /// The value of one literal option.
 fn given<'a>(options: &'a Expr, name: &str) -> Option<&'a Expr> {
     let ExprNode::Hash { entries, .. } = &*options.node else { return None };
-    entries.iter().find_map(|(key, value)| match &*key.node {
+    // The last, as Ruby keeps of a key written twice.
+    entries.iter().rev().find_map(|(key, value)| match &*key.node {
         ExprNode::Lit { value: Literal::Sym { value: key } } if key.as_str() == name => Some(value),
         _ => None,
     })

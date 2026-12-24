@@ -13,7 +13,9 @@ module Paperclip
 
     def expiring_url(time = 3600, style_name = nil)
       return url(style_name) if !s3? || path(style_name).nil?
-      given = _called(@options[:s3_url_options]) || {}
+      given = @options[:s3_url_options]
+      given = given.call(@instance) if given.respond_to?(:call)
+      given ||= {}
       _object(path(style_name).to_s).presigned_url(:get, { expires_in: time }.merge(given))
     end
 
@@ -75,17 +77,18 @@ module Paperclip
       nil
     end
 
+    # The bucket is asked each time: a lambda may pick another for the record as it is now.
     def _object(key)
-      _bucket.object(key.delete_prefix("/"))
-    end
-
-    def _bucket
-      @s3_bucket ||= Aws::S3::Bucket.new(bucket_name, client: _s3_client)
+      Aws::S3::Object.new(bucket_name.to_s, key.delete_prefix("/"), client: _s3_client)
     end
 
     def _s3_client
+      @s3_client ||= _new_s3_client
+    end
+
+    def _new_s3_client
       options = { region: s3_region }
-      [:access_key_id, :secret_access_key].each do |key|
+      [:access_key_id, :secret_access_key, :credentials].each do |key|
         found = _credential(key)
         options[key] = found unless found.nil?
       end
