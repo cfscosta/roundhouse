@@ -135,6 +135,8 @@ coverage, and test-result artifacts retain failure evidence without matrix
 output races. The runner and its contracts are
 [`ci-unit-tests.py`](../../scripts/ci-unit-tests.py) and
 [`ci_unit_tests_test.py`](../../tests/ci_unit_tests_test.py).
+Listing the archive's tests is stopped after four minutes and run once more; the
+log then shows where each stuck thread waited.
 
 ### Focus labels (narrow fix rounds)
 
