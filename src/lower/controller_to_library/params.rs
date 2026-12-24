@@ -1273,15 +1273,12 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 }
                 let ExprNode::Const { path } = &*recv.node else { return };
                 let Some(model) = path.last() else { return };
-                let ExprNode::Send { recv: None, method: h, args: hargs, block: None, .. } =
-                    &*args[0].node
-                else {
-                    return;
-                };
-                if !hargs.is_empty() {
+                // Not the `<x>_params` helper alone: the call site is rewritten for a permit chain written inline too.
+                if !matches!(&*args[0].node, ExprNode::Send { .. }) {
                     return;
                 }
-                let Some(spec) = helpers.get(h) else { return };
+                let Some(class) = sources.class(&args[0], specs_ro) else { return };
+                let Some(spec) = specs_ro.specs.iter().find(|s| s.class_id == class) else { return };
                 if crate::naming::snake_case(model.as_str()) != spec.resource.as_str() {
                     return;
                 }
