@@ -890,6 +890,35 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         .iter()
         .map(|(raw, ident)| (raw.as_str(), ident.as_str()))
         .collect();
+    // `<%# locals: (title: "Untitled") %>`, in the order declared: a default may read a local before it. Not the
+    // parameter's own default: the controller passes every slot, and an explicit nil stays nil. Not after the rewrites
+    // below: `local_assigns` keeps the value as passed, which they save from a body that assigns the local.
+    let mut defaults: Vec<Expr> = Vec::new();
+    for declared in view.strict_locals.iter().flatten() {
+        let raw = declared.name.as_str();
+        let Some(default) = strict_local_default(view, raw) else { continue };
+        let Some(at) = template_local_pairs.iter().position(|(r, _)| r == raw) else { continue };
+        let (ident, Some(given)) = &template_local_params[at] else { continue };
+        let var = |name: &str| Expr::new(default.span, ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+        let value = rewrite_ivars_to_locals(default, &ivar_locals);
+        let chosen = ExprNode::If { cond: var(given), then_branch: var(ident), else_branch: value };
+        defaults.push(Expr::new(
+            default.span,
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from(ident.as_str()) },
+                value: Expr::new(default.span, chosen),
+            },
+        ));
+    }
+    if !defaults.is_empty() {
+        let body = std::mem::replace(&mut rewritten, nil_lit());
+        let span = body.span;
+        match *body.node {
+            ExprNode::Seq { exprs } => defaults.extend(exprs),
+            node => defaults.push(Expr { node: Box::new(node), ..body }),
+        }
+        rewritten = Expr::new(span, ExprNode::Seq { exprs: defaults });
+    }
     rewrite_local_assigns_to_locals_with_map(&mut rewritten, &keyword_locals, &template_local_map);
     if !template_local_pairs.is_empty() {
         let strict_names: crate::det::HashSet<&str> = view
@@ -940,38 +969,6 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
                 // resolve to the explicit local while `@title` stays `Var("title")`.
                 rewrite_colliding_template_local_reads(&mut rewritten, raw, ident, None);
             }
-        }
-        // `<%# locals: (title: "Untitled") %>`, in the order declared: a default may read a local before it. Not the
-        // parameter's own default: the controller passes every slot, and an explicit nil stays nil.
-        let mut defaults: Vec<Expr> = Vec::new();
-        for declared in view.strict_locals.iter().flatten() {
-            let raw = declared.name.as_str();
-            let Some(default) = strict_local_default(view, raw) else { continue };
-            let Some(at) = template_local_pairs.iter().position(|(r, _)| r == raw) else { continue };
-            let (ident, Some(given)) = &template_local_params[at] else { continue };
-            let var = |name: &str| Expr::new(default.span, ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
-            let mut value = default.clone();
-            rewrite_local_assigns_to_locals_with_map(&mut value, &keyword_locals, &template_local_map);
-            for (other, renamed) in template_local_pairs.iter().filter(|(other, renamed)| other != renamed) {
-                rewrite_colliding_template_local_reads(&mut value, other, renamed, None);
-            }
-            let chosen = ExprNode::If { cond: var(given), then_branch: var(ident), else_branch: value };
-            defaults.push(Expr::new(
-                default.span,
-                ExprNode::Assign {
-                    target: LValue::Var { id: VarId(0), name: Symbol::from(ident.as_str()) },
-                    value: Expr::new(default.span, chosen),
-                },
-            ));
-        }
-        if !defaults.is_empty() {
-            let body = std::mem::replace(&mut rewritten, nil_lit());
-            let span = body.span;
-            match *body.node {
-                ExprNode::Seq { exprs } => defaults.extend(exprs),
-                node => defaults.push(Expr { node: Box::new(node), ..body }),
-            }
-            rewritten = Expr::new(span, ExprNode::Seq { exprs: defaults });
         }
     }
     let false_default = Expr::new(
@@ -4679,7 +4676,7 @@ pub(crate) fn action_view_ivar_map(
                 .or_else(|| closures.get(&key))
                 .cloned()
         }
-        .unwrap_or_else(|| view_read_ivars(&v.body));
+        .unwrap_or_else(|| template_read_ivars(v));
         let uses_action_name = view_uses_bare_name(&v.body, "action_name") || request_context.contains(v.name.as_str());
         let uses_controller_name = view_uses_bare_name(&v.body, "controller_name") || request_context.contains(v.name.as_str());
         let uses_path_parameters = view_uses_url_options_hash(&v.body) || request_context.contains(v.name.as_str());
@@ -5242,7 +5239,7 @@ pub(crate) fn view_ivar_closures(
         }
         let Some(key) = view_key_of(v, &stems) else { continue };
         let (dir, _) = split_view_name(v.name.as_str());
-        let reads: BTreeSet<Symbol> = view_read_ivars(&v.body).into_iter().collect();
+        let reads: BTreeSet<Symbol> = template_read_ivars(v).into_iter().collect();
         closure.entry(key.clone()).or_default().extend(reads);
         let mut child_keys = render_partial_keys(&v.body, dir, &pools, &stems);
         // A `render partial: @above` folds every pooled candidate partial's
@@ -5910,6 +5907,19 @@ pub(crate) fn view_read_ivars(body: &Expr) -> Vec<Symbol> {
     let mut seen: std::collections::BTreeSet<Symbol> = Default::default();
     let mut out: Vec<Symbol> = Vec::new();
     collect_read_ivars(body, &mut seen, &mut out);
+    out
+}
+
+/// [`view_read_ivars`] and, for a template, what the defaults of its `locals:` header read: they run in its body.
+fn template_read_ivars(view: &View) -> Vec<Symbol> {
+    let mut seen = Default::default();
+    let mut out = Vec::new();
+    collect_read_ivars(&view.body, &mut seen, &mut out);
+    if !split_view_name(view.name.as_str()).1.starts_with('_') {
+        for default in view.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref()) {
+            collect_read_ivars(default, &mut seen, &mut out);
+        }
+    }
     out
 }
 
