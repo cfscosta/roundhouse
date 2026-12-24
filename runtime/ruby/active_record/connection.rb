@@ -2777,13 +2777,12 @@ module ActiveRecord
     # falsy persistence result, matching Rails 8.1 `ActiveRecord::Persistence#save!`.
     def save_after_validation!
       @_save_halted = false
-      persisted = false
+      status = false
       self.class.transaction do
         status = create_or_update
-        raise RecordNotSaved.new("Failed to save the record", self) unless status
-        persisted = true
+        raise ActiveRecord::Rollback unless status
       end
-      raise RecordNotSaved.new("Failed to save the record", self) unless persisted
+      raise RecordNotSaved.new("Failed to save the record", self) unless status
       self
     end
 
