@@ -79,7 +79,11 @@ Methods and generated code (`FileId(0)`) need nothing, nor does dropping an
 item. The compiler asks only for the field in a new `LibraryClass` (`ran:
 Vec::new()` for a generated class), not for the record: without it the emitted
 order can be wrong with no error. Every app `tests/emit_and_run.rs` emits is
-checked for this, so the test of a new construct catches it.
+checked for this, so the test of a new construct catches it, with two limits. A
+class whose `ran` is empty is skipped, so a new way to build a class from source
+needs its own assertion (`class_body::unrecorded`, as in
+`tests/class_body_order.rs`). And the check sees that a statement is recorded,
+not that its place is right: assert the order too.
 
 ## Semantic checks
 
