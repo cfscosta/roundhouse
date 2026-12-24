@@ -2023,7 +2023,13 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     let own = |needle: &dyn Fn(&str) -> bool| {
         files.iter().any(|(p, text)| p.ends_with(".rb") && !p.starts_with("runtime/") && needle(text))
     };
-    let mut requires = String::new();
+    // A mixed receiver may implement its own predicate. Keep the original
+    // call and let String answer both ActiveSupport aliases, even via send.
+    let mut requires = String::from("class String\n");
+    for (alias, method) in crate::lower::string_core_ext::STRING_ALIASES {
+        requires.push_str(&format!("  alias_method :{alias}, :{method}\n"));
+    }
+    requires.push_str("end\n");
     let mut sigs = Vec::new();
     if own(&|text| text.contains("OrderedOptions")) {
         requires.push_str("require_relative \"runtime/ordered_options_spinel\"\n");
@@ -2054,17 +2060,12 @@ fn inject_spinel_active_support_requires(files: &mut Vec<(String, String)>, app:
     if safe {
         sigs.push("safe_string_spinel");
     }
-    if requires.is_empty() && !safe {
-        return Ok(());
-    }
     let Some((_, boot)) = files.iter_mut().find(|(p, _)| p == "boot.rb") else {
         return Err("boot.rb missing for the ActiveSupport requires".into());
     };
-    if !requires.is_empty() {
-        let anchor = "require_relative \"runtime/rails\"\n";
-        let at = boot.find(anchor).ok_or("boot.rb missing the rails require (ActiveSupport anchor)")?;
-        boot.insert_str(at + anchor.len(), &requires);
-    }
+    let anchor = "require_relative \"runtime/rails\"\n";
+    let at = boot.find(anchor).ok_or("boot.rb missing the rails require (ActiveSupport anchor)")?;
+    boot.insert_str(at + anchor.len(), &requires);
     if safe {
         let anchor = "require_relative \"runtime/action_controller\"\n";
         let at = boot.find(anchor).ok_or("boot.rb missing the action_controller require (safe String anchor)")?;
