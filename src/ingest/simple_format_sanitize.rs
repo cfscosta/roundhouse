@@ -24,38 +24,46 @@ pub(super) fn expand(app: &mut App) {
 fn rewrite(e: &mut Expr) {
     e.node.for_each_child_mut(&mut |c| rewrite(c));
     let ExprNode::Send { recv: None, method, args, block: None, .. } = &mut *e.node else { return };
-    if method.as_str() != "simple_format" || args.is_empty() || args.len() > 3 {
+    if method.as_str() != "simple_format" {
         return;
     }
-    let span = e.span;
+    let sanitize = |text: Expr| Expr::new(
+        text.span,
+        ExprNode::Send { recv: None, method: Symbol::from("sanitize"), args: vec![text], block: None, parenthesized: true },
+    );
+    if let Some(sanitized) = sanitized(args, e.span, &sanitize) {
+        *args = sanitized;
+    }
+}
+
+pub(crate) fn sanitized(args: &[Expr], span: crate::span::Span, sanitize: &dyn Fn(Expr) -> Expr) -> Option<Vec<Expr>> {
+    if args.is_empty() || args.len() > 3 {
+        return None;
+    }
     let sym = |name: &str| Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
     let mut options: Vec<(Expr, Expr)> = match args.get(2).map(|a| &*a.node) {
         None => Vec::new(),
         Some(ExprNode::Hash { entries, .. }) => entries.clone(),
-        Some(_) => return,
+        Some(_) => return None,
     };
     for (k, v) in &options {
-        let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node else { return };
+        let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node else { return None };
         match value.as_str() {
             "wrapper_tag" => {}
             "sanitize" if matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } }) => {}
-            _ => return,
+            _ => return None,
         }
     }
     // Not where the html options could run code: Rails evaluates them before it sanitizes the text, and the rewrite
     // sanitizes first.
     if args.get(1).is_some_and(|a| !inert(a)) || matches!(&*args[0].node, ExprNode::Splat { .. }) {
-        return;
+        return None;
     }
     options.retain(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "sanitize"));
     options.push((sym("sanitize"), Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } })));
     let text = args[0].clone();
-    let sanitized = Expr::new(
-        text.span,
-        ExprNode::Send { recv: None, method: Symbol::from("sanitize"), args: vec![text], block: None, parenthesized: true },
-    );
     let html = args.get(1).cloned().unwrap_or_else(|| Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }));
-    *args = vec![sanitized, html, Expr::new(span, ExprNode::Hash { entries: options, kwargs: true })];
+    Some(vec![sanitize(text), html, Expr::new(span, ExprNode::Hash { entries: options, kwargs: true })])
 }
 
 /// A literal, a local or instance variable read, or a Hash or Array of those: nothing it evaluates can change the text.

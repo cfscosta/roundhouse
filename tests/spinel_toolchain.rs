@@ -1455,3 +1455,7 @@ mod tableless_named_for_table;
 mod temporal_bounds_app;
 #[path = "spinel_toolchain/temporal_bounds.rs"]
 mod temporal_bounds;
+#[path = "support/base_helpers_app.rs"]
+mod base_helpers_app;
+#[path = "spinel_toolchain/base_helpers.rs"]
+mod base_helpers;

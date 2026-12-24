@@ -202,6 +202,7 @@ pub mod redirect_back;
 mod render_content_type;
 pub mod numeric_unary;
 pub mod tag_builder;
+pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
@@ -550,7 +551,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // fusing with mid would skip mid rewrites on those new children.
     // Must not move after `kwsplat` (would change kwsplat's view of
     // argument lists).
-    ("tag_builder", &[]),
+    ("view_helper_proxy", &[]),
+    ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
     // plus one fused hook+view+test walk in `fused::apply_fused_mid_rewrites`.
@@ -1085,6 +1087,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("controller_class_render");
     ran!("sum_symbol");
     ran!("uploaded_copy_stream");
+    diags.extend(view_helper_proxy::apply_view_helper_proxy_lowering(app, target));
+    ran!("view_helper_proxy");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
