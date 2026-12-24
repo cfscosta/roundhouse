@@ -320,11 +320,12 @@ module Paperclip
 
     # `original`'s own style comes first, and the others are made from what it leaves.
     def _make_styles
-      @converted = styles.key?(:original) ? _extension("original") : ""
       names = styles.keys.map { |style| style.to_s }
       (names.select { |name| name == "original" } + names.reject { |name| name == "original" }).each do |name|
         begin
-          _queued[name] = _thumbnail(_queued["original"], styles[name.to_sym].geometry.to_s, _extension(name))
+          format = _extension(name)
+          _queued[name] = _thumbnail(_queued["original"], styles[name.to_sym].geometry.to_s, format)
+          @converted = format if name == "original"
         rescue Errors::NotIdentifiedByImageMagickError => e
           @failures << e.message
         end
