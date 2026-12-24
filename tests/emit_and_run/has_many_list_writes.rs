@@ -534,10 +534,17 @@ raise "declared again: #{got.inspect}, Rails [0, 1, 1, 1]" unless got == [0, 1, 
 puts "probe passed"
 "##;
 
+/// `first_or_create`, which the Ruby target alone has.
+const PROXY_JOINED: &str = r##"article = Article.create!
+2.times { article.tags.where(name: "x").first_or_create }
+got = [Tag.count, Tagging.where(article_id: article.id).count]
+raise "first_or_create, twice: #{got.inspect}, Rails [1, 1]" unless got == [1, 1]
+"##;
+
 /// A record created through a has_many `through:` is its owner's by the join's row: both are saved, or neither is.
 #[test]
 fn a_record_created_through_a_join_is_saved_with_its_row() {
-    let run = app().run_ruby(JOINED);
+    let run = app().run_ruby(&format!("{JOINED}{PROXY_JOINED}"));
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }
