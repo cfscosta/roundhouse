@@ -88,6 +88,38 @@ fn builder_defines(app: &App, id: &crate::ident::ClassId, method: &str) -> bool 
     false
 }
 
+/// A template's form whose `builder:` is no class name (`builder: compact ? CompactBuilder : nil`), in an app with builders of
+/// its own: the form's fields are written at compile time as Rails' builder writes them, so the one chosen never ran.
+fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
+    fn visit(expr: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields")
+        {
+            for arg in args {
+                let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
+                let chosen = entries.iter().find(|(k, v)| {
+                    matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "builder")
+                        && !matches!(&*v.node, ExprNode::Const { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil })
+                });
+                if let Some((_, value)) = chosen {
+                    out.push(Diagnostic::unsupported(
+                        value.span,
+                        None,
+                        "form builder",
+                        format!("`{method}` with a `builder:` chosen at render: the form's fields are written at compile time, which needs the class by name"),
+                    ));
+                }
+            }
+        }
+        expr.node.for_each_child(&mut |child| visit(child, out));
+    }
+    let mut out = Vec::new();
+    if app.library_classes.iter().any(|c| descends_from_form_builder(app, &c.name)) {
+        app.views.iter().for_each(|view| visit(&view.body, &mut out));
+    }
+    out
+}
+
 fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     type Overrides = crate::det::HashMap<String, crate::det::HashSet<String>>;
     fn visit(app: &App, overrides: &Overrides, expr: &Expr, out: &mut Vec<Diagnostic>) {
@@ -1607,6 +1639,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(attribute_macro_refusals(app));
     out.extend(unlowered_form_builder_calls(app));
+    out.extend(form_builders_chosen_at_render(app));
     out.extend(unlowered_current_page(app));
     out.extend(helper_stylesheet_link_tags(app));
     out.extend(unlowered_time_tags(app));
