@@ -131,6 +131,12 @@ module ActionView
     # The escape's job is text for embedding, not a shared buffer.
     def self.html_escape(s)
       return s + "" unless s.include?("&") || s.include?("<") || s.include?(">") || s.include?("\"") || s.include?("'")
+      escape_html_text(s)
+    end
+
+    # Rack escapes even a marked-safe String. Keep the character mapping
+    # separate from the safety policy of the Action View overlay.
+    def self.escape_html_text(s)
       s.gsub(HTML_ESCAPE_PATTERN, HTML_ESCAPES)
     end
 

@@ -28,6 +28,25 @@ class RackUtilsTest < Minitest::Test
     assert_equal "", Rack::Utils.escape_html(nil)
   end
 
+  def test_html_escaping_ignores_action_view_safety_marks
+    # The Spinel overlay reopens String and ViewHelpers. Isolate it from
+    # the other framework tests, which share this process.
+    probe = <<~'RUBY'
+      require "action_view/view_helpers"
+      require "rack_utils"
+      require "safe_string_spinel"
+      marked = "<&>".html_safe
+      raise unless ActionView::ViewHelpers.html_escape(marked).equal?(marked)
+      [marked, "<&>"].each do |input|
+        escaped = Rack::Utils.escape_html(input)
+        raise escaped.inspect unless escaped == "&lt;&amp;&gt;" && escaped.instance_of?(String)
+      end
+      raise unless Rack::Utils.escape_html("plain".html_safe).instance_of?(String)
+    RUBY
+    assert system(RbConfig.ruby, "-I", File.expand_path("..", __dir__),
+                  "-I", File.expand_path("../../spinel", __dir__), "-e", probe)
+  end
+
   # [path, bytes of the unescaped path, valid UTF-8?]
   CASES = [
     ["/api/a%2Fb", [47, 97, 112, 105, 47, 97, 47, 98], true],

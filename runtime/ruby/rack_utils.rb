@@ -263,7 +263,7 @@ module Rack
     end
 
     def self.escape_html(value)
-      escaped = ActionView::ViewHelpers.html_escape(value.to_s)
+      escaped = ActionView::ViewHelpers.escape_html_text(value.to_s)
       escaped
     end
 
