@@ -13,4 +13,5 @@
 <% end %>
 <%= form_with(model: article.comments.first, url: "/y") do |top| %>
 <%= render "articles/comment_fields", cf: top %>
+<%= render "articles/comment_order", z: article.title.upcase, g: top, a: article.title.downcase %>
 <% end %>

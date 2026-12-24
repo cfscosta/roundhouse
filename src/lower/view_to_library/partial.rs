@@ -479,7 +479,9 @@ fn bind_local_values(entries: &[(Expr, Expr)], site: Span, ctx: &ViewCtx, binds:
         .iter()
         .enumerate()
         .map(|(i, (k, v))| {
-            if matches!(&*v.node, ExprNode::Lit { .. }) {
+            // Nor a form's builder: the partial is bound without it, so no local of that name may be read here.
+            let builder = matches!(&*v.node, ExprNode::Var { name, .. } if ctx.form_records.iter().any(|f| f.form_param == name.as_str()));
+            if builder || matches!(&*v.node, ExprNode::Lit { .. }) {
                 return (k.clone(), v.clone());
             }
             let key = local_key_name(k)

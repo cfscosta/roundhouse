@@ -9,6 +9,7 @@ pub fn app() -> Overlay {
         .write("app/views/articles/_form.html.erb", include_str!("fields_for_partial/_form.html.erb"))
         .write("app/views/articles/_comment_fields.html.erb", include_str!("fields_for_partial/_comment_fields.html.erb"))
         .write("app/views/articles/_comment_more.html.erb", include_str!("fields_for_partial/_comment_more.html.erb"))
+        .write("app/views/articles/_comment_order.html.erb", include_str!("fields_for_partial/_comment_order.html.erb"))
 }
 
 pub fn script() -> String {
