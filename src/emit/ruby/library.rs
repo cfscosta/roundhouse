@@ -8195,6 +8195,7 @@ fn is_framework_view_helper(name: &str) -> bool {
     matches!(
         name,
         "image_tag"
+            | "favicon_link_tag"
             // pagy9.rb's `Pagy::Frontend#pagy_url_for`, shipped only for an app locking a pagy before 43.
             | "pagy_url_for"
             // `include ActionView::RecordIdentifier` brings `dom_id`
@@ -8775,7 +8776,7 @@ enum Runtime {
 pub(crate) fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"
+            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "favicon_link_tag" | "content_tag"
                 | "javascript_include_tag" | "javascript_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
                 // The rest of FormTagHelper — the BUILDER-LESS field
                 // tags, which return an element exactly the way
@@ -18593,6 +18594,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     "integer" => "cast_integer",
                     "float" => "cast_float",
                     "decimal" => "cast_decimal",
+                    "date" => "cast_date",
                     "datetime" => "cast_datetime",
                     _ => continue,
                 };

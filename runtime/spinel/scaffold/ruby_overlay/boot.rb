@@ -423,6 +423,10 @@ $LOAD_PATH.push(__rh_lib_dir) if File.directory?(__rh_lib_dir) && !$LOAD_PATH.in
 begin
   prev_verbose = $VERBOSE
   $VERBOSE = nil
+  # Load Ruby's stdlib `Logger` first so `::Logger.new(io)` carries its real
+  # constructor and level methods before `runtime/logger.rb` reopens `::Logger`
+  # and defines `ActiveSupport::Logger`.
+  require "logger"
   require_relative "runtime/logger"
 rescue LoadError
 ensure

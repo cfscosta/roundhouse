@@ -6139,7 +6139,67 @@ fn splice_concern_class_methods_into_includers(
         }
     }
 
-    let copies = |mut queue: Vec<ClassId>, mut taken: HashSet<Symbol>| {
+    let concern_chain_terminates = |order: &[ClassId], start: usize, name: &Symbol, prepended: &HashSet<ClassId>| -> bool {
+        for concern in &order[start..] {
+            if prepended.contains(concern) {
+                continue;
+            }
+            let Some((methods, _)) = class_side.get(concern) else { continue };
+            if let Some(cm) = methods.iter().rev().find(|m| &m.name == name) {
+                if !calls_super(&cm.body) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let build_forwarded = |winner: &crate::dialect::MethodDef| -> Option<(Vec<crate::expr::Expr>, Option<crate::expr::Expr>)> {
+        if winner.params.iter().filter_map(|p| p.default.as_ref()).any(calls_super) {
+            return None;
+        }
+        let bare = calls_bare_super(&winner.body);
+        if bare
+            && (winner.has_anonymous_block
+                || winner.unsupported_formals.is_some()
+                || winner.params.iter().any(|p| p.forwarding || p.name.as_str().is_empty()))
+        {
+            return None;
+        }
+        let span = winner.body.span;
+        let var = |n: &Symbol| {
+            crate::expr::Expr::new(span, crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() })
+        };
+        let mut forwarded = Vec::new();
+        let mut keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = Vec::new();
+        for p in &winner.params {
+            if p.forwarding || p.name.as_str().is_empty() {
+                continue;
+            }
+            if (p.keyword && p.rest) || p.from_kwrest {
+                keywords.push((
+                    crate::expr::Expr::new(span, crate::expr::ExprNode::KeywordSplat { value: var(&p.name) }),
+                    crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil }),
+                ));
+            } else if p.keyword {
+                keywords.push((
+                    crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: p.name.clone() } }),
+                    var(&p.name),
+                ));
+            } else if p.rest {
+                forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Splat { value: var(&p.name) }));
+            } else {
+                forwarded.push(var(&p.name));
+            }
+        }
+        if !keywords.is_empty() {
+            forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: true }));
+        }
+        let block = winner.block_param.as_ref().map(|bp| var(&bp.name));
+        Some((forwarded, block))
+    };
+
+    let copies = |mut queue: Vec<ClassId>, mut taken: HashSet<Symbol>, own: &mut [&mut crate::dialect::MethodDef], prepended: &HashSet<ClassId>| {
         // Transitive closure of the includer's includes, in ancestor order.
         let mut order: Vec<ClassId> = Vec::new();
         let mut seen: HashSet<ClassId> = HashSet::default();
@@ -6153,16 +6213,71 @@ fn splice_concern_class_methods_into_includers(
                 queue.extend(nested.iter().cloned());
             }
         }
-        let mut added = Vec::new();
+        let mut added: Vec<crate::dialect::MethodDef> = Vec::new();
         let mut provenance: HashMap<Symbol, ClassId> = HashMap::default();
-        for concern in &order {
+        for (idx, concern) in order.iter().enumerate() {
             let Some((methods, consts)) = class_side.get(concern) else { continue };
             for m in methods {
-                if !taken.insert(m.name.clone()) {
+                if taken.insert(m.name.clone()) {
+                    provenance.insert(m.name.clone(), concern.clone());
+                    added.push(concern_class_method_copy(m, concern, consts));
                     continue;
                 }
-                provenance.insert(m.name.clone(), concern.clone());
-                added.push(concern_class_method_copy(m, concern, consts));
+                // An includer (or nearer included concern) overrides this concern's
+                // class method and delegates via `super`: keep the shadowed concern
+                // copy under a private synthetic name and rewrite `super` to it,
+                // matching Ruby's `singleton_class` ancestor chain across all targets.
+                if prepended.contains(concern) {
+                    continue;
+                }
+                if !concern_chain_terminates(&order, idx, &m.name, prepended) {
+                    continue;
+                }
+                let chained = |name: &Symbol| {
+                    *name == m.name
+                        || name.as_str().strip_prefix("__super").is_some_and(|rest| {
+                            rest.ends_with(&format!("_{}", m.name.as_str()))
+                        })
+                };
+                // Find the active end of the `super` chain: either the last copied
+                // concern method still calling `super`, or the includer's own last
+                // class-side definition of `m.name` calling `super`.
+                let winner: Option<&mut crate::dialect::MethodDef> = added
+                    .iter_mut()
+                    .rev()
+                    .find(|cm| chained(&cm.name) && calls_super(&cm.body))
+                    .or_else(|| {
+                        own.iter_mut()
+                            .rev()
+                            .find(|om| om.name == m.name)
+                            .filter(|om| calls_super(&om.body))
+                            .map(|om| &mut **om)
+                    });
+                let Some(winner) = winner else {
+                    continue;
+                };
+                let Some((forwarded, block)) = build_forwarded(winner) else {
+                    continue;
+                };
+                let Some(target) = (1..64)
+                    .map(|depth| {
+                        Symbol::from(format!(
+                            "__super{}_{}",
+                            if depth == 1 { String::new() } else { depth.to_string() },
+                            m.name.as_str()
+                        ))
+                    })
+                    .find(|t| !taken.contains(t))
+                else {
+                    continue;
+                };
+                taken.insert(target.clone());
+                redirect_class_super(&mut winner.body, &target, &forwarded, block.as_ref());
+                let mut shadowed = concern_class_method_copy(m, concern, consts);
+                shadowed.name = target.clone();
+                shadowed.visibility = crate::dialect::MethodVisibility::Private;
+                provenance.insert(target, concern.clone());
+                added.push(shadowed);
             }
         }
         (added, provenance)
@@ -6181,8 +6296,9 @@ fn splice_concern_class_methods_into_includers(
         // copy appended to the body answers after the class's own, so a
         // name both define is refused rather than copied with the wrong
         // precedence.
-        for id in crate::analyze::model_prepends(model) {
-            let Some((methods, _)) = class_side.get(&id) else { continue };
+        let prepends = crate::analyze::model_prepends(model);
+        for id in &prepends {
+            let Some((methods, _)) = class_side.get(id) else { continue };
             for m in methods.iter().filter(|m| taken.contains(&m.name)) {
                 super::prism::push(crate::diagnostic::Diagnostic::unsupported(
                     m.name_span,
@@ -6196,7 +6312,17 @@ fn splice_concern_class_methods_into_includers(
                 ));
             }
         }
-        let (added, provenance) = copies(crate::analyze::model_mixins(model), taken);
+        let prepended: HashSet<ClassId> = prepends.into_iter().collect();
+        let mixins = crate::analyze::model_mixins(model);
+        let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = model
+            .body
+            .iter_mut()
+            .filter_map(|item| match item {
+                ModelBodyItem::Method { method, .. } if method.receiver == MethodReceiver::Class => Some(method),
+                _ => None,
+            })
+            .collect();
+        let (added, provenance) = copies(mixins, taken, &mut own_class_methods, &prepended);
         model.body.extend(added.into_iter().map(|method| ModelBodyItem::Method {
             method,
             leading_comments: Vec::new(),
@@ -6206,6 +6332,7 @@ fn splice_concern_class_methods_into_includers(
             spliced.insert(model.name.clone(), provenance);
         }
     }
+    let no_prepends: HashSet<ClassId> = HashSet::default();
     for lc in &mut app.library_classes {
         if lc.is_module {
             continue;
@@ -6214,7 +6341,13 @@ fn splice_concern_class_methods_into_includers(
             .filter(|m| m.receiver == MethodReceiver::Class)
             .map(|m| m.name.clone())
             .collect();
-        let (added, provenance) = copies(lc.includes.clone(), taken);
+        let includes = lc.includes.clone();
+        let mut own_class_methods: Vec<&mut crate::dialect::MethodDef> = lc
+            .methods
+            .iter_mut()
+            .filter(|m| m.receiver == MethodReceiver::Class)
+            .collect();
+        let (added, provenance) = copies(includes, taken, &mut own_class_methods, &no_prepends);
         lc.methods.extend(added);
         if !provenance.is_empty() {
             spliced.insert(lc.name.clone(), provenance);
@@ -8261,6 +8394,41 @@ pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { .. });
     e.node.for_each_child(&mut |c| found |= calls_super(c));
     found
+}
+
+fn calls_bare_super(e: &crate::expr::Expr) -> bool {
+    let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. });
+    e.node.for_each_child(&mut |c| found |= calls_bare_super(c));
+    found
+}
+
+fn redirect_class_super(
+    e: &mut crate::expr::Expr,
+    target: &crate::ident::Symbol,
+    forwarded: &[crate::expr::Expr],
+    block: Option<&crate::expr::Expr>,
+) {
+    if let crate::expr::ExprNode::Super { args, block: super_block } = &mut *e.node {
+        if let Some(list) = args.as_mut() {
+            for arg in list.iter_mut() {
+                redirect_class_super(arg, target, forwarded, block);
+            }
+        }
+        if let Some(sb) = super_block.as_mut() {
+            redirect_class_super(sb, target, forwarded, block);
+        }
+        let resolved_args = args.take().unwrap_or_else(|| forwarded.to_vec());
+        let resolved_block = super_block.take().or_else(|| block.cloned());
+        *e.node = crate::expr::ExprNode::Send {
+            recv: None,
+            method: target.clone(),
+            args: resolved_args,
+            block: resolved_block,
+            parenthesized: true,
+        };
+        return;
+    }
+    e.node.for_each_child_mut(&mut |c| redirect_class_super(c, target, forwarded, block));
 }
 
 /// Each `super` of a spliced method, as the call to the shadowed definition kept under `target`; a bare one passes

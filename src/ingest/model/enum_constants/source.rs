@@ -223,9 +223,23 @@ impl EnumConstants {
                     }
                     return;
                 }
-                // Anything but a `def` directly inside `class << self`
+                // Anything but a `def` or bare visibility toggle (`private`/`protected`/`public`,
+                // or `private def ...`) directly inside `class << self`
                 // (`attr_reader`, `alias`, `define_method`, `prepend`).
-                if let [.., Node::SingletonClassNode { .. }, Node::StatementsNode { .. }] = self.parents.as_slice()
+                let bare_visibility_toggle = node.as_call_node().is_some_and(|call| {
+                    call.receiver().is_none()
+                        && call.block().is_none()
+                        && matches!(constant_id_str(&call.name()).as_ref(), "private" | "protected" | "public")
+                        && match call.arguments() {
+                            None => true,
+                            Some(args) => {
+                                let mut it = args.arguments().iter();
+                                matches!((it.next(), it.next()), (Some(first), None) if first.as_def_node().is_some())
+                            }
+                        }
+                });
+                if !bare_visibility_toggle
+                    && let [.., Node::SingletonClassNode { .. }, Node::StatementsNode { .. }] = self.parents.as_slice()
                     && let Some(owner) = &owner
                 {
                     constants.open_singletons.insert(owner.clone());

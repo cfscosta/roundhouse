@@ -138,6 +138,11 @@ pub fn build_scope_registry(models: &[Model]) -> ScopeRegistry {
                 }
                 ModelBodyItem::Method { method, .. }
                     if method.receiver == crate::dialect::MethodReceiver::Class
+                        // Rails' `ActiveRecord::Relation#method_missing` delegates
+                        // only public class methods (`klass.respond_to?`); a private
+                        // class method is not a scope and must not be qualified with
+                        // an explicit `Model.` receiver from sibling class methods.
+                        && method.visibility != crate::dialect::MethodVisibility::Private
                         // Relation threading cannot append a formal to `...`
                         // or treat its nameless packet as fixed arity.
                         && !method.params.iter().any(|p| p.forwarding)
@@ -1142,6 +1147,9 @@ pub fn build_assoc_class_methods(
                 continue;
             }
             let Some((owner_model, method)) = class_method_owner(models, target, mname) else { continue };
+            if method.visibility == crate::dialect::MethodVisibility::Private {
+                continue;
+            }
             let target = &owner_model.name;
             if !seen.insert((target.clone(), mname.clone())) {
                 continue;
@@ -1210,6 +1218,9 @@ pub fn build_assoc_class_methods(
         // The defining model: `target` itself or an ancestor
         // (`ApplicationRecord`), which then grows the parameter.
         let Some((owner_model, method)) = class_method_owner(models, target, mname) else { continue };
+        if method.visibility == crate::dialect::MethodVisibility::Private {
+            continue;
+        }
         let target = &owner_model.name;
         if !seen.insert((target.clone(), mname.clone())) {
             continue;
@@ -1825,6 +1836,29 @@ impl AssocRegistry {
         }
         (!models.is_empty()).then_some(models)
     }
+
+    /// True when `owner`'s inferred type proves it can hold a concrete non-model
+    /// value (e.g. a value object in `Group | UnassignedGroup`).
+    /// Such receivers must not fall through to untyped variable-name guessing,
+    /// because the lowered `ActiveRecord::Relation` seed reads `<owner>.<assoc>_target`
+    /// which the non-model variant does not define.
+    fn owner_has_non_model_type(&self, owner: &Expr) -> bool {
+        use crate::ty::Ty;
+        let is_concrete_non_model = |ty: &Ty| match ty {
+            Ty::Nil | Ty::Untyped => false,
+            Ty::Class { id, .. } => {
+                !self.is_model(id)
+                    && !self.model_parents.values().any(|p| p == id)
+                    && !matches!(id.0.as_str(), "Object" | "BasicObject" | "ActiveRecord::Base")
+            }
+            _ => true,
+        };
+        match owner.ty.as_ref() {
+            None => false,
+            Some(Ty::Union { variants }) => variants.iter().any(is_concrete_non_model),
+            Some(other) => is_concrete_non_model(other),
+        }
+    }
     /// The arm of a union-typed owner that its name camelizes to, when
     /// that arm's chain declares `assoc` and no other arm declares it
     /// differently. An arm declaring nothing by the name has no such
@@ -1906,6 +1940,9 @@ impl AssocRegistry {
         let expansions: Vec<Option<&(ClassId, Symbol)>> = match self.owner_models(owner, assoc) {
             Some(models) => {
                 models.into_iter().map(|model| self.declaring_class(model, assoc).and_then(read)).collect()
+            }
+            None if self.owner_has_non_model_type(owner) => {
+                return AssocBuildTarget::Declined;
             }
             None => match self.declaring_class_by_name(owner, assoc) {
                 Some(class) => vec![read(class)],
@@ -4534,6 +4571,9 @@ pub fn assoc_read_target(
         }
         let (target, fk) = assocs.has_many_fk(class, aname)?.clone();
         return Some((Some(class.clone()), target, fk));
+    }
+    if assocs.owner_has_non_model_type(owner) {
+        return None;
     }
     // The name rung decides when it names a declaring model, so the
     // seed and the rewrite never resolve one owner differently.

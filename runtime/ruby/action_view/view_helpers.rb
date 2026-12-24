@@ -1177,6 +1177,16 @@ module ActionView
       "<link rel=\"stylesheet\" href=\"#{html_escape(href)}\"#{render_attrs(given)} />"
     end
 
+    def self.favicon_link_tag(source = "favicon.ico", opts = EMPTY_HTML_OPTS)
+      given = opts.to_h
+      href = image_path(source.to_s)
+      if given.key?(:rel) || given.key?(:type) || given.key?(:href)
+        attrs = render_attrs({ rel: "icon", type: "image/x-icon", href: href }.merge(given))
+        return "<link#{attrs} />"
+      end
+      "<link rel=\"icon\" type=\"image/x-icon\" href=\"#{html_escape(href)}\"#{render_attrs(given)} />"
+    end
+
     # Rails 8.1.4's `path_to_stylesheet` (actionview `asset_path`, type
     # :stylesheet): a blank source is ""; a URL (`scheme://`, `//`, `cid:`,
     # `data:`) as given; otherwise `.css` unless the name already ends in it,

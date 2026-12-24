@@ -275,6 +275,28 @@ module ActiveSupport
     end
   end
 
+  # ActiveModel::Type::Date#cast (Rails 8.1), for an `attribute :x, :date` writer.
+  def self.cast_date(value)
+    return nil if value.nil?
+    if value.is_a?(::String)
+      return nil if value.empty?
+      if /\A(\d{4})-(\d\d)-(\d\d)\z/.match(value)
+        return ::Date.new($1.to_i, $2.to_i, $3.to_i) rescue nil
+      end
+      parts = begin
+        ::Date._parse(value)
+      rescue ArgumentError
+        nil
+      end
+      return nil if parts.nil?
+      year, mon, mday = parts.values_at(:year, :mon, :mday)
+      return nil if year.nil? || mon.nil? || mday.nil? || (year == 0 && mon == 0 && mday == 0)
+      return ::Date.new(year, mon, mday) rescue nil
+    end
+    return value.to_date if value.respond_to?(:to_date)
+    nil
+  end
+
   def self.resolve_zone_local(data, y, mo, d, h, mi, s, nsec)
     guess = Time.utc(y, mo, d, h, mi, s).to_i
     epoch = guess - data.offset_at(guess - data.offset_at(guess))
