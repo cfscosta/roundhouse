@@ -50,6 +50,7 @@ pub(crate) enum ThroughWriterJoin {
 
 /// One decision per `has_many :through` on `model`, keyed by the
 /// association's own name (`:labels`, not the sibling `:labelings`).
+#[derive(Default)]
 pub(super) struct ThroughJoins {
     by_name: HashMap<Symbol, ThroughWriterJoin>,
 }
@@ -3033,13 +3034,14 @@ fn through_join_destroy(
     )
 }
 
-pub(super) fn push_dependent_destroy(
-    methods: &mut Vec<MethodDef>,
+pub(super) fn dependent_destroy_stmt(
+    methods: &[MethodDef],
     model: &Model,
+    assoc: &Association,
+    span: Span,
     through_joins: &ThroughJoins,
     runtime_relation: super::RuntimeRelation,
-) {
-    let mut stmts: Vec<Expr> = Vec::new();
+) -> Option<Expr> {
     let has_many_non_empty = |name: &Symbol| -> Expr {
         let reader = Expr::new(
             Span::synthetic(),
@@ -3157,200 +3159,185 @@ pub(super) fn push_dependent_destroy(
         seq(vec![add_error, abort])
     };
 
-    for (span, assoc) in model.spanned_associations() {
-        if let Some(mut statement) = dependent_rows_statement(model, assoc) {
-            statement.inherit_span(span);
-            stmts.push(statement);
-            continue;
-        }
-        if let Association::HasMany { name, dependent, through, .. } = assoc {
-            if matches!(dependent, Dependent::RestrictWithException | Dependent::RestrictWithError) {
-                if through.is_some() {
-                    let has_reader = model_defines_instance_method(model, name)
-                        || methods.iter().any(|m| {
-                            m.name == *name && m.receiver == MethodReceiver::Instance
-                        });
-                    if !has_reader {
-                        continue;
-                    }
-                }
-                let then_branch = if matches!(dependent, Dependent::RestrictWithException) {
-                    restrict_exception_stmt(name)
-                } else {
-                    restrict_error_stmt(name, "has_many")
-                };
-                let mut check = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::If {
-                        cond: has_many_non_empty(name),
-                        then_branch,
-                        else_branch: nil_lit(),
-                    },
-                );
-                check.inherit_span(span);
-                stmts.push(check);
-                continue;
+    if let Some(mut statement) = dependent_rows_statement(model, assoc) {
+        statement.inherit_span(span);
+        return Some(statement);
+    }
+    if let Association::HasMany { name, dependent, through, .. } = assoc {
+        if matches!(dependent, Dependent::RestrictWithException | Dependent::RestrictWithError) {
+            if matches!(dependent, Dependent::RestrictWithError)
+                && matches!(runtime_relation, super::RuntimeRelation::Absent)
+            {
+                return None;
             }
-            if matches!(dependent, Dependent::Destroy) {
-                if through.is_some() {
-                    // A refused through association has no reader. Cascading
-                    // anyway would delete rows the refusal exists to avoid.
-                    let has_reader = model_defines_instance_method(model, name)
-                        || methods.iter().any(|m| {
-                            m.name == *name && m.receiver == MethodReceiver::Instance
-                        });
-                    if has_reader {
-                        if let Some(ThroughWriterJoin::Resolved(
+            if through.is_some() {
+                let has_reader = model_defines_instance_method(model, name)
+                    || methods.iter().any(|m| {
+                        m.name == *name && m.receiver == MethodReceiver::Instance
+                    });
+                if !has_reader {
+                    return None;
+                }
+            }
+            let then_branch = if matches!(dependent, Dependent::RestrictWithException) {
+                restrict_exception_stmt(name)
+            } else {
+                restrict_error_stmt(name, "has_many")
+            };
+            let mut check = Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: has_many_non_empty(name),
+                    then_branch,
+                    else_branch: nil_lit(),
+                },
+            );
+            check.inherit_span(span);
+            return Some(check);
+        }
+        if matches!(dependent, Dependent::Destroy) {
+            if through.is_some() {
+                // A refused through association has no reader. Cascading
+                // anyway would delete rows the refusal exists to avoid.
+                let has_reader = model_defines_instance_method(model, name)
+                    || methods.iter().any(|m| {
+                        m.name == *name && m.receiver == MethodReceiver::Instance
+                    });
+                if has_reader {
+                    if let Some(ThroughWriterJoin::Resolved(
+                        join_class,
+                        owner_fk,
+                        src_fk,
+                        thr_as,
+                    )) = through_joins.get(name)
+                    {
+                        let mut cascade = through_join_destroy(
+                            &model.name,
+                            name,
                             join_class,
                             owner_fk,
                             src_fk,
-                            thr_as,
-                        )) = through_joins.get(name)
-                        {
-                            let mut cascade = through_join_destroy(
-                                &model.name,
-                                name,
-                                join_class,
-                                owner_fk,
-                                src_fk,
-                                thr_as.as_ref(),
-                            );
-                            cascade.inherit_span(span);
-                            stmts.push(cascade);
-                        }
+                            thr_as.as_ref(),
+                        );
+                        cascade.inherit_span(span);
+                        return Some(cascade);
                     }
-                    continue;
                 }
-                // assoc_name.each { |c| c.destroy }
-                let iter_body = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: Some(var_ref(Symbol::from("c"))),
-                        method: Symbol::from("destroy"),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                let block = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Lambda { extra_params: Vec::new(), rest_param: None,
-                        params: vec![Symbol::from("c")],
-                        block_param: None,
-                        block_locals: Vec::new(),
-                        body: iter_body,
-                        block_style: crate::expr::BlockStyle::Brace,
-                    },
-                );
-                let mut cascade = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: Some(Expr::new(
-                            Span::synthetic(),
-                            ExprNode::Send {
-                                recv: None,
-                                method: name.clone(),
-                                args: Vec::new(),
-                                block: None,
-                                parenthesized: false,
-                            },
-                        )),
-                        method: Symbol::from("each"),
-                        args: Vec::new(),
-                        block: Some(block),
-                        parenthesized: false,
-                    },
-                );
-                // Each cascade attributes to its `dependent: :destroy`
-                // declaration.
-                cascade.inherit_span(span);
-                stmts.push(cascade);
+                return None;
             }
-        } else if let Association::HasOne { name, dependent, .. } = assoc {
-            if matches!(dependent, Dependent::RestrictWithException | Dependent::RestrictWithError) {
-                let reader = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: None,
-                        method: name.clone(),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                let then_branch = if matches!(dependent, Dependent::RestrictWithException) {
-                    restrict_exception_stmt(name)
-                } else {
-                    restrict_error_stmt(name, "has_one")
-                };
-                let mut check = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::If {
-                        cond: reader,
-                        then_branch,
-                        else_branch: nil_lit(),
-                    },
-                );
-                check.inherit_span(span);
-                stmts.push(check);
-                continue;
+            // assoc_name.each { |c| c.destroy }
+            let iter_body = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(var_ref(Symbol::from("c"))),
+                    method: Symbol::from("destroy"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let block = Expr::new(
+                Span::synthetic(),
+                ExprNode::Lambda {
+                    extra_params: Vec::new(),
+                    rest_param: None,
+                    params: vec![Symbol::from("c")],
+                    block_param: None,
+                    block_locals: Vec::new(),
+                    body: iter_body,
+                    block_style: crate::expr::BlockStyle::Brace,
+                },
+            );
+            let mut cascade = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Send {
+                            recv: None,
+                            method: name.clone(),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )),
+                    method: Symbol::from("each"),
+                    args: Vec::new(),
+                    block: Some(block),
+                    parenthesized: false,
+                },
+            );
+            // Each cascade attributes to its `dependent: :destroy` declaration.
+            cascade.inherit_span(span);
+            return Some(cascade);
+        }
+    } else if let Association::HasOne { name, dependent, .. } = assoc {
+        if matches!(dependent, Dependent::RestrictWithException | Dependent::RestrictWithError) {
+            if matches!(dependent, Dependent::RestrictWithError)
+                && matches!(runtime_relation, super::RuntimeRelation::Absent)
+            {
+                return None;
             }
-            if matches!(dependent, Dependent::Destroy) {
-                let reader = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: None,
-                        method: name.clone(),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                let destroy = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::Send {
-                        recv: Some(reader.clone()),
-                        method: Symbol::from("destroy"),
-                        args: Vec::new(),
-                        block: None,
-                        parenthesized: false,
-                    },
-                );
-                let mut cascade = Expr::new(
-                    Span::synthetic(),
-                    ExprNode::If {
-                        cond: reader,
-                        then_branch: destroy,
-                        else_branch: nil_lit(),
-                    },
-                );
-                cascade.inherit_span(span);
-                stmts.push(cascade);
-            }
+            let reader = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: None,
+                    method: name.clone(),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let then_branch = if matches!(dependent, Dependent::RestrictWithException) {
+                restrict_exception_stmt(name)
+            } else {
+                restrict_error_stmt(name, "has_one")
+            };
+            let mut check = Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: reader,
+                    then_branch,
+                    else_branch: nil_lit(),
+                },
+            );
+            check.inherit_span(span);
+            return Some(check);
+        }
+        if matches!(dependent, Dependent::Destroy) {
+            let reader = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: None,
+                    method: name.clone(),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let destroy = Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(reader.clone()),
+                    method: Symbol::from("destroy"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            );
+            let mut cascade = Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: reader,
+                    then_branch: destroy,
+                    else_branch: nil_lit(),
+                },
+            );
+            cascade.inherit_span(span);
+            return Some(cascade);
         }
     }
-
-    if stmts.is_empty() {
-        return;
-    }
-
-    methods.push(MethodDef {
-        visibility: crate::dialect::MethodVisibility::Public,
-        unsupported_formals: None,
-        has_anonymous_block: false,
-        name_span: crate::span::Span::synthetic(),
-        name: Symbol::from("before_destroy"),
-        receiver: MethodReceiver::Instance,
-        params: Vec::new(),
-        body: seq(stmts),
-        signature: Some(fn_sig(vec![], Ty::Nil)),
-        effects: EffectSet::default(),
-        enclosing_class: Some(model.name.0.clone()),
-        kind: AccessorKind::Method,
-        is_async: false,
-            mutates_self: false,
-            block_param: None,
-    });
+    None
 }
 
 #[cfg(test)]

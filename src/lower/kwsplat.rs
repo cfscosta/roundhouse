@@ -444,6 +444,7 @@ fn collect_signatures(app: &App) -> Signatures {
         for item in &controller.body {
             match item {
                 ControllerBodyItem::ClassMethod { method, .. } => {
+                    class_selves(&method.body, &mut sigs.class_self);
                     sigs.class_methods.insert(
                         (controller.name.clone(), method.name.clone()),
                         method.params.clone(),
@@ -541,6 +542,11 @@ fn restore_kwrest_on_typed_send(expr: &mut Expr, sigs: &Signatures) {
     let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else {
         return;
     };
+    let class_side = matches!(&*recv.node, ExprNode::Const { .. })
+        || (matches!(&*recv.node, ExprNode::SelfRef) && sigs.class_self.contains(&recv.span));
+    if class_side && method.as_str() != "new" {
+        return;
+    }
     let params = match recv.ty.as_ref() {
         Some(ty @ Ty::Class { .. }) => callee_params(ty, method, sigs),
         // A receiver with no class type (a block parameter over an

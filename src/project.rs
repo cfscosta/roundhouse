@@ -2698,6 +2698,39 @@ fn report_paperclip(app: &App, target: BuildTarget) {
     }
 }
 
+/// `dependent: :restrict_with_error` halts `before_destroy` via Ruby's `throw(:abort)`,
+/// which strict target runtimes do not support.
+fn report_restrict_with_error(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in &app.models {
+        for (span, assoc) in model.spanned_associations() {
+            let is_restrict_error = matches!(
+                assoc,
+                crate::dialect::Association::HasMany {
+                    dependent: crate::dialect::Dependent::RestrictWithError,
+                    ..
+                } | crate::dialect::Association::HasOne {
+                    dependent: crate::dialect::Dependent::RestrictWithError,
+                    ..
+                }
+            );
+            if is_restrict_error {
+                emit::diagnostics::report_unsupported(
+                    span,
+                    target.as_str(),
+                    "dependent: :restrict_with_error",
+                    format!(
+                        "`dependent: :restrict_with_error` halts `before_destroy` via `throw(:abort)`, which the {} runtime does not support",
+                        target.as_str()
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
 fn report_optimistic_locking(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -4598,6 +4631,7 @@ fn target_files_inner(
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
     report_optimistic_locking(app, target);
+    report_restrict_with_error(app, target);
     report_activerecord_import(app, target);
     report_paperclip(app, target);
     report_aws_s3(app, target);

@@ -63,6 +63,14 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 2026_12_24_000
     t.integer "vault_id", null: false
   end
 
+  create_table "folders", force: :cascade do |t|
+    t.string "name", null: false
+  end
+
+  create_table "folder_items", force: :cascade do |t|
+    t.integer "folder_id", null: false
+  end
+
   create_table "badges", force: :cascade do |t|
     t.string "code", null: false
     t.index ["code"], name: "index_badges_on_code", unique: true
@@ -73,6 +81,7 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 2026_12_24_000
   add_foreign_key "profiles", "owners"
   add_foreign_key "notes", "owners"
   add_foreign_key "vault_keys", "vaults"
+  add_foreign_key "folder_items", "folders"
 end
 "#;
 
@@ -204,13 +213,31 @@ end
 "#;
 const VAULT_KEY_MODEL: &str = "class VaultKey < ApplicationRecord\n  belongs_to :vault\nend\n";
 
+const FOLDER_MODEL: &str = r#"class Folder < ApplicationRecord
+  before_destroy :clear_folder_items
+  has_many :folder_items, dependent: :restrict_with_error
+
+  def self.human_attribute_name(attr, options = {})
+    return "Custom Entries" if attr.to_s == "folder_items"
+    super
+  end
+
+  private
+
+  def clear_folder_items
+    FolderItem.where(folder_id: id).delete_all if name == "auto"
+  end
+end
+"#;
+const FOLDER_ITEM_MODEL: &str = "class FolderItem < ApplicationRecord\n  belongs_to :folder\nend\n";
+
 const BADGE_MODEL: &str = r#"class Badge < ApplicationRecord
   include ConflictGuard
 
   validates :code, presence: true, uniqueness: true
 
-  def simulate_race_insert!
-    Badge.create!(code: code)
+  def save_unvalidated
+    save(validate: false)
   end
 end
 "#;
@@ -234,9 +261,24 @@ end
 const PARITY_CONTROLLER: &str = r#"class ParityController < ApplicationController
   include RedirectTools
 
+  def self.echo(value)
+    value.to_s
+  end
+
+  def self.run_echo
+    self.echo(7)
+  end
+
   def cached_secret
     no_store
     render plain: "secret"
+  end
+
+  def reset_cache
+    response.cache_control[:no_cache] = true
+    no_store
+    expires_in 60
+    render plain: "fresh"
   end
 
   def bounce
@@ -258,6 +300,12 @@ const PARITY_CONTROLLER: &str = r#"class ParityController < ApplicationControlle
     article = Article.find(params.expect(:id))
     render plain: article.title
   end
+
+  private
+
+  def echo(**options)
+    options.keys.join(",")
+  end
 end
 "#;
 
@@ -267,6 +315,7 @@ const ROUTES: &str = r#"Rails.application.routes.draw do
     resources :comments, only: %i[create destroy]
   end
   get "/parity/secret", to: "parity#cached_secret"
+  get "/parity/reset_cache", to: "parity#reset_cache"
   get "/parity/bounce", to: "parity#bounce"
   get "/parity/days/:id", to: "parity#calendar_day"
   get "/parity/days_missing", to: "parity#calendar_day"
@@ -326,6 +375,11 @@ c.commit_cache_control!
 check("no_store header", c.headers["Cache-Control"], "no-store")
 check("no_store body", c.body, "secret")
 
+c_reset = run_action(:reset_cache)
+c_reset.commit_cache_control!
+check("no_store clears prior no_cache", c_reset.headers["Cache-Control"], "max-age=60, private")
+check("controller class self.echo unaffected by instance kwrest", ParityController.run_echo, "7")
+
 # 4. Controller concern **kwargs splat preservation (both var and ternary expr)
 c_q = run_action(:bounce, { "mode" => "query", "err" => "bad" })
 check("concern kwrest var splat", c_q.location, "/articles?step=done&flag=bad")
@@ -380,6 +434,18 @@ begin
   owner_clean = Owner.find(owner.id)
   check("before_destroy prepend: true clears before restrict", !!owner_clean.destroy, true)
   check("owner destroyed after prepend cleanup", Owner.exists?(owner.id), false)
+
+  # Non-prepend before_destroy declared BEFORE has_many ..., dependent: :restrict_with_error
+  auto_folder = Folder.create!(name: "auto")
+  FolderItem.create!(folder: auto_folder)
+  check("before_destroy declared ahead of restrict clears first", !!auto_folder.destroy, true)
+  check("auto_folder destroyed", Folder.exists?(auto_folder.id), false)
+
+  # Custom self.human_attribute_name override takes precedence
+  locked_folder = Folder.create!(name: "locked")
+  FolderItem.create!(folder: locked_folder)
+  check("custom human_attribute_name restrict blocks", locked_folder.destroy, false)
+  check("custom human_attribute_name label used", locked_folder.errors[:base], ["Não é possível excluir pois existem custom entries dependentes"])
 ensure
   I18n.locale = prev_locale
 end
@@ -419,6 +485,24 @@ rescue ActiveRecord::RecordInvalid => e
 end
 check("create_or_update race save! raises RecordInvalid", raised_invalid, true)
 
+race_badge3 = Badge.new(code: "BRONZE")
+race_badge3.define_singleton_method(:_adapter_insert) do
+  Badge.create!(code: "BRONZE")
+  super()
+end
+raised_invalid_noval = false
+begin
+  race_badge3.save_unvalidated
+rescue ActiveRecord::RecordInvalid => e
+  raised_invalid_noval = e.record == race_badge3 && race_badge3.errors[:code].any?
+end
+check("save(validate: false) routes through create_or_update", raised_invalid_noval, true)
+
+existing_badge = Badge.create!(code: "COPPER")
+race_update = Badge.create!(code: "IRON")
+check("update_attribute routes through create_or_update", race_update.update_attribute(:code, existing_badge.code), false)
+check("update_attribute race populates errors", race_update.errors[:code].any?, true)
+
 puts "ALL_8_BUCKETS_PASSED"
 "##;
 
@@ -441,6 +525,8 @@ fn cruby_active_model_super_safe_string_kwsplat_no_store_data_const_and_restrict
         .write("app/models/note.rb", NOTE_MODEL)
         .write("app/models/vault.rb", VAULT_MODEL)
         .write("app/models/vault_key.rb", VAULT_KEY_MODEL)
+        .write("app/models/folder.rb", FOLDER_MODEL)
+        .write("app/models/folder_item.rb", FOLDER_ITEM_MODEL)
         .write("app/models/badge.rb", BADGE_MODEL)
         .write("app/controllers/concerns/redirect_tools.rb", REDIRECT_CONCERN)
         .write("app/controllers/parity_controller.rb", PARITY_CONTROLLER)
@@ -452,4 +538,19 @@ fn cruby_active_model_super_safe_string_kwsplat_no_store_data_const_and_restrict
         run.stdout,
         run.stderr
     );
+}
+
+#[test]
+fn strict_target_reports_dependent_restrict_with_error_without_emitting_throw() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .write("db/schema.rb", SCHEMA)
+        .write("app/models/owner.rb", "class Owner < ApplicationRecord\n  has_many :ledgers, dependent: :restrict_with_error\nend\n")
+        .write("app/models/ledger.rb", LEDGER_MODEL)
+        .emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(
+        errors.iter().any(|e| e.contains("dependent: :restrict_with_error")),
+        "expected unsupported diagnostic for dependent: :restrict_with_error on TypeScript, got: {errors:#?}"
+    );
+    let owner_ts = std::fs::read_to_string(emitted.join("src/models/owner.ts")).unwrap_or_default();
+    assert!(!owner_ts.contains("this.throw("), "must not emit invalid this.throw in TS:\n{owner_ts}");
 }

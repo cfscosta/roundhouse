@@ -1059,8 +1059,13 @@ fn ingest_library_classes_impl(
 /// reports. So does one below any code the file's class bodies run after
 /// the factory: the write moves up to the factory, and that code could tell
 /// (`Sel.const_defined?(:LEVELS)`).
-fn is_rails_root_path(value: &Expr) -> bool {
+pub(super) fn is_rails_root_path(value: &Expr) -> bool {
     match &*value.node {
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "freeze" && args.is_empty() =>
+        {
+            is_rails_root_path(recv)
+        }
         // `Rails.root` / `Rails.root.join("config/examples")`: pure runtime
         // Pathname construction with no user-code side effects between writes.
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
@@ -1085,25 +1090,14 @@ fn is_rails_root_path(value: &Expr) -> bool {
     }
 }
 
-fn data_factory_constant_value(value: &Expr) -> bool {
-    if data_literal(value) || is_rails_root_path(value) {
-        return true;
-    }
-    match &*value.node {
-        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-            if method.as_str() == "freeze" && args.is_empty() =>
-        {
-            data_factory_constant_value(recv)
-        }
-        _ => false,
-    }
-}
-
 fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
     let runs = |statement: &Expr| match &*statement.node {
-        ExprNode::Assign { value, .. } => !data_factory_constant_value(value),
-        _ => !data_factory_constant_value(statement),
+        ExprNode::Assign { value, .. } => !data_literal(value),
+        _ => !data_literal(statement),
     };
+    let file_defines_rails = classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+        c.name.0.as_str() == "Rails" || c.name.0.as_str().ends_with("::Rails")
+    });
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
             class.constants.iter().map(|(_, value)| value)
@@ -1118,7 +1112,8 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
         let [(_, value)] = opening.constants.as_slice() else { continue };
         let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
         let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
-        if data_factory_constant_value(value)
+        let allowed_value = data_literal(value) || (!file_defines_rails && is_rails_root_path(value));
+        if allowed_value
             && value.span.start >= declaration_span.end
             && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
         {

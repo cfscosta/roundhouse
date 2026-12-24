@@ -323,6 +323,7 @@ module ActiveRecord
     def self._written_text_sql: (Symbol column, String text) -> String
     def save: (?validate: bool, ?context: Symbol?) -> bool
     def create_or_update: () -> bool
+    def _perform_create_or_update: () -> bool
     def error_full_messages_for: (String attribute) -> Array[String]
     @validation_context: Symbol?
     def validation_context: () -> Symbol?

@@ -719,15 +719,18 @@ module ActiveRecord
     # Accept arbitrary forwarded arguments (`def create_or_update(...); super; end`)
     # from concerns and subclasses overriding Rails' `ActiveRecord::Persistence#create_or_update`.
     def create_or_update(*, **, &)
-      save_after_validation
+      _perform_create_or_update
     end
 
-    def _restrict_dependent_destroy_error(assoc_name, kind, human_record)
-      record_label = nil
+    # Current-locale I18n attribute name lookup for CRuby/JRuby (honoring
+    # dynamic `I18n.locale` changes and ancestor model keys while letting
+    # subclasses override `self.human_attribute_name` directly).
+    def self.human_attribute_name(attr, options = {})
+      attr_str = attr.to_s
       if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
         loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
-        scope = self.class.respond_to?(:i18n_scope) ? self.class.i18n_scope.to_s : "activerecord"
-        klass = self.class
+        scope = respond_to?(:i18n_scope) ? i18n_scope.to_s : "activerecord"
+        klass = self
         while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
           mk = if klass.respond_to?(:model_name) && klass.model_name.respond_to?(:i18n_key)
             klass.model_name.i18n_key.to_s
@@ -735,26 +738,26 @@ module ActiveRecord
             klass.name.to_s.gsub("::", "/").gsub(/([A-Z\d]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
           end
           if mk
-            found = ::I18n.runtime_lookup(loc, "#{scope}.attributes.#{mk}.#{assoc_name}", nil)
-            unless found.nil?
-              record_label = found.to_s.downcase
-              break
-            end
+            found = ::I18n.runtime_lookup(loc, "#{scope}.attributes.#{mk}.#{attr_str}", nil)
+            return found.to_s unless found.nil?
           end
           break unless klass.respond_to?(:superclass)
           klass = klass.superclass
         end
-        if record_label.nil?
-          found = ::I18n.runtime_lookup(loc, "attributes.#{assoc_name}", nil)
-          record_label = found.to_s.downcase unless found.nil?
-        end
+        found = ::I18n.runtime_lookup(loc, "attributes.#{attr_str}", nil)
+        return found.to_s unless found.nil?
       end
-      if record_label.nil?
-        record_label = if self.class.respond_to?(:human_attribute_name)
-          self.class.human_attribute_name(assoc_name).downcase
-        else
-          human_record
-        end
+      if options.is_a?(Hash) && options.key?(:default) && !options[:default].nil?
+        return options[:default].to_s
+      end
+      ActiveSupport.humanize(attr_str.tr(".", "_"))
+    end
+
+    def _restrict_dependent_destroy_error(assoc_name, kind, human_record)
+      record_label = if self.class.respond_to?(:human_attribute_name)
+        self.class.human_attribute_name(assoc_name).downcase
+      else
+        human_record
       end
       errors.add(:base, :"restrict_dependent_destroy.#{kind}", record: record_label)
       nil

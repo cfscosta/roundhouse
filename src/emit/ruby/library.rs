@@ -19104,8 +19104,9 @@ fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
             continue;
         }
         let arms: String = names.iter().map(|(attr, name)| format!("    when {} then {}\n", super::expr::ruby_quoted(attr), super::expr::ruby_quoted(name))).collect();
+        let default_loc = super::expr::ruby_quoted(&app.i18n.locale);
         let src = format!(
-            "def self.human_attribute_name(attr, options = {{}})\n  case attr.to_s\n{arms}  else ActiveSupport.humanize(attr.to_s.tr(\".\", \"_\"))\n  end\nend\n"
+            "def self.human_attribute_name(attr, options = {{}})\n  if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale) && ::I18n.locale.to_s != {default_loc}\n    return super\n  end\n  case attr.to_s\n{arms}  else ActiveSupport.humanize(attr.to_s.tr(\".\", \"_\"))\n  end\nend\n"
         );
         let Ok(mut methods) = crate::runtime_src::parse_methods(&src) else { continue };
         for m in &mut methods {

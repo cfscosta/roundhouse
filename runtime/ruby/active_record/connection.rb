@@ -2671,7 +2671,11 @@ module ActiveRecord
       self[name] = value
       status = false
       self.class.transaction do
-        status = save_after_validation
+        begin
+          status = create_or_update
+        rescue ActiveRecord::RecordInvalid
+          status = false
+        end
         raise ActiveRecord::Rollback unless status
       end
       status
@@ -2709,7 +2713,7 @@ module ActiveRecord
     # concerns overriding `def create_or_update(...)` (e.g. rescuing
     # `ActiveRecord::RecordNotUnique`) intercept inserts and updates.
     def create_or_update
-      save_after_validation
+      _perform_create_or_update
     end
 
     # base.rb's body, frozen as Rails answers `errors.full_messages_for`, empty or not.
@@ -2758,10 +2762,18 @@ module ActiveRecord
       raise RecordInvalid, self
     end
 
+    # Validation-skipping entry point (targeted by `save(validate: false)`
+    # lowering): routes through `create_or_update` so overrides intercept
+    # persistence consistently across `save`, `save(validate: false)`, and
+    # `update_attribute`.
+    def save_after_validation
+      create_or_update
+    end
+
     # base.rb's body with each before_* hook able to halt the save, as
     # Rails' before callbacks can; an after_* hook's `throw :abort` is not
     # caught, as in Rails, where it escapes as UncaughtThrowError.
-    def save_after_validation
+    def _perform_create_or_update
       _raise_readonly_record_error if readonly?
       if _halted_by_abort { before_save }
         @_save_halted = true

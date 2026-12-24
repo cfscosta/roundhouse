@@ -2363,6 +2363,7 @@ pub(super) fn push_callback_methods(
     methods: &mut Vec<MethodDef>,
     model: &Model,
     stems: &crate::lower::view_to_library::PartialStems,
+    through_joins: &super::associations::ThroughJoins,
     runtime_relation: super::RuntimeRelation,
 ) {
     // AHEAD of the declared callbacks: Rails registers the
@@ -2375,6 +2376,18 @@ pub(super) fn push_callback_methods(
     push_belongs_to_counter_caches(methods, model, runtime_relation);
     for item in &model.body {
         match item {
+            ModelBodyItem::Association { assoc, span, .. } => {
+                if let Some(stmt) = super::associations::dependent_destroy_stmt(
+                    methods,
+                    model,
+                    assoc,
+                    *span,
+                    through_joins,
+                    runtime_relation,
+                ) {
+                    fold_into_or_push(methods, model, "before_destroy", stmt);
+                }
+            }
             ModelBodyItem::Callback { callback, .. } => {
                 push_symbol_callback(methods, model, callback, item.span());
                 for on in &callback.also_on {
@@ -2557,7 +2570,13 @@ pub(crate) fn model_chain_defines_hook(models: &[Model], class: &crate::ident::C
         let mut methods: Vec<MethodDef> = Vec::new();
         super::push_broadcasts_methods(&mut methods, model, &Default::default());
         crate::lower::secure_token::push_secure_token_methods(&mut methods, model);
-        push_callback_methods(&mut methods, model, &Default::default(), super::RuntimeRelation::Present);
+        push_callback_methods(
+            &mut methods,
+            model,
+            &Default::default(),
+            &Default::default(),
+            super::RuntimeRelation::Present,
+        );
         if methods.iter().chain(model.methods()).any(|m| m.name.as_str() == hook) {
             return true;
         }
