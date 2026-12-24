@@ -679,6 +679,79 @@ class Campfire(unittest.TestCase):
                 self.assertFalse((directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").exists())
 
 
+class Said(unittest.TestCase):
+    TOOLCHAIN = """2026-12-24T08:01:02.1234567Z test other::passes_natively ... ok
+2026-12-24T08:01:03.1234567Z thread 'other::fails_its_own_assertion' (11) panicked at tests/spinel_toolchain/other.rs:9:5:
+2026-12-24T08:01:03.2234567Z assertion `left == right` failed
+2026-12-24T08:01:04.1234567Z thread 'aasm::aasm_fires_events_and_persists_the_state_natively' (2518) panicked at tests/spinel_toolchain/aasm.rs:25:5:
+2026-12-24T08:01:04.2234567Z exit status: 1 (exited non-zero)
+2026-12-24T08:01:04.3234567Z spinel: runtime/rack_request.rb:87: warning: uninitialized constant CgiIo: defined nowhere in the program
+2026-12-24T08:01:04.4234567Z /home/runner/work/roundhouse/roundhouse/spinel-dist/packages/set/set.rb:637: error: assigning to 'volatile sp_RbVal' from incompatible type 'int'
+2026-12-24T08:01:04.5234567Z spinel: C compilation failed
+2026-12-24T08:01:04.6234567Z spinel: the generated C is kept at /tmp/spinel_out_8975_0.c
+2026-12-24T08:01:05.1234567Z test aasm::aasm_fires_events_and_persists_the_state_natively ... FAILED
+2026-12-24T08:01:06.1234567Z thread 'time_change_usec::a_time_changes_integer_microseconds_natively' (12148) panicked at tests/support/emit_and_run/harness.rs:844:9:
+2026-12-24T08:01:06.2234567Z spinel: runtime/active_support_ext.rb:74: JSON is provided by the bundled json library, which this program does not require: add `require "json"`.
+"""
+    FRAMEWORK = """2026-12-24T08:01:02.1234567Z ##[group]quiet_suite
+2026-12-24T08:01:02.2234567Z test result: ok. 1 passed
+2026-12-24T08:01:02.3234567Z ##[endgroup]
+2026-12-24T08:01:03.1234567Z ##[group]untyped_key_conversion
+2026-12-24T08:01:03.2234567Z thread 'native_keyword_splats_match_rails' (21028) panicked at tests/untyped_key_conversion.rs:304:5:
+2026-12-24T08:01:03.3234567Z --rbs app/models: spinel: runtime/active_support_ext.rb:74: JSON is provided by the bundled json library, which this program does not require
+2026-12-24T08:01:03.4234567Z ##[endgroup]
+2026-12-24T08:01:04.1234567Z ##[error]untyped_key_conversion failed
+"""
+
+    def quoted(self, text, kind, name):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "shard.log"
+            log.write_text(text)
+            return roll.said_by(log, kind, name)
+
+    def test_a_test_is_quoted_from_its_own_lines_and_not_a_warning(self):
+        self.assertEqual(
+            self.quoted(self.TOOLCHAIN, "toolchain", "aasm::aasm_fires_events_and_persists_the_state_natively"),
+            "/home/runner/work/roundhouse/roundhouse/spinel-dist/packages/set/set.rb:637: error: assigning to 'volatile sp_RbVal' from incompatible type 'int'",
+        )
+        self.assertIn("JSON is provided by the bundled json library", self.quoted(self.TOOLCHAIN, "toolchain", "time_change_usec::a_time_changes_integer_microseconds_natively"))
+
+    def test_a_compiler_that_ran_out_of_memory_is_quoted_before_spinels_summary(self):
+        log = (
+            "thread 'aasm::aasm_fires_events_and_persists_the_state_natively' (2726) panicked at tests/spinel_toolchain/aasm.rs:25:5:\n"
+            "spinel: runtime/tep/app.rb:122: warning: uninitialized constant Main\n"
+            "LLVM ERROR: out of memory\n"
+            "Allocation failed\n"
+            "spinel: C compilation failed\n"
+            "test aasm::aasm_fires_events_and_persists_the_state_natively ... FAILED\n"
+        )
+        self.assertEqual(self.quoted(log, "toolchain", "aasm::aasm_fires_events_and_persists_the_state_natively"), "LLVM ERROR: out of memory")
+
+    def test_a_test_that_failed_its_own_assertion_has_nothing_of_the_compilers_to_quote(self):
+        self.assertEqual(self.quoted(self.TOOLCHAIN, "toolchain", "other::fails_its_own_assertion"), "")
+        self.assertEqual(self.quoted(self.TOOLCHAIN, "toolchain", "absent::test"), "")
+        self.assertEqual(roll.said_by(Path("no/such.log"), "toolchain", "x"), "")
+
+    def test_a_suite_is_quoted_from_its_own_group(self):
+        self.assertIn("runtime/active_support_ext.rb:74: JSON is provided", self.quoted(self.FRAMEWORK, "framework", "untyped_key_conversion"))
+        self.assertEqual(self.quoted(self.FRAMEWORK, "framework", "quiet_suite"), "")
+
+    def test_the_report_quotes_a_regression_where_the_shards_log_is_there(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            name = "aasm::aasm_fires_events_and_persists_the_state_natively"
+            write_work(directory)
+            (directory / "toolchain-0.json").write_text(json.dumps({"failed": [name], "unsettled": [], "unchecked": []}))
+            write_records(directory / "toolchain-0-baseline.jsonl", [record(name, True)])
+            write_records(directory / "toolchain-0-candidate.jsonl", [record(name, False)])
+            _, bare = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40)
+            self.assertIn(f"- `{name}` (toolchain shard 0): failed", bare)
+            (directory / "logs").mkdir()
+            (directory / "logs/toolchain-0.log").write_text(self.TOOLCHAIN)
+            _, quoted = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40, logs=directory / "logs")
+            self.assertIn(f"- `{name}` (toolchain shard 0): /home/runner/work/roundhouse/roundhouse/spinel-dist/packages/set/set.rb:637: error: assigning", quoted)
+
+
 class WorkCount(unittest.TestCase):
     """ci-spinel-roll-work.sh with a git, make and setarch that only lay out files, and a counting compiler that prints a count."""
 

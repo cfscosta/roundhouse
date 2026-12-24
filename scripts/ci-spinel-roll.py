@@ -97,7 +97,31 @@ def judge(failed_before, on_candidate, on_baseline):
     return "shared", ""
 
 
-def shard_verdict(directory, kind, shard):
+STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
+COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def said_by(log, kind, name):
+    path = Path(log)
+    if not path.is_file():
+        return ""
+    lines = [STAMP.sub("", COLOUR.sub("", line)) for line in path.read_text(errors="replace").splitlines()]
+    # Not the whole log: a shard runs many tests, and another one's refusal would be quoted for this one.
+    if kind == "toolchain":
+        starts = [i for i, line in enumerate(lines) if line.startswith(f"thread '{name}'")]
+        ends = lambda i: next((j for j in range(i + 1, len(lines)) if lines[j].startswith(("thread '", "test "))), len(lines))
+    else:
+        starts = [i for i, line in enumerate(lines) if line.strip() in (f"##[group]{name}", f"::group::{name}")]
+        ends = lambda i: next((j for j in range(i + 1, len(lines)) if lines[j].startswith(("##[endgroup]", "::endgroup::"))), len(lines))
+    for start in starts:
+        # Not a block with nothing of the compiler's in it: a test that failed its own assertion has no sentence to quote.
+        block = [line for line in lines[start + 1 : ends(start)] if "spinel: " in line or re.search(r"\berror\b", line, re.IGNORECASE)]
+        if block:
+            return said_in(block)
+    return ""
+
+
+def shard_verdict(directory, kind, shard, logs=None):
     found = {key: [] for key in HEADINGS}
     label = f"{kind} shard {shard}"
     summary_path = Path(directory) / f"{kind}-{shard}.json"
@@ -110,6 +134,9 @@ def shard_verdict(directory, kind, shard):
     )
     for name in summary["failed"] + summary["unsettled"]:
         key, note = judge(name in summary["failed"], candidate.get(name), baseline.get(name))
+        # Not the name alone: what the compiler refused is what says whether the change is Spinel's to make or this repository's.
+        if key == "regressions" and note == "failed" and logs and (quoted := said_by(Path(logs) / f"{kind}-{shard}.log", kind, name)):
+            note = quoted
         found[key].append(f"`{name}` ({label})" + (f": {note}" if note else ""))
     for name in summary["unchecked"]:
         found["undetermined"].append(f"`{name}` ({label}): not run again, more than {MAX_SUSPECTS} failed in this shard")
@@ -153,13 +180,20 @@ def work_verdict(directory):
 
 def said(log):
     path = Path(log)
-    lines = path.read_text(errors="replace").splitlines() if path.is_file() else []
+    return said_in(path.read_text(errors="replace").splitlines() if path.is_file() else [])
+
+
+def said_in(lines):
     # Not the last line: make's own "Error 1" follows the compiler's sentence, which is what says what to change.
     # Not the first line Spinel wrote either: its warnings come before a refusal, and a build that passes prints them too.
-    told = [line.strip() for line in lines if "spinel: " in line and "spinel: warning:" not in line and "the generated C is kept at" not in line]
+    said_lines = [line.strip() for line in lines if "warning:" not in line and "the generated C is kept at" not in line]
+    told = [line for line in said_lines if "spinel: " in line]
     at_a_line = [line for line in told if re.search(r"spinel: \S+:\d+: ", line)]
-    errors = [line.strip() for line in lines if re.search(r"\berror\b", line, re.IGNORECASE) and "warning:" not in line]
-    for found in (at_a_line, told, errors):
+    # Not "spinel: C compilation failed" before it: the C compiler's own line names the Ruby line the C came from.
+    c_errors = [line for line in said_lines if re.search(r"\S+:\d+: error: ", line)]
+    # Not make's "Error 1", nor Spinel's "C compilation failed" before the C compiler's own word: "LLVM ERROR: out of memory" is the one that says why.
+    errors = [line for line in said_lines if re.search(r"\berror\b", line, re.IGNORECASE) and not line.startswith(("make", "spinel: "))]
+    for found in (at_a_line, c_errors, errors, told):
         if found:
             return found[0][:300]
     return (lines[-1].strip()[:300] if lines else "no output")
@@ -207,7 +241,7 @@ def campfire_verdict(directory):
     return "shared", f"Campfire's build: {candidate['said']}"
 
 
-def verdict(directory, shards, lanes, candidate, baseline, campfire=False):
+def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=None):
     found = {key: [] for key in HEADINGS}
     key, note, work_line = work_verdict(directory)
     if key:
@@ -222,7 +256,7 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False):
             # Not a regression: these lanes have no run on the pinned revision to be compared with.
             found["undetermined"].append(f"{lane}: {result or 'no result'}")
     for kind, shard in shards:
-        for key, items in shard_verdict(directory, kind, shard).items():
+        for key, items in shard_verdict(directory, kind, shard, logs).items():
             found[key].extend(items)
     advance = not found["regressions"] and not found["undetermined"]
     lines = [
@@ -266,6 +300,7 @@ def main():
     ver.add_argument("--framework-shards", required=True)
     ver.add_argument("--lane", action="append", default=[])
     ver.add_argument("--campfire", action="store_true")
+    ver.add_argument("--logs")
     ver.add_argument("--candidate", required=True)
     ver.add_argument("--baseline", required=True)
     ver.add_argument("--out", required=True)
@@ -310,7 +345,7 @@ def main():
     shards = [("toolchain", i) for i in range(args.toolchain_shards)]
     shards += [("framework", shard["shard"]) for shard in json.loads(args.framework_shards)]
     lanes = [tuple(lane.split("=", 1)) for lane in args.lane]
-    result, report = verdict(args.dir, shards, lanes, args.candidate, args.baseline, campfire=args.campfire)
+    result, report = verdict(args.dir, shards, lanes, args.candidate, args.baseline, campfire=args.campfire, logs=args.logs)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "verdict.json").write_text(json.dumps(result))
