@@ -38,3 +38,16 @@ raise c.body.inspect unless c.body.strip == "[]"
         ));
     run.assert_passes();
 }
+
+/// What a view needs from its controller is collected from its body, so a default that reads any of it is reported.
+#[test]
+fn a_default_that_reads_more_than_the_locals_is_reported() {
+    for default in ["@heading", "action_name.upcase", "page_title", "local_assigns[:other]", "render(\"heading\")", "[1].map { |n| n }"] {
+        let (_emitted, errors) = shared::app()
+            .write("app/views/pages/declared.html.erb", &format!("<%# locals: (title: {default}) %>\n<%= title.inspect %>"))
+            .emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("reads more than literals and the locals declared before it")), "{default}: {errors:#?}");
+    }
+    let (_emitted, errors) = shared::app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+}

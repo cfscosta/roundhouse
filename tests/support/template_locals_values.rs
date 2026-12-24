@@ -24,11 +24,6 @@ const CONTROLLER: &str = r#"class PagesController < ApplicationController
     render :declared, layout: false, locals: { title: nil }
   end
 
-  def reading
-    @heading = "head"
-    render :reading, layout: false
-  end
-
   def assigned
     render :assigns, layout: false
   end
@@ -48,13 +43,12 @@ pub fn app() -> emit_and_run::Overlay {
         .edit(
             "config/routes.rb",
             "  resources :articles do",
-            "  %w[nested twice defaulted given given_nil reading assigned assigned_given chained].each { |name| get name, to: \"pages##{name}\" }\n  resources :articles do",
+            "  %w[nested twice defaulted given given_nil assigned assigned_given chained].each { |name| get name, to: \"pages##{name}\" }\n  resources :articles do",
         )
         .write("app/controllers/pages_controller.rb", CONTROLLER)
         .write("app/views/pages/show.html.erb", "[<%= slug %>]")
         .write("app/views/pages/heading.html.erb", "HEAD")
         .write("app/views/pages/declared.html.erb", "<%# locals: (title: \"dflt\") %>\n<%= title.inspect %>")
-        .write("app/views/pages/reading.html.erb", "<%# locals: (title: @heading.upcase) %>\n<%= title %>")
         .write("app/views/pages/assigns.html.erb", "<%# locals: (title: \"dflt\") %>\n<%= title %>|<%= local_assigns.key?(:title) %>|<%= local_assigns[:title].inspect %>")
         .write("app/views/pages/chain.html.erb", "<%# locals: (a:, b: \"#{a}y\", c: \"#{b}!\") %>\n<%= a %>,<%= b %>,<%= c %>")
 }
@@ -73,7 +67,6 @@ check(:defaulted, "&quot;dflt&quot;")
 check(:given, "&quot;given&quot;")
 check(:given_nil, "nil")
 check(:chained, "x,xy,xy!")
-check(:reading, "HEAD")
 check(:assigned, "dflt|false|nil")
 check(:assigned_given, "given|true|&quot;given&quot;")
 puts "template locals: passed"

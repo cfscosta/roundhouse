@@ -893,6 +893,9 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // `<%# locals: (title: "Untitled") %>`, in the order declared: a default may read a local before it. Not the
     // parameter's own default: the controller passes every slot, and an explicit nil stays nil. Not after the rewrites
     // below: `local_assigns` keeps the value as passed, which they save from a body that assigns the local.
+    if !is_partial && !is_layout {
+        refused_template_defaults(view);
+    }
     let mut defaults: Vec<Expr> = Vec::new();
     for declared in view.strict_locals.iter().flatten() {
         let raw = declared.name.as_str();
@@ -900,7 +903,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         let Some(at) = template_local_pairs.iter().position(|(r, _)| r == raw) else { continue };
         let (ident, Some(given)) = &template_local_params[at] else { continue };
         let var = |name: &str| Expr::new(default.span, ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
-        let value = rewrite_ivars_to_locals(default, &ivar_locals);
+        let value = default.clone();
         let chosen = ExprNode::If { cond: var(given), then_branch: var(ident), else_branch: value };
         defaults.push(Expr::new(
             default.span,
@@ -4133,10 +4136,59 @@ pub(crate) fn partial_call_contracts(
     out
 }
 
-/// The default a template's `locals:` header gives `name`, unless it is nil, which an omitted local already is.
+/// The default a template's `locals:` header gives `name`, unless it is nil, which an omitted local already is. `None`
+/// too for one that reads more than the locals declared before it, which `refused_template_defaults` reports.
 fn strict_local_default<'v>(view: &'v View, name: &str) -> Option<&'v Expr> {
-    let declared = view.strict_locals.iter().flatten().find(|p| p.name.as_str() == name)?;
-    declared.default.as_ref().filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }))
+    let declared = view.strict_locals.as_ref()?;
+    let at = declared.iter().position(|p| p.name.as_str() == name)?;
+    declared[at].default.as_ref().filter(|d| {
+        !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }) && reads_only_locals(d, &declared[..at])
+    })
+}
+
+/// Whether `expr` is settled by literals and `locals`. Not an instance variable, a helper, `local_assigns` or a render:
+/// what a view needs from its controller is collected from its body, where a default does not stand.
+fn reads_only_locals(expr: &Expr, locals: &[Param]) -> bool {
+    let local = |name: &Symbol| locals.iter().any(|p| p.name == *name);
+    let settled = match &*expr.node {
+        ExprNode::Var { name, .. } => local(name),
+        ExprNode::Send { recv: None, method, args, block: None, .. } => args.is_empty() && local(method),
+        ExprNode::Send { recv: Some(_), block: None, .. }
+        | ExprNode::Lit { .. }
+        | ExprNode::StringInterp { .. }
+        | ExprNode::Array { .. }
+        | ExprNode::Hash { .. }
+        | ExprNode::BoolOp { .. }
+        | ExprNode::If { .. } => true,
+        _ => false,
+    };
+    let mut all = settled;
+    expr.node.for_each_child(&mut |c| all = all && reads_only_locals(c, locals));
+    all
+}
+
+/// Reported, not dropped: an omitted local read nil where Rails shows the default.
+fn refused_template_defaults(view: &View) {
+    for param in view.strict_locals.iter().flatten() {
+        let Some(default) = param.default.as_ref().filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil })) else { continue };
+        if strict_local_default(view, param.name.as_str()).is_some() {
+            continue;
+        }
+        let mut diagnostic = crate::lower::residue_diagnostic(
+            "view_to_library",
+            "template-local-default",
+            // Not the default's: the header is parsed on its own, and its spans name no file.
+            view.body.span,
+            "template local default not lowered",
+            format!(
+                "the default of `{}` in the `locals:` header of `{}` reads more than literals and the locals declared before it",
+                param.name.as_str(),
+                view.name.as_str()
+            ),
+        );
+        diagnostic.severity = crate::diagnostic::Severity::Error;
+        crate::emit::diagnostics::push(diagnostic);
+    }
 }
 
 /// Collect sorted `locals:` keys for non-partial, non-layout templates from
@@ -4680,7 +4732,7 @@ pub(crate) fn action_view_ivar_map(
                 .or_else(|| closures.get(&key))
                 .cloned()
         }
-        .unwrap_or_else(|| template_read_ivars(v));
+        .unwrap_or_else(|| view_read_ivars(&v.body));
         let uses_action_name = view_uses_bare_name(&v.body, "action_name") || request_context.contains(v.name.as_str());
         let uses_controller_name = view_uses_bare_name(&v.body, "controller_name") || request_context.contains(v.name.as_str());
         let uses_path_parameters = view_uses_url_options_hash(&v.body) || request_context.contains(v.name.as_str());
@@ -5243,7 +5295,7 @@ pub(crate) fn view_ivar_closures(
         }
         let Some(key) = view_key_of(v, &stems) else { continue };
         let (dir, _) = split_view_name(v.name.as_str());
-        let reads: BTreeSet<Symbol> = template_read_ivars(v).into_iter().collect();
+        let reads: BTreeSet<Symbol> = view_read_ivars(&v.body).into_iter().collect();
         closure.entry(key.clone()).or_default().extend(reads);
         let mut child_keys = render_partial_keys(&v.body, dir, &pools, &stems);
         // A `render partial: @above` folds every pooled candidate partial's
@@ -5911,19 +5963,6 @@ pub(crate) fn view_read_ivars(body: &Expr) -> Vec<Symbol> {
     let mut seen: std::collections::BTreeSet<Symbol> = Default::default();
     let mut out: Vec<Symbol> = Vec::new();
     collect_read_ivars(body, &mut seen, &mut out);
-    out
-}
-
-/// [`view_read_ivars`] and, for a template, what the defaults of its `locals:` header read: they run in its body.
-fn template_read_ivars(view: &View) -> Vec<Symbol> {
-    let mut seen = Default::default();
-    let mut out = Vec::new();
-    collect_read_ivars(&view.body, &mut seen, &mut out);
-    if !split_view_name(view.name.as_str()).1.starts_with('_') {
-        for default in view.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref()) {
-            collect_read_ivars(default, &mut seen, &mut out);
-        }
-    }
     out
 }
 
