@@ -126,6 +126,8 @@ fn with_subclasses(app: &App, models: &[ClassId]) -> Vec<ClassId> {
 struct Names {
     any: Vec<String>,
     all: crate::det::HashSet<String>,
+    /// The app defines a `send` of its own, which may tell the String it is given from a Symbol.
+    own_send: bool,
 }
 
 /// The names the app gives a method that is not public: `send` calls it, while a plain call and `respond_to?` do not.
@@ -138,7 +140,13 @@ fn hidden_names(app: &App) -> crate::det::HashSet<String> {
 /// every method Job has. Still a send: whether Job answers the name, or answers `send` itself, is Job's.
 fn sent_by_name(value: &Expr, part: &Expr, infix: &str) -> Expr {
     let mut value = value.clone();
-    if let ExprNode::Send { recv: Some(_), method, args, block: None, .. } = &mut *value.node
+    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &mut *value.node
+        // Not a receiver that runs more than a read: it may assign the name.
+        && match &*recv.node {
+            ExprNode::SelfRef | ExprNode::Var { .. } | ExprNode::Ivar { .. } => true,
+            ExprNode::Send { recv: None, args, block: None, .. } => args.is_empty(),
+            _ => false,
+        }
         && matches!(method.as_str(), "send" | "public_send" | "__send__")
         && let Some(name) = args.first_mut()
         && let (ExprNode::Var { name: sent, .. }, ExprNode::Var { name: local, .. }) = (&*name.node, &*part.node)
@@ -167,7 +175,9 @@ fn names_below(app: &App, models: &[ClassId]) -> Names {
         let own: crate::det::HashSet<String> = names_of(app, std::slice::from_ref(class)).into_iter().collect();
         all.retain(|name| own.contains(name));
     }
-    Names { any, all }
+    let mut methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods.iter()));
+    let own_send = methods.any(|m| matches!(m.name.as_str(), "send" | "public_send" | "__send__"));
+    Names { any, all, own_send }
 }
 
 /// Every instance method name the models answer, their own, their parents' and their modules', and the Dirty
@@ -349,7 +359,7 @@ fn rewrite(e: &mut Expr, names: &Names) {
             } else {
                 // A writer on `self` explicitly: a bare `email=(v)` is a local's assignment to Ruby.
                 let recv = n.ends_with('=').then(|| Expr::new(span, ExprNode::SelfRef));
-                Expr::new(span, ExprNode::Send { recv, method: Symbol::from(n.as_str()), args: rest.iter().map(|value| sent_by_name(value, &part, infix)).collect(), block: None, parenthesized: !rest.is_empty() })
+                Expr::new(span, ExprNode::Send { recv, method: Symbol::from(n.as_str()), args: rest.iter().map(|value| if names.own_send { value.clone() } else { sent_by_name(value, &part, infix) }).collect(), block: None, parenthesized: !rest.is_empty() })
             };
             Arm { pattern: Pattern::Lit { value: Literal::Str { value: infix.to_string() } }, guard: None, body }
         })
@@ -538,7 +548,8 @@ fn devirtualize_controllers(app: &mut App) {
         }
         let mut any: Vec<String> = any.into_iter().collect();
         any.sort();
-        plans.push((i, Names { any, all: names }));
+        // Nothing in `all`: an action does not say whether it is private, so `respond_to?` asks the controller.
+        plans.push((i, Names { any, all: crate::det::HashSet::default(), own_send: false }));
     }
     for (i, names) in plans {
         for a in app.controllers[i].actions_mut() {

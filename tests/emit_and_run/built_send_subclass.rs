@@ -12,5 +12,5 @@ fn a_value_sent_the_same_name_is_sent_the_arms() {
     let (emitted, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
     let text = std::fs::read_to_string(emitted.join("app/models/copies_article.rb")).expect("the module");
-    assert!(text.contains("self.body = article.") && !text.contains("send(name)"), "{text}");
+    assert!(["article.body", "article.send(:body)", "article.__send__(:body)"].iter().any(|read| text.contains(&format!("self.body = {read}"))) && !text.contains("send(name)"), "{text}");
 }
