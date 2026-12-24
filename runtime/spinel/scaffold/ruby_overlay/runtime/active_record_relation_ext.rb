@@ -887,7 +887,7 @@ module ActiveRecord
         escape = first.key?(:escape) ? first[:escape] : true
         as_json_opts = first.key?(:escape) ? first.reject { |k, _| k == :escape } : first
         payload = as_json_opts.empty? ? as_json : as_json(as_json_opts)
-        return escape == false ? ::JSON.generate(payload) : ActiveSupport::JSON.encode(payload)
+        return escape == false ? ActiveSupport::JSON.encode_without_escape(payload) : ActiveSupport::JSON.encode(payload)
       end
       to_a.map { |rec| rec.as_json }.to_json(*args)
     end

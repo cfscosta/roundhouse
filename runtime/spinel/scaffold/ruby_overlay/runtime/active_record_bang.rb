@@ -2224,7 +2224,7 @@ module ActiveRecord
         as_json_opts = options.key?(:escape) ? options.reject { |k, _| k == :escape } : options
         payload = as_json_opts.empty? ? as_json : as_json(as_json_opts)
         if escape == false
-          ::JSON.generate(payload)
+          ActiveSupport::JSON.encode_without_escape(payload)
         else
           ActiveSupport::JSON.encode(payload)
         end

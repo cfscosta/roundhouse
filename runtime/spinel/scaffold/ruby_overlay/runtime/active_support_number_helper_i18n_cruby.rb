@@ -11,6 +11,12 @@ module ActiveSupport
 
     class << self
       alias_method :_shared_locale_profile, :locale_profile
+      alias_method :_shared_register_locale, :register_locale
+    end
+
+    def self.register_locale(locale, *args, **kwargs)
+      (@explicit_locales ||= {})[locale.to_sym] = true
+      _shared_register_locale(locale, *args, **kwargs)
     end
 
     def self._i18n_decode_opaque(fields)
@@ -45,6 +51,10 @@ module ActiveSupport
 
     def self._i18n_profile_for(locale)
       base = @locale_formats[DEFAULT_LOCALE]
+      base_fmt = base[:format] || { separator: ".", delimiter: "," }
+      base_cur = base[:currency] || { unit: "$", format: "%u%n", negative_format: "-%u%n", separator: ".", delimiter: ",", precision: 2 }
+      base_pct = base[:percentage] || { delimiter: "", format: "%n%" }
+      base_prec = base[:precision] || { delimiter: "" }
       sep = _i18n_lookup("number.format.separator", locale)
       delim = _i18n_lookup("number.format.delimiter", locale)
       cur_unit = _i18n_lookup("number.currency.format.unit", locale)
@@ -66,9 +76,9 @@ module ActiveSupport
                     pct_delim.nil? && pct_fmt.nil? && pct_prec.nil? && prec_delim.nil? && prec_prec.nil?)
       return nil unless any_found
 
-      eff_sep = (sep || base[:format][:separator]).to_s
-      eff_delim = (delim || base[:format][:delimiter]).to_s
-      currency = base[:currency].merge(
+      eff_sep = (sep || base_fmt[:separator]).to_s
+      eff_delim = (delim || base_fmt[:delimiter]).to_s
+      currency = base_cur.merge(
         separator: (cur_sep || eff_sep).to_s,
         delimiter: (cur_delim || eff_delim).to_s
       )
@@ -82,12 +92,12 @@ module ActiveSupport
       currency[:significant] = cur_sig unless cur_sig.nil?
       currency[:strip_insignificant_zeros] = cur_strip unless cur_strip.nil?
 
-      percentage = base[:percentage].dup
+      percentage = base_pct.dup
       percentage[:delimiter] = pct_delim.to_s unless pct_delim.nil?
       percentage[:format] = pct_fmt.to_s unless pct_fmt.nil?
       percentage[:precision] = pct_prec.to_i unless pct_prec.nil?
 
-      precision = base[:precision].dup
+      precision = base_prec.dup
       precision[:delimiter] = prec_delim.to_s unless prec_delim.nil?
       precision[:precision] = prec_prec.to_i unless prec_prec.nil?
 
@@ -111,7 +121,7 @@ module ActiveSupport
       end
       locale = locale.to_sym if locale.is_a?(String)
       registered = @locale_formats[locale]
-      if !registered.nil? && locale != DEFAULT_LOCALE
+      if !registered.nil? && (locale != DEFAULT_LOCALE || (@explicit_locales && @explicit_locales[locale]))
         return registered
       end
       from_i18n = _i18n_profile_for(locale)

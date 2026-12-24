@@ -72,6 +72,10 @@ const CLIENT_RB: &str = r#"class Client < ApplicationRecord
     end
     Arel::Nodes::Grouping.new(expr).as("ranked").to_sql
   end
+
+  def summary_label
+    "client:#{name}"
+  end
 end
 "#;
 
@@ -110,6 +114,7 @@ class RuntimeParitySuiteTest < ActiveSupport::TestCase
     # 1. String#titleize
     assert_equal "Hello World", "hello_world".titleize
     assert_equal "Billing Setup", "billing-setup".titlecase
+    assert_equal "Élan Vital", "élan vital".titleize
 
     # 2. Date#beginning_of_day / end_of_day / all_day
     day = Date.new(2026, 6, 15)
@@ -132,8 +137,10 @@ class RuntimeParitySuiteTest < ActiveSupport::TestCase
     counts = Client.with_project_counts.order(:name).map { |c| [ c.name, c.read_attribute("projects_count") ] }
     assert_equal [ [ "Acme", 2 ], [ "Beta", 1 ] ], counts
     assert_includes Client.case_rank_sql([ c1.id ]), "CASE clients.id WHEN #{c1.id} THEN #{c1.id * 10} END"
+    assert_equal "NOT (clients.id = 1)", Client.arel_table[:id].eq(1).not.to_sql
+    assert_includes Project.where(client_id: c1.id).arel.exists.eq(false).to_sql, "EXISTS ("
 
-    # 4. ErrorDetail#[] / #options / #type + Base#to_json(only:) + Relation#to_json(only:)
+    # 4. ErrorDetail#[] / #options / #type + Base#to_json / Relation#to_json options
     invalid = Client.new(name: "")
     refute invalid.valid?
     assert_equal [ :blank ], invalid.errors.details[:name].pluck(:error)
@@ -142,12 +149,21 @@ class RuntimeParitySuiteTest < ActiveSupport::TestCase
     json = c1.to_json(only: %i[name])
     assert_includes json, "Acme"
     refute_includes json, "top-secret"
-    rel_json = Client.where(id: c1.id).to_json(only: %i[name])
+    scalar_json = c1.to_json(only: :name)
+    assert_equal "{\"name\":\"Acme\"}", scalar_json
+    except_json = c1.to_json(except: :secret_key, methods: :summary_label)
+    assert_includes except_json, "\"summary_label\":\"client:Acme\""
+    refute_includes except_json, "top-secret"
+    include_json = c1.to_json(only: :name, include: { projects: { only: :title } })
+    assert_includes include_json, "\"projects\":"
+    assert_includes include_json, "\"Alpha\""
+    rel_json = Client.where(id: c1.id).to_json(except: %i[secret_key])
     assert_includes rel_json, "Acme"
     refute_includes rel_json, "top-secret"
 
-    # 5. root_url with **Rails.application.config.action_mailer.default_url_options + stubbing
+    # 5. root_url with **Rails.application.config.action_mailer.default_url_options, fragment ordering, and stubbing
     assert_equal "http://example.com/?item=42", LinkBuilder.url(42)
+    assert_equal "/?ref=mail#details", RouteHelpers._append_extra_query("/#details", { ref: "mail" }, true)
     Rails.application.config.action_mailer.stub(:default_url_options, { host: "app.example.org", protocol: "https" }) do
       assert_equal "https://app.example.org/?item=42", LinkBuilder.url(42)
     end

@@ -816,13 +816,13 @@ class String
       s = tr("_", " ").lstrip
       s = s.delete_suffix(" id") unless keep_id_suffix
       s = s.downcase
-      capitalize ? s.sub(/\A\w/) { |m| m.upcase } : s
+      capitalize ? s.sub(/\A[[:alpha:]]/) { |m| m.upcase } : s
     end
   end
 
   unless method_defined?(:titleize)
     def titleize(keep_id_suffix: false)
-      underscore.humanize(keep_id_suffix: keep_id_suffix).gsub(/\b(?<!\w['’`()])[a-z]/) { |m| m.capitalize }
+      underscore.humanize(keep_id_suffix: keep_id_suffix).gsub(/\b(?<!\w['’`()])[[:lower:]]/) { |m| m.upcase }
     end
     alias_method :titlecase, :titleize unless method_defined?(:titlecase)
   end

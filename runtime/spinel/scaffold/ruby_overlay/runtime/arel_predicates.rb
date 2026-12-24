@@ -30,6 +30,10 @@ module Arel
       to_sql
     end
 
+    def exists
+      Nodes::Predicate.new("EXISTS (#{@sql})")
+    end
+
     def as(alias_name)
       Nodes::SqlLiteral.new("(#{to_sql}) AS #{alias_name}")
     end
@@ -193,6 +197,10 @@ module Arel
 
       def as(alias_name)
         SqlLiteral.new("#{to_sql} AS #{alias_name}")
+      end
+
+      def not
+        Not.new(self)
       end
     end
 
