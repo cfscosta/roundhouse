@@ -646,6 +646,7 @@ module ActiveRecord
     def first_or_create!(attributes = nil, &block)
       record = first
       return record unless record.nil?
+      refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(attributes || {}))
       yield created if block_given?
       created.save!
@@ -1001,6 +1002,7 @@ module ActiveRecord
       if conditions.is_a?(Array)
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
+      refuse_unsaved_owner
       if @__assoc_owner && @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
         raise ActiveRecord::RecordNotSaved, "You cannot call create unless the parent is saved"
       end
@@ -1663,7 +1665,7 @@ module ActiveRecord
       end
 
       def sum(*args, &block)
-        return super(&block) if block
+        return super(*args, &block) if block
         return super() if args.empty?
         return _relation.sum(*args) if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
         super(*args)
@@ -2202,18 +2204,6 @@ module ActiveRecord
     end
   end
   Relation.prepend(RelationAssociationRootCaching)
-
-  # When a `Relation` already holds loaded `@records` (for example after
-  # `inverse_of` seating or preloading), `first_n(n)` slices the loaded rows
-  # without hitting SQL or unloading `@records`, matching `last_n(n)` and
-  # Rails' `Relation#first(n)`.
-  module RelationFirstNLoaded
-    def first_n(n)
-      return @records.first(sql_limit(n)) unless @records.nil?
-      super
-    end
-  end
-  Relation.prepend(RelationFirstNLoaded)
 
   module AutoCachedAssocInvalidation
     def _seat_inverse_has_many(assoc_name, child)

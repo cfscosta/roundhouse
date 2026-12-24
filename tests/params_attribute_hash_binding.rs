@@ -192,7 +192,7 @@ fn the_params_site_converts_to_an_attribute_hash() {
     assert!(
         create.contains(
             "Message.create_with_attachment!(self.message_params.to_attrs, \
-             ActiveRecord::Relation.new(Message).where_scope(room_id: @room.id))"
+             ActiveRecord::Relation.new(Message).where_scope(room_id: @room.id)._null_without(:room_id))"
         ),
         "the helper converts and the association scope is threaded:\n{create}"
     );

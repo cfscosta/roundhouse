@@ -1227,9 +1227,10 @@ pub mod bundle {
             return Ok(());
         }
         Err(format!(
-            "=== stdout ===\n{}\n=== stderr ===\n{}",
+            "=== stdout ===\n{}\n=== stderr ===\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stderr),
+            output.status
         ))
     }
 
@@ -1300,7 +1301,7 @@ pub mod bundle {
         let _ = std::fs::write(emitted.join("spin-test.out"), &output.stdout);
         let _ = std::fs::write(emitted.join("spin-test.err"), &output.stderr);
         if !finish(&emitted, output.status.success()) {
-            return Built::Refused(format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+            return Built::Refused(format!("{}\n{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr), output.status));
         }
         Built::Tree(emitted)
     }
@@ -1661,8 +1662,16 @@ pub mod bundle {
         // Not the whole output: its warnings run to hundreds of lines, and a `spin test` lists every test that passed.
         output
             .lines()
-            .filter(|l| !l.contains("warning:") && (l.contains("error") || (l.starts_with("FAIL ") && l.contains('#'))))
+            // Not "error" alone: Spinel refuses a program as `spinel: app/models/a.rb:7: unsupported call`, and the case that wrote the file went unnamed.
+            .filter(|l| !l.contains("warning:") && (l.contains("error") || (l.starts_with("FAIL ") && l.contains('#')) || (l.starts_with("spinel: ") && l.contains(".rb:"))))
             .collect()
+    }
+
+    /// The end of what a refused build printed, its warnings aside, on one line.
+    pub fn last_lines(output: &str) -> String {
+        let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("warning:")).collect();
+        // Not the joined text cut at its end: that is where the status stands.
+        lines[lines.len().saturating_sub(3)..].iter().map(|l| l.chars().take(160).collect::<String>()).collect::<Vec<_>>().join(" | ")
     }
 
     /// Whether a refusal names a file the case writes or the test it runs.
@@ -1674,6 +1683,38 @@ pub mod bundle {
         lines.iter().any(|l| paths.iter().any(|p| l.contains(p)) || test.as_ref().is_some_and(|t| l.starts_with(t.as_str())))
     }
 
+    /// The program of a build that `scripts` share, each run by its number.
+    pub fn contract(scripts: &[&str]) -> String {
+        let mut contract = String::from("require_relative \"boot\"\n");
+        for (i, script) in scripts.iter().enumerate() {
+            contract.push_str(&case_entry(i, script));
+        }
+        contract
+    }
+
+    /// Which of `scripts` a refusal of their `contract` points into, as `contract.rb:36:` does.
+    pub fn scripts_refused(lines: &[&str], scripts: &[&str]) -> Vec<usize> {
+        let at: Vec<usize> = lines
+            .iter()
+            .filter_map(|l| {
+                let (before, rest) = l.split_once("contract.rb:")?;
+                // Not `app/models/contract.rb`, a file of the app's.
+                (before.is_empty() || before.ends_with([' ', '/']) && !before.contains("app/")).then_some(())?;
+                rest.split(':').next()?.parse().ok()
+            })
+            .collect();
+        let mut end = 1;
+        let mut named = Vec::new();
+        for (i, script) in scripts.iter().enumerate() {
+            let start = end + 1;
+            end += case_entry(i, script).lines().count();
+            if at.iter().any(|line| (start..=end).contains(line)) {
+                named.push(i);
+            }
+        }
+        named
+    }
+
     fn cases_refused<'a>(cases: &[&'a Case], output: &str) -> Vec<&'a Case> {
         let lines = refusal_lines(output);
         let mut shown = lines.clone();
@@ -1681,13 +1722,16 @@ pub mod bundle {
         for line in shown.iter().take(4) {
             eprintln!("spinel bundle refused: {}", line.chars().take(300).collect::<String>());
         }
+        let scripts: Vec<&str> = cases.iter().map(|case| case.script.as_str()).collect();
+        let pointed = scripts_refused(&lines, &scripts);
         let named: Vec<&Case> = cases
             .iter()
-            .filter(|case| {
+            .enumerate()
+            .filter(|(i, case)| {
                 let paths: Vec<&str> = case.edits.iter().filter_map(|e| if let Edit::Write { path, .. } = e { Some(path.as_str()) } else { None }).collect();
-                refusal_names(&lines, &paths, &case.script)
+                pointed.contains(i) || refusal_names(&lines, &paths, &case.script)
             })
-            .copied()
+            .map(|(_, case)| *case)
             .collect();
         // Not a file most of them write: it tells no case from the rest.
         if named.len() * 2 > cases.len() { Vec::new() } else { named }
@@ -1711,10 +1755,7 @@ pub mod bundle {
             Built::Tree(tree) => tree,
             other => return other,
         };
-        let mut contract = String::from("require_relative \"boot\"\n");
-        for (i, case) in cases.iter().enumerate() {
-            contract.push_str(&case_entry(i, &case.script));
-        }
+        let contract = contract(&cases.iter().map(|case| case.script.as_str()).collect::<Vec<_>>());
         let compiled = std::fs::write(emitted.join("contract.rb"), contract).ok().and_then(|()| {
             let compiler = std::env::var("SPINEL").unwrap_or_else(|_| "spinel".into());
             let flags: Vec<&str> = cases[0].flags.iter().map(String::as_str).collect();
@@ -1729,7 +1770,7 @@ pub mod bundle {
         let _ = std::fs::write(emitted.join("compile.stderr"), &compiled.stderr);
         if !compiled.status.success() {
             remove_scratch(&emitted);
-            return Built::Refused(String::from_utf8_lossy(&compiled.stderr).into_owned());
+            return Built::Refused(format!("{}\n{}", String::from_utf8_lossy(&compiled.stderr), compiled.status));
         }
         Built::Tree(emitted)
     }
@@ -1916,6 +1957,11 @@ pub mod bundle {
                 return build_apart(&cases, apart, out, name, manifest, seconds);
             }
         }
+        // Not only the lines `cases_refused` shows: a compiler that was killed prints no error, and this said nothing of why.
+        let why = match &built {
+            Built::Refused(output) => last_lines(output),
+            _ => "no build to show for it".to_string(),
+        };
         if let Built::Tree(tree) = built {
             let dest = out.join(name);
             let _ = std::fs::remove_dir_all(&dest);
@@ -1929,7 +1975,7 @@ pub mod bundle {
             eprintln!("spinel bundle {name}: {} cases", cases.len());
             return;
         }
-        eprintln!("spinel bundle {name}: {} cases do not combine; halving", cases.len());
+        eprintln!("spinel bundle {name}: {} cases do not combine; halving ({why})", cases.len());
         let mid = cases.len() / 2;
         let (a, b) = cases.split_at(mid);
         build_split(a.to_vec(), out, &format!("{name}a"), manifest, seconds);
