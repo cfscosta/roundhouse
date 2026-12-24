@@ -2640,7 +2640,86 @@ module ActiveRecord
     end
   end
 
+  module DatabaseConfigurations
+    # Rails' `ActiveRecord::DatabaseConfigurations::ConnectionUrlResolver`:
+    # parses a `DATABASE_URL` string (`sqlite3:///path/to/db.sqlite3`,
+    # `sqlite3:storage/dev.sqlite3`, `postgres://user:pass@host:5432/db?k=v`)
+    # into a symbolized Hash matching `database.yml` configuration keys.
+    class ConnectionUrlResolver
+      def initialize(url)
+        @url = url.to_s
+      end
+
+      def to_hash
+        return {} if @url.empty?
+        require "uri"
+        if @url =~ /\A(sqlite3?):(\/{0,3})(.*)\z/i
+          slashes = Regexp.last_match(2)
+          raw_path = Regexp.last_match(3)
+          path_part, query_part = raw_path.split("?", 2)
+          db = if slashes == "///" || slashes == "/"
+            "/#{path_part}"
+          elsif slashes == "//" && path_part.start_with?("localhost/")
+            "/#{path_part.delete_prefix("localhost/")}"
+          else
+            path_part
+          end
+          out = { adapter: "sqlite3", database: decode_component(db) }
+          parse_query_into(query_part, out) if query_part
+          return out
+        end
+        uri = URI.parse(@url)
+        adapter = uri.scheme.to_s.tr("-", "_")
+        adapter = "postgresql" if adapter == "postgres"
+        out = {}
+        out[:adapter] = adapter unless adapter.empty?
+        db = decode_component(uri.path.to_s.sub(%r{\A/}, ""))
+        out[:database] = db unless db.empty?
+        host = uri.respond_to?(:hostname) ? uri.hostname : uri.host
+        out[:host] = host if host && !host.empty?
+        out[:port] = uri.port if uri.port
+        out[:username] = decode_component(uri.user) if uri.user
+        out[:password] = decode_component(uri.password) if uri.password
+        parse_query_into(uri.query, out) if uri.query
+        out
+      end
+
+      private
+
+      def decode_component(value)
+        if URI.respond_to?(:decode_uri_component)
+          URI.decode_uri_component(value.to_s)
+        else
+          value.to_s.gsub(/%([0-9A-Fa-f]{2})/) { Regexp.last_match(1).hex.chr(Encoding::UTF_8) }
+        end
+      end
+
+      def parse_query_into(query, out)
+        query.to_s.split("&").each do |pair|
+          next if pair.empty?
+          k, v = pair.split("=", 2)
+          next if k.nil? || k.empty?
+          out[decode_component(k).to_sym] = v.nil? ? "" : decode_component(v)
+        end
+      end
+    end
+  end
+
   class Base
+    def self.logger
+      return @logger if instance_variable_defined?(:@logger)
+      return superclass.logger if superclass.respond_to?(:logger) && superclass != Object
+      defined?(::Rails) && ::Rails.respond_to?(:logger) ? ::Rails.logger : nil
+    end
+
+    def self.logger=(value)
+      @logger = value
+    end
+
+    def logger
+      self.class.logger
+    end
+
     class << self
       alias_method :_scalar_find, :find
 

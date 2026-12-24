@@ -125,7 +125,10 @@ pub(crate) fn for_each_view_context_body(app: &App, f: &mut impl FnMut(&Expr)) {
             f(&view.body);
         }
     }
-    if answers(None) {
+    // On CRuby/JRuby (`app.native_object_extend`), helper modules receive
+    // `current_page?` at boot (`ActionView::ViewHelpers.current_page?`), so
+    // only strict targets refuse helper calls here.
+    if answers(None) || app.native_object_extend {
         return;
     }
     for lc in app.library_classes.iter().filter(|lc| app.helper_modules.contains(&lc.name)) {
