@@ -482,17 +482,73 @@ pub fn parse_methods_with_rbs(
     )
 }
 
+/// A class can declare both `def update` and `def self.update`. RBS
+/// `self?.x` describes both sides with one declaration, so either body
+/// satisfies its presence requirement. Abstract declarations need no body.
+#[derive(Clone, Default)]
+struct RuntimeSignatures {
+    types: crate::det::HashMap<(MethodReceiver, Symbol), Option<Ty>>,
+    required: std::collections::BTreeSet<(Option<MethodReceiver>, Symbol)>,
+}
+
+impl RuntimeSignatures {
+    fn take(&mut self, receiver: MethodReceiver, name: &Symbol) -> Option<Ty> {
+        // A legacy sidecar may describe just one side of a module
+        // function. Permit that unique declaration to bind once. A
+        // consumed exact match must never fall back to the other side.
+        let receiver = if self.types.contains_key(&(receiver, name.clone())) {
+            receiver
+        } else {
+            match receiver {
+                MethodReceiver::Class => MethodReceiver::Instance,
+                MethodReceiver::Instance => MethodReceiver::Class,
+            }
+        };
+        let ty = self.types.get_mut(&(receiver, name.clone()))?.take()?;
+        self.required.remove(&(Some(receiver), name.clone()));
+        self.required.remove(&(None, name.clone()));
+        Some(ty)
+    }
+
+    fn check(&self, owner: &str) -> Result<(), String> {
+        if self.required.is_empty() { return Ok(()); }
+        let mut names: Vec<_> = self.required.iter().map(|(_, name)| name.as_str()).collect();
+        names.sort();
+        Err(format!("class `{owner}`: RBS signature(s) with no matching Ruby method: {}", names.join(", ")))
+    }
+}
+
+fn runtime_signatures(source: &str, bare: bool) -> Result<crate::det::HashMap<String, RuntimeSignatures>, String> {
+    use ruby_rbs::node::MethodDefinitionKind;
+    let mut by_owner = crate::det::HashMap::<String, RuntimeSignatures>::default();
+    crate::rbs::visit_app_signatures(source, &mut |owner, name, kind, ty, abstract_method| {
+        let owner = owner.0.as_str();
+        let owner = if bare { owner.rsplit("::").next().unwrap_or(owner) } else { owner };
+        let side = match kind {
+            MethodDefinitionKind::Instance => Some(MethodReceiver::Instance),
+            MethodDefinitionKind::Singleton => Some(MethodReceiver::Class),
+            MethodDefinitionKind::SingletonInstance => None,
+        };
+        let signatures = by_owner.entry(owner.to_owned()).or_default();
+        if !abstract_method {
+            signatures.required.insert((side, name.clone()));
+        }
+        if let Some(side) = side {
+            signatures.types.insert((side, name), Some(ty));
+        } else {
+            signatures.types.insert((MethodReceiver::Class, name.clone()), Some(ty.clone()));
+            signatures.types.insert((MethodReceiver::Instance, name), Some(ty));
+        }
+    })?;
+    Ok(by_owner)
+}
+
 /// Class-shape variant of `parse_methods_with_rbs`: ingest a whole
 /// `.rb` file into per-class `LibraryClass` records (preserving parent,
 /// includes, and is_module), attach the per-class RBS signatures from
 /// the sidecar, and run the body-typer on each class's methods.
 ///
-/// Class identity matching: `ingest_library_classes` keys by syntactic
-/// last-segment (e.g. `RecordInvalid`); `parse_app_signatures` keys by
-/// fully-qualified path (e.g. `ActiveRecord::RecordInvalid`). The match
-/// here normalizes both sides to the last segment, which is sufficient
-/// for the framework-runtime corpus (no name collisions across
-/// runtime/ruby/).
+/// Match by fully qualified class name, receiver and method name.
 ///
 /// Empty RBS for a class — including a class whose entire signature
 /// comes from inheritance (e.g. `class RecordNotFound < StandardError`
@@ -507,7 +563,7 @@ pub fn parse_library_with_rbs(
 
     let mut library_classes = ingest_library_classes(ruby_src, file)
         .map_err(|e| format!("ingest_library_classes: {e:?}"))?;
-    let sigs_by_class = crate::rbs::parse_app_signatures(rbs_src)?;
+    let sigs_by_full_path = runtime_signatures(rbs_src, false)?;
     // `@ivar: T` decls (e.g. HeaderStore `@keys: Array[String]`). Pass B
     // seeds these so empty `[]`/`{}` initializers stamp via
     // `propagate_expected_to_empty_container` — without this, Go/Kotlin/
@@ -515,30 +571,6 @@ pub fn parse_library_with_rbs(
     // `[]` returns `String?`.
     let rbs_ivars_by_class = crate::rbs::parse_app_ivars(rbs_src)?;
 
-    // The class-grouped sig parser doesn't carry the `%a{abstract}`
-    // annotation; the flat parser does. Use the flat result purely as
-    // an abstract-name filter so per-class orphan checks skip
-    // contract-only methods (e.g. base.rb's `[]` / `[]=`).
-    let abstract_method_names: crate::det::HashSet<Symbol> =
-        crate::rbs::parse_signatures(rbs_src)
-            .map(|s| s.abstract_methods)
-            .unwrap_or_default();
-
-    // Both `parse_app_signatures` (RBS) and `ingest_library_classes`
-    // (Ruby) now produce fully-qualified ClassIds (e.g.
-    // `ActiveRecord::Base`), so the lookup is direct. The prior
-    // last-segment normalization was a workaround for the bare-name
-    // collision between RBS and ingest; both sides have caught up.
-    let sigs_by_full_path: crate::det::HashMap<String, crate::det::HashMap<Symbol, Ty>> =
-        sigs_by_class
-            .into_iter()
-            .map(|(cid, m)| (cid.0.as_str().to_string(), m))
-            .collect();
-
-    // Step 1: marry signatures to methods (with arity check + abstract-
-    // method orphan filter). Done up front so the class registry below
-    // can be built from typed methods.
-    // (Done inside the per-class loop below.)
     let ruby_text = String::from_utf8_lossy(ruby_src);
     let (literal_constants, owned_constants) = parse_module_constant_tables(&ruby_text, true);
     let constants = crate::analyze::ConstScope::global(literal_constants);
@@ -564,7 +596,7 @@ pub fn parse_library_with_rbs(
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 project_runtime_keywords(default);
             }
-            let sig = class_sigs.remove(&m.name).ok_or_else(|| {
+            let sig = class_sigs.take(m.receiver, &m.name).ok_or_else(|| {
                 format!(
                     "class `{}` method `{}` has no matching RBS signature",
                     class_name, m.name
@@ -605,22 +637,7 @@ pub fn parse_library_with_rbs(
             project_runtime_keywords(call);
         }
 
-        // Drop abstract sigs from the orphan check. Subclass-overridden
-        // contract methods declared `%a{abstract}` in the RBS have no
-        // Ruby body in the base class by design (per the same convention
-        // `parse_methods_with_rbs` already honors).
-        for name in &abstract_method_names {
-            class_sigs.remove(name);
-        }
-        if !class_sigs.is_empty() {
-            let mut orphaned: Vec<String> = class_sigs.keys().map(|s| s.as_str().to_string()).collect();
-            orphaned.sort();
-            return Err(format!(
-                "class `{}`: RBS signature(s) with no matching Ruby method: {}",
-                class_name,
-                orphaned.join(", "),
-            ));
-        }
+        class_sigs.check(&class_name)?;
     }
 
     // Step 2: build a class registry from the now-typed methods. The
@@ -898,30 +915,10 @@ pub fn parse_methods_with_rbs_in_ctx(
 ) -> Result<Vec<MethodDef>, String> {
     let mut methods = parse_methods(ruby_src)?;
 
-    // Per-class signature maps. A flat name-keyed map collapses
-    // entries when the same method name appears in two classes
-    // (e.g. `initialize` on both RecordNotFound and RecordInvalid in
-    // active_record/errors). parse_app_signatures groups by the
-    // fully-qualified class id; we re-key by last segment to match
-    // Ruby's MethodDef.enclosing_class, which carries the bare
-    // class name. For module-flat / top-level defs (no enclosing
-    // class) we fall back to a name-keyed map built from
-    // parse_signatures.
-    let app_sigs = crate::rbs::parse_app_signatures(rbs_src)?;
-    let mut sig_by_class: crate::det::HashMap<String, crate::det::HashMap<Symbol, Ty>> =
-        crate::det::HashMap::default();
-    for (cid, sigs) in app_sigs {
-        let raw = cid.0.as_str();
-        let last = raw.rsplit("::").next().unwrap_or(raw).to_string();
-        let entry = sig_by_class.entry(last).or_default();
-        for (n, ty) in sigs {
-            entry.insert(n, ty);
-        }
-    }
-
+    // MethodDef.enclosing_class uses the last segment. Keep a flat
+    // fallback for top-level defs emitted without their module wrapper.
+    let mut sig_by_class = runtime_signatures(rbs_src, true)?;
     let flat_sigs = parse_signatures(rbs_src)?;
-    let abstract_methods: crate::det::HashSet<Symbol> =
-        flat_sigs.abstract_methods.iter().cloned().collect();
     let mut flat_sig_map: crate::det::HashMap<Symbol, Ty> =
         flat_sigs.methods.into_iter().collect();
 
@@ -942,7 +939,7 @@ pub fn parse_methods_with_rbs_in_ctx(
                     class_key, m.name
                 )
             })?;
-            class_sigs.remove(&m.name).ok_or_else(|| {
+            class_sigs.take(m.receiver, &m.name).ok_or_else(|| {
                 format!(
                     "class `{}` method `{}` has no matching RBS signature",
                     class_key, m.name
@@ -986,26 +983,9 @@ pub fn parse_methods_with_rbs_in_ctx(
         m.signature = Some(ty);
     }
 
-    // Per-class orphan check, with abstract-method filtering applied
-    // uniformly across all classes (the flat parser is the only
-    // source of `%a{abstract}` markers). Also drop names already
-    // claimed by a top-level Ruby def (see `flat_matched_names`).
     for (class_key, mut sigs) in sig_by_class {
-        for name in &abstract_methods {
-            sigs.remove(name);
-        }
-        for name in &flat_matched_names {
-            sigs.remove(name);
-        }
-        if !sigs.is_empty() {
-            let mut orphaned: Vec<String> = sigs.keys().map(|s| s.as_str().to_string()).collect();
-            orphaned.sort();
-            return Err(format!(
-                "class `{}`: RBS signature(s) with no matching Ruby method: {}",
-                class_key,
-                orphaned.join(", ")
-            ));
-        }
+        sigs.required.retain(|(_, name)| !flat_matched_names.contains(name));
+        sigs.check(&class_key)?;
     }
     // Drop the flat name-keyed map — it's a fallback for top-level
     // (module-flat) defs only. Runtime RBS files wrap declarations

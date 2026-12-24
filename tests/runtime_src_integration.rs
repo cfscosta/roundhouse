@@ -26,6 +26,47 @@ use roundhouse::rbs::{parse_app_includes, parse_app_signatures};
 use roundhouse::runtime_src::{parse_methods_with_rbs, parse_methods_with_rbs_in_ctx};
 use roundhouse::ty::Ty;
 
+#[test]
+fn runtime_signatures_match_instance_and_singleton_bodies_independently() {
+    use roundhouse::dialect::MethodReceiver;
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = "class Entry\n  def update(attrs)\n    true\n  end\n  def self.update(id, attrs)\n    id\n  end\nend\n";
+    let instance = "  def update: (String attrs) -> bool\n";
+    let singleton = "  def self.update: (Integer id, String attrs) -> Integer\n";
+    for rbs in [format!("class Entry\n{instance}{singleton}end\n"), format!("class Entry\n{singleton}{instance}end\n")] {
+        let flat = parse_methods_with_rbs(ruby, &rbs).unwrap();
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap();
+        for methods in [&flat, &classes[0].methods] {
+            assert_eq!(methods.len(), 2);
+            for m in methods {
+                let Some(Ty::Fn(sig)) = &m.signature else { panic!("missing signature") };
+                let (arity, result) = match m.receiver {
+                    MethodReceiver::Instance => (1, Ty::Bool),
+                    MethodReceiver::Class => (2, Ty::Int),
+                };
+                assert_eq!(sig.params.len(), arity);
+                assert_eq!(*sig.ret, result);
+            }
+        }
+        let orphan = "class Entry\n  def update(attrs)\n    true\n  end\nend\n";
+        assert!(parse_methods_with_rbs(orphan, &rbs).unwrap_err().contains("no matching Ruby method"));
+        assert!(parse_library_with_rbs(orphan.as_bytes(), &rbs, "entry.rb").unwrap_err().contains("no matching Ruby method"));
+    }
+    let one = "module Helpers\n  def self.label\n    true\n  end\nend\n";
+    let legacy = "module Helpers\n  def label: () -> bool\nend\n";
+    assert!(parse_methods_with_rbs(one, legacy).is_ok());
+    assert!(parse_library_with_rbs(one.as_bytes(), legacy, "helpers.rb").is_ok());
+    let both = "module Helpers\n  def self?.label: () -> bool\nend\n";
+    for body in [one.to_owned(), one.replace("end\nend", "end\n  def label\n    true\n  end\nend")] {
+        parse_methods_with_rbs(&body, both).unwrap();
+        parse_library_with_rbs(body.as_bytes(), both, "helpers.rb").unwrap();
+    }
+    let missing = format!("class Entry\n{instance}end\n");
+    assert!(parse_methods_with_rbs(ruby, &missing).is_err());
+    assert!(parse_library_with_rbs(ruby.as_bytes(), &missing, "entry.rb").is_err());
+}
+
 fn load_typed(name: &str) -> Vec<MethodDef> {
     let ruby = fs::read_to_string(Path::new("runtime/ruby").join(format!("{name}.rb")))
         .expect("runtime/ruby/<name>.rb exists");
