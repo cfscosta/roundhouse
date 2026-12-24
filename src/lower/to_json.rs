@@ -1,4 +1,4 @@
-//! `<hash-or-array>.to_json` → `JSON.generate(<hash-or-array>)`.
+//! `<hash-or-array>.to_json` → `JsonBuilder.escape_html_entities(JSON.generate(<hash-or-array>))`.
 //!
 //! `Hash#to_json` is a core_ext reopen — Ruby's json library adds it,
 //! ActiveSupport replaces it — and a reopened builtin is the one shape
@@ -14,8 +14,12 @@
 //! unresolved call there is not a late NoMethodError on some route, it
 //! is every webhook delivery.
 //!
-//! GATE: a receiver the analyzer typed `Ty::Hash` or `Ty::Array`. Those
-//! are exactly what `JSON.generate` serializes directly. A MODEL
+//! The escaping is Rails', and a page depends on it: `<script>var x =
+//! <%= raw data.to_json %></script>` closes the script on a value holding
+//! `</script>` without it. `to_json(escape: false)` asks for none.
+//!
+//! GATE: a receiver the analyzer typed `Ty::Hash`, `Ty::Array` or a
+//! String. Those are exactly what `JSON.generate` serializes directly. A MODEL
 //! receiver is deliberately excluded — `record.to_json` is Rails'
 //! `as_json`-then-encode, which the `as_json_*` passes own and which
 //! answers a different string (the model's declared shape, not its
@@ -41,32 +45,122 @@ pub(crate) fn rewrite_node_now(expr: &mut Expr) {
     rewrite_with(expr, false);
 }
 
+pub(crate) fn is_escape_false(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Hash { entries, .. } => {
+            entries.len() == 1
+                && matches!(&*entries[0].0.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "escape")
+                && matches!(&*entries[0].1.node, ExprNode::Lit { value: crate::expr::Literal::Bool { value: false } })
+        }
+        _ => false,
+    }
+}
+
 fn rewrite_with(expr: &mut Expr, defer: bool) {
     let span = expr.span;
     let ExprNode::Send { recv, method, args, block, parenthesized } = &mut *expr.node else {
         return;
     };
-    if method.as_str() != "to_json" || !args.is_empty() || block.is_some() {
+    let escape_false = args.len() == 1 && is_escape_false(&args[0]);
+    if method.as_str() != "to_json" || (!args.is_empty() && !escape_false) || block.is_some() {
         return;
     }
-    if !recv
-        .as_ref()
-        .is_some_and(|r| matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. })))
-    {
+    // Not a translation: `lower::i18n_translate` writes a subtree's JSON from the call as it stands.
+    if recv.as_ref().is_some_and(is_translation) {
         return;
     }
     // Not yet: a value holding a record, Time or Date is `lower::as_json_poro`'s to write down, which falls back here when it cannot.
     if defer && recv.as_ref().and_then(|r| r.ty.as_ref()).is_some_and(holds_object) {
         return;
     }
+    let generated = recv
+        .as_ref()
+        .is_some_and(|r| matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. })) || r.ty.as_ref().is_some_and(is_text));
+    if !generated {
+        // An untyped or non-class receiver calling `.to_json(escape: false)`
+        // (e.g. a helper returning an Array whose element type stayed Untyped)
+        // would otherwise miss both `as_json_poro` and this pass and hit
+        // Ruby's `json` gem `to_json(escape: false)` (`ArgumentError: unknown
+        // keyword: escape`). Route it through `ActiveSupport::JSON.encode_without_escape`,
+        // leaving Class/Relation/Date receivers to `as_json_poro` / custom `to_json`.
+        let has_custom_class = recv
+            .as_ref()
+            .and_then(|r| r.ty.as_ref())
+            .is_some_and(holds_custom_class);
+        if escape_false && recv.is_some() && !has_custom_class {
+            let receiver = recv.take().expect("checked above");
+            *recv = Some(Expr::new(
+                span,
+                ExprNode::Const { path: vec![Symbol::from("ActiveSupport"), Symbol::from("JSON")] },
+            ));
+            typed_active_support_json(recv);
+            *method = Symbol::from("encode_without_escape");
+            args.clear();
+            args.push(receiver);
+            *parenthesized = true;
+            expr.ty = Some(Ty::Str);
+        }
+        return;
+    }
+    if recv.as_ref().is_some_and(needs_runtime_float_walk) {
+        // Non-literal Hashes or nested/union containers holding Floats cannot
+        // be rewritten via Hash#transform_values (unsupported by strict targets
+        // like Go); delegate to `ActiveSupport::JSON.encode_without_escape`,
+        // whose `jsonable` walk normalizes non-finite Floats recursively across
+        // all targets.
+        let receiver = recv.take().expect("checked above");
+        *recv = Some(Expr::new(
+            span,
+            ExprNode::Const { path: vec![Symbol::from("ActiveSupport"), Symbol::from("JSON")] },
+        ));
+        typed_active_support_json(recv);
+        *method = Symbol::from(if escape_false { "encode_without_escape" } else { "encode" });
+        args.clear();
+        args.push(receiver);
+        *parenthesized = true;
+        expr.ty = Some(Ty::Str);
+        return;
+    }
     let receiver = finite_floats(recv.take().expect("checked above"));
-    *recv = Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("JSON")] }));
-    *method = Symbol::from("generate");
-    args.push(receiver);
-    *parenthesized = true;
-    expr.ty = Some(Ty::Str);
+    let mut generate = module_call(span, "JSON", "generate", receiver);
+    if !escape_false {
+        generate = module_call(span, "JsonBuilder", "escape_html_entities", generate);
+    }
+    expr.node = generate.node;
+    expr.ty = generate.ty;
 }
 
+fn module_call(span: crate::span::Span, module: &str, method: &str, arg: Expr) -> Expr {
+    let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from(module)] });
+    let node = ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args: vec![arg], block: None, parenthesized: true };
+    let mut call = Expr::new(span, node);
+    call.ty = Some(Ty::Str);
+    call
+}
+
+fn is_translation(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv, method, .. }
+        if matches!(method.as_str(), "t" | "translate")
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|p| p.as_str() == "I18n"))))
+}
+
+/// A String, or one that may be nil: `JSON.generate(nil)` is `null`, as `nil.to_json` is.
+fn is_text(ty: &Ty) -> bool {
+    match ty {
+        Ty::Str => true,
+        Ty::Union { variants } => variants.iter().any(|v| matches!(v, Ty::Str)) && variants.iter().all(|v| matches!(v, Ty::Str | Ty::Nil)),
+        _ => false,
+    }
+}
+
+
+/// Typed so a strict target reports the module it does not load, as it does a written one: not a call that
+/// compiles against nothing (`runtime/ruby/active_support_ext.rb` ships to the ruby family and spinel only).
+fn typed_active_support_json(recv: &mut Option<Expr>) {
+    if let Some(r) = recv.as_mut() {
+        r.ty = Some(Ty::Class { id: crate::ident::ClassId(Symbol::from("ActiveSupport::JSON")), args: vec![].into() });
+    }
+}
 
 fn holds_object(ty: &Ty) -> bool {
     match ty {
@@ -78,7 +172,35 @@ fn holds_object(ty: &Ty) -> bool {
     }
 }
 
-/// `value` with each Float leaf a literal or a typed Array reaches wrapped in `JsonBuilder.finite_float`, so `JSON.generate` writes NaN and the infinities `null`, as Rails does.
+fn holds_custom_class(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { .. } | Ty::Relation { .. } | Ty::Date => true,
+        Ty::Array { elem } => holds_custom_class(elem),
+        Ty::Hash { value, .. } => holds_custom_class(value),
+        Ty::Union { variants } => variants.iter().any(holds_custom_class),
+        _ => false,
+    }
+}
+
+/// Whether `expr` holds a non-literal Hash or nested/union container carrying
+/// `Float` values that `finite_floats` cannot rewrite with portable expressions.
+fn needs_runtime_float_walk(expr: &Expr) -> bool {
+    match &*expr.node {
+        ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| needs_runtime_float_walk(v)),
+        ExprNode::Array { elements, .. } => elements.iter().any(|e| match &*e.node {
+            ExprNode::Splat { value } => needs_runtime_float_walk(value),
+            _ => needs_runtime_float_walk(e),
+        }),
+        _ => match expr.ty.as_ref() {
+            Some(t) if float_leaf(t) => false,
+            Some(Ty::Array { elem }) if float_leaf(elem) => false,
+            Some(t) => contains_float(t),
+            None => false,
+        },
+    }
+}
+
+/// `value` with each Float leaf a literal or `Array[Float]` reaches wrapped in `JsonBuilder.finite_float`, so `JSON.generate` writes NaN and the infinities `null`, as Rails does.
 pub(crate) fn finite_floats(value: Expr) -> Expr {
     let span = value.span;
     let ty = value.ty.clone();
@@ -140,6 +262,16 @@ fn finite_float_element(e: Expr) -> Expr {
             out
         }
         node => finite_floats(Expr { node: Box::new(node), ..e }),
+    }
+}
+
+fn contains_float(ty: &Ty) -> bool {
+    match ty {
+        Ty::Float => true,
+        Ty::Array { elem } => contains_float(elem),
+        Ty::Hash { value, .. } => contains_float(value),
+        Ty::Union { variants } => variants.iter().any(contains_float),
+        _ => false,
     }
 }
 

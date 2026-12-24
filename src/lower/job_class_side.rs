@@ -36,6 +36,16 @@ use crate::expr::{Expr, ExprNode};
 use crate::ident::Symbol;
 use crate::ty::{FnTy, Ty};
 
+/// A value that reads the same wherever and whenever it is evaluated: a literal, or an Array or Hash of them.
+fn is_literal_value(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Lit { .. } => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(is_literal_value),
+        ExprNode::Hash { entries, .. } => entries.iter().all(|(k, v)| is_literal_value(k) && is_literal_value(v)),
+        _ => false,
+    }
+}
+
 pub fn apply_job_class_side(app: &mut App) -> Vec<Diagnostic> {
     apply_job_class_side_for(app, true)
 }
@@ -396,13 +406,12 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
         }
         // The wrapper repeats `perform`'s parameter list, defaults
         // included, so a default is evaluated when the job is enqueued
-        // and on the class: right only for a literal, which reads the
+        // and on the class: right only for a literal (or an Array or Hash
+        // of literals, a fresh one per call either way), which reads the
         // same wherever and whenever it is evaluated. `label: Time.now`
         // or `label: default_label` would be evaluated at the wrong time
         // or not resolve at all.
-        if perform.params.iter().any(|p| {
-            p.keyword && p.default.as_ref().is_some_and(|d| !matches!(&*d.node, ExprNode::Lit { .. }))
-        }) {
+        if perform.params.iter().any(|p| p.keyword && p.default.as_ref().is_some_and(|d| !is_literal_value(d))) {
             diags.push(residue(&perform, "a keyword default that isn't a literal is evaluated by perform, not the wrapper"));
             refused.insert(own_name, missing);
             continue;
@@ -698,12 +707,14 @@ pub fn apply_job_class_side_for(app: &mut App, drains: bool) -> Vec<Diagnostic> 
             w.name = Symbol::from(entry);
             w.receiver = crate::dialect::MethodReceiver::Class;
             w.body = body;
-            // Not `perform`'s signature whole: the enqueueing wrapper answers nil, whatever `perform` returns.
+            // Not `perform`'s signature whole: the enqueueing wrapper answers nil, whatever `perform` returns, or the job id
+            // the push made (`sidekiq_native::apply_ruby`).
+            let answer = if is_worker && sidekiq { super::sidekiq_native::jid_ty() } else { Ty::Nil };
             if matches!(entry, "perform_later" | "perform_async")
                 && let Some(Ty::Fn(fn_ty)) = &perform.signature
             {
                 let FnTy { params, block, effects, .. } = &**fn_ty;
-                w.signature = Some(Ty::Fn(Box::new(FnTy { params: params.clone(), block: block.clone(), ret: std::sync::Arc::new(Ty::Nil), effects: effects.clone() })));
+                w.signature = Some(Ty::Fn(Box::new(FnTy { params: params.clone(), block: block.clone(), ret: std::sync::Arc::new(answer), effects: effects.clone() })));
             }
             wrappers.push(w);
         }

@@ -60,6 +60,7 @@ pub use as_json_writer::WRITER_METHOD as JSON_WRITER_METHOD;
 mod as_json_value;
 pub mod active_model_model;
 pub mod encrypts;
+pub(crate) mod core_ext_calls;
 pub mod enumerable_ext;
 mod fused;
 pub mod time_calendar;
@@ -96,6 +97,8 @@ pub mod stub_const;
 pub mod webmock;
 pub mod global_id_locate;
 pub mod record_snapshot;
+pub mod activerecord_import;
+pub mod aws_s3;
 pub mod record_clone;
 pub mod array_ordinal;
 pub mod each_with_index;
@@ -114,6 +117,7 @@ pub mod errors_index;
 pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
+pub mod counter_cache_target;
 pub mod job_payload;
 mod recurring_tasks;
 pub mod sidekiq_native;
@@ -142,9 +146,12 @@ pub mod primary_key_send;
 pub(crate) mod active_record_instance_methods;
 pub(crate) mod active_support_instance_methods;
 pub mod route_param_recall;
+pub mod expect_a_value;
 pub mod expect_string_key;
+pub(crate) mod forgery_strategy;
 pub mod defined_ivar_memo;
 pub mod defined_const_fold;
+mod csp_targets;
 mod diverging_args;
 pub mod controller_class_render;
 pub mod dirty_predicate_kwargs;
@@ -197,6 +204,7 @@ pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
 pub mod html_safe;
+pub(crate) mod markup_text;
 pub mod rails_cache;
 pub mod session_options;
 pub mod status_literal;
@@ -230,6 +238,7 @@ pub mod column_ops;
 pub mod generated_write_guard;
 pub mod signed_id;
 pub(crate) mod secure_token;
+mod active_model_name;
 pub mod rich_text;
 pub mod known_super_forwarding;
 pub mod plain_text_attr;
@@ -418,6 +427,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // calls `where_range_split` later consumes. Empty runs_after of its
     // own — the dependent is the later pass.
     ("time_calendar", &[]),
+    // Reads a class's `include ActiveModel::Model`, which the
+    // `active_model_model` pass below drops.
+    ("active_model_name", &[]),
     ("route_param_recall", &[]),
     ("expect_string_key", &[]),
     ("blank", &[]),
@@ -672,6 +684,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // turns `Model.create!(p.merge(...)) { }` into the `Model.new(...)`
     // shape this pass matches.
     ("params_merge", &["create_block"]),
+    // A merge into a permitted params object is `params_merge`'s, by its `merge`.
+    ("params_keyed_calls", &["params_permit", "params_merge"]),
     // Reads `render json: <expr>` while it is still spelled that way,
     // and rewrites the sites it can serve to `render plain:
     // <v>.as_json_str` before `controller_to_library` lowers whatever
@@ -680,8 +694,9 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // `include ActiveModel::Model` on a library class → a synthesized
     // `initialize(attributes = {})` / `valid?` / `persisted?`, and the
     // include dropped. Reads only the class's own writer surface and
-    // writes only new methods, so no ordering constraints.
-    ("active_model_model", &[]),
+    // writes only new methods; `active_model_name` must have read the
+    // include first.
+    ("active_model_model", &["active_model_name"]),
     ("update_kwargs", &["generated_write_guard"]),
     // `record.update!(creator: user)` -> `update!(creator_id: user.id)`.
     // AFTER `update_kwargs`, which INLINES the same shape into typed
@@ -797,6 +812,10 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // the test tree, answered from the analyzer's registry for a target
     // with no runtime method table (`respond_to.rs`).
     ("respond_to", &[]),
+    // Lower general reads of `URI::MailTo::EMAIL_REGEXP` to its Regexp literal
+    // so every target (Spinel, Rust, TypeScript, …) emits a concrete regex
+    // rather than an undefined `EMAIL_REGEXP` identifier.
+    ("stdlib_regexp_consts", &[]),
 ];
 
 /// True iff `POST_ANALYZE_PASS_ORDER` is a valid topological order —
@@ -861,6 +880,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
             table.remove(name);
         }
     }
+    crate::ingest::class_new_factory::restore_runtime_fallbacks(app, target);
+    // The restored bodies are from before target preparation, where JRuby's `Ractor.make_shareable` was rewritten.
+    if target == crate::build_target::BuildTarget::Jruby {
+        crate::lower::ractor_shareable::lower(app);
+    }
     debug_assert!(
         post_analyze_pass_order_is_sound(),
         "POST_ANALYZE_PASS_ORDER violates a declared runs_after constraint",
@@ -897,6 +921,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     diverging_args::apply(app);
     ran!("diverging_args");
     let mut diags = unported_rails_subclasses::apply_unported_rails_subclass_drop(app);
+    diags.extend(csp_targets::apply(app, target));
     ran!("unported_rails_subclasses");
     spliced_concern_bodies::apply_spliced_concern_body_prune(app);
     ran!("spliced_concern_bodies");
@@ -916,14 +941,17 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("params_residue");
     params_permit::apply_params_permit_lowering(app);
     ran!("params_permit");
-    controller_to_library::params::lower_value_reads(app);
+    controller_to_library::params::lower_value_reads(
+        app,
+        matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+    );
     ran!("params_value_reads");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
     arel_attribute::apply_arel_attribute_lowering(app);
     crate::timings::phase("post-analyze: fused send rewrites", || {
-        fused::apply_fused_independent_rewrites(app);
+        fused::apply_fused_independent_rewrites(app, target);
     });
     save_without_validation::apply_bare_model_saves(app);
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
@@ -958,9 +986,16 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("errors_full_messages");
     ran!("each_with_index");
     ran!("time_calendar");
+    active_model_name::lower_active_model_name(app);
+    ran!("active_model_name");
     route_param_recall::apply_route_param_recall(app);
     ran!("route_param_recall");
-    expect_string_key::apply_expect_string_keys(app);
+    // The other runtimes have no `ParameterMissing` to answer with.
+    if matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel) {
+        expect_a_value::apply_expected_values(app);
+    } else {
+        expect_string_key::apply_expect_string_keys(app);
+    }
     ran!("expect_string_key");
     diags.extend(crate::timings::phase("post-analyze: blank", || {
         blank::apply_blank_lowering_for(app, target)
@@ -981,7 +1016,11 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     stub_const::apply_stub_const_lowering(app);
     ran!("stub_const");
     crate::timings::phase("post-analyze: fused context rewrites", || {
-        fused::apply_fused_context_rewrites(app, matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel));
+        fused::apply_fused_context_rewrites(
+            app,
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby | crate::build_target::BuildTarget::Spinel),
+            matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
+        );
     });
     ran!("time_current");
     ran!("webmock");
@@ -990,6 +1029,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("try_guard");
     record_snapshot::apply_record_snapshot_lowering(app);
     record_clone::mark_cloned_models(app);
+    activerecord_import::mark_imported_models(app);
     ran!("record_snapshot");
     method_missing_calls::apply_method_missing_calls(app, registry, target);
     dynamic_try::apply_dynamic_try(app, registry, target);
@@ -1110,7 +1150,7 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("dead_default");
     diags.extend(errors_add::apply_errors_add_lowering(app));
     ran!("errors_add");
-    diags.extend(errors_index::apply_errors_index_lowering(app));
+    diags.extend(errors_index::apply_errors_index_lowering_for(app, target));
     ran!("errors_index");
     human_attribute_name::apply_human_attribute_name_lowering(app);
     ran!("human_attribute_name");
@@ -1122,6 +1162,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("create_block");
     diags.extend(params_merge::apply_params_merge_lowering(app));
     ran!("params_merge");
+    params_permit::apply_keyed_calls_on_parameters(app);
+    ran!("params_keyed_calls");
     diags.extend(as_json_poro::implicit_serializer_renders(app));
     as_json_poro::apply_as_json_synthesis(app, registry);
     ran!("as_json_poro");
@@ -1191,6 +1233,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("relation_residue");
     respond_to::apply(app, registry, target);
     ran!("respond_to");
+    lower_stdlib_regexp_consts(app);
+    ran!("stdlib_regexp_consts");
     #[cfg(debug_assertions)]
     debug_assert_eq!(
         executed,
@@ -1202,6 +1246,42 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     );
     crate::analyze::dedup_keyword_refusals(&mut diags);
     diags
+}
+
+/// Lower general reads of `URI::MailTo::EMAIL_REGEXP` to a concrete `Regexp`
+/// literal so every target (Spinel, Rust, TypeScript, …) emits a valid regex
+/// instead of referencing an undefined `EMAIL_REGEXP` identifier.
+/// Skips lowering when the app itself defines `URI` or `URI::MailTo`, or when
+/// the resolved expression was not typed as `Regexp`.
+fn lower_stdlib_regexp_consts(app: &mut crate::App) {
+    let app_shadows_uri = app.library_classes.iter().any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.models.iter().any(|m| matches!(m.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.controllers.iter().any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"))
+        || app.test_modules.iter().flat_map(|tm| tm.inner_classes.iter()).any(|c| matches!(c.name.0.as_str(), "URI" | "URI::MailTo"));
+    if app_shadows_uri {
+        return;
+    }
+    fn rewrite(expr: &mut crate::expr::Expr) {
+        let is_email_regexp = matches!(&*expr.node, crate::expr::ExprNode::Const { path }
+            if path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).eq(["URI", "MailTo", "EMAIL_REGEXP"]))
+            && expr.ty.as_ref().is_none_or(|ty| {
+                matches!(ty, crate::ty::Ty::Class { id, .. } if id.0.as_str() == "Regexp")
+            });
+        if is_email_regexp {
+            *expr.node = crate::expr::ExprNode::Lit {
+                value: crate::expr::Literal::Regex {
+                    pattern: crate::ingest::model::URI_MAILTO_EMAIL_REGEXP_SOURCE.to_string(),
+                    flags: String::new(),
+                },
+            };
+            return;
+        }
+        expr.node.for_each_child_mut(&mut rewrite);
+    }
+    for_each_emit_body(app, &mut rewrite);
+    for stmt in &mut app.boot_program {
+        rewrite(stmt);
+    }
 }
 
 /// Every app body the post-analyze hook owns: model methods, scope
@@ -1320,10 +1400,18 @@ pub(crate) fn for_each_test_body(
         if let Some(setup) = &mut tm.setup {
             f(setup);
         }
+        for (_, value) in &mut tm.constants {
+            f(value);
+        }
         for t in &mut tm.tests {
             f(&mut t.body);
         }
         for h in &mut tm.helpers {
+            for p in &mut h.params {
+                if let Some(default) = &mut p.default {
+                    f(default);
+                }
+            }
             f(&mut h.body);
         }
     }
@@ -1427,6 +1515,15 @@ pub(crate) fn for_each_sided_hook_body(
                     }
                     if let Some(cond) = &mut validation.unless_cond {
                         f(cond);
+                    }
+                    for rule in &mut validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&mut cond.body);
+                        }
                     }
                 }
                 // Unrecognized class-body exprs (constant procs and
@@ -1607,6 +1704,15 @@ pub(crate) fn for_each_sided_hook_body_ref(
                     }
                     if let Some(cond) = &validation.unless_cond {
                         f(cond);
+                    }
+                    for rule in &validation.rules {
+                        if let crate::dialect::ValidationRule::Uniqueness {
+                            conditions: Some(cond),
+                            ..
+                        } = rule
+                        {
+                            f(&cond.body);
+                        }
                     }
                 }
                 crate::dialect::ModelBodyItem::Unknown { expr, .. } => f(expr),
@@ -1952,7 +2058,7 @@ pub use importmap_to_library::lower_importmap_to_library_functions;
 pub use library_extras::{extras_from_funcs, extras_from_lcs};
 pub use routes_to_library::{
     lower_routes_to_dispatch_functions, lower_routes_to_library_functions,
-    lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
+    lower_cruby_route_helpers, lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
 };
 pub use schema_to_library::{lower_schema_module_functions, lower_schema_to_library_functions};
 pub use migrations_to_library::lower_migrations_module_functions;
@@ -2047,8 +2153,10 @@ pub fn module_funcs_to_library_class(
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

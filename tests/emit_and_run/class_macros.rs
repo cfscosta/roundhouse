@@ -294,3 +294,52 @@ fn a_registry_macro_beside_an_unknown_extend_is_reported() {
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("`define_register` defines methods this call does not expand")), "{errors:#?}");
 }
+
+/// A macro of a base class in another file, whose stored value reads the
+/// default its caller gave: the expansion's constants keep that order.
+fn stored_field_app(above: &str) -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write(
+            "app/models/stored_field.rb",
+            "class StoredField\n  attr_reader :key, :default\n\n  def self.generate(key:, default:)\n    new(key, default)\n  end\n\n  def initialize(key, default)\n    @key = key\n    @default = default\n  end\nend\n",
+        )
+        .write(
+            "app/models/stored_base.rb",
+            "class StoredBase < ApplicationRecord\n  self.abstract_class = true\n\n  class << self\n    def field(key, default: nil)\n      key = key.to_s\n      field = ::StoredField.generate(key: key, default: default)\n      define_singleton_method(key) { field.default }\n    end\n  end\nend\n",
+        )
+        .write(
+            "app/models/stored_setting.rb",
+            &format!("class StoredSetting < StoredBase\n  self.table_name = \"articles\"\n{above}  field :site_name, default: ENV.fetch(\"PROBE_SITE_NAME\", \"Blog\")\nend\n"),
+        )
+}
+
+const STORED_FIELD_CHECK: &str = "raise StoredSetting.site_name.inspect unless StoredSetting.site_name == \"Blog\"\nputs \"ok\"\n";
+
+#[test]
+fn a_macros_constant_follows_the_one_it_reads() {
+    stored_field_app("").run_ruby(STORED_FIELD_CHECK).assert_passes();
+}
+
+/// The call stands further into its file than the macro into its own.
+#[test]
+fn a_macros_constant_follows_the_one_it_reads_far_down_a_file() {
+    stored_field_app(&"  # a comment line above the call\n".repeat(60)).run_ruby(STORED_FIELD_CHECK).assert_passes();
+}
+
+/// The values are Ruby's. What a macro computes, and what it writes to the class between, keep the order the macro
+/// ran them in, for each of its calls: written in another file or the class's own, called on a plain class or a
+/// model, directly or from a Concern's block.
+#[test]
+fn a_macros_constants_and_class_state_keep_the_order_it_ran_them_in() {
+    let steps = "  def self.install(name, given)\n    @value = given\n    held = @value.to_s\n    @value = held + \"!\"\n    last = @value.to_s\n    define_method(name) { [given, held, last] }\n  end\n";
+    let filler = "  # A comment to move the call down its file.\n".repeat(40);
+    emit_and_run::real_blog()
+        .write("app/models/step_base.rb", &format!("class StepBase\n{steps}end\n"))
+        .write("app/models/step_child.rb", "class StepChild < StepBase\n  install :one, 1\n  install :two, 1 + 1\nend\n")
+        .write("app/models/step_far.rb", &format!("class StepFar < StepBase\n{filler}  install :one, 1\n  install :two, 2\nend\n"))
+        .write("app/models/step_own.rb", &format!("class StepOwn\n{steps}\n  install :one, 1\n  install :two, 2\nend\n"))
+        .write("app/models/concerns/stepped.rb", "module Stepped\n  extend ActiveSupport::Concern\n\n  included do\n    install :one, 1\n    install :two, 2\n  end\nend\n")
+        .write("app/models/step_mixed.rb", "class StepMixed < StepBase\n  include Stepped\nend\n")
+        .run_ruby("want = [[1, \"1\", \"1!\"], [2, \"2\", \"2!\"]]\n[StepChild, StepFar, StepOwn, StepMixed].each do |c|\n  got = [c.new.one, c.new.two]\n  raise \"#{c}: #{got.inspect}\" unless got == want\nend\nputs \"ok\"\n")
+        .assert_passes();
+}

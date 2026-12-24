@@ -31,6 +31,7 @@ pub(crate) mod gem_package_settings;
 mod graphql_ruby;
 mod guarded_include;
 mod lock_versions;
+pub(crate) mod paperclip;
 mod ruby_conditions;
 pub(crate) mod validates_with;
 pub(crate) mod enumerable_many;
@@ -65,6 +66,7 @@ pub(crate) mod source_gem_autoload;
 mod metal_actions;
 mod uncalled_definers;
 mod job_class_lookup;
+mod schema_conditions;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
@@ -103,6 +105,7 @@ mod controller_class_methods;
 mod controller_delegates;
 mod active_model_super;
 mod queue_adapter_reader;
+mod included_blocks;
 mod library_concern_items;
 mod unreached_gem_modules;
 mod gem_load_program;
@@ -112,7 +115,7 @@ pub mod allow_browser;
 pub mod app;
 mod concern_accessors;
 pub mod controller;
-mod class_new_factory;
+pub(crate) mod class_new_factory;
 mod data_factory;
 mod file_constant_hoist;
 mod module_factory;
@@ -152,6 +155,7 @@ mod acts_as_votable;
 mod discard;
 mod to_param_macro;
 mod model_callbacks;
+mod multi_constants;
 mod model_delegate;
 pub mod thread_mattr;
 pub mod model;
@@ -213,6 +217,7 @@ pub mod ivar_yield_helpers;
 mod computed_partials;
 mod yield_partials;
 mod form_partial_record;
+mod form_record_lists;
 pub mod time_tag;
 mod visibility;
 
@@ -235,6 +240,7 @@ pub use library_class::{
     ingest_nested_library_classes, ClassKind,
 };
 pub use model::ingest_model;
+pub(crate) use model::scope_tail_to_relation;
 pub use roda_app::{ingest_roda_app_with_vfs, is_roda_app};
 pub use routes::ingest_routes;
 pub use schema::{
@@ -301,8 +307,10 @@ pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

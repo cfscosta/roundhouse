@@ -12,6 +12,7 @@ module Rails
   def self.error: () -> ActiveSupport::ErrorReporter
   def self.event: () -> ActiveSupport::EventReporter
   def self.application: () -> Application
+  def self.backtrace_cleaner: () -> BacktraceCleaner
   def self.configuration: () -> FrameworkConfig
 
   module Command
@@ -35,6 +36,7 @@ module Rails
     def to_path: () -> String
     def readlines: (?chomp: bool) -> Array[String]
     def read: () -> String
+    def binread: () -> String
     def exist?: () -> bool
     def file?: () -> bool
     def directory?: () -> bool
@@ -117,6 +119,7 @@ module Rails
     def token_fields_omitted: () -> bool
     def global_id_app: () -> String
     def start_recurring_tasks: () -> nil
+    def load_seed: () -> nil
     def secret_key_base: () -> String
     MESSAGE_VERIFIERS: Hash[String, ActiveSupport::MessageVerifier]
     def message_verifier: ((String | Symbol) verifier_name) -> ActiveSupport::MessageVerifier
@@ -127,6 +130,7 @@ module Rails
     def env_config: () -> Hash[String, Symbol?]
     def config_time_zone: () -> String
     def config_test_show_exceptions: () -> String
+    def config_turbo_broadcast_delta: () -> bool
     def config_filter_parameters: () -> Array[String | Regexp]
     def active_storage_excluded_content_types: () -> Array[String]
     def active_storage_video_preview_arguments: () -> String
@@ -176,6 +180,7 @@ module Rails
     def assets: () -> AssetConfig
     def relative_url_root: () -> String?
     def eager_load: () -> bool
+    def enable_reloading: () -> bool
     def action_controller: () -> ActionControllerOptions
     def action_dispatch: () -> ActionDispatchOptions
     def filter_parameters: () -> Array[String | Regexp]
@@ -197,7 +202,8 @@ module Rails
   end
 end
 
-module GlobalID
+class GlobalID
+  def self.app: () -> String
   # `id` is the record's key — an Integer by Rails' default, a String
   # for a uuid-keyed model; the mint only ever calls `to_s` on it.
   def self.param: (String model_name, Integer | String id) -> String

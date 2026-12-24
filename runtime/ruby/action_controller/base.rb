@@ -786,6 +786,27 @@ module ActionController
       negotiate_in(order, false)
     end
 
+    # The site of the arm a `respond_to` runs when its arms registered from
+    # inside other code (a transaction, a rescue, a loop): `sites` in the
+    # order they registered, `formats[site]` each one's format. A format's
+    # first registration wins, as `Collector#custom` keeps it; -1 when no
+    # registered arm answers.
+    def negotiate_registered(sites, formats)
+      order = []
+      sites.each do |site|
+        fmt = formats[site]
+        order << fmt unless order.include?(fmt)
+      end
+      registered_site(sites, formats, negotiate_format(order))
+    end
+
+    # The first site in `sites` registered for `format`, or -1.
+    def registered_site(sites, formats, format)
+      # Not a `return` from inside `each` (a Void closure in Swift) nor a `while` (a loop helper Elixir drops here).
+      found = sites.find { |site| formats[site] == format }
+      found.nil? ? -1 : found
+    end
+
     # The implicit render's selection (see `template` above). A separate
     # method rather than an optional argument: Spinel resolves calls by
     # arity and does not honour the default.
@@ -920,6 +941,7 @@ module ActionController
       # max-age stated, which is also what a response without the
       # header means.
       @cache_control = ActionController::CacheControlStore.new
+      @marked_for_same_origin_verification = false
     end
 
     # True once render/redirect_to/head has produced a response.
@@ -1016,6 +1038,7 @@ module ActionController
       @performed = false
       @head_response = false
       @cache_control = ActionController::CacheControlStore.new
+      @marked_for_same_origin_verification = false
     end
 
     # Subclasses override. Error message omits `self.class.name` —
@@ -1023,6 +1046,12 @@ module ActionController
     # stack trace already identifies the receiver's class.
     def process_action(_action_name)
       raise NotImplementedError, "process_action must be overridden by subclass"
+    end
+
+    # Hook overridden by controllers/concerns calling `super` to attach
+    # custom metadata to `process_action.action_controller` payloads.
+    def append_info_to_payload(_payload)
+      nil
     end
 
     # Render a response. The `content_type` kwarg defaults to the
@@ -1103,6 +1132,19 @@ module ActionController
       nil
     end
 
+    # Default fallback for `allow_browser`: strict targets answer an empty
+    # 406; the CRuby overlay reopens this to render
+    # `public/406-unsupported-browser.html` and instrument
+    # `render_template.action_view` like Rails' ActionPack.
+    def render_unsupported_browser
+      # Not `head(:not_acceptable)`: the Rust emit writes any call of that name for its controller shim, not for this class's method.
+      @status = 406
+      @body = +""
+      @content_type = media_type
+      @performed = true
+      nil
+    end
+
     # `response.headers["Expires"] = …` — Rails actions reach header
     # state through the response object; this controller IS its own
     # response, so `response` returns self and `headers` the extra-header
@@ -1121,6 +1163,13 @@ module ActionController
     # response, so the before_action halting check sees it; nil clears
     # it, as in Rails, and `body` stays the String it always is.
     def response_body
+      @body
+    end
+
+    # Internal non-colliding reader for the rendered response body so a
+    # controller defining a private `def body` helper never shadows the
+    # dispatcher or test harness read.
+    def __rh_response_body
       @body
     end
 
@@ -1254,6 +1303,7 @@ module ActionController
     # the `unless`/`render` result to `record` and then discard it,
     # tripping `--warnings-as-errors` on an unused variable.
     def verify_authenticity_token
+      mark_for_same_origin_verification!
       unless verified_request?
         render "<h1>422 Unprocessable Content</h1>", status: :unprocessable_content
       end
@@ -1266,9 +1316,27 @@ module ActionController
 
     # Rails' `:reset_session`: the action runs on, with the session emptied.
     def verify_authenticity_token_or_reset_session
+      mark_for_same_origin_verification!
       unless verified_request?
         reset_session
       end
+    end
+
+    # Rails' `mark_for_same_origin_verification!`, which the forgery check runs
+    # whether or not forgery protection is on: a GET is checked for a
+    # cross-origin JavaScript response after it renders.
+    # Not marked here: strict targets make no same-origin check, and a write here makes Elixir rebind the controller to this nil.
+    def mark_for_same_origin_verification!
+      nil
+    end
+
+    # Rails' `verify_same_origin_request`, the after callback
+    # `protect_from_forgery` appends. Nothing here: a strict target has no
+    # request to tell an XMLHttpRequest from another site's `<script>`, and
+    # reports the `format.js` arms that would answer JavaScript; the Ruby
+    # family's `request_forgery_protection.rb` makes the check.
+    def verify_same_origin_request
+      nil
     end
 
     def verified_request?
@@ -1376,6 +1444,19 @@ module ActionController
     # scope Rails' default is http.
     def request_protocol_for_url
       "http://"
+    end
+
+    # turbo-rails `Turbo::Frames::FrameRequest`: the `Turbo-Frame` header
+    # when a request targets a Turbo Frame, nil outside one. `current.rb`
+    # overrides `turbo_frame_request_id` to read `@request.headers`.
+    def turbo_frame_request_id
+      nil
+    end
+
+    def turbo_frame_request?
+      id = turbo_frame_request_id
+      return false if id.nil?
+      !id.to_s.strip.empty?
     end
 
     # A `<x>_url` route helper, which the controller lowerer rewrites to

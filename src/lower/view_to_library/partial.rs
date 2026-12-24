@@ -193,7 +193,7 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
                 };
                 let object_first = o.span.start < entries[0].0.span.start;
                 let early = object_first.then(|| bind_object(&mut binds));
-                let bound = bind_local_values(entries, entries[0].1.span, &mut binds);
+                let bound = bind_local_values(entries, entries[0].1.span, ctx, &mut binds);
                 let object = early.unwrap_or_else(|| bind_object(&mut binds));
                 binds.push(accumulator_append_call(named_partial_object_call(partial, *arg, Some(&bound), Some(&object), ctx)?, ctx));
                 return Some(seq(binds));
@@ -208,6 +208,12 @@ pub(super) fn emit_render_partial(rp: &RenderPartial<'_>, ctx: &ViewCtx) -> Opti
             let bound = bind_effectful_locals(entries, entries[0].1.span, ctx, &mut binds);
             binds.push(accumulator_append_call(named_partial_object_call(partial, *arg, Some(&bound), *object, ctx)?, ctx));
             Some(seq(binds))
+        }
+        // `render "lists/more", **more` — bind the runtime locals hash once,
+        // read each declared partial local (strict or convention-inferred) by
+        // Symbol key with its default fallback, and append the rendered result.
+        RenderPartial::NamedSplat { partial, hash } => {
+            emit_named_partial_splat(partial, hash, ctx)
         }
         // `render layout: "x" do … end` needs MULTIPLE statements (the
         // capture local, then the call), so the walker routes it to
@@ -460,7 +466,7 @@ fn bind_effectful_locals(
                 .filter(|n| n.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
                 .unwrap_or_else(|| i.to_string());
             let name = Symbol::from(format!("__local_{}_{key}", site.start));
-            binds.push(bind_temp(&name, v.clone()));
+            binds.push(bind_temp(&name, super::walker::rewrite_helpers_in_expr(v, ctx)));
             (k.clone(), Expr { span: v.span, ..var_ref(name) })
         })
         .collect()
@@ -468,7 +474,7 @@ fn bind_effectful_locals(
 
 /// Every `locals:` value but a literal, bound to a temp in order (see
 /// `bind_effectful_locals`, which binds only the ones that run code).
-fn bind_local_values(entries: &[(Expr, Expr)], site: Span, binds: &mut Vec<Expr>) -> Vec<(Expr, Expr)> {
+fn bind_local_values(entries: &[(Expr, Expr)], site: Span, ctx: &ViewCtx, binds: &mut Vec<Expr>) -> Vec<(Expr, Expr)> {
     entries
         .iter()
         .enumerate()
@@ -480,7 +486,7 @@ fn bind_local_values(entries: &[(Expr, Expr)], site: Span, binds: &mut Vec<Expr>
                 .filter(|n| n.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
                 .unwrap_or_else(|| i.to_string());
             let name = Symbol::from(format!("__local_{}_{key}", site.start));
-            binds.push(bind_temp(&name, v.clone()));
+            binds.push(bind_temp(&name, super::walker::rewrite_helpers_in_expr(v, ctx)));
             (k.clone(), Expr { span: v.span, ..var_ref(name) })
         })
         .collect()
@@ -603,19 +609,13 @@ fn partial_extra_args(ctx: &ViewCtx, module: &str, method: &str) -> Vec<Expr> {
     // gets one fewer arg here → arity mismatch. The dir-singular exclusion
     // applies only to convention-inferred (non-strict) partials.
     let strict = ctx.strict_locals.get(&key);
-    let declared: crate::det::HashSet<&str> = strict
-        .map(|ps| ps.iter().map(|p| p.name.as_str()).collect())
-        .unwrap_or_default();
     let is_strict = strict.is_some();
     ctx.partial_ivars
         .get(&key)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|n| {
-                    (is_strict || !record_is_ivar || n.as_str() != record_name)
-                        && !declared.contains(n.as_str())
-                })
+                .filter(|n| is_strict || !record_is_ivar || n.as_str() != record_name)
                 // Caller bodies are post-ivar-rewrite: an ivar lives
                 // there as the CALLER's local for it (`@for` → `for_`,
                 // see `ivar_local_names`). The partial binds it by
@@ -1199,19 +1199,13 @@ fn partial_extra_named_args(
     let key = (module.to_string(), method.to_string());
     let record_is_ivar = ctx.ivar_records.contains(&key);
     let strict = ctx.strict_locals.get(&key);
-    let declared: crate::det::HashSet<&str> = strict
-        .map(|ps| ps.iter().map(|p| p.name.as_str()).collect())
-        .unwrap_or_default();
     let is_strict = strict.is_some();
     ctx.partial_ivars
         .get(&key)
         .map(|ivars| {
             ivars
                 .iter()
-                .filter(|n| {
-                    (is_strict || !record_is_ivar || n.as_str() != record_name)
-                        && !declared.contains(n.as_str())
-                })
+                .filter(|n| is_strict || !record_is_ivar || n.as_str() != record_name)
                 .map(|n| {
                     let safe = ctx.ivar_local(n.as_str());
                     (safe.clone(), var_ref(Symbol::from(safe)))
@@ -1310,9 +1304,23 @@ pub(super) fn emit_yield(args: &[Expr], ctx: &ViewCtx) -> Expr {
             return view_helpers_call("get_slot", vec![lit_sym(value.clone())]);
         }
     }
-    // A partial whose record slot is its record, not the yielded markup:
-    // only rendered without a block (`check` refuses a block render to
-    // it), where Rails' `yield` is nil and renders nothing.
+    // A partial a block render hands its body by name (`super::YIELD_BODY`):
+    // nil when rendered without a block, where Rails' `yield` renders
+    // nothing.
+    if !ctx.record_carries_yield && ctx.locals.iter().any(|l| l == super::YIELD_BODY) {
+        let body = var_ref(Symbol::from(super::YIELD_BODY));
+        return if super::lazy_layout_body() {
+            view_helpers_call("render_yield", vec![body])
+        } else {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(body), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
+            )
+        };
+    }
+    // A partial whose record slot is its record, not the yielded markup,
+    // and that no block render reaches: Rails' `yield` is nil and renders
+    // nothing.
     if !ctx.arg_name.is_empty() && !ctx.record_carries_yield {
         return Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: String::new() } });
     }
@@ -1321,7 +1329,11 @@ pub(super) fn emit_yield(args: &[Expr], ctx: &ViewCtx) -> Expr {
     } else {
         ctx.arg_name.clone()
     };
-    var_ref(Symbol::from(local_name))
+    if super::lazy_layout_body() {
+        view_helpers_call("render_yield", vec![var_ref(Symbol::from(local_name))])
+    } else {
+        var_ref(Symbol::from(local_name))
+    }
 }
 
 /// Build the `Views::<Module>.<partial>(record, …)` call for a named
@@ -1345,7 +1357,7 @@ pub(super) fn named_partial_call(
 /// `locals:` beside it, the record is the object, which Rails binds under
 /// the `as:` name whatever the hash holds. Without them the object is
 /// already the single arg.
-fn named_partial_object_call(
+pub(super) fn named_partial_object_call(
     partial: &str,
     arg: Option<&Expr>,
     locals: Option<&[(Expr, Expr)]>,
@@ -1410,7 +1422,7 @@ fn named_partial_call_bound(
                         ExprNode::Lit { value: Literal::Sym { value } }
                             if value.as_str() == name =>
                         {
-                            Some(v.clone())
+                            Some(super::walker::rewrite_helpers_in_expr(v, ctx))
                         }
                         _ => None,
                     })
@@ -1497,6 +1509,116 @@ fn named_partial_call_bound(
             Some(render_call)
 }
 
+/// Emit `render "lists/more", **more` (or `render "lists/more", a: 1, **more`):
+/// bind the runtime locals hash once into a temp, read each declared strict
+/// local (or convention record + extra locals) by Symbol key with its header
+/// default fallback, and append the partial call to the active accumulator.
+fn emit_named_partial_splat(partial: &str, hash: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let (module_dir, base_name) = match partial.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_string(), name.to_string()),
+        None => (ctx.resource_dir.clone(), partial.to_string()),
+    };
+    if module_dir.is_empty() {
+        return None;
+    }
+    let module_camel = camelize_path(&snake_case(&module_dir));
+    let method_sym = ctx.partial_stems.stem(&module_camel, &base_name);
+    let strict_key = (module_camel.clone(), method_sym.clone());
+    let span = hash.span;
+    let splat_name = Symbol::from(format!("__rh_splat_{}", span.start));
+    let mut splat_val = super::walker::rewrite_helpers_in_expr(hash, ctx);
+    splat_val.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+    let splat_bind = bind_temp(&splat_name, splat_val);
+    let splat_read = || Expr { span, ..var_ref(splat_name.clone()) };
+    let splat_get = |name: &str, fallback: Option<Expr>| -> Expr {
+        let key_lit = lit_sym(Symbol::from(name));
+        let index_read = send(Some(splat_read()), "[]", vec![key_lit.clone()], None, false);
+        match fallback {
+            Some(default_expr) => Expr::new(
+                span,
+                ExprNode::If {
+                    cond: send(Some(splat_read()), "key?", vec![key_lit], None, true),
+                    then_branch: index_read,
+                    else_branch: default_expr,
+                },
+            ),
+            None => index_read,
+        }
+    };
+
+    let strict_decl = ctx.strict_locals.get(&strict_key);
+    let record_name = ctx
+        .partial_record_locals
+        .get(&strict_key)
+        .cloned()
+        .unwrap_or_else(|| singularize(&snake_case(last_segment(&module_camel))));
+
+    let raw_arg_expr = match strict_decl {
+        Some(decl) if !decl.is_empty() => {
+            splat_get(decl[0].name.as_str(), decl[0].default.clone())
+        }
+        _ => splat_get(
+            &record_name,
+            Some(caller_record_ivar(ctx, &module_camel, &method_sym)),
+        ),
+    };
+    let arg_expr = record_slot(ctx, &module_camel, &method_sym, raw_arg_expr);
+    let mut call_args = vec![arg_expr];
+    call_args.extend(partial_extra_args(ctx, &module_camel, &method_sym));
+
+    if let Some(decl) = strict_decl.filter(|d| !d.is_empty()) {
+        let mut entries: Vec<(Expr, Expr)> = decl[1..]
+            .iter()
+            .map(|p| {
+                (
+                    lit_sym(p.name.clone()),
+                    splat_get(p.name.as_str(), p.default.clone()),
+                )
+            })
+            .collect();
+        entries.extend(context_kwargs(ctx, &module_camel, &method_sym));
+        if !entries.is_empty() {
+            call_args.push(Expr::new(
+                span,
+                ExprNode::Hash { entries, kwargs: true },
+            ));
+        }
+    } else if let Some(extras) = ctx.partial_extras.get(&strict_key) {
+        let flash = flash_params(extras);
+        for name in extras {
+            let key = local_key_of(extras, name);
+            let fallback = if matches!(name.as_str(), "action_name" | "controller_name" | "path_parameters")
+                && ctx.locals.iter().any(|l| l == name)
+            {
+                var_ref(Symbol::from(name.as_str()))
+            } else if let Some(slot) = flash.iter().position(|f| *f == Some(name.as_str())) {
+                ctx.own_flash[slot]
+                    .as_deref()
+                    .map(|n| var_ref(Symbol::from(n)))
+                    .unwrap_or_else(nil_lit)
+            } else {
+                nil_lit()
+            };
+            call_args.push(splat_get(key, Some(fallback)));
+        }
+    }
+
+    let method = ctx.render_method(ViewKind::Partial, &module_camel, &method_sym);
+    let render_call = send(
+        Some(Expr::new(
+            Span::synthetic(),
+            ExprNode::Const {
+                path: vec![Symbol::from("Views"), Symbol::from(module_camel)],
+            },
+        )),
+        method.as_str(),
+        call_args,
+        None,
+        true,
+    );
+    Some(seq(vec![splat_bind, accumulator_append_call(render_call, ctx)]))
+}
+
 /// `render layout: "rooms/layouts/new"[, locals: { … }] do … end`
 ///
 /// Rails renders the block, then renders the layout partial with that
@@ -1518,9 +1640,8 @@ fn named_partial_call_bound(
 /// generic block-form helper arm uses: a `render layout:` block whose
 /// own body contains a block-form helper would otherwise have the inner
 /// capture clobber the outer one (Ruby block bodies share the enclosing
-/// scope for names already bound). Nesting two LAYOUT renders would
-/// still collide; no corpus view does, and the fix then is a counter,
-/// not a rename.
+/// scope for names already bound). A layout render nested in another's
+/// block captures into `_layout_body_` (one more `_` per level).
 pub(super) fn emit_layout_block(
     layout: &str,
     locals: Option<&[(Expr, Expr)]>,
@@ -1533,20 +1654,74 @@ pub(super) fn emit_layout_block(
     if !extra_params.is_empty() {
         return None;
     }
-    let cap = "_layout_body";
+    // A partial that reads its record local, or declares strict locals,
+    // has no record slot to spare: the captured body goes by name, as
+    // its `yield_body` local (`super::YIELD_BODY`), and the record is
+    // bound from `locals:` as a block-less render binds it.
+    let (module_dir, base) = match layout.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_string(), name.to_string()),
+        None => (ctx.resource_dir.clone(), layout.to_string()),
+    };
+    let module_camel = camelize_path(&snake_case(&module_dir));
+    let stem = ctx.partial_stems.stem(&module_camel, &base);
+    let carries_yield = module_dir.is_empty() || ctx.yielding_partials.contains(&(module_camel, stem));
+    let make_call = |body_expr: Expr| -> Option<Expr> {
+        if carries_yield {
+            named_partial_call_with_record(layout, None, locals, Some(body_expr), ctx)
+        } else {
+            let mut entries: Vec<(Expr, Expr)> = locals.map(<[_]>::to_vec).unwrap_or_default();
+            entries.push((lit_sym(Symbol::from(super::YIELD_BODY)), body_expr));
+            named_partial_call_with_record(layout, None, Some(&entries), None, ctx)
+        }
+    };
+    if super::lazy_layout_body() {
+        let seq_id = ctx.temp_seq.get();
+        ctx.temp_seq.set(seq_id + 1);
+        let cap_var = format!("_layout_body_{seq_id}");
+        let cap_io = format!("_layout_body_io_{seq_id}");
+        let cap_ctx = ViewCtx {
+            accumulator: cap_io.clone(),
+            ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))
+        };
+        let mut inner = vec![super::assign_accumulator_string_new(&cap_io)];
+        inner.extend(super::walker::walk_body(body, &cap_ctx));
+        inner.push(var_ref(Symbol::from(cap_io.clone())));
+        let lambda = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: Vec::new(),
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: vec![Symbol::from(cap_io)],
+                body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: inner }),
+                block_style: crate::expr::BlockStyle::Brace,
+            },
+        );
+        let bind_lazy = Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: crate::expr::LValue::Var {
+                    id: crate::ident::VarId(0),
+                    name: Symbol::from(cap_var.clone()),
+                },
+                value: lambda,
+            },
+        );
+        let call = make_call(var_ref(Symbol::from(cap_var)))?;
+        return Some(vec![bind_lazy, accumulator_append_call(call, ctx)]);
+    }
+    // One name per nesting level: an inner block render's capture inside
+    // an outer one's body would otherwise reset the outer's.
+    let cap = if ctx.accumulator.starts_with("_layout_body") { format!("{}_", ctx.accumulator) } else { "_layout_body".to_string() };
+    let cap = cap.as_str();
     let cap_ctx = ViewCtx {
         accumulator: cap.to_string(),
         ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))
     };
     let mut out = vec![super::assign_accumulator_string_new(cap)];
     out.extend(super::walker::walk_body(body, &cap_ctx));
-    let call = named_partial_call_with_record(
-        layout,
-        None,
-        locals,
-        Some(var_ref(Symbol::from(cap))),
-        ctx,
-    )?;
+    let call = make_call(var_ref(Symbol::from(cap)))?;
     out.push(accumulator_append_call(call, ctx));
     Some(out)
 }
@@ -1581,7 +1756,9 @@ fn locals_extra_args(
     if let Some(decl) = ctx.strict_locals.get(&(module_camel.to_string(), method_sym.to_string())) {
         let lookup = |name: &str| {
             entries.iter().find_map(|(k, v)| match &*k.node {
-                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name => Some(v.clone()),
+                ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name => {
+                    Some(super::walker::rewrite_helpers_in_expr(v, ctx))
+                }
                 _ => None,
             })
         };
@@ -1611,7 +1788,7 @@ fn locals_extra_args(
                 .iter()
                 .find_map(|(k, v)| match &*k.node {
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key => {
-                        Some(v.clone())
+                        Some(super::walker::rewrite_helpers_in_expr(v, ctx))
                     }
                     _ => None,
                 })

@@ -851,7 +851,7 @@ pub fn emit_expr(e: &Expr) -> String {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
                 return Some(format!("val {} = StringBuilder()", camel(name.as_str())));
@@ -2006,6 +2006,18 @@ fn emit_send(
         }
     }
 
+    // A String pattern is a needle: `String.replace` replaces every occurrence, as `gsub` does. A backslash in the
+    // replacement is a Ruby back-reference, which `replace` would write literally.
+    if method == "gsub" && args.len() == 2 {
+        let string_pattern = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+            || matches!(args[0].ty, Some(crate::ty::Ty::Str));
+        if let (Some(r), true, ExprNode::Lit { value: Literal::Str { value: repl } }) = (recv, string_pattern, &*args[1].node)
+            && !repl.contains('\\')
+        {
+            return format!("({}).replace({}, {})", emit_expr(r), args_s[0], args_s[1]);
+        }
+    }
+
     // `recv.gsub(pattern, hash)` → regex replace with a map lookup.
     if method == "gsub" && args.len() == 2 {
         if let Some(r) = recv {
@@ -2114,7 +2126,12 @@ fn emit_send(
         }
         match crate::emit::shared::ops::classify_binop(method) {
             crate::emit::shared::ops::BinopCase::NativeInfix(op) => {
-                return format!("{} {} {}", emit_expr(r), op, args_s[0]);
+                if let Some(divides) = crate::emit::shared::operand::floors(op, r, &args[0]) {
+                    return format!("{}({}, {})", if divides { "Math.floorDiv" } else { "Math.floorMod" }, emit_expr(r), args_s[0]);
+                }
+                let left = crate::emit::shared::operand::grouped_operand(op, r, false, emit_expr(r));
+                let right = crate::emit::shared::operand::grouped_operand(op, &args[0], true, args_s[0].clone());
+                return format!("{left} {op} {right}");
             }
             // Not `.add` on a String: Kotlin strings are immutable, so `buf << x` rebinds the buffer
             crate::emit::shared::ops::BinopCase::Append
@@ -2710,5 +2727,13 @@ mod gsub_string_replacement_tests {
     fn a_back_reference_does_not_take_the_regex_arm() {
         let out = emit_expr(&gsub("(\\1)"));
         assert!(!out.contains("PATTERN.replace(name, "), "{out}");
+    }
+
+    /// A String pattern, literal or variable, replaces every occurrence of the needle.
+    #[test]
+    fn a_string_pattern_is_string_replace() {
+        let lit = node(ExprNode::Lit { value: Literal::Str { value: "\"".into() } });
+        assert_eq!(emit_expr(&gsub_with(lit, "&quot;")), "(name).replace(\"\\\"\", \"&quot;\")");
+        assert_eq!(emit_expr(&gsub_with(string_var(), "_")), "(name).replace(needle, \"_\")");
     }
 }

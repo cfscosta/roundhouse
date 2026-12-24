@@ -21,6 +21,41 @@ module ActiveSupport
     nil
   end
 
+  # String#to_date, on a value that may be a Date or a Time too. A request parameter comes as whatever the request held.
+  def self.value_to_date(value)
+    case value
+    when String
+      ActiveSupport.blank?(value) ? nil : Date.parse(value.to_s, false)
+    when Date
+      value.instance_of?(Date) ? value : Date.new(value.year, value.month, value.day)
+    when Time
+      date_current(value)
+    else
+      raise NoMethodError, "undefined method 'to_date' for #{value.nil? ? "nil" : "an instance of #{value.class}"}"
+    end
+  end
+
+  # ActiveSupport::TimeZone#strptime (`Time.zone.strptime`): the format's fields read in the app's zone.
+  def self.zone_strptime(str, format)
+    parts = Date._strptime(str, format)
+    raise ArgumentError, "invalid date" if parts.nil?
+    return nil if parts.empty?
+    seconds = parts[:seconds]
+    return ActiveSupport.present(Time.at(seconds + parts.fetch(:sec_fraction, 0))) if seconds
+    now = ActiveSupport.now
+    year = parts.fetch(:year, now.year)
+    mon = parts.fetch(:mon, now.month)
+    mday = parts.fetch(:mday, parts[:year] || parts[:mon] ? 1 : now.day)
+    hour = parts.fetch(:hour, 0)
+    min = parts.fetch(:min, 0)
+    sec = parts.fetch(:sec, 0)
+    frac = parts[:sec_fraction]
+    nsec = frac ? (frac * 1_000_000_000).to_i : 0
+    offset = parts[:offset]
+    return ActiveSupport.local_time(year, mon, mday, hour, min, sec, nsec) if offset.nil?
+    ActiveSupport.present(Time.at(Time.utc(year, mon, mday, hour, min, sec).to_i - offset, nsec, :nsec))
+  end
+
   def self.format_db_date(value)
     return nil if value.nil?
     return nil if value.is_a?(String) && value == ""
@@ -134,6 +169,52 @@ module ActiveSupport
     Date.new(d.year, 12, 31)
   end
 
+  def self.date_beginning_of_quarter(d)
+    Date.new(d.year, d.month - (d.month - 1) % 3, 1)
+  end
+
+  def self.date_end_of_quarter(d)
+    date_end_of_month(date_months_since(date_beginning_of_quarter(d), 2))
+  end
+
+  def self.date_next_quarter(d)
+    date_months_since(d, 3)
+  end
+
+  def self.date_prev_quarter(d)
+    date_months_since(d, -3)
+  end
+
+  def self.date_next_weekday(d)
+    date_days_since(d, d.wday == 5 ? 3 : (d.wday == 6 ? 2 : 1))
+  end
+
+  def self.date_prev_weekday(d)
+    date_days_since(d, d.wday == 1 ? -3 : (d.wday == 0 ? -2 : -1))
+  end
+
+  def self.date_next_occurring(d, wday)
+    date_days_since(d, (wday - d.wday + 6) % 7 + 1)
+  end
+
+  def self.date_prev_occurring(d, wday)
+    date_days_since(d, -((d.wday - wday + 6) % 7 + 1))
+  end
+
+  def self.date_change(d, year, month, day)
+    Date.new(year || d.year, month || d.month, day || d.day)
+  end
+
+  # Not one shift of months: Rails moves the years first, so Feb 29 + 1 year + 1 month is Mar 28.
+  def self.date_advance(d, years, months, weeks, days)
+    moved = d
+    moved = date_months_since(moved, 12 * years) unless years.nil?
+    moved = date_months_since(moved, months) unless months.nil?
+    moved = date_days_since(moved, 7 * weeks) unless weeks.nil?
+    moved = date_days_since(moved, days) unless days.nil?
+    moved
+  end
+
   # Rails Date#today? / yesterday? / tomorrow? / past? / future? compare
   # calendar days against Date.current — not a midnight Time against now.
   def self.date_today?(d, current)
@@ -154,6 +235,21 @@ module ActiveSupport
 
   def self.date_future?(d, current)
     civil_days(d.year, d.month, d.day) > civil_days(current.year, current.month, current.day)
+  end
+
+  class TimeZone
+    def today
+      t = now
+      Date.new(t.year, t.month, t.day)
+    end
+
+    def yesterday
+      ActiveSupport.date_yesterday(today)
+    end
+
+    def tomorrow
+      ActiveSupport.date_tomorrow(today)
+    end
   end
 end
 

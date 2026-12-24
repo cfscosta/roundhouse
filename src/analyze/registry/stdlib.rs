@@ -48,6 +48,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     let app_path = class("Rails::AppPath");
     rails_cls.class_methods.insert(Symbol::from("root"), app_path.clone());
     rails_cls.class_methods.insert(Symbol::from("public_path"), app_path.clone());
+    rails_cls.class_methods.insert(Symbol::from("backtrace_cleaner"), class("Rails::BacktraceCleaner"));
     register_application_surface(&mut rails_cls, classes);
     classes.insert(ClassId(Symbol::from("Rails")), rails_cls);
     register_stdlib_class(classes, "Rails::AppPath", &[], &[
@@ -113,7 +114,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // computed `only:`.
     {
         let mut gid = ClassInfo::default();
-        for m in ["param", "uri", "signed"] {
+        for m in ["app", "param", "uri", "signed"] {
             gid.class_methods.insert(Symbol::from(m), Ty::Str);
         }
         classes.insert(ClassId(Symbol::from("GlobalID")), gid);
@@ -124,7 +125,20 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         locator
             .class_methods
             .insert(Symbol::from("locate_signed"), Ty::Untyped);
+        locator
+            .class_methods
+            .insert(Symbol::from("use"), Ty::Nil);
         classes.insert(ClassId(Symbol::from("GlobalID::Locator")), locator);
+        let unscoped_id = ClassId(Symbol::from("GlobalID::Locator::UnscopedLocator"));
+        let unscoped_ty = Ty::Class { id: unscoped_id.clone(), args: vec![].into() };
+        let mut unscoped = ClassInfo::default();
+        unscoped.class_methods.insert(Symbol::from("new"), unscoped_ty);
+        unscoped.instance_methods.insert(Symbol::from("locate"), Ty::Untyped);
+        unscoped.instance_methods.insert(
+            Symbol::from("locate_many"),
+            Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+        );
+        classes.insert(unscoped_id, unscoped);
     }
 
     // `ActionController::BrowserBlocker.blocked?(user_agent, floors)` —
@@ -199,10 +213,13 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "seconds", "second", "minutes", "minute", "hours", "hour", "days", "day", "weeks", "week",
         "fortnights", "fortnight", "months", "month", "years", "year",
     ];
-    let class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    let mut class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    // What `lower::duration` writes for `x + 1.day`.
+    class_side.extend([("add", Ty::Untyped), ("sub", Ty::Untyped), ("after_time", time_ty()), ("before_time", time_ty())]);
     let int_or_float = || Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     register_stdlib_class(classes, "ActiveSupport::Duration", &class_side, &[
-        ("ago", time_ty()), ("until", time_ty()), ("from_now", time_ty()), ("since", time_ty()),
+        ("ago", time_ty()), ("until", time_ty()), ("before", time_ty()),
+        ("from_now", time_ty()), ("since", time_ty()), ("after", time_ty()),
         ("to_i", Ty::Int), ("seconds", int_or_float()), ("value", int_or_float()), ("to_f", Ty::Float), ("to_s", Ty::Str),
         ("zero?", Ty::Bool), ("positive?", Ty::Bool), ("negative?", Ty::Bool),
         ("in_milliseconds", int_or_float()), ("in_seconds", int_or_float()),
@@ -221,6 +238,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // do not duplicate unvalidated return declarations here. DateTime
     // keeps its existing timestamp representation.
     classes.insert(ClassId(Symbol::from("Date")), ClassInfo::default());
+    let date_inf = class("Date::Infinity");
+    register_stdlib_class(classes, "Date::Infinity", &[("new", date_inf.clone())], &[
+        ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
+        ("+@", date_inf.clone()),
+        ("-@", date_inf),
+    ]);
     for name in ["DateTime"] {
         let mut cls = ClassInfo::default();
         cls.class_methods.insert(Symbol::from("current"), Ty::Untyped);
@@ -280,7 +303,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "Turbo::StreamsChannel", &[
         ("broadcast_append_to", Ty::Nil), ("broadcast_prepend_to", Ty::Nil),
         ("broadcast_replace_to", Ty::Nil), ("broadcast_update_to", Ty::Nil),
-        ("broadcast_remove_to", Ty::Nil),
+        ("broadcast_remove_to", Ty::Nil), ("broadcast_refresh_to", Ty::Nil),
+        ("broadcast_refresh_later_to", Ty::Nil),
+        ("broadcast_action_to", Ty::Nil), ("broadcast_action_later_to", Ty::Nil),
+        ("broadcast_render_to", Ty::Nil), ("broadcast_render_later_to", Ty::Nil),
     ], &[]);
     // turbo-rails' helper modules, which a component includes (maybe's ApplicationComponent); the runtime defines
     // them empty, as a template's `turbo_frame_tag` is lowered where it is written.
@@ -325,6 +351,48 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     register_stdlib_class(classes, "ActiveSupport::SecurityUtils", &[
         ("secure_compare", Ty::Bool), ("fixed_length_secure_compare", Ty::Bool),
     ], &[]);
+    register_stdlib_class(classes, "ActiveSupport::Digest", &[
+        ("hexdigest", Ty::Str),
+        ("hexdigest_from_digest", Ty::Str),
+        ("hash_digest_class", Ty::Untyped),
+        ("hash_digest_class=", Ty::Untyped),
+    ], &[]);
+    register_stdlib_class(classes, "ActionController::HttpAuthentication::Basic", &[
+        ("user_name_and_password", str_arr()),
+        ("encode_credentials", Ty::Str),
+        ("decode_credentials", Ty::Str),
+    ], &[]);
+    let tempfile = || Ty::Class { id: ClassId(Symbol::from("Tempfile")), args: vec![].into() };
+    let file = || Ty::Class { id: ClassId(Symbol::from("File")), args: vec![].into() };
+    let bool_or_nil = || Ty::Union { variants: vec![Ty::Bool, Ty::Nil].into() };
+    let tempfile_class_open = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(tempfile()),
+        block: Some(std::sync::Arc::new(tempfile())),
+        effects: Default::default(),
+    }));
+    let tempfile_class_create = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(file()),
+        block: Some(std::sync::Arc::new(file())),
+        effects: Default::default(),
+    }));
+    let tempfile_instance_open = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(file()),
+        block: None,
+        effects: Default::default(),
+    }));
+    register_stdlib_class(classes, "Tempfile", &[
+        ("new", tempfile()), ("open", tempfile_class_open), ("create", tempfile_class_create),
+    ], &[
+        ("open", tempfile_instance_open),
+        ("path", str_or_nil()), ("to_path", Ty::Str),
+        ("read", Ty::Str), ("write", Ty::Int), ("puts", Ty::Nil), ("print", Ty::Nil),
+        ("rewind", Ty::Int), ("flush", file()), ("binmode", file()),
+        ("close", Ty::Nil), ("close!", Ty::Nil), ("unlink", bool_or_nil()),
+        ("size", Ty::Int), ("pos", Ty::Int),
+    ]);
     register_stdlib_class(classes, "File", &[
         ("read", Ty::Str), ("binread", Ty::Str), ("write", Ty::Int), ("binwrite", Ty::Int),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("file?", Ty::Bool),
@@ -334,7 +402,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("extname", Ty::Str), ("expand_path", Ty::Str), ("size", Ty::Int),
         // CRuby: `File.mtime/atime/ctime(path) -> Time`.
         ("mtime", Ty::Time), ("atime", Ty::Time), ("ctime", Ty::Time),
-    ], &[]);
+    ], &[
+        ("path", Ty::Str), ("to_path", Ty::Str), ("size", Ty::Int), ("pos", Ty::Int),
+        ("mtime", Ty::Time), ("atime", Ty::Time), ("ctime", Ty::Time),
+    ]);
     register_stdlib_class(classes, "Dir", &[
         ("entries", str_arr()), ("glob", str_arr()), ("[]", str_arr()),
         ("exist?", Ty::Bool), ("exists?", Ty::Bool), ("mkdir", Ty::Int),
@@ -457,7 +528,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // `Digest::BLAKE3` is the digest gem's from 3.3.0 (Ruby 4.0 bundles
     // 3.2.1); `project.rs::report_digest_blake3` keeps it to the targets
     // that carry it.
-    for digest in ["Digest::MD5", "Digest::SHA1", "Digest::SHA256", "Digest::BLAKE3"] {
+    for digest in ["Digest::MD5", "Digest::SHA1", "Digest::SHA256", "Digest::SHA384", "Digest::SHA512", "Digest::BLAKE3"] {
         let instance = Ty::Class { id: ClassId(Symbol::from(digest)), args: vec![].into() };
         register_stdlib_class(classes, digest, &[
             ("hexdigest", Ty::Str), ("digest", Ty::Str),
@@ -608,12 +679,36 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // `busy_handler_timeout=` and `execute`s a pragma. A row is an Array
     // of column values.
     let sqlite_db = Ty::Class { id: ClassId(Symbol::from("SQLite3::Database")), args: vec![].into() };
+    let sqlite_stmt = Ty::Class { id: ClassId(Symbol::from("SQLite3::Statement")), args: vec![].into() };
+    let sqlite_row = Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) };
+    let sqlite_row_or_nil = Ty::Union { variants: vec![sqlite_row.clone(), Ty::Nil].into() };
+    let sqlite_each = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(sqlite_stmt.clone()),
+        block: Some(std::sync::Arc::new(sqlite_row.clone())),
+        effects: Default::default(),
+    }));
+    register_stdlib_class(classes, "SQLite3::Statement", &[], &[
+        ("bind_params", sqlite_stmt.clone()),
+        ("columns", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+        ("step", sqlite_row_or_nil.clone()),
+        ("each", sqlite_each),
+        ("reset!", sqlite_stmt.clone()),
+        ("closed?", Ty::Bool),
+        ("close", Ty::Nil),
+    ]);
+    let sqlite_prepare = Ty::Fn(Box::new(crate::ty::FnTy {
+        params: Vec::new().into(),
+        ret: std::sync::Arc::new(sqlite_stmt.clone()),
+        block: Some(std::sync::Arc::new(sqlite_stmt.clone())),
+        effects: Default::default(),
+    }));
     register_stdlib_class(classes, "SQLite3::Database", &[
         ("new", sqlite_db.clone()),
         ("open", sqlite_db.clone()),
     ], &[
-        ("execute", Ty::Array { elem: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) }),
-        ("get_first_row", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }, Ty::Nil].into() }),
+        ("execute", Ty::Array { elem: std::sync::Arc::new(sqlite_row.clone()) }),
+        ("get_first_row", sqlite_row_or_nil.clone()),
         ("get_first_value", Ty::Untyped),
         ("close", Ty::Nil),
         ("closed?", Ty::Bool),
@@ -624,11 +719,14 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         // A schema-owning app (a search index kept in SQLite): the
         // batch answers its last statement's first row; `transaction`
         // answers its block's value (true without one).
-        ("execute_batch", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }, Ty::Nil].into() }),
+        ("execute_batch", sqlite_row_or_nil),
         ("transaction", Ty::Untyped),
         ("commit", Ty::Bool),
         ("rollback", Ty::Bool),
         ("transaction_active?", Ty::Bool),
+        ("prepare", sqlite_prepare),
+        ("changes", Ty::Int),
+        ("last_insert_row_id", Ty::Int),
     ]);
     // `ActionDispatch::Integration::Session`, a request the app answers in
     // process (runtime/spinel/integration_session.rb and its ruby-tree
@@ -684,7 +782,18 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         args.class_methods.entry(Symbol::from("serialize")).or_insert(Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) });
     }
     // `ActiveJob::Base.execute(job_data)`, the job a claimed solid_queue execution runs (runtime/spinel/solid_queue_runner.rb).
-    classes.entry(ClassId(Symbol::from("ActiveJob::Base"))).or_default().class_methods.entry(Symbol::from("execute")).or_insert(Ty::Nil);
+    {
+        let base = classes.entry(ClassId(Symbol::from("ActiveJob::Base"))).or_default();
+        base.class_methods.entry(Symbol::from("execute")).or_insert(Ty::Nil);
+        base.class_methods.entry(Symbol::from("queue_adapter_name")).or_insert(Ty::Str);
+        base.class_methods.entry(Symbol::from("queue_adapter=")).or_insert(Ty::Nil);
+        base.class_methods.entry(Symbol::from("log_arguments=")).or_insert(Ty::Nil);
+    }
+    {
+        let adapter_id = ClassId(Symbol::from("ActiveJob::QueueAdapters::AsyncAdapter"));
+        let adapter_ty = Ty::Class { id: adapter_id.clone(), args: vec![].into() };
+        classes.entry(adapter_id).or_default().class_methods.entry(Symbol::from("new")).or_insert(adapter_ty);
+    }
     // A job's fields and hooks (runtime/spinel/active_job_serialization.rb); `project::report_ruby_only_sends` refuses them off the ruby family.
     {
         let base = classes.entry(ClassId(Symbol::from("ActiveJob::Base"))).or_default();
@@ -946,6 +1055,23 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("keys", Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }),
         ("each_pair", concurrent_map),
     ]);
+    register_stdlib_class(classes, "Concurrent::Semaphore", &[], &[
+        ("available_permits", Ty::Int),
+        ("acquire", Ty::Nil),
+        ("try_acquire", Ty::Bool),
+        ("release", Ty::Nil),
+    ]);
+    let concurrent_ivar = Ty::Class { id: ClassId(Symbol::from("Concurrent::IVar")), args: vec![].into() };
+    register_stdlib_class(classes, "Concurrent::IVar", &[], &[
+        ("complete?", Ty::Bool),
+        ("fulfilled?", Ty::Bool),
+        ("rejected?", Ty::Bool),
+        ("set", Ty::Untyped),
+        ("fail", Ty::Untyped),
+        ("wait", concurrent_ivar),
+        ("value", Ty::Untyped),
+        ("value!", Ty::Untyped),
+    ]);
     // `Net::HTTP` — a real client on BOTH lanes: CRuby's own stdlib, and
     // spinel's `packages/net` (HTTPS included, since the openssl package
     // landed). So there is nothing to port here, unlike IPAddr — only the
@@ -1189,7 +1315,10 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // constructor implementation. The body typer refuses that missing API.
     classes.entry(ClassId(Symbol::from("ActiveStorage::Transformers"))).or_default().is_module = true;
     classes.entry(ClassId(Symbol::from("ActiveStorage::Transformers::Transformer"))).or_default();
+    register_stdlib_class(classes, "ActiveStorage::Analyzer", &[("accept?", Ty::Bool)], &[]);
+    register_stdlib_class(classes, "ActiveStorage::Analyzer::NullAnalyzer", &[("accept?", Ty::Bool)], &[]);
     for (owner, parent) in [
+        ("ActiveStorage::Analyzer::NullAnalyzer", "ActiveStorage::Analyzer"),
         ("ActiveStorage::Transformers::ImageProcessingTransformer", "ActiveStorage::Transformers::Transformer"),
         ("ActiveStorage::Service::GCSService", "ActiveStorage::Service"),
     ] {
@@ -1254,6 +1383,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActiveRecord::RecordNotDestroyed", Some(("record", Ty::Untyped))),
         ("ActiveRecord::StaleObjectError", Some(("record", Ty::Untyped))),
         ("ActiveRecord::ReadOnlyRecord", None),
+        ("ActiveRecord::IrreversibleMigration", None),
         ("ActiveRecord::ConnectionNotEstablished", None),
         ("ActiveRecord::ConnectionFailed", None),
         ("ActiveRecord::ConnectionTimeoutError", None),
@@ -1271,8 +1401,12 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("ActionController::UnknownFormat", None),
         ("ActionController::BadRequest", None),
         ("ActionController::InvalidAuthenticityToken", None),
+        ("ActionController::InvalidCrossOriginRequest", None),
         ("ActionController::RoutingError", Some(("failures", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }))),
         ("AbstractController::ActionNotFound", None),
+        ("ActionView::Template::Error", None),
+        ("Regexp::TimeoutError", None),
+        ("JSON::JSONError", None),
     ] {
         let mut methods = exception_surface.to_vec();
         methods.extend(extra);
@@ -1318,6 +1452,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("compress=", Ty::Bool),
         ("compression_threshold", Ty::Int),
         ("compression_threshold=", Ty::Int),
+        ("[]", Ty::Untyped),
+        ("[]=", Ty::Untyped),
     ]);
     register_stdlib_class(classes, "ActiveRecord::Encryption", &[
         ("config", ar_enc_config),
@@ -1341,7 +1477,8 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("lookup", Ty::Union { variants: vec![zone(), Ty::Nil].into() }),
         ], &[
             ("name", Ty::Str), ("utc_offset", Ty::Int), ("formatted_offset", Ty::Str),
-            ("to_s", Ty::Str), ("now", Ty::Time), ("iso8601", Ty::Time), ("tzinfo", tzinfo()),
+            ("to_s", Ty::Str), ("now", Ty::Time), ("today", Ty::Date), ("yesterday", Ty::Date),
+            ("tomorrow", Ty::Date), ("iso8601", Ty::Time), ("tzinfo", tzinfo()),
         ]);
         // Only `name`/`identifier` of TZInfo::Timezone: the runtime's
         // `ActiveSupport::TimeZoneInfo` answers nothing else.
@@ -1536,8 +1673,52 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     }
     // `res.is_a?(Net::HTTPSuccess)` — lobsters' Github; spinel's
     // `packages/net` defines the same response family.
-    for response in ["Net::HTTPInformation", "Net::HTTPRedirection", "Net::HTTPOK", "Net::HTTPSuccess"] {
-        register_stdlib_class(classes, response, &[], &[]);
+    for response in [
+        "Net::HTTPInformation",
+        "Net::HTTPSuccess",
+        "Net::HTTPOK",
+        "Net::HTTPCreated",
+        "Net::HTTPAccepted",
+        "Net::HTTPNoContent",
+        "Net::HTTPPartialContent",
+        "Net::HTTPRedirection",
+        "Net::HTTPMovedPermanently",
+        "Net::HTTPFound",
+        "Net::HTTPSeeOther",
+        "Net::HTTPNotModified",
+        "Net::HTTPTemporaryRedirect",
+        "Net::HTTPPermanentRedirect",
+        "Net::HTTPClientError",
+        "Net::HTTPBadRequest",
+        "Net::HTTPUnauthorized",
+        "Net::HTTPForbidden",
+        "Net::HTTPNotFound",
+        "Net::HTTPMethodNotAllowed",
+        "Net::HTTPNotAcceptable",
+        "Net::HTTPRequestTimeout",
+        "Net::HTTPConflict",
+        "Net::HTTPGone",
+        "Net::HTTPPreconditionFailed",
+        "Net::HTTPPayloadTooLarge",
+        "Net::HTTPUnprocessableEntity",
+        "Net::HTTPUnprocessableContent",
+        "Net::HTTPTooManyRequests",
+        "Net::HTTPServerError",
+        "Net::HTTPInternalServerError",
+        "Net::HTTPNotImplemented",
+        "Net::HTTPBadGateway",
+        "Net::HTTPServiceUnavailable",
+        "Net::HTTPGatewayTimeout",
+    ] {
+        register_stdlib_class(classes, response, &[], &[
+            ("code", Ty::Str), ("body", str_or_nil.clone()), ("message", Ty::Str),
+            ("http_version", Ty::Str),
+            ("content_type", str_or_nil.clone()),
+            ("[]", str_or_nil.clone()),
+            ("key?", Ty::Bool),
+        ]);
+        classes.entry(ClassId(Symbol::from(response))).or_default().parent =
+            Some(ClassId(Symbol::from("Net::HTTPResponse")));
     }
     // The implementation is bundled on Ruby/Spinel. Other targets
     // report the missing runtime at project emission.
@@ -1611,8 +1792,82 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     // runtime there. Their methods are not modeled.
     // `result.is_a?(BigDecimal)` (liquid's number filters) and `OpenSSL::BN` (a signature's integers): the
     // bigdecimal and openssl libraries' classes on the ruby family, spinel's packages there.
-    for name in ["OpenSSL::X509::Certificate", "OpenSSL::PKey::RSA", "OpenSSL::SSL::SSLSocket", "OpenSSL::SSL::SSLContext", "OpenSSL::ASN1::ASN1Data", "OpenSSL::BN", "BigDecimal"] {
+    for name in ["OpenSSL::SSL::SSLSocket", "OpenSSL::SSL::SSLContext", "OpenSSL::ASN1::ASN1Data", "OpenSSL::BN", "BigDecimal"] {
         register_stdlib_class(classes, name, &[], &[]);
+    }
+    // `OneLogin::RubySaml` (`ruby-saml`): `runtime/spinel/ruby_saml.rb` on
+    // Spinel, `require "onelogin/ruby-saml"` (the real gem) on the Ruby family.
+    {
+        let saml_settings = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Settings")), args: vec![].into() };
+        let saml_str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+
+        register_stdlib_class(classes, "OneLogin", &[], &[]);
+        classes.entry(ClassId(Symbol::from("OneLogin"))).or_default().is_module = true;
+        register_stdlib_class(classes, "OneLogin::RubySaml", &[], &[]);
+        classes.entry(ClassId(Symbol::from("OneLogin::RubySaml"))).or_default().is_module = true;
+        register_stdlib_class(classes, "OneLogin::RubySaml::ValidationError", &[], &[]);
+        classes.entry(ClassId(Symbol::from("OneLogin::RubySaml::ValidationError"))).or_default().parent =
+            Some(ClassId(Symbol::from("StandardError")));
+
+        register_stdlib_class(classes, "OneLogin::RubySaml::Settings", &[
+            ("new", Ty::SelfInstance),
+        ], &[
+            ("idp_sso_service_url", saml_str_or_nil.clone()),
+            ("idp_sso_service_url=", Ty::Str),
+            ("idp_cert", saml_str_or_nil.clone()),
+            ("idp_cert=", Ty::Str),
+            ("idp_cert_multi", Ty::Untyped),
+            ("idp_cert_multi=", Ty::Untyped),
+            ("idp_cert_fingerprint", saml_str_or_nil.clone()),
+            ("idp_cert_fingerprint=", Ty::Str),
+            ("idp_cert_fingerprint_algorithm", Ty::Untyped),
+            ("idp_cert_fingerprint_algorithm=", Ty::Untyped),
+            ("sp_entity_id", saml_str_or_nil.clone()),
+            ("sp_entity_id=", Ty::Str),
+            ("issuer", saml_str_or_nil.clone()),
+            ("issuer=", Ty::Str),
+            ("assertion_consumer_service_url", saml_str_or_nil.clone()),
+            ("assertion_consumer_service_url=", Ty::Str),
+            ("name_identifier_format", saml_str_or_nil.clone()),
+            ("name_identifier_format=", Ty::Str),
+            ("idp_entity_id", saml_str_or_nil.clone()),
+            ("idp_entity_id=", Ty::Str),
+            ("soft", Ty::Bool),
+            ("soft=", Ty::Bool),
+        ]);
+        register_stdlib_class(classes, "OneLogin::RubySaml::Authrequest", &[
+            ("new", Ty::SelfInstance),
+        ], &[
+            ("create", Ty::Str),
+            ("uuid", Ty::Str),
+            ("uuid=", Ty::Str),
+            ("request_id", Ty::Str),
+        ]);
+        register_stdlib_class(classes, "OneLogin::RubySaml::Metadata", &[
+            ("new", Ty::SelfInstance),
+        ], &[
+            ("generate", Ty::Str),
+        ]);
+        let saml_attrs = Ty::Class { id: ClassId(Symbol::from("OneLogin::RubySaml::Attributes")), args: vec![].into() };
+        register_stdlib_class(classes, "OneLogin::RubySaml::Attributes", &[
+            ("new", saml_attrs.clone()),
+        ], &[
+            ("single", saml_str_or_nil.clone()),
+            ("[]", saml_str_or_nil.clone()),
+            ("multi", Ty::Union { variants: vec![Ty::Array { elem: std::sync::Arc::new(saml_str_or_nil.clone()) }, Ty::Nil].into() }),
+            ("include?", Ty::Bool),
+            ("all", Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Array { elem: std::sync::Arc::new(saml_str_or_nil.clone()) }) }),
+        ]);
+        register_stdlib_class(classes, "OneLogin::RubySaml::Response", &[
+            ("new", Ty::SelfInstance),
+        ], &[
+            ("is_valid?", Ty::Bool),
+            ("errors", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
+            ("nameid", saml_str_or_nil.clone()),
+            ("in_response_to", saml_str_or_nil),
+            ("attributes", saml_attrs),
+            ("settings", Ty::Union { variants: vec![saml_settings, Ty::Nil].into() }),
+        ]);
     }
     for name in ["OpenSSL::ASN1", "IO::WaitReadable", "IO::WaitWritable"] {
         register_stdlib_class(classes, name, &[], &[]);
@@ -1767,6 +2022,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         .get_mut(&ClassId(Symbol::from("File")))
         .expect("File registered above")
         .parent = Some(ClassId(Symbol::from("IO")));
+    // Not under File: a Tempfile delegates to one, and `is_a?(File)` is false.
+    register_stdlib_class(classes, "Tempfile", &[
+        ("new", class("Tempfile")), ("create", Ty::Untyped), ("open", Ty::Untyped),
+    ], &[
+        ("path", Ty::Str), ("to_path", Ty::Str),
+        ("size", Ty::Int), ("length", Ty::Int),
+        ("read", Ty::Str), ("write", Ty::Int),
+        ("puts", Ty::Nil), ("print", Ty::Nil), ("<<", Ty::Untyped),
+        ("rewind", Ty::Int), ("flush", Ty::Untyped), ("binmode", Ty::Untyped),
+        ("close", Ty::Nil), ("close!", Ty::Nil), ("closed?", Ty::Bool),
+        ("unlink", Ty::Untyped), ("delete", Ty::Untyped),
+        ("open", Ty::Untyped), ("fileno", Ty::Int),
+    ]);
     // `require "pty"`. `PTY.spawn`'s return is a send special case: its
     // block form answers nil; block yields are typed in `block_params_for`.
     register_stdlib_class(classes, "PTY", &[], &[]);
@@ -1844,7 +2112,21 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("key=", Ty::Str), ("iv=", Ty::Str), ("auth_tag=", Ty::Str), ("auth_data=", Ty::Str),
     ]);
     register_stdlib_class(classes, "OpenSSL::PKey", &[("read", Ty::Untyped), ("new_raw_private_key", class("OpenSSL::PKey::PKey"))], &[]);
-    register_stdlib_class(classes, "OpenSSL::PKey::PKey", &[], &[("sign", Ty::Str)]);
+    register_stdlib_class(classes, "OpenSSL::PKey::PKey", &[], &[("sign", Ty::Str), ("verify", Ty::Bool)]);
+    register_stdlib_class(
+        classes,
+        "OpenSSL::PKey::RSA",
+        &[("new", Ty::SelfInstance), ("generate", Ty::SelfInstance), ("create", Ty::SelfInstance)],
+        &[
+            ("sign", Ty::Str), ("verify", Ty::Bool), ("public_key", class("OpenSSL::PKey::RSA")),
+            ("private?", Ty::Bool), ("public?", Ty::Bool), ("to_der", Ty::Str), ("to_pem", Ty::Str),
+        ],
+    );
+    classes.get_mut(&ClassId(Symbol::from("OpenSSL::PKey::RSA"))).unwrap().parent =
+        Some(ClassId(Symbol::from("OpenSSL::PKey::PKey")));
+    register_stdlib_class(classes, "OpenSSL::X509::Certificate", &[("new", Ty::SelfInstance)], &[
+        ("public_key", class("OpenSSL::PKey::PKey")), ("to_der", Ty::Str), ("to_pem", Ty::Str),
+    ]);
     register_stdlib_class(classes, "OpenSSL::PKey::EC", &[("generate", Ty::Untyped)], &[
         ("private?", Ty::Bool), ("group", class("OpenSSL::PKey::EC::Group")),
         ("public_to_der", Ty::Str), ("private_to_der", Ty::Str), ("private_to_pem", Ty::Str),
@@ -1925,13 +2207,46 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             .entry(Symbol::from("loaded_specs"))
             .or_insert(Ty::Hash { key: std::sync::Arc::new(Ty::Str), value: std::sync::Arc::new(Ty::Untyped) });
     }
+    // `require "rubygems/package"`: RubyGems' built-in tar writer/reader (`Gem::Package::TarWriter`,
+    // `Gem::Package::TarReader`) shipped with Ruby's default rubygems library.
+    {
+        let pkg = classes.entry(ClassId(Symbol::from("Gem::Package"))).or_default();
+        pkg.is_module = true;
+        register_stdlib_class(classes, "Gem::Package::TarWriter", &[("new", Ty::SelfInstance)], &[
+            ("add_file", Ty::SelfInstance),
+            ("add_file_simple", Ty::SelfInstance),
+            ("mkdir", Ty::SelfInstance),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+            ("flush", Ty::Nil),
+        ]);
+        register_stdlib_class(classes, "Gem::Package::TarReader::Entry", &[], &[
+            ("full_name", Ty::Str),
+            ("read", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+            ("file?", Ty::Bool),
+            ("directory?", Ty::Bool),
+            ("symlink?", Ty::Bool),
+            ("size", Ty::Int),
+            ("header", Ty::Untyped),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+        register_stdlib_class(classes, "Gem::Package::TarReader", &[("new", Ty::SelfInstance)], &[
+            ("each", Ty::SelfInstance),
+            ("each_entry", Ty::SelfInstance),
+            ("rewind", Ty::Nil),
+            ("close", Ty::Nil),
+            ("closed?", Ty::Bool),
+        ]);
+    }
     // Ruby's exact fraction (tzinfo's Timestamp keeps its sub-second as one); CRuby and spinel both carry it.
     {
         let rational = || Ty::Class { id: ClassId(Symbol::from("Rational")), args: vec![].into() };
         register_stdlib_class(classes, "Rational", &[], &[
             ("numerator", Ty::Int), ("denominator", Ty::Int),
-            ("to_i", Ty::Int), ("to_f", Ty::Float), ("to_r", rational()), ("to_s", Ty::Str), ("inspect", Ty::Str),
-            ("+", rational()), ("-", rational()), ("*", rational()), ("/", rational()), ("abs", rational()),
+            ("to_i", Ty::Int), ("to_f", Ty::Float), ("to_r", rational()), ("rationalize", rational()), ("to_s", Ty::Str), ("inspect", Ty::Str),
+            ("+", rational()), ("-", rational()), ("*", rational()), ("/", rational()), ("**", rational()), ("%", rational()),
+            ("-@", rational()), ("+@", rational()), ("abs", rational()),
             ("<", Ty::Bool), ("<=", Ty::Bool), (">", Ty::Bool), (">=", Ty::Bool), ("==", Ty::Bool),
             ("<=>", Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() }),
             ("zero?", Ty::Bool), ("negative?", Ty::Bool), ("positive?", Ty::Bool),
@@ -2001,6 +2316,15 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("capture3", Ty::Tuple { elems: vec![Ty::Str, Ty::Str, Ty::Untyped].into() }),
     ], &[]);
     register_stdlib_class(classes, "Find", &[("find", Ty::Untyped), ("prune", Ty::Bottom)], &[]);
+    register_stdlib_class(classes, "Prism", &[
+        ("parse", Ty::Untyped),
+        ("parse_file", Ty::Untyped),
+        ("lex", Ty::Untyped),
+        ("lex_file", Ty::Untyped),
+    ], &[]);
+    for name in ["Prism::ParseResult", "Prism::Node"] {
+        register_stdlib_class(classes, name, &[], &[]);
+    }
     for (class, method) in BUILTIN_BLOCK_VALUE_METHODS {
         classes
             .entry(ClassId(Symbol::from(*class)))
@@ -2124,7 +2448,10 @@ fn register_application_surface(rails_cls: &mut ClassInfo, classes: &mut HashMap
     rails_cls.class_methods.insert(Symbol::from("application"), class("Rails::Application"));
     rails_cls.class_methods.insert(Symbol::from("configuration"), config.clone());
     register_stdlib_class(classes, "Rails::Application", &[], &[("config", config), ("secret_key_base", Ty::Str)]);
-    register_stdlib_class(classes, "Rails::FrameworkConfig", &[], &[("action_dispatch", class("Rails::ActionDispatchOptions"))]);
+    register_stdlib_class(classes, "Rails::FrameworkConfig", &[], &[
+        ("action_dispatch", class("Rails::ActionDispatchOptions")),
+        ("enable_reloading", Ty::Bool),
+    ]);
     for name in OPEN_FRAMEWORK_RECEIVERS {
         classes.entry(ClassId(Symbol::from(*name))).or_default().open = true;
     }

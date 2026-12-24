@@ -14,10 +14,14 @@ explain what each kind of evidence proves.
 | Lowering | Owning regression suite; inspect the lowered shape with `dump_ir` |
 | Ruby emission | `tests/lowered_ruby_emit.rs`; emitted execution for semantics |
 | Framework Ruby | `tests/runtime_ruby_unit.rs`, `tests/runtime_src_integration.rs`, selected `framework_tests_<target>` |
+| Runtime behavior a gem defines (Active Support, ...) | [`scripts/upstream-suite`](upstream-suites.md): the gem's own tests |
 | New supported construct (removed error) | `tests/emit_and_run.rs`: zero errors **and** correct emitted Ruby execution |
 | A target's emitted project | `<target>_toolchain` with `--ignored`; comparison against Rails when behavior changes |
 | CI implementation | The owning [CI contract tests](../ci/README.md#changing-ci) |
 | Documentation references | `tests/docs_references.rs` |
+
+Before a slow executed test, [`--audit`](debugging.md#find-calls-the-emitted-ruby-cannot-answer)
+lists calls the emitted Ruby cannot answer, by reading it.
 
 A diagnostic-count test does not prove runtime support. Fixture lanes cannot
 exercise constructs absent from their inputs; add a targeted emitted regression.

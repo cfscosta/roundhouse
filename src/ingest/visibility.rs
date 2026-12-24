@@ -30,6 +30,8 @@ pub(super) struct Visibility {
     known: HashMap<(bool, String), Vec<usize>>,
     changed: HashSet<(bool, String)>,
     accessors: HashSet<(bool, String)>,
+    /// Instance methods a `module_function :name` has copied to the class side.
+    copied: HashSet<String>,
     defaults: HashMap<usize, MethodVisibility>,
     inherited: Vec<(bool, String, usize)>,
     /// Walking a concern's `ClassMethods` carrier, whose body is the
@@ -259,6 +261,30 @@ pub(super) fn conditional_accessor<'pr>(stmt: &Node<'pr>) -> Option<CallNode<'pr
 /// (`if defined?(Rails::Console)`), which the emitted app never runs.
 pub(super) fn console_only_node(node: &Node<'_>) -> bool {
     console_only(node)
+}
+
+/// `CONST = expr..\n\nprivate` (or `protected`/`public` with no args):
+/// because Ruby's `..`/`...` continues across newlines, Prism parses the
+/// following bare visibility keyword as the range's end expression. At run
+/// time `Module#private` / `protected` / `public` with no arguments returns
+/// `nil` (yielding an endless range) and updates the lexical default visibility.
+pub(super) fn endless_range_bare_marker<'pr>(
+    node: &Node<'pr>,
+) -> Option<(Option<Node<'pr>>, bool, MethodVisibility)> {
+    let cw = node.as_constant_write_node()?;
+    let range = cw.value().as_range_node()?;
+    let right = range.right()?;
+    let call = right.as_call_node()?;
+    if call.receiver().is_some() || call.arguments().is_some() || call.block().is_some() {
+        return None;
+    }
+    let visibility = match constant_id_str(&call.name()) {
+        "private" => MethodVisibility::Private,
+        "protected" => MethodVisibility::Protected,
+        "public" => MethodVisibility::Public,
+        _ => return None,
+    };
+    Some((range.left(), range.is_exclude_end(), visibility))
 }
 
 pub(super) fn marker(call: &CallNode<'_>) -> bool {
@@ -760,20 +786,16 @@ impl Visibility {
             matches!((self.alternatives.get(&a), self.alternatives.get(&b)), (Some((sa, ba)), Some((sb, bb))) if sa == sb && ba != bb)
         };
         if let Some(previous) = self.known.get(&key).filter(|previous| !previous.iter().all(|p| alternative(*p, offset))) {
-            // A repeated ordinary constructor has the same implicit
-            // visibility on every definition. Keep the pre-existing duplicate
-            // bodies so semantic consumers (e.g. Alba's evidence gate) can
-            // reject them; a visibility marker still makes them ambiguous.
-            let implicit = if !class_side && PRIVATE_HOOKS.contains(&name.as_str()) {
-                MethodVisibility::Private
-            } else {
-                MethodVisibility::Public
-            };
+            // A redefinition under the visibility every earlier definition
+            // has (two `def`s below one `private`) is the same method
+            // replaced: each `def` takes the visibility in effect where it
+            // is, so they agree. Keep the pre-existing duplicate bodies so
+            // semantic consumers (e.g. Alba's evidence gate) can reject them;
+            // a named marker or a different visibility is still ambiguous.
             if self.changed.contains(&key)
-                || visibility != implicit
                 || previous
                     .iter()
-                    .any(|p| self.values[&(*p, name.clone())] != implicit)
+                    .any(|p| self.values[&(*p, name.clone())] != visibility)
             {
                 return Err(Self::unsupported(
                     file,
@@ -1224,6 +1246,11 @@ impl Visibility {
                 let name = constant_id_str(&def.name()).to_string();
                 let side = class_side || def.receiver().is_some();
                 let key = (side, name.clone());
+                // `module_function :name` copied the definition so far: a later `def` replaces the instance
+                // method alone, but the library walk promotes every `def` of the name.
+                if !side && self.copied.contains(&name) {
+                    return Err(Self::unsupported(file, format!("ambiguous visibility for redefined method `{name}`")));
+                }
                 // The established attr-reader → custom-def override is
                 // unambiguous, unlike multiple source defs around markers.
                 if self.accessors.remove(&key) && !self.changed.contains(&key) {
@@ -1289,6 +1316,16 @@ impl Visibility {
                 continue;
             }
             let Some(call) = node.as_call_node() else {
+                if let Some((left, _, visibility)) = endless_range_bare_marker(node) {
+                    if let Some(left) = left {
+                        Self::reject_dynamic_declarations(&left, file)?;
+                    }
+                    default = visibility;
+                    if !class_side {
+                        module_function = false;
+                    }
+                    continue;
+                }
                 // `X = Data.define(:a) do def … end` defines X's methods,
                 // not this body's; `library_class::data_block_classes`
                 // gives them a class of their own.
@@ -1329,6 +1366,9 @@ impl Visibility {
                         let Some(copied) = symbol_or_string_value(&arg) else {
                             continue;
                         };
+                        if self.known.contains_key(&(false, copied.clone())) {
+                            self.copied.insert(copied.clone());
+                        }
                         if self.known.contains_key(&(false, copied.clone()))
                             && !self.known.contains_key(&(true, copied.clone()))
                         {

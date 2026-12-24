@@ -234,7 +234,7 @@ fn forward_attrs_to_base(m: &mut MethodDef) {
         return;
     }
     fn walk(e: &mut Expr) {
-        if let ExprNode::Super { args: Some(args) } = &mut *e.node {
+        if let ExprNode::Super { args: Some(args), .. } = &mut *e.node {
             if args.is_empty() {
                 args.push(var("attrs"));
                 return;
@@ -278,7 +278,7 @@ fn includes_active_model_model(model: &crate::dialect::Model) -> bool {
             && args.iter().any(|a| matches!(&*a.node,
                 ExprNode::Const { path } if path.len() == 2
                     && path[0].as_str() == "ActiveModel"
-                    && path[1].as_str() == "Model"))
+                    && crate::dialect::ACTIVE_MODEL_CONSTRUCTOR.contains(&path[1].as_str())))
     })
 }
 

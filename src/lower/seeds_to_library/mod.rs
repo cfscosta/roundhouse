@@ -82,7 +82,7 @@ pub fn rewrite_assoc_create(expr: &Expr) -> Expr {
 }
 
 pub fn rewrite_assoc_create_with_models(expr: &Expr, models: &[crate::dialect::Model]) -> Expr {
-    crate::lower::controller_to_library::util::map_expr(expr, &|e| assoc_create_rewrite(e, models, false))
+    crate::lower::controller_to_library::util::map_expr(expr, &|e| assoc_create_rewrite(e, models, false, false))
 }
 
 /// In-place twin. Returns whether any node changed so the test
@@ -100,8 +100,17 @@ pub fn rewrite_assoc_create_with_models_in_place(
     models: &[crate::dialect::Model],
     owner_objects: bool,
 ) -> bool {
+    rewrite_assoc_create_with_models_in_place_opts(expr, models, owner_objects, false)
+}
+
+pub fn rewrite_assoc_create_with_models_in_place_opts(
+    expr: &mut Expr,
+    models: &[crate::dialect::Model],
+    owner_objects: bool,
+    keep_scoped_creates: bool,
+) -> bool {
     crate::lower::controller_to_library::util::map_expr_mut(expr, &|e| {
-        assoc_create_rewrite(e, models, owner_objects)
+        assoc_create_rewrite(e, models, owner_objects, keep_scoped_creates)
     })
 }
 
@@ -109,6 +118,7 @@ fn assoc_create_rewrite(
     e: &Expr,
     models: &[crate::dialect::Model],
     owner_objects: bool,
+    keep_scoped_creates: bool,
 ) -> Option<Expr> {
     // (target class, declared foreign key, owner column it matches).
     // The key and column are the declaration's own: a `foreign_key:` or
@@ -164,6 +174,21 @@ fn assoc_create_rewrite(
         _ => return None,
     };
     let declared = declared_target(&parent_class, assoc_method.as_str());
+    if keep_scoped_creates
+        && matches!(outer_method_str, "create" | "create!")
+        && declared.is_some()
+        && models.iter().find(|m| m.name.0.as_str() == parent_class).is_some_and(|m| {
+            m.associations().any(|a| {
+                matches!(
+                    a,
+                    crate::dialect::Association::HasMany { name, through: None, scope: Some(scope), .. }
+                        if name == assoc_method && scope_may_set_attributes(scope)
+                )
+            })
+        })
+    {
+        return None;
+    }
     // The name-derived fallback below guesses an undeclared association
     // of a MODEL. A parent that is no model (a test class's own helper,
     // `saved_search_class.create!(..)` with `saved_search_class`
@@ -172,15 +197,63 @@ fn assoc_create_rewrite(
     // exist (`::SavedSearchClass`). Only a caller that passes the models
     // can tell: `rewrite_assoc_create` (the seeds) passes none and keeps
     // the guess.
-    if declared.is_none() && !models.is_empty() && !models.iter().any(|m| m.name.0.as_str() == parent_class) {
-        return None;
+    if declared.is_none() && !models.is_empty() {
+        let Some(parent_model) = models.iter().find(|m| m.name.0.as_str() == parent_class) else {
+            return None;
+        };
+        let guessed = crate::naming::singularize_camelize(assoc_method.as_str());
+        if !models.iter().any(|m| m.name.0.as_str() == guessed)
+            || parent_model.methods().any(|m| {
+                m.name == *assoc_method && m.receiver == crate::dialect::MethodReceiver::Instance
+            })
+            || parent_model.associations().any(|a| {
+                matches!(
+                    a,
+                    crate::dialect::Association::BelongsTo { name, .. }
+                        | crate::dialect::Association::HasOne { name, .. }
+                        if name == assoc_method
+                )
+            })
+        {
+            return None;
+        }
     }
     let inverse = if owner_objects {
         models.iter().find(|m| m.name.0.as_str() == parent_class).and_then(|owner| {
             owner
                 .associations()
                 .find(|a| matches!(a, crate::dialect::Association::HasMany { name, .. } if name == assoc_method))
-                .and_then(|a| crate::lower::scope_chain::automatic_inverse(models, owner, a))
+                .and_then(|a| {
+                    if let crate::dialect::Association::HasMany {
+                        target,
+                        foreign_key,
+                        through: None,
+                        as_interface: None,
+                        inverse_of: Some(inv),
+                        ..
+                    } = a
+                    {
+                        if a.owner_key().as_str() == "id"
+                            && models.iter().find(|tm| &tm.name == target).is_some_and(|tm| {
+                                tm.associations().any(|ta| {
+                                    matches!(
+                                        ta,
+                                        crate::dialect::Association::BelongsTo {
+                                            name: bt,
+                                            foreign_key: bt_fk,
+                                            polymorphic: false,
+                                            primary_key: None,
+                                            ..
+                                        } if bt == inv && bt_fk == foreign_key
+                                    )
+                                })
+                            })
+                        {
+                            return Some(inv.clone());
+                        }
+                    }
+                    crate::lower::scope_chain::automatic_inverse(models, owner, a)
+                })
         })
     } else {
         None
@@ -271,5 +344,51 @@ fn assoc_create_rewrite(
             parenthesized: true,
         },
     ))
+}
+
+/// Returns `true` when a `has_many` scope lambda may constrain attributes
+/// (e.g. `where(published: true)` or a named scope), and `false` when it only
+/// chains ordering/preloading/selection modifiers that do not inject defaults
+/// into `create`/`create!`.
+fn scope_may_set_attributes(scope: &Expr) -> bool {
+    fn walk(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv, method, args, block, .. } => {
+                let non_constraining = matches!(
+                    method.as_str(),
+                    "order"
+                        | "reorder"
+                        | "reverse_order"
+                        | "includes"
+                        | "preload"
+                        | "eager_load"
+                        | "distinct"
+                        | "limit"
+                        | "offset"
+                        | "select"
+                );
+                if !non_constraining {
+                    return true;
+                }
+                if recv.as_ref().is_some_and(walk) {
+                    return true;
+                }
+                if args.iter().any(walk) {
+                    return true;
+                }
+                block.as_ref().is_some_and(walk)
+            }
+            _ => {
+                let mut found = false;
+                e.node.for_each_child(&mut |c| {
+                    if !found && walk(c) {
+                        found = true;
+                    }
+                });
+                found
+            }
+        }
+    }
+    walk(scope)
 }
 

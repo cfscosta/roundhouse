@@ -134,6 +134,12 @@ module Main
         request[:method] = override
       end
     end
+    # Not the parsed request alone, whose verb parse_request may have overridden already: the controller's request reads
+    # the env's, as after Rack::MethodOverride.
+    if env["REQUEST_METHOD"] == "POST" && request[:method] != "POST"
+      env["rack.methodoverride.original_method"] = "POST"
+      env["REQUEST_METHOD"] = request[:method]
+    end
     # Infer the response format while retaining the full request path.
     # Router.match owns suffix matching and the literal-path fallback;
     # stripping here would make an explicit `/feed.json` route unreachable.
@@ -332,6 +338,18 @@ module Main
     # controller sees.
     env["RAW_POST_DATA"] = request.fetch(:raw_body, "")
     controller.request = ActionDispatch::Request.new(env.to_h, merged)
+    req_ext = explicit_format.empty? && !matched.req_format.nil? ? matched.req_format.to_s : explicit_format
+    controller.request.format = req_ext unless req_ext.empty?
+    if explicit_format.empty? && matched.req_format.nil? &&
+       controller.respond_to?(:request_format) && controller.respond_to?(:request_format=) &&
+       controller.request_format == :html
+      first_accepted = controller.accepted_format_names.first
+      controller.request_format = :json if first_accepted == "json"
+      controller.request_format = :turbo_stream if first_accepted == "turbo_stream"
+      controller.request_format = :rss if first_accepted == "rss"
+      controller.request_format = :xml if first_accepted == "xml"
+      controller.request_format = :js if first_accepted == "js"
+    end
     # Not read back from the controller: Devise's FailureApp delegates `flash` to the request.
     controller.request.flash = flash
     # The env's own request, which a gem's `ActionDispatch::Request.new(env)` is (`Request.for_env`).
@@ -345,16 +363,22 @@ module Main
     # no controller context (see ActionController::Current).
     ActionController::Current.request = controller.request
     # Park the controller too: the CSRF token generator (overlay
-    # form_authenticity_token) reads the live session through it.
+    # form_authenticity_token) and helper context readers (`action_name`,
+    # `controller_path`, `cookies`) read the live controller through it.
     ActionController::Current.controller = controller
+    controller.assign_action_name(matched.action)
 
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
       processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
+      action_exception = nil
       begin
         controller.process_action(matched.action)
+      rescue Exception => ex
+        action_exception = ex
+        raise
       ensure
-        ActiveSupport::Notifications.process_action(controller.class.name, matched.action.to_s, processing) unless processing == 0.0
+        ActiveSupport::Notifications.process_action(controller.class.name, matched.action.to_s, processing, controller, action_exception) unless processing == 0.0
       end
     rescue ActiveRecord::RecordNotFound, ActionController::RoutingError, AbstractController::ActionNotFound
       # The routed format (extension, route default) is the `format`
@@ -363,6 +387,9 @@ module Main
       return not_found_response(format_param, request_path, request, env)
     rescue ActionController::ParameterMissing, ActionController::BadRequest,
            ActionDispatch::Http::Parameters::ParseError => error
+      # Rails 8 `params.expect!` raises `ExpectedParameterMissing < ParameterMissing`,
+      # which is intentionally excluded from the default 400 rescue_responses mapping.
+      raise if Kernel.instance_method(:is_a?).bind_call(error, ActionController::ExpectedParameterMissing)
       # The app's handlers have already run. Rails' rescue_responses map
       # an unhandled ParseError to :bad_request by its exact class name;
       # an application subclass has no default mapping.
@@ -376,7 +403,9 @@ module Main
       # Rails' rescue_responses answer :not_acceptable, and
       # PublicExceptions renders the status page in the requested format.
       return [406, controller.unacceptable_body, controller.unacceptable_content_type, nil, {}, {}, {}, {}, {}]
-    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken
+    rescue ActiveRecord::StaleObjectError
+      return [409, "<h1>409 Conflict</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+    rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved, ActionController::InvalidAuthenticityToken, ActionController::InvalidCrossOriginRequest
       # Not a 500: Rails' rescue_responses answer these with 422.
       return [422, "<h1>422 Unprocessable Content</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     rescue ActionController::UnknownFormat
@@ -471,16 +500,17 @@ module Main
       # keeps that type: the default is only the default. Same rule
       # the spinel dispatcher applies.
       # Not read back from the controller: a controller may answer `request_format` itself (Devise's FailureApp), as the spinel twin takes the dispatch's.
+      res_body = controller.respond_to?(:__rh_response_body) ? controller.__rh_response_body : controller.body
       if request_format == :json ||
          request_format == :turbo_stream ||
          controller.content_type != "text/html; charset=utf-8"
-        [controller.status, controller.body,
+        [controller.status, res_body,
          controller.content_type, controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       elsif request_format == :rss
-        [controller.status, controller.body,
+        [controller.status, res_body,
          "application/rss+xml; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       else
-        [controller.status, controller.body,
+        [controller.status, res_body,
          "text/html; charset=utf-8", controller.location, out_cookies, extra_headers, secure_cookies, samesite_cookies, httponly_cookies, expires_cookies]
       end
     end
@@ -492,11 +522,16 @@ module Main
   # byte-for-byte what the prior `run` produced (same `write_response`
   # call), so those tests are unaffected by the refactor.
   def self.run(env, stdin, stdout)
+    prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
     status, body, content_type, location, set_cookies, extra_headers = dispatch_core(env, stdin)
     CgiIo.write_response(stdout, status, body,
       content_type: content_type, location: location, set_cookies: set_cookies,
       extra_headers: extra_headers)
     nil
+  ensure
+    Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 
   # Rack entry point — the Puma serving path (config.ru). Returns a
@@ -514,6 +549,8 @@ module Main
   # response the middleware answers itself (rack-attack's 429) carries
   # X-Request-Id and X-Runtime as in Rails.
   def self.run_rack(env)
+    prev_executor_depth = Thread.current[:__rh_executor_depth] || 0
+    Thread.current[:__rh_executor_depth] = prev_executor_depth + 1
     started = ActionDispatch::Runtime.clock_time
     env["action_dispatch.request_id"] = ActionDispatch::RequestId.make(env["HTTP_X_REQUEST_ID"].to_s)
     # Not restored in dispatch_core alone: Rails' session middleware sits above Warden's, which reads `rack.session`.
@@ -526,6 +563,9 @@ module Main
     headers["x-request-id"] = env["action_dispatch.request_id"].to_s
     headers["x-runtime"] = ActionDispatch::Runtime.header_value(started) unless headers.key?("x-runtime")
     [status, headers, body]
+  ensure
+    Thread.current[:__rh_executor_depth] = prev_executor_depth
+    ActiveSupport.reset_current_attributes! if prev_executor_depth == 0
   end
 
   # SIGNED — see the spinel main.rb twin: `roundhouse.session.in` is the
@@ -624,13 +664,15 @@ module Main
       else
         ss = (samesite_cookies && samesite_cookies[name]).to_s
         ss = "Lax" if ss.empty?
+        # One String per cookie, each attribute appended to it: a new line per
+        # attribute cost five or six (two cookies on each signed-in Campfire page).
         line = "#{name}=#{CgiIo.url_encode(val.to_s)}; Path=/"
         # Default HttpOnly. The session cookie is not in the map.
         # An explicit httponly: false records false and is omitted.
-        line = line + "; HttpOnly" unless httponly_cookies && httponly_cookies.key?(name) && !httponly_cookies[name]
-        line = line + "; SameSite=#{ss}"
-        line = line + "; Expires=#{expires_cookies[name]}" if expires_cookies && expires_cookies.key?(name)
-        line = line + "; Secure" if https || (secure_cookies && secure_cookies[name]) || ss == "None"
+        line << "; HttpOnly" unless httponly_cookies && httponly_cookies.key?(name) && !httponly_cookies[name]
+        line << "; SameSite=" << ss
+        line << "; Expires=#{expires_cookies[name]}" if expires_cookies && expires_cookies.key?(name)
+        line << "; Secure" if https || (secure_cookies && secure_cookies[name]) || ss == "None"
         line
       end
     end

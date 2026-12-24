@@ -88,6 +88,11 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
     for lc in &mut app.library_classes {
         // An STI subclass is a library class whose parent IS a model.
         if !lc.parent.as_ref().is_some_and(|p| models.contains(p)) {
+            // Not left to the constructor it inherits, which stamps its parent's name (#2261).
+            if sti.contains(&lc.name) {
+                let parent = lc.parent.clone();
+                synthesize_initialize(lc, true, parent.as_ref(), &[]);
+            }
             continue;
         }
         let mut folds: Vec<(&'static str, Vec<Symbol>)> = Vec::new();
@@ -129,7 +134,7 @@ pub fn apply_sti_subclass_callbacks(app: &mut App) {
             last.retain(|(n, _)| *n != name);
             last.push((name, default));
         }
-        synthesize_initialize(lc, sti.contains(&lc.name), &last);
+        synthesize_initialize(lc, sti.contains(&lc.name), None, &last);
     }
 }
 
@@ -229,9 +234,12 @@ fn folded(call: &Expr) -> Option<(&'static str, Vec<Symbol>)> {
 /// has already assigned them by the time this line runs, and the guard
 /// is what recovers that order.
 ///
+/// `stamped` is the STI subclass this one extends, whose own constructor has written its name by then: that name counts
+/// as unset too, unless `attrs` names a type.
+///
 /// Declines when the subclass writes its own `initialize` — a
 /// hand-written constructor is somebody else's contract.
-fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, defaults: &[(Symbol, Expr)]) {
+fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool, stamped: Option<&ClassId>, defaults: &[(Symbol, Expr)]) {
     if (!stamp_type && defaults.is_empty()) || lc.methods.iter().any(|m| m.name.as_str() == "initialize") {
         return;
     }
@@ -278,7 +286,22 @@ fn synthesize_initialize(lc: &mut crate::dialect::LibraryClass, stamp_type: bool
     let send = |recv: Expr, method: &str, args: Vec<Expr>| {
         syn(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized: true })
     };
-    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]) })];
+    let or = |left: Expr, right: Expr| {
+        syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: crate::expr::BoolOpSurface::default(), left, right })
+    };
+    let and = |left: Expr, right: Expr| {
+        syn(ExprNode::BoolOp { op: crate::expr::BoolOpKind::And, surface: crate::expr::BoolOpSurface::default(), left, right })
+    };
+    let unset = match stamped {
+        None => unset,
+        Some(parent) => {
+            let is_parents = send(read_type(), "==", vec![syn(ExprNode::Lit { value: Literal::Str { value: parent.0.as_str().to_string() } })]);
+            let given = |key: Literal| send(send(attrs_ref(), "key?", vec![syn(ExprNode::Lit { value: key })]), "!", vec![]);
+            let not_given = and(given(Literal::Sym { value: Symbol::from("type") }), given(Literal::Str { value: "type".to_string() }));
+            or(unset, and(is_parents, not_given))
+        }
+    };
+    let mut exprs = vec![syn(ExprNode::Super { args: Some(vec![attrs_ref()]), block: None })];
     if stamp_type {
         exprs.push(syn(ExprNode::If {
             cond: unset,
@@ -404,7 +427,7 @@ fn chain_parent(lc: &mut crate::dialect::LibraryClass, reversed: bool, parent_de
             continue;
         }
         let span = crate::span::Span::synthetic();
-        let call = Expr::new(span, ExprNode::Super { args: Some(Vec::new()) });
+        let call = Expr::new(span, ExprNode::Super { args: Some(Vec::new()), block: None });
         let mut stmts = match &*method.body.node {
             ExprNode::Seq { exprs } => exprs.clone(),
             _ => vec![method.body.clone()],

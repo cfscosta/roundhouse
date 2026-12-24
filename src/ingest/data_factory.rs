@@ -1,6 +1,6 @@
 use ruby_prism::{CallNode, Node};
 
-use crate::dialect::{LibraryClass, LibraryClassOrigin};
+use crate::dialect::{LibraryClass, LibraryClassOrigin, MethodReceiver};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{ClassId, Symbol};
 
@@ -27,8 +27,12 @@ pub(super) fn declaration<'pr>(node: &Node<'pr>) -> Option<CallNode<'pr>> {
         .any(|statement| {
             visibility::definition(statement).is_some()
                 || statement
+                    .as_singleton_class_node()
+                    .is_some_and(|sc| sc.expression().as_self_node().is_some())
+                || statement
                     .as_call_node()
                     .is_some_and(|call| visibility::marker(&call) || constant_include(&call).is_some())
+                || super::define_method_loop::defining_loop_shape(statement)
         })
         .then_some(call)
 }
@@ -98,20 +102,40 @@ pub(super) fn unread_class_parameter(block: &ruby_prism::BlockNode<'_>) -> bool 
     !reads.1
 }
 
+/// A constant a `Data.define` block writes, with the factory constant it
+/// belongs ahead of: `(factory, name, value)`.
+pub(super) type BlockConstant = (Symbol, Symbol, Expr);
+
 /// Lift direct custom factory constants from an owner's body into library classes.
 /// Preserve instance and `self` methods, keyword formals, and instance visibility;
 /// reject block parameters and other statements instead of discarding them.
+///
+/// A constant the block writes (`PATH_RE = /…/`) is the owner's, not the
+/// factory's: the block is a closure, so its constant writes go to the
+/// lexical scope, the module or class around `X = Data.define`. They come
+/// back separately, for the owner's constants.
 pub(super) fn collect(
     body: Option<Node<'_>>,
     owner: &ClassId,
     file: &str,
-) -> IngestResult<Vec<LibraryClass>> {
+) -> IngestResult<(Vec<LibraryClass>, Vec<BlockConstant>)> {
     let mut factories = Vec::new();
+    let mut constants: Vec<BlockConstant> = Vec::new();
     let Some(body) = body else {
-        return Ok(factories);
+        return Ok((factories, constants));
     };
     let statements = flatten_statements(body);
+    // The block's constants are the owner body's: Ruby resolves `STATES` in
+    // `Data.define(...) do STATES.each { … } end` lexically, from the class
+    // the constant is written in, not from the new Data class.
+    let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(owner, &statements));
     let data_names = statements.iter().filter_map(|stmt| stmt.as_constant_write_node()).filter(|write| write.value().as_call_node().is_some_and(|call| constant_id_str(&call.name()) == "define" && call.receiver().and_then(|recv| constant_path_of(&recv)).is_some_and(|path| path == ["Data"]))).map(|write| constant_id_str(&write.name()).to_string()).collect::<Vec<_>>();
+    // Read from the source: the owner's walk has already taken a Struct or `Class.new` constant out of its list.
+    let owner_names: Vec<String> = statements.iter().filter_map(|stmt| {
+        if let Some(write) = stmt.as_constant_write_node() { return Some(constant_id_str(&write.name()).to_string()); }
+        let path = stmt.as_class_node().map(|class| class.constant_path()).or_else(|| stmt.as_module_node().map(|module| module.constant_path()))?;
+        path.as_constant_read_node().map(|name| constant_id_str(&name.name()).to_string())
+    }).collect();
     for statement in statements {
         if let Some(class) = statement.as_class_node()
             && class.constant_path().as_constant_read_node().is_some_and(|name| data_names.iter().any(|data| data == constant_id_str(&name.name())))
@@ -146,9 +170,15 @@ pub(super) fn collect(
         visibility::validate_data(block.body(), file, &[], &id)?;
         let visibility = Visibility::resolve(Some(&body), file, None)?;
         let mut methods = Vec::new();
+        let mut factory_constants = Vec::new();
         let mut unknown_calls = Vec::new();
         let (mut includes, mut include_spans) = (Vec::new(), Vec::new());
-        for statement in flatten_statements(body) {
+        let block_statements = flatten_statements(body);
+        let named = super::define_method_loop::named_visibility(&block_statements);
+        // A bare `private` before the loop would make its methods private;
+        // that reach into a block's `define_method` is not modeled.
+        let mut bare_marker = false;
+        for statement in block_statements {
             if let Some(def) = visibility::definition(&statement) {
                 if def
                     .receiver()
@@ -162,6 +192,28 @@ pub(super) fn collect(
                 // also apply to singleton methods.
                 visibility.apply(&statement, &mut method);
                 methods.push(method);
+            } else if let Some(sc) = statement.as_singleton_class_node()
+                && sc.expression().as_self_node().is_some()
+            {
+                let Some(sc_body) = sc.body() else { continue };
+                for sc_stmt in flatten_statements(sc_body) {
+                    if let Some(def) = visibility::definition(&sc_stmt) {
+                        if def.receiver().is_some() {
+                            return Err(unsupported());
+                        }
+                        let mut method = ingest_library_method_with_keywords(&def, &id, file, true)?;
+                        method.receiver = crate::dialect::MethodReceiver::Class;
+                        visibility.apply(&sc_stmt, &mut method);
+                        methods.push(method);
+                    } else if !sc_stmt.as_call_node().is_some_and(|call| {
+                        visibility::marker(&call)
+                            && call.receiver().is_none()
+                            && call.block().is_none()
+                            && matches!(constant_id_str(&call.name()), "public" | "protected" | "private")
+                    }) {
+                        return Err(unsupported());
+                    }
+                }
             } else if statement.as_call_node().is_some_and(|call| {
                 call.receiver().is_none() && call.block().is_none()
                     && constant_id_str(&call.name()) == "delegate"
@@ -175,11 +227,18 @@ pub(super) fn collect(
                     .filter_map(|arg| arg.as_assoc_node()).find(|arg| super::util::symbol_or_string_value(&arg.key()).as_deref() == Some("to"))
                     .and_then(|arg| super::util::symbol_or_string_value(&arg.value()));
                 let members = call.arguments().map(|args| args.arguments().iter().filter_map(|arg| super::util::symbol_or_string_value(&arg)).collect::<Vec<_>>()).unwrap_or_default();
-                if !target.as_ref().is_some_and(|target| members.contains(target)) {
+                // Or a method the block writes: like a member, it is the class's own, so the forwarder's bare read finds it.
+                if !target.as_ref().is_some_and(|target| members.contains(target) || written_reader(block.body(), target)) {
                     return Err(IngestError::Unsupported { file: file.into(), message: "Data delegate constant target or non-member target has unverified lexical lookup".into() });
                 }
                 // The shared delegate pass validates options and expands these forwarders.
                 unknown_calls.push(ingest_expr(&statement, file)?);
+            } else if !bare_marker
+                && super::define_method_loop::defining_loop_shape(&statement)
+                && let Some(unrolled) = super::define_method_loop::unroll(&statement, &id, file, MethodReceiver::Instance, &named, false)
+            {
+                // `STATES.each { |state| define_method(:"#{state}?") { … } }`: one `def` per element of the literal constant.
+                methods.extend(unrolled);
             } else if let Some(paths) = statement.as_call_node().and_then(|call| constant_include(&call)) {
                 // `Data.define(:value) { include Name }`: Ruby runs the block on the new class, so the module is its own include.
                 for path in paths {
@@ -190,19 +249,49 @@ pub(super) fn collect(
                 // Rails' `delegate_missing_to :target` (active_support/core_ext/module/delegation.rb): the two
                 // methods it defines. The target read through `self`, not bare: a target named `block` or `args`
                 // would read the method's own parameter.
+                let decl_span = node_span(&statement, file);
                 let source = format!(
                     "class {id}\n  def respond_to_missing?(name, include_private = false)\n    self.{target}.respond_to?(name, include_private) || super\n  end\n\n  def method_missing(method, *args, &block)\n    if self.{target}.respond_to?(method)\n      self.{target}.public_send(method, *args, &block)\n    else\n      super\n    end\n  end\nend\n",
                     id = id.0.as_str(),
                 );
                 let classes = super::library_class::ingest_library_classes(source.as_bytes(), file)?;
-                methods.extend(classes.into_iter().flat_map(|c| c.methods));
+                methods.extend(classes.into_iter().flat_map(|c| c.methods).map(|mut method| {
+                    method.name_span = crate::span::Span {
+                        file: decl_span.file,
+                        start: decl_span.start,
+                        end: decl_span.start,
+                    };
+                    method
+                }));
+            } else if let Some((const_name, value_node)) = statement.as_call_node().and_then(|call| const_set_call(&call)) {
+                let mut value_expr = ingest_expr(&value_node, file)?;
+                if value_expr.span.is_synthetic() {
+                    value_expr.span = node_span(&statement, file);
+                }
+                factory_constants.push((Symbol::from(const_name), value_expr));
+            } else if let Some(write) = statement.as_constant_write_node() {
+                let constant = constant_id_str(&write.name()).to_string();
+                if owner_names.contains(&constant) {
+                    return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` written both in a Data.define block and its owner is not modeled") });
+                }
+                let value = ingest_expr(&write.value(), file)?;
+                // The value moves to the owner's body, where `self`, a bare call or an ivar is another object's.
+                if !super::library_class::data_literal(&value) && !matches!(&*value.node, ExprNode::Lit { .. }) {
+                    return Err(IngestError::Unsupported { file: file.into(), message: format!("constant `{constant}` in a Data.define block is not a literal") });
+                }
+                constants.push((Symbol::from(constant_id_str(&name)), Symbol::from(constant), value));
+            } else if statement.as_call_node().is_some_and(|call| {
+                call.receiver().is_none() && call.block().is_none() && call.arguments().is_none()
+                    && matches!(constant_id_str(&call.name()), "public" | "protected" | "private")
+            }) {
+                bare_marker = true;
             } else if !statement.as_call_node().is_some_and(|call| {
                 visibility::marker(&call)
                     && call.receiver().is_none()
                     && call.block().is_none()
                     && matches!(
                         constant_id_str(&call.name()),
-                        "public" | "protected" | "private"
+                        "public" | "protected" | "private" | "private_class_method"
                     )
             }) {
                 return Err(unsupported());
@@ -218,19 +307,26 @@ pub(super) fn collect(
             parent: Some(ClassId(Symbol::from("Data"))),
             parent_span: node_span(&call.receiver().unwrap(), file),
             includes,
-            include_spans, include_statements: Vec::new(),
+            include_spans, include_statements: Vec::new(), ran: Vec::new(),
             methods,
             class_ivar_initializers: Vec::new(),
             nullable_columns: Vec::new(),
+            unopened_name_segments: Vec::new(),
             origin: Some(LibraryClassOrigin::DataFactory {
                 declaration_span: node_span(&call.as_node(), file),
             }),
-            constants: Vec::new(),
+            constants: factory_constants,
             conditional_definitions: Vec::new(),
             unknown_calls,
         });
     }
-    Ok(factories)
+    Ok((factories, constants))
+}
+
+/// Whether the block writes `def <name>`, an instance method that takes nothing.
+fn written_reader(body: Option<Node<'_>>, name: &str) -> bool {
+    body.map(flatten_statements).unwrap_or_default().iter().filter_map(visibility::definition)
+        .any(|def| def.receiver().is_none() && def.parameters().is_none() && constant_id_str(&def.name()) == name)
 }
 
 /// `include A, B` of constants, with no receiver or block: each path as written.
@@ -241,6 +337,28 @@ fn constant_include(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Vec<String>>>
     let args: Vec<_> = call.arguments()?.arguments().iter().collect();
     (!args.is_empty()).then_some(())?;
     args.iter().map(|arg| constant_path_of(arg)).collect()
+}
+
+/// `const_set(:NAME, value)` (or `const_set("NAME", value)`) inside a
+/// `Data.define(...) do ... end` block: Ruby forbids literal `NAME = ...`
+/// inside a block, so `const_set` is the idiomatic way to declare a
+/// constant on a `Data` value class.
+fn const_set_call<'pr>(call: &ruby_prism::CallNode<'pr>) -> Option<(String, Node<'pr>)> {
+    if call.receiver().is_some() || call.block().is_some() || constant_id_str(&call.name()) != "const_set" {
+        return None;
+    }
+    let mut args = call.arguments()?.arguments().iter();
+    let first = args.next()?;
+    let second = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    let name = super::util::symbol_or_string_value(&first)?;
+    let first_byte = name.as_bytes().first()?;
+    if !first_byte.is_ascii_uppercase() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some((name, second))
 }
 
 /// `delegate_missing_to :account`: a literal Symbol target and nothing else (no `allow_nil:`).

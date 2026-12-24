@@ -40,6 +40,8 @@ module ActiveRecord
     # would otherwise fail campfire AOT.
     def initialize: (Base model, ?bool scoped) -> void
     def apply_default_scope!: () -> nil
+    def apply_relation_scopes!: () -> nil
+    def join_scope_sql: () -> String
     def self.unscoped_tables: () -> Array[String]
     # Rails' current scope (`Relation#scoping`): the innermost scoping
     # relation of the model on this thread; see `relation.rb`.
@@ -58,6 +60,7 @@ module ActiveRecord
         bool none,
         bool opaque,
         String? from,
+        String? from_name,
         bool readonly,
         String lock_clause,
         bool friendly,
@@ -68,6 +71,7 @@ module ActiveRecord
     # Rails' Relation#spawn — copy query state onto a fresh Relation so
     # a scope fork cannot mutate its caller's accumulators.
     def spawn: () -> Relation
+    def _start_lists: () -> nil
     def share_lists: () -> nil
     def unloaded_spawn: () -> Relation
     def own_lists: () -> Relation
@@ -103,6 +107,7 @@ module ActiveRecord
     # In-place steps behind the chain methods (each chain method is
     # `spawn` plus one of these); rest args arrive as one list.
     def where_args!: (Hash[String | Symbol, untyped] | String | nil condition, Array[untyped] args) -> Relation
+    def other_table_conditions?: (String | Symbol key, untyped value) -> bool
 
     # Query ivars the body reads after builders write them. Declared so
     # probes / RBS-seeded typing do not freeze on `initialize`'s `nil`
@@ -114,6 +119,7 @@ module ActiveRecord
     @includes: Array[Symbol | Hash[Symbol, Symbol | EagerFilter]]
 
     @from: String?
+    @from_name: String?
     @ctes: Array[String]
     @shared_wheres: bool
     @shared_joins: bool
@@ -130,6 +136,7 @@ module ActiveRecord
     # Rails NullRelation — `none` / empty IN. Kept across spawn/chain.
     @null: bool
     @none: bool
+    @unsaved_owner: bool
     def unload_records: () -> void
     def null_relation?: () -> bool
     def explicit_none?: () -> bool
@@ -137,12 +144,13 @@ module ActiveRecord
     def hash_has_empty_in?: (Hash[untyped, untyped]) -> bool
     def with_recursive: (Hash[Symbol, Array[Relation]] ctes) -> Relation
     def with_recursive!: (Hash[Symbol, Array[Relation]] ctes) -> Relation
-    def from: (String source) -> Relation
-    def from!: (String source) -> Relation
+    def from: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
+    def from!: (String | Relation source, ?(String | Symbol)? subquery_name) -> Relation
     def cte_prefix: () -> String
     def from_source: () -> String
     def aggregate_column: (String column) -> String
     def from_names_table?: () -> bool
+    def from_contains_join?: () -> bool
     def word_char?: (String char) -> bool
 
     # The association scope (`where_scope`) and what it presets on a
@@ -175,6 +183,8 @@ module ActiveRecord
     def structural_values: () -> Array[Array[String]]
     def push_where: (String sql) -> Relation
     def push_where_cols: (String sql, Array[String] cols, ?bool null_clause) -> Relation
+    def where_columns: () -> Array[Array[String]]
+    def opaque_wheres?: () -> bool
     def pop_where: () -> String?
     def add_condition: (Hash[String | Symbol, untyped] | String | nil condition, Array[untyped] args, bool negate) -> bool
     def order: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation
@@ -193,6 +203,8 @@ module ActiveRecord
     def order_descending?: (String term) -> bool
     def reverse_order_term: (String term) -> String
     def reverse_one_order_term: (String term) -> String
+    def loaded_head: (Array[Base] loaded, Integer n) -> Array[Base]
+    def capped_limit: (Integer? limit, Integer n) -> Integer
     def loaded_tail: (Array[Base] loaded, Integer n) -> Array[Base]
     def loaded_sole_rows: (Array[Base] loaded) -> Array[Base]
     def sole_probe_limit: (Integer? limit) -> Integer
@@ -232,7 +244,13 @@ module ActiveRecord
     def joins: (*(String | Symbol) specs) -> Relation
     def joins_specs!: (String method, Array[String | Symbol] specs) -> Relation
     def joins!: (String | Symbol spec) -> Relation
+    def joins_with_kind!: (String kind, String | Symbol spec) -> Relation
+    def append_join_clauses!: (String frag) -> nil
+    def split_join_clauses: (String frag) -> Array[String]
+    def normalize_join_kind: (String frag) -> String
+    def join_already_present?: (String frag) -> bool
     def join_fragment: (String | Symbol spec) -> String
+    def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation
     # Two methods sharing a name: field args PROJECT columns and keep
@@ -244,7 +262,9 @@ module ActiveRecord
     # same method under Ruby's other name and DOES declare the block
     # shape, so a strict target that needs it has a spelling.
     def select: (*(String | Symbol) specs) -> Relation
+    def append_select_specs!: (Array[String | Symbol] specs) -> Relation
     def select_specs!: (Array[String | Symbol] specs) -> Relation
+    private def format_select_specs: (Array[String | Symbol] specs) -> String
     def reselect: (*(String | Symbol) specs) -> Relation
     def distinct: (?(bool | Symbol | String) value) -> Relation
     def distinct!: (?(bool | Symbol | String) value) -> Relation
@@ -267,6 +287,7 @@ module ActiveRecord
     def merge_reference_names!: (Relation other) -> nil
     def merge: (Relation other) -> Relation
     def merge!: (Relation other) -> Relation
+    def merge_row_selection!: (Relation other) -> nil
     def merge_orders!: (Relation other) -> nil
     def merge_through_scope: (Relation? other) -> Relation
     def qualify_order_term: (String term, String table) -> String
@@ -275,6 +296,11 @@ module ActiveRecord
     def reordering?: () -> bool
     def table_sql: () -> String
     def having_clauses: () -> Array[String]
+    def join_clauses: () -> Array[String]
+    def group_clauses: () -> Array[String]
+    def cte_clauses: () -> Array[String]
+    def distinct_value: () -> bool
+    def select_sql_value: () -> String?
     def unscope: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def unscope!: (?where: Symbol | String | Array[Symbol | String]?) -> Relation
     def unscope_where: () -> Relation
@@ -291,6 +317,7 @@ module ActiveRecord
     def none: () -> Relation
     def none!: () -> Relation
     def reload: () -> Relation
+    def reset: () -> Relation
     def load: () -> Relation
     def load_async: () -> Relation
     # `records` is `untyped`, NOT `Array[untyped]`: the body only stores
@@ -302,6 +329,8 @@ module ActiveRecord
     # seeded `[]` in the constructor and therefore inferred as an int
     # array. Same over-claim as `map`/`collect` below.
     def preloaded: (untyped records, bool loaded) -> Relation
+    def _null_without: (Symbol key) -> Relation
+    def refuse_unsaved_owner: () -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def klass: () -> Class
     def model: () -> Class
@@ -416,10 +445,17 @@ module ActiveRecord
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped
     private def grouped_extreme: (String column, String function) -> Hash[untyped, untyped]
+    private def extreme_cast_column: (String column) -> Symbol?
     private def schema_group_column: (String group) -> Symbol?
-    private def cast_schema_value: (untyped value, Symbol column) -> untyped
+    private def cast_schema_value: (untyped value, Symbol? column) -> untyped
     private def cast_schema_date: (untyped value) -> untyped
     def group_count: () -> Hash[untyped, Integer]
+    private def grouped_key: (Hash[String, untyped] row) -> untyped
+    def group_sum: (String | Symbol expr) -> Hash[untyped, Float]
+    def group_sum_integer: (String | Symbol expr) -> Hash[untyped, Integer]
+    def group_count_of: (String | Symbol column) -> Hash[untyped, Integer]
+    private def grouped_aggregate_sql: (String function, String | Symbol expr) -> String
+    private def grouped_alias: (String function, String | Symbol expr) -> String
     def async_count: (?(Symbol | String)? column) -> Promise
     def empty?: () -> bool
     def any?: () ?{ (Base) -> bool } -> bool
@@ -445,7 +481,7 @@ module ActiveRecord
     def touch_all: (?Symbol? name) -> Integer
     # The WHERE a bulk write takes — a plain clause, or an
     # `IN (SELECT …)` subquery when the scope carries a join.
-    def scoped_write_where: () -> String
+    def scoped_write_where: (bool group_joined) -> String
     # `pluck`/`pick` hand back whatever the COLUMN holds — Integer for an
     # INTEGER column, Float for REAL, String for TEXT, nil for NULL —
     # because they read straight through `select_rows` without a cast.
@@ -470,7 +506,7 @@ module ActiveRecord
     def sql_unquoted: (String name) -> String
     def pick: (*(String | Symbol) cols) -> untyped
     def ids: () -> Array[Integer]
-    def find: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> untyped
+    def find: (?(Integer | Float | String | Array[Integer | Float | String] | nil) id) ?{ (Base) -> untyped } -> untyped
     def find_primary_key: (Integer | Float | String | Array[Integer | Float | String] | nil id) -> (Base | Array[Base])
     def friendly: () -> Relation
     def friendly!: () -> Relation
@@ -507,6 +543,7 @@ module ActiveRecord
     def bound_exists_sql: (Integer n) -> String
     def hash_conditions: (Hash[String | Symbol, untyped] hash) -> String
     def column_predicate: (String col, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
+    def value_predicate: (String col, String qcol, Relation | Array[untyped] | Base | String | Integer | Float | bool | nil val) -> String
     def range_predicate: (String qcol, untyped range) -> String
     def bounds_predicate: (String qcol, Time | Date | String | Integer | Float | nil lower, Time | Date | String | Integer | Float | nil upper, bool exclusive) -> String
     def range_bound_sql: (untyped bound) -> String?
@@ -518,13 +555,14 @@ module ActiveRecord
     def integer_list_predicate: (String qcol, Array[untyped] vals, Integer limit) -> String
     def uuid_query_column?: (String col) -> bool
     def uuid_value_predicate: (String qcol, String | Integer | Float | bool val) -> String
-    def uuid_record_key: (Base record) -> Integer?
+    def record_key: (Base record) -> Integer?
     def uuid_list_predicate: (String qcol, Array[untyped] vals) -> String
     def substitute_binds: (String sql, Array[untyped] args) -> String
     def bound_list: (Array[untyped] vals) -> String
     def substitute_named_binds: (String sql, Hash[Symbol, untyped] binds) -> String
     def bound_text: (untyped value) -> String
     def column_bound_value: (String col, untyped val) -> untyped
+    def boolean_column?: (String col) -> bool
     def integer_column?: (String col) -> bool
     def coded_column?: (String col) -> bool
     def coded_predicate: (String col, String qcol, untyped val) -> String

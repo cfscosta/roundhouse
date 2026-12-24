@@ -85,6 +85,7 @@ module SQL
   # from disk while every log line says it opened the one that was asked for.
   ffi_func :sqlite3_open_v2,           [:str, :ptr, :int, :str],              :int
   ffi_func :sqlite3_close,             [:ptr],                                :int
+  ffi_func :sqlite3_close_v2,          [:ptr],                                :int
   # Online backup — copies one open database over another at the PAGE level.
   # Used to seed an in-memory database from a file: it replaces the whole
   # destination, so schema DDL already run against the empty destination is
@@ -975,11 +976,11 @@ class DbConn
       rescue StandardError
         qc_mark_partial_stale
       end
-      qc_mark_open_stale
+      qc_forget_after_write
       return nil
     end
     qc_complete_partial_replays
-    qc_mark_open_stale
+    qc_forget_after_write
   end
 
   # `sql` past its leading whitespace and block/line comments: the text
@@ -1126,7 +1127,7 @@ class DbConn
   end
 
   def step_checked(ptr)
-    qc_note_write(ptr) if !@qc_cursors.empty?
+    qc_note_write(ptr) if @qc_on || !@qc_cursors.empty?
     rc = SQL.sqlite3_step(ptr)
     return true if rc == SQL::ROW
     return false if rc == SQL::DONE

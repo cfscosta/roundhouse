@@ -101,8 +101,10 @@ fn build_row_class(model_name: &ClassId, table: &Table) -> LibraryClass {
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: super::nullable_column_names(Some(table)),
+        unopened_name_segments: Vec::new(),
         origin: Some(LibraryClassOrigin::ResourceRow {
             resource: resource_sym(model_name),
             fields,

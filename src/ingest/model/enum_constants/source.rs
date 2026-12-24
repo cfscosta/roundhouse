@@ -23,6 +23,7 @@ enum SourceKind {
 
 impl EnumConstants {
     pub(in crate::ingest) fn record(&mut self, source: &[u8], file: &str) {
+        self.column_exceptions.record(source);
         self.collect(source, file, SourceKind::Inputs, false);
     }
 
@@ -44,7 +45,37 @@ impl EnumConstants {
     /// ([`super::super::ConstTaint::scan_boot`]). Its own top-level
     /// `NAME = …` defines a top-level name and taints no other owner's.
     pub(in crate::ingest) fn record_boot(&mut self, source: &[u8], file: &str) {
+        self.column_exceptions.record(source);
         self.collect(source, file, SourceKind::Boot, true);
+    }
+
+    /// The list and Hash constants written without `.freeze`, whatever their owner: what a file read after the models may still change.
+    pub(in crate::ingest) fn unfrozen_list_names(&self) -> crate::det::HashSet<String> {
+        self.owner_consts
+            .values()
+            .flatten()
+            .flat_map(|table| {
+                let lists = table.lists.keys().filter(|name| !table.frozen_lists.contains(*name));
+                lists.chain(table.hash_keys.keys().filter(|name| !table.frozen_hash_keys.contains(*name)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Taints those of `names` this source changes, or lets a variable hold. Not every name it reads that way: a frozen
+    /// list a controller assigns to a local would stop folding for nothing.
+    pub(in crate::ingest) fn record_list_changes(&mut self, source: &[u8], names: &crate::det::HashSet<String>) {
+        let result = prism::parse_silent(source);
+        if result.errors().next().is_some() {
+            return;
+        }
+        let namespaces: crate::det::HashSet<String> =
+            self.values.iter().filter(|(_, value)| matches!(value, EnumConstant::Namespace)).map(|(name, _)| name.clone()).collect();
+        let (tainted, ..) = super::super::ConstTaint::scan_boot(&result.node(), Default::default(), namespaces);
+        for name in tainted.into_iter().filter(|name| names.contains(name)) {
+            self.foreign_key_taint.insert(name.clone());
+            self.foreign_taint.insert(name);
+        }
     }
 
     fn collect(&mut self, source: &[u8], file: &str, kind: SourceKind, silent: bool) {
@@ -57,6 +88,10 @@ impl EnumConstants {
             /// Offsets of the plain `NAME = …` writes at a file's or a
             /// body's top level, the one write a constant may have.
             direct_writes: crate::det::HashSet<usize>,
+            /// Namespaces already recorded before this boot file ran, so a
+            /// brand-new class/module defined by the initializer itself can be
+            /// distinguished from a reopen of an application namespace.
+            preexisting_namespaces: crate::det::HashSet<String>,
         }
         impl Collector<'_, '_> {
             fn scoped(&self, path: String) -> ScopedName {
@@ -251,7 +286,7 @@ impl EnumConstants {
                         || !matches!(self.parents.as_slice(), [.., Node::ClassNode { .. }, Node::StatementsNode { .. }]))
                 {
                     constants
-                        .uncertain_singleton_methods
+                        .uncertain_enum_methods
                         .insert(crate::naming::pluralize_snake(&declaration.column));
                 }
             }
@@ -274,14 +309,31 @@ impl EnumConstants {
                         )
                     });
                 self.constants.record_write(&node, &self.nesting, direct);
-                // A boot source's program-level `NAME = …` defines a
-                // top-level constant: not a write to another owner's.
+                // A boot source's program-level `NAME = …` (or a constant inside a
+                // fresh class/module declared only by the initializer itself, not
+                // reopening an application namespace) defines its own constant:
+                // not a write to another owner's.
                 let boot_top_level = matches!(self.kind, SourceKind::Boot)
                     && self.nesting.is_empty()
                     && self.parents.iter().all(|parent| {
                         matches!(parent, Node::ProgramNode { .. } | Node::StatementsNode { .. })
                     });
-                if (direct || boot_top_level || matches!(self.kind, SourceKind::Mutations)) && node.as_constant_write_node().is_some() {
+                let boot_own_class = matches!(self.kind, SourceKind::Boot)
+                    && !self.nesting.is_empty()
+                    && self.parents.iter().all(|parent| {
+                        matches!(
+                            parent,
+                            Node::ProgramNode { .. }
+                                | Node::StatementsNode { .. }
+                                | Node::ClassNode { .. }
+                                | Node::ModuleNode { .. }
+                        )
+                    })
+                    && self
+                        .nesting
+                        .iter()
+                        .all(|ns| !self.preexisting_namespaces.contains(ns));
+                if (direct || boot_top_level || boot_own_class || matches!(self.kind, SourceKind::Mutations)) && node.as_constant_write_node().is_some() {
                     self.direct_writes.insert(node.location().start_offset());
                 }
                 // `const_set(:X, …)` / `self.send(:remove_const, :X)` in a
@@ -290,6 +342,12 @@ impl EnumConstants {
                     && let Some(call) = node.as_call_node()
                     && call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && super::super::REFLECTION_METHODS.contains(&constant_id_str(&call.name()).as_ref())
+                    && !super::super::send_cannot_reflect(
+                        &call,
+                        in_class_instance_method(&self.parents)
+                            && !call_result_may_be_mutated(&call, &self.parents),
+                    )
+                    && !super::super::eval_block_is_def_only(&call)
                 {
                     // Outside any body the receiver is `main`, whose
                     // `const_get` reaches every owner, as `Object`'s does;
@@ -301,6 +359,9 @@ impl EnumConstants {
                         (None, None) => "Object",
                     };
                     let last = owner.rsplit("::").next().unwrap_or(owner).to_string();
+                    if !super::super::dynamic_dispatch(&call) {
+                        self.constants.reopened.insert(last.clone());
+                    }
                     self.constants.reflected.insert(last);
                 }
                 let path = node
@@ -395,7 +456,8 @@ impl EnumConstants {
                                 .and_then(|class| class.body())
                                 .or_else(|| node.as_module_node().and_then(|module| module.body()));
                             let body_stmts = body.map(flatten_statements).unwrap_or_default();
-                            let local_tainted = super::super::ConstTaint::scan(&body_stmts);
+                            let (local_tainted, local_keys_tainted) =
+                                super::super::ConstTaint::scan_keys(&body_stmts, Default::default());
                             let defined_heads: Vec<Option<String>> = body_stmts
                                 .iter()
                                 .map(top_level_defined_const_head)
@@ -412,7 +474,7 @@ impl EnumConstants {
                                     let recipe = extract_owner_const_recipe(&cw.value(), &table)?;
                                     Some((member, recipe))
                                 });
-                                table.collect_stmt(stmt, &local_tainted, self.file);
+                                table.collect_stmt(stmt, &local_tainted, &local_keys_tainted, self.file);
                                 let Some((member, recipe)) = candidate else { continue };
                                 if table.scalars.contains_key(&member)
                                     || table.atoms.contains_key(&member)
@@ -492,6 +554,11 @@ impl EnumConstants {
             prism::parse(source, file)
         };
         if result.errors().next().is_none() {
+            let preexisting_namespaces = if matches!(kind, SourceKind::Boot) {
+                self.values.keys().cloned().collect()
+            } else {
+                Default::default()
+            };
             let mut collector = Collector {
                 constants: self,
                 file,
@@ -499,41 +566,62 @@ impl EnumConstants {
                 nesting: Vec::new(),
                 parents: Vec::new(),
                 direct_writes: Default::default(),
+                preexisting_namespaces,
             };
             ruby_prism::Visit::visit(&mut collector, &result.node());
             let direct_writes = collector.direct_writes;
             match kind {
                 SourceKind::Inputs => {
-                    let (tainted, reflected, snapshot_taint, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
-                    self.foreign_taint.extend(tainted);
-                    self.reflected.extend(reflected);
-                    self.snapshot_taint.extend(snapshot_taint);
-                    self.snapshot_aliases.extend(aliases);
+                    let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    self.foreign_taint.extend(scan.tainted);
+                    self.foreign_key_taint.extend(scan.keys);
+                    self.foreign_rebinding_taint.extend(scan.rebinding_tainted);
+                    self.foreign_aliases.extend(scan.aliases.iter().cloned());
+                    self.foreign_derived.extend(scan.derived.iter().cloned());
+                    self.taint_aliases.extend(scan.aliases);
+                    self.taint_derived.extend(scan.derived);
+                    self.reflected.extend(scan.reflected);
+                    self.reopened.extend(scan.reopened);
+                    self.snapshot_taint.extend(scan.snapshot_taint);
+                    self.snapshot_aliases.extend(scan.snapshot_aliases);
+                    self.snapshot_derived.extend(scan.snapshot_derived);
                 }
                 // A boot source calls the app's classes freely (`Gadget.count`):
                 // the scan skips a receiver rooted at a class or module
                 // (`ConstTaint::names_boot_namespace`).
                 SourceKind::Boot => {
-                    let (_, reflected, _, _) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
-                    self.snapshot_reflected.extend(reflected);
+                    let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+                    self.reopened.extend(scan.reopened);
+                    self.snapshot_reflected.extend(scan.reflected);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
                         .iter()
                         .filter(|(_, value)| matches!(value, EnumConstant::Namespace))
                         .map(|(name, _)| name.clone())
                         .collect();
-                    let (tainted, aliases) =
+                    let (tainted, rebinding_tainted, aliases, derived) =
                         super::super::ConstTaint::scan_boot(&result.node(), direct_writes, namespaces);
                     self.snapshot_taint.extend(tainted.iter().cloned());
                     self.snapshot_aliases.extend(aliases.iter().cloned());
+                    self.snapshot_derived.extend(derived.iter().cloned());
+                    self.foreign_key_taint.extend(tainted.iter().cloned());
+                    self.boot_taint.extend(tainted.iter().cloned());
                     self.foreign_taint.extend(tainted);
-                    self.boot_aliases.extend(aliases);
+                    self.foreign_rebinding_taint.extend(rebinding_tainted);
+                    self.foreign_aliases.extend(aliases.iter().cloned());
+                    self.foreign_derived.extend(derived.iter().cloned());
+                    self.taint_aliases.extend(aliases);
+                    self.taint_derived.extend(derived);
                 }
                 SourceKind::Mutations => {
-                    let (_, reflected, tainted, aliases) = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
-                    self.snapshot_taint.extend(tainted);
-                    self.snapshot_aliases.extend(aliases);
-                    self.snapshot_reflected.extend(reflected);
+                    let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    self.snapshot_taint.extend(scan.snapshot_taint);
+                    self.snapshot_aliases.extend(scan.snapshot_aliases);
+                    self.snapshot_derived.extend(scan.snapshot_derived);
+                    self.snapshot_reflected.extend(scan.reflected);
+                    self.foreign_key_taint.extend(scan.keys);
+                    self.taint_aliases.extend(scan.aliases);
+                    self.taint_derived.extend(scan.derived);
                 }
             }
         }
@@ -717,7 +805,7 @@ impl EnumConstants {
                 continue;
             };
             if !certain {
-                self.uncertain_singleton_methods.insert(crate::naming::pluralize_snake(&declaration.column));
+                self.uncertain_enum_methods.insert(crate::naming::pluralize_snake(&declaration.column));
                 continue;
             }
             // The forms the owner's own ingest folds, then the derived ones.
@@ -821,6 +909,80 @@ fn anonymous_module(target: &Node<'_>, parents: &[Node<'_>]) -> bool {
     ruby_prism::Visit::visit(&mut writes, scope);
     let writes = writes.found;
     !writes.is_empty() && writes.iter().all(|&m| m)
+}
+
+fn call_result_may_be_mutated(call: &ruby_prism::CallNode<'_>, parents: &[Node<'_>]) -> bool {
+    let mut child_start = call.location().start_offset();
+    let mut child_end = call.location().end_offset();
+    for parent in parents.iter().rev() {
+        if let Some(p) = parent.as_parentheses_node() {
+            child_start = p.location().start_offset();
+            child_end = p.location().end_offset();
+            continue;
+        }
+        if let Some(s) = parent.as_statements_node()
+            && s.body().len() == 1
+        {
+            child_start = s.location().start_offset();
+            child_end = s.location().end_offset();
+            continue;
+        }
+        if let Some(outer) = parent.as_call_node()
+            && outer.receiver().is_some_and(|r| {
+                r.location().start_offset() == child_start && r.location().end_offset() == child_end
+            })
+        {
+            let name = constant_id_str(&outer.name());
+            return !super::super::VALUE_COPY_METHODS.contains(&name.as_ref());
+        }
+        break;
+    }
+    false
+}
+
+/// True when `parents` places the call directly inside an instance `def` of a
+/// `class` (not a `def self.m`, not inside `class << self`, not inside a
+/// `module`, and not inside a `class_eval`/`module_eval`/`instance_eval` block).
+/// In that position `self` is an instance of the class, never a `Class`/`Module`.
+fn in_class_instance_method(parents: &[Node<'_>]) -> bool {
+    let mut i = parents.len();
+    let mut found_def = false;
+    while i > 0 {
+        i -= 1;
+        let node = &parents[i];
+        if matches!(node, Node::BlockNode { .. })
+            && i > 0
+            && parents[i - 1].as_call_node().is_some_and(|call| {
+                super::derived::EVAL_METHODS.contains(&constant_id_str(&call.name()).as_ref())
+            })
+        {
+            return false;
+        }
+        if !found_def {
+            if let Some(def) = node.as_def_node() {
+                if def.receiver().is_some() {
+                    return false;
+                }
+                found_def = true;
+            } else if matches!(
+                node,
+                Node::ClassNode { .. } | Node::ModuleNode { .. } | Node::SingletonClassNode { .. }
+            ) {
+                return false;
+            }
+        } else {
+            if matches!(node, Node::ClassNode { .. }) {
+                return true;
+            }
+            if matches!(
+                node,
+                Node::ModuleNode { .. } | Node::SingletonClassNode { .. } | Node::DefNode { .. }
+            ) {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn top_level_defined_const_head(stmt: &Node<'_>) -> Option<String> {

@@ -112,10 +112,17 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("File", "SYNC", || Ty::Int),
     ("File", "DSYNC", || Ty::Int),
     ("File", "BINARY", || Ty::Int),
+    // `Dir.glob("**/*", File::FNM_DOTMATCH)`; CRuby and spinel answer the same value.
+    ("File", "FNM_DOTMATCH", || Ty::Int),
     ("Encoding", "UTF_8", encoding_ty),
     ("Encoding", "BINARY", encoding_ty),
     ("Encoding", "ASCII_8BIT", encoding_ty),
     ("Encoding", "US_ASCII", encoding_ty),
+    ("Encoding", "UTF_16BE", encoding_ty),
+    ("Encoding", "UTF_16LE", encoding_ty),
+    ("Encoding", "UTF_32BE", encoding_ty),
+    ("Encoding", "UTF_32LE", encoding_ty),
+    ("Encoding", "ISO_8859_1", encoding_ty),
     // `http.verify_mode = OpenSSL::SSL::VERIFY_PEER` — lobsters' Sponge.
     // The openssl library's on the ruby family, spinel's
     // `packages/openssl` (same values) on spinel.
@@ -142,6 +149,17 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("Zlib", "BEST_COMPRESSION", || Ty::Int),
     ("Zlib", "MAX_WBITS", || Ty::Int),
     ("Zlib", "FINISH", || Ty::Int),
+    ("BigDecimal", "ROUND_UP", || Ty::Int),
+    ("BigDecimal", "ROUND_DOWN", || Ty::Int),
+    ("BigDecimal", "ROUND_HALF_UP", || Ty::Int),
+    ("BigDecimal", "ROUND_HALF_DOWN", || Ty::Int),
+    ("BigDecimal", "ROUND_HALF_EVEN", || Ty::Int),
+    ("BigDecimal", "ROUND_CEILING", || Ty::Int),
+    ("BigDecimal", "ROUND_FLOOR", || Ty::Int),
+    ("BigDecimal", "ROUND_MODE", || Ty::Int),
+    ("Nokogiri", "VERSION", || Ty::Str),
+    ("Loofah", "VERSION", || Ty::Str),
+    ("Rails::HTML::Sanitizer", "VERSION", || Ty::Str),
     // `URI::RFC2396_PARSER.escape(url)` — lobsters' webmention job. The
     // uri library's on the ruby family, spinel's `packages/uri` on spinel;
     // DEFAULT_PARSER is RFC 3986's, as on Ruby 3.4.
@@ -151,6 +169,7 @@ const CORE_VALUE_CONSTS: &[(&str, &str, fn() -> Ty)] = &[
     ("URI", "DEFAULT_PARSER", uri_rfc3986_parser),
     ("URI", "RFC3986_PARSER", uri_rfc3986_parser),
     ("URI", "RFC2396_PARSER", uri_rfc2396_parser),
+    ("URI::MailTo", "EMAIL_REGEXP", regexp_ty),
     // `RbConfig::CONFIG["host_os"]` — a gem's platform branch. Ruby's own on the ruby family, spinel's
     // `builtins/rbconfig.rb` (the machine it compiled for, String values throughout) on spinel.
     ("RbConfig", "CONFIG", str_str_hash),
@@ -169,7 +188,7 @@ fn uri_rfc3986_parser() -> Ty {
 }
 
 /// Owners of value Consts that Ruby defines as modules, not classes.
-const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig"];
+const CORE_VALUE_MODULES: &[&str] = &["URI", "Math", "Zlib", "RbConfig", "Nokogiri", "Loofah"];
 
 /// Ruby's top-level value Consts: `STDERR.puts "…"` (discourse's
 /// warnings) reads the process's own stream, which `$stderr` is only
@@ -178,7 +197,7 @@ const CORE_TOP_CONSTS: &[&str] = &["STDIN", "STDOUT", "STDERR"];
 
 /// `if RUBY_VERSION >= "2.7.1"` (aasm, hashie): the running Ruby's own
 /// version, which a compile-time answer would freeze to the wrong one.
-const CORE_TOP_STR_CONSTS: &[&str] = &["RUBY_VERSION", "RUBY_PLATFORM", "RUBY_ENGINE"];
+const CORE_TOP_STR_CONSTS: &[&str] = &["RUBY_VERSION", "RUBY_PLATFORM", "RUBY_ENGINE", "RUBY_DESCRIPTION"];
 
 fn io_ty() -> Ty {
     Ty::Class { id: ClassId(Symbol::from("IO")), args: vec![].into() }
@@ -194,10 +213,17 @@ const CORE_VALUE_CLASSES: &[(&str, &str)] = &[
     ("Socket", "IO"),
     ("Regexp", "Object"),
     ("Date", "Object"),
+    ("BigDecimal", "Numeric"),
+    ("URI::MailTo", "Object"),
+    ("Rails::HTML::Sanitizer", "Object"),
 ];
 
 fn encoding_ty() -> Ty {
     Ty::Class { id: ClassId(Symbol::from("Encoding")), args: vec![].into() }
+}
+
+fn regexp_ty() -> Ty {
+    Ty::Class { id: ClassId(Symbol::from("Regexp")), args: vec![].into() }
 }
 
 fn rbs_type_name(ty: &Ty) -> &'static str {
@@ -205,6 +231,7 @@ fn rbs_type_name(ty: &Ty) -> &'static str {
         Ty::Float => "Float",
         Ty::Int => "Integer",
         Ty::Str => "String",
+        Ty::Class { id, .. } if id.0.as_str() == "Regexp" => "Regexp",
         Ty::Class { id, .. } if id.0.as_str() == "Encoding" => "Encoding",
         Ty::Hash { key, value } if matches!((&**key, &**value), (Ty::Str, Ty::Str)) => "Hash[String, String]",
         Ty::Array { elem } if matches!(&**elem, Ty::Str) => "Array[String]",
@@ -220,11 +247,14 @@ fn core_rbs() -> &'static str {
         // (the namespace too: a `class OpenSSL::SSL` alone leaves `OpenSSL` undeclared, and a read of
         // `OpenSSL::SSL::VERIFY_NONE` from inside a nested module found no `OpenSSL` to start the path from)
         let mut declared: Vec<&str> = Vec::new();
-        for (class, _) in CORE_VALUE_CLASSES {
+        for class in CORE_VALUE_CLASSES.iter().map(|(c, _)| *c).chain(CORE_VALUE_MODULES.iter().copied()) {
             let mut at = 0;
             while let Some(i) = class[at..].find("::") {
                 let outer = &class[..at + i];
-                if !declared.contains(&outer) && !CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == outer) {
+                if !declared.contains(&outer)
+                    && !CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == outer)
+                    && !CORE_VALUE_MODULES.iter().any(|m| *m == outer)
+                {
                     declared.push(outer);
                     out.push_str("module ");
                     out.push_str(outer);
@@ -313,6 +343,34 @@ end\n";
 /// Whether `core_rbs()` declares `name` as a value constant (`Float::INFINITY`).
 pub(crate) fn is_core_value_constant(name: &str) -> bool {
     core_value_type(name).is_some()
+}
+
+/// Whether `name` is a built-in Ruby core class or module declared in `core_rbs()`.
+pub(crate) fn is_core_runtime_namespace(name: &str) -> bool {
+    matches!(
+        name,
+        "BasicObject"
+            | "Object"
+            | "Module"
+            | "Class"
+            | "Kernel"
+            | "Numeric"
+            | "Integer"
+            | "String"
+            | "Array"
+            | "Hash"
+            | "Symbol"
+            | "Data"
+            | "TrueClass"
+            | "FalseClass"
+            | "NilClass"
+            | "Regexp"
+            | "Exception"
+            | "StandardError"
+            | "LocalJumpError"
+            | "Enumerator"
+    ) || CORE_VALUE_CLASSES.iter().any(|(c, _)| *c == name)
+        || CORE_VALUE_MODULES.iter().any(|m| *m == name)
 }
 
 /// The type of a value constant `core_rbs()` declares (`Math::PI`), for a reference no source document answers.
@@ -1136,7 +1194,10 @@ fn answer_files(graph: &Graph, sources: &[SourceFile], order: &load_order::LoadO
         .collect()
 }
 
-fn has_shorthand_call_syntax(text: &str) -> bool {
+fn has_unindexed_call_const_syntax(text: &str) -> bool {
+    if text.contains("url_helpers") {
+        return true;
+    }
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1311,11 +1372,25 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool, bool)> 
 
         fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
             let shorthand = node.message_loc().is_none() && node.call_operator_loc().is_some();
-            if shorthand {
+            // Rubydex v0.4.2 treats `include`/`extend`/`prepend` as mixin sites
+            // and skips constant references inside non-constant call arguments
+            // such as `include Rails.application.routes.url_helpers`. Limit
+            // recovery to `url_helpers` mixin arguments so dynamic
+            // `extend(Object.class_eval(...))` keeps its diagnostic on unmodeled
+            // core classes.
+            let mixin_call = node.receiver().is_none()
+                && matches!(node.name().as_slice(), b"include" | b"extend" | b"prepend")
+                && node.arguments().is_some_and(|args| {
+                    args.arguments().iter().any(|arg| {
+                        arg.as_call_node()
+                            .is_some_and(|c| c.name().as_slice() == b"url_helpers")
+                    })
+                });
+            if shorthand || mixin_call {
                 self.inside += 1;
             }
             ruby_prism::visit_call_node(self, node);
-            if shorthand {
+            if shorthand || mixin_call {
                 self.inside -= 1;
             }
         }
@@ -1406,7 +1481,14 @@ fn multi_write_values(text: &str) -> HashMap<u32, u32> {
             {
                 for (target, value) in node.lefts().iter().zip(array.elements().iter()) {
                     if target.as_constant_target_node().is_some() || target.as_constant_path_target_node().is_some() {
-                        self.0.insert(value.location().start_offset() as u32, target.location().end_offset() as u32);
+                        let target = target.location().end_offset() as u32;
+                        self.0.insert(value.location().start_offset() as u32, target);
+                        // `A, B = (3..5), 6`: the value read out of its parentheses starts inside them.
+                        let mut value = value;
+                        while let Some(inner) = crate::ingest::model::single_parenthesized(&value) {
+                            self.0.insert(inner.location().start_offset() as u32, target);
+                            value = inner;
+                        }
                     }
                 }
             }
@@ -1719,10 +1801,12 @@ fn answer_file(
         }
     }
     // Workaround for Rubydex v0.4.2 skipping arguments/receivers/blocks of
-    // shorthand `.()` calls (`fn.(JSON.generate(...))` / `fn. (...)`): recover
-    // any constant references omitted by Rubydex so both app declarations and
-    // modeled stdlib classes resolve the same way as inside `fn.call(...)`.
-    if has_shorthand_call_syntax(&source.text) {
+    // shorthand `.()` calls (`fn.(JSON.generate(...))` / `fn. (...)`) and
+    // non-constant arguments of `include`/`extend`/`prepend`
+    // (`include Rails.application.routes.url_helpers`): recover any constant
+    // references omitted by Rubydex so both app declarations and modeled
+    // stdlib classes resolve normally.
+    if has_unindexed_call_const_syntax(&source.text) {
         for (key, parts, rooted, in_singleton) in shorthand_call_const_refs(&source.text) {
             if answers.references.contains_key(&key) {
                 continue;
@@ -1971,6 +2055,45 @@ fn answer_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every declaration of the runtime, with its kind, definitions and ancestors.
+    fn runtime_declarations(sources: impl Iterator<Item = (&'static str, &'static str)>) -> Vec<String> {
+        let mut documents = vec![Document { uri_prefix: CORE_URI, path: "", text: core_rbs(), language: LanguageId::Rbs }];
+        documents.extend(sources.map(|(path, text)| Document { uri_prefix: RUNTIME_URI_PREFIX, path, text, language: LanguageId::Ruby }));
+        let mut graph = index_documents(&documents);
+        Resolver::new(&mut graph).resolve();
+        let name = |id| graph.declarations().get(id).map_or("?", |declaration| declaration.name());
+        let mut out: Vec<String> = graph.declarations().values().filter(|declaration| declaration.kind() != "Method").map(|declaration| {
+            let mut kinds: Vec<_> = declaration.definitions().iter()
+                .filter_map(|id| graph.definitions().get(id))
+                .map(|definition| format!("{} {}", definition.kind(), graph.documents().get(definition.uri_id()).map_or("?", |d| d.uri())))
+                .collect();
+            kinds.sort();
+            let ancestors: Vec<_> = declaration.as_namespace().into_iter()
+                .flat_map(|namespace| namespace.ancestors().iter())
+                .map(|ancestor| if let Ancestor::Complete(id) = ancestor { name(id) } else { "?" })
+                .collect();
+            format!("{} {} {kinds:?} {ancestors:?}", declaration.kind(), declaration.name())
+        }).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn method_bodies_declare_no_constant() {
+        for (path, text) in crate::runtime_files::ruby_sources() {
+            let errors: Vec<_> = ruby_prism::parse(text.as_bytes()).errors().map(|e| String::from_utf8_lossy(e.message()).into_owned()).collect();
+            assert!(errors.is_empty(), "{path}: {errors:?}");
+        }
+        let whole = runtime_declarations(crate::runtime_files::whole_ruby_sources());
+        let kept = runtime_declarations(crate::runtime_files::ruby_sources());
+        let differ: Vec<_> = whole.iter().filter(|d| !kept.contains(d)).chain(kept.iter().filter(|d| !whole.contains(d))).take(20).collect();
+        assert!(differ.is_empty(), "{differ:#?}");
+        assert!(whole.len() > 500, "{}", whole.len());
+        assert!(hoist::value_types(crate::runtime_files::whole_ruby_sources()) == *runtime_value_types());
+        let size = |sources: &mut dyn Iterator<Item = (&'static str, &'static str)>| sources.map(|(_, text)| text.len()).sum::<usize>();
+        assert!(size(&mut crate::runtime_files::ruby_sources()) * 4 < size(&mut crate::runtime_files::whole_ruby_sources()));
+    }
 
     /// Pins the Rubydex workaround in `answer_file` (Shopify/rubydex#1110); keep it after the workaround is removed.
     /// `A::B` names `A`'s own `B` (or an ancestor's short of Object), as Ruby 2.5+ looks it up: a top-level `B` alone

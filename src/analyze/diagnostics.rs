@@ -88,6 +88,59 @@ fn builder_defines(app: &App, id: &crate::ident::ClassId, method: &str) -> bool 
     false
 }
 
+/// A template's form whose `builder:` is no class name (`builder: compact ? CompactBuilder : nil`), in an app with builders of
+/// its own: the form's fields are written at compile time as Rails' builder writes them, so the one chosen never ran.
+fn form_builders_chosen_at_render(app: &App) -> Vec<Diagnostic> {
+    // The `builder:` of an options Hash, or of one splatted into it (`model: post, **{ builder: … }`).
+    fn given_builder(options: &Expr) -> Option<&Expr> {
+        match &*options.node {
+            ExprNode::KeywordSplat { value } => given_builder(value),
+            // The last of two `builder:` keys is the Hash's.
+            ExprNode::Hash { entries, .. } => entries.iter().rev().find_map(|(k, v)| match &*k.node {
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "builder" => Some(v),
+                _ => None,
+            }),
+            // How ingest writes the splat; the last one given wins.
+            ExprNode::Send { recv: Some(first), method, args, .. } if method.as_str() == "merge" => {
+                args.iter().rev().find_map(given_builder).or_else(|| given_builder(first))
+            }
+            _ => None,
+        }
+    }
+    fn visit(app: &App, expr: &Expr, out: &mut Vec<Diagnostic>) {
+        // On nothing, or on a form's builder: another object's `fields(builder: …)` is its own method.
+        let on_a_form = |recv: &Option<Expr>| match recv {
+            None => true,
+            Some(r) => matches!(r.ty.as_ref(), Some(Ty::Class { id, .. })
+                if id.0.as_str() == "ActionView::Helpers::FormBuilder" || descends_from_form_builder(app, id)),
+        };
+        if let ExprNode::Send { recv, method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields")
+            && on_a_form(recv)
+            // An app's own `fields` is no form's.
+            && !(recv.is_none() && (app.helper_method_index.contains_key(method) || app.view_visible_controller_methods.contains(method)))
+        {
+            for arg in args {
+                let chosen = given_builder(arg).filter(|v| !matches!(&*v.node, ExprNode::Const { .. } | ExprNode::Lit { value: crate::expr::Literal::Nil }));
+                if let Some(value) = chosen {
+                    out.push(Diagnostic::unsupported(
+                        value.span,
+                        None,
+                        "form builder",
+                        format!("`{method}` with a `builder:` chosen at render: the form's fields are written at compile time, which needs the class by name"),
+                    ));
+                }
+            }
+        }
+        expr.node.for_each_child(&mut |child| visit(app, child, out));
+    }
+    let mut out = Vec::new();
+    if app.library_classes.iter().any(|c| descends_from_form_builder(app, &c.name)) {
+        app.views.iter().for_each(|view| visit(app, &view.body, &mut out));
+    }
+    out
+}
+
 fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     type Overrides = crate::det::HashMap<String, crate::det::HashSet<String>>;
     fn visit(app: &App, overrides: &Overrides, expr: &Expr, out: &mut Vec<Diagnostic>) {
@@ -99,7 +152,8 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             && let Some(Ty::Class { id, .. }) = &r.ty
             && id.0.as_str() != "ActionView::Helpers::FormBuilder"
             && descends_from_form_builder(app, id)
-            && method.as_str() != "object"
+            && !(method.as_str() == "object" || (method.as_str() == "object_name" && app.pins_unresolved_params))
+            && (method.as_str() != "index" || overridden(id, "index"))
             && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden(id, method.as_str()))
         {
             out.push(Diagnostic::unsupported(
@@ -115,6 +169,8 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             // A builder subclass's stock fields are expanded as the base's; its own methods are reported above.
             && (id.0.as_str() == "ActionView::Helpers::FormBuilder" || descends_from_form_builder(app, id))
             && !FORM_BUILDER_HANDLED_ELSEWHERE.contains(&method.as_str())
+            // Not served on the strict targets: a url-only form's `object_name` binds Rails' FormBuilder, which only the Ruby family's runtime has.
+            && !(method.as_str() == "object_name" && app.pins_unresolved_params)
         {
             let base = id.0.as_str() == "ActionView::Helpers::FormBuilder";
             let m = method.as_str();
@@ -128,7 +184,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     None,
                     "form builder method",
                     format!(
-                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field/datetime_field, check_box, radio_button, select, collection_select, collection_check_boxes, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
+                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field/datetime_field, date_field, month_field, week_field, time_field, check_box, radio_button, select, collection_select, collection_check_boxes, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
                     ),
                 ));
             } else if let Some(opt) = rewritten_option(m, args) {
@@ -140,8 +196,8 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                         "`form.{m}` with `{opt}:` is not modeled: Rails' field rewrites that option when it renders, and the lowering would write it as a plain attribute"
                     ),
                 ));
-            } else if matches!(m, "datetime_local_field" | "datetime_field")
-                && let Some(reason) = datetime_local_refusal(app, r.ty.as_ref(), args)
+            } else if let Some(kind) = crate::lower::view::temporal_kind(m)
+                && let Some(reason) = datetime_local_refusal(app, r.ty.as_ref(), args, kind)
             {
                 out.push(Diagnostic::unsupported(
                     expr.span,
@@ -157,6 +213,10 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                 if let Some(reason) = crate::lower::view::collection_check_boxes_refusal(args, block) {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.{m}`: {reason}")));
                 }
+            } else if m == "time_select"
+                && let Some(reason) = crate::lower::view::time_select_refusal(args).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args))
+            {
+                out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.time_select`: {reason}")));
             } else if m == "collection_select" {
                 if let Some(reason) = crate::lower::view::collection_select_refusal(args) {
                     out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.collection_select`: {reason}")));
@@ -169,16 +229,22 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
     /// rewrites: `NumberField` (and `RangeField`) turn `in:`/`within:`
     /// into `min`/`max`; `SearchField` expands `autosave:`/`onsearch:`;
     /// `DatetimeLocalField` reparses `min:`/`max:` and reads
-    /// `include_seconds:`.
+    /// `include_seconds:`. A range written out with an end to read is lowered (`form_builder::range_bounds`).
     fn rewritten_option(method: &str, args: &[Expr]) -> Option<&'static str> {
         let rewritten: &[&'static str] = match method {
             "number_field" | "range_field" => &["in", "within"],
             "search_field" => &["autosave", "onsearch"],
-            "datetime_local_field" | "datetime_field" => &["min", "max", "include_seconds"],
+            // `min:` and `max:` are `datetime_local_refusal`'s.
+            "datetime_local_field" | "datetime_field" | "time_field" => &["include_seconds"],
             _ => return None,
         };
         let (_, opts) = crate::lower::classify_form_builder_args(args);
-        opts?.iter().find_map(|(k, _)| {
+        opts?.iter().find_map(|(k, v)| {
+            if let ExprNode::Range { begin: Some(_), end: Some(end), exclusive } = &*v.node
+                && (!exclusive || matches!(&*end.node, ExprNode::Lit { value: crate::expr::Literal::Int { .. } }))
+            {
+                return None;
+            }
             let key = match &*k.node {
                 ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => value.as_str(),
                 ExprNode::Lit { value: crate::expr::Literal::Str { value } } => value.as_str(),
@@ -343,7 +409,34 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
 /// zone's wall time only when the app's zone is UTC, and writes a string
 /// column's value as given. `min:`/`max:`/`include_seconds:` are refused
 /// with the other rewritten options.
-fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
+/// Why a `form.time_select` the arguments allow still has no lowering: its record is no known model, its attribute
+/// no time or datetime column, or the app shows times in a `config.time_zone` other than UTC, where Rails presents
+/// the value in that zone and the lowering writes the stored one.
+fn time_select_column_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
+    use crate::schema::ColumnType;
+    let (field, _) = crate::lower::classify_form_builder_args(args);
+    let field = field?;
+    let model = match builder {
+        Some(Ty::Class { args, .. }) => match args.as_slice() {
+            [Ty::Class { id, .. }] => app.models.iter().find(|m| m.name.0 == id.0),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(model) = model else {
+        return Some(format!("the form's record isn't a known model, so `{field}` is no column the lowering reads"));
+    };
+    let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
+    match column.map(|c| &c.col_type) {
+        Some(ColumnType::Time | ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => {
+            Some(format!("`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored time"))
+        }
+        Some(ColumnType::Time | ColumnType::DateTime) => None,
+        _ => Some(format!("`{field}` is not a time or datetime column of {}, so its value isn't one the lowering reads", model.name.0)),
+    }
+}
+
+fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], kind: &str) -> Option<String> {
     use crate::expr::Literal;
     use crate::schema::ColumnType;
     let (field, opts) = crate::lower::classify_form_builder_args(args);
@@ -356,17 +449,34 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
     if opts.unwrap_or_default().iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } })) {
         return Some("an option keyed by anything but a Symbol literal is applied by Rails at render, which the lowering reads only as a Symbol key".to_string());
     }
-    let value = opts.unwrap_or_default().iter().find_map(|(k, v)| {
-        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "value").then_some(v)
-    });
+    let option = |name: &str| {
+        opts.unwrap_or_default().iter().find_map(|(k, v)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name).then_some(v)
+        })
+    };
+    // A date is one day everywhere; a time is the app zone's, whose wall time `to_s` tells only when that is UTC.
+    let formatted = |v: &Expr| {
+        crate::lower::view::is_temporal(v.ty.as_ref())
+            && (!crate::emit::ruby::app_presents_time_zoned(app) || !holds_time(v.ty.as_ref()))
+    };
+    for name in ["min", "max"] {
+        if let Some(v) = option(name)
+            && !formatted(v)
+            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Nil })
+            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if already_formatted(kind, value))
+        {
+            return Some(format!("a `{name}:` that is not a date, a time or a String in the field's own format is reparsed by Rails at render, which the lowering doesn't model"));
+        }
+    }
+    let value = option("value");
     if let Some(v) = value {
         // A String (or nil) is Rails' value as given (nil writes none), whether literal or read;
         // anything else Rails formats at render.
         let string_or_nil = matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil })
             || matches!(v.ty.as_ref(), Some(Ty::Str))
             || matches!(v.ty.as_ref(), Some(Ty::Union { variants }) if variants.iter().all(|t| matches!(t, Ty::Str | Ty::Nil)));
-        return (!string_or_nil)
-            .then(|| "a `value:` that is not a String (or nil) is formatted by Rails at render, which the lowering doesn't model".to_string());
+        return (!string_or_nil && !formatted(v))
+            .then(|| "a `value:` that is not a String, a date or a time (or nil) is formatted by Rails at render, which the lowering doesn't model".to_string());
     }
     let field = field?;
     let model = match builder {
@@ -381,12 +491,55 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
     };
     let column = app.schema.tables.get(&model.table.0).and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field));
     match column.map(|c| &c.col_type) {
-        Some(ColumnType::DateTime) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
+        Some(ColumnType::DateTime | ColumnType::Time) if crate::emit::ruby::app_presents_time_zoned(app) => Some(format!(
             "`{field}` is shown in the app's `config.time_zone`, and the lowering writes the stored UTC time"
         )),
         Some(ColumnType::DateTime | ColumnType::Date | ColumnType::String { .. } | ColumnType::Text) => None,
+        Some(ColumnType::Time) if kind == "time" => None,
         Some(_) => Some(format!("`{field}` is not a datetime, date or string column, so its value isn't one the lowering formats")),
         None => Some(format!("`{field}` is not a column of {}, so its value isn't one the lowering formats", model.name.0)),
+    }
+}
+
+fn holds_time(ty: Option<&Ty>) -> bool {
+    match ty {
+        Some(Ty::Time) => true,
+        Some(Ty::Union { variants }) => variants.iter().any(|t| matches!(t, Ty::Time)),
+        _ => false,
+    }
+}
+
+/// Whether a written-out `min:` or `max:` is what Rails' reparse would write again: the format's shape, and a day and an
+/// hour there are. Never a month's: `DateTime.parse` reads no `2026-11`, and Rails then writes no bound.
+fn already_formatted(kind: &str, text: &str) -> bool {
+    let shape = match kind {
+        "date" => "0000-00-00",
+        "datetime-local" => "0000-00-00T00:00:00",
+        "week" => "0000-W00",
+        "time" => "00:00:00.000",
+        _ => return false,
+    };
+    if text.len() != shape.len() || !text.bytes().zip(shape.bytes()).all(|(c, s)| if s == b'0' { c.is_ascii_digit() } else { c == s }) {
+        return false;
+    }
+    let number = |at: usize, len: usize| text[at..at + len].parse::<u32>().unwrap_or(0);
+    let clock = |at: usize| number(at, 2) < 24 && number(at + 3, 2) < 60 && number(at + 6, 2) < 60;
+    let day = || {
+        let (year, month) = (number(0, 4), number(5, 2));
+        let last = match month {
+            4 | 6 | 9 | 11 => 30,
+            2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+            2 => 28,
+            _ => 31,
+        };
+        (1..=12).contains(&month) && (1..=last).contains(&number(8, 2))
+    };
+    match kind {
+        "date" => day(),
+        "datetime-local" => day() && clock(11),
+        // Not week 53, which only some years have.
+        "week" => (1..=52).contains(&number(6, 2)),
+        _ => clock(0),
     }
 }
 
@@ -395,11 +548,11 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
 /// `ViewHelpers.datetime_local_value_attr` formats from the column's
 /// text. `project::report_datetime_local_reads` refuses them on the
 /// targets whose runtime reads the column as anything else.
-pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<crate::span::Span> {
-    fn visit(app: &App, expr: &Expr, out: &mut Vec<crate::span::Span>) {
+pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<(crate::span::Span, Symbol, bool)> {
+    fn visit(app: &App, expr: &Expr, out: &mut Vec<(crate::span::Span, Symbol, bool)>) {
         if let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
             && !expr.span.is_synthetic()
-            && matches!(method.as_str(), "datetime_local_field" | "datetime_field")
+            && let Some(kind) = crate::lower::view::temporal_kind(method.as_str())
             && let Some(Ty::Class { id, args: model, .. }) = &r.ty
             && (id.0.as_str() == "ActionView::Helpers::FormBuilder"
                 || (descends_from_form_builder(app, id) && !builder_defines(app, id, method.as_str())))
@@ -417,10 +570,17 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<crate::span::Span> {
                     .and_then(|t| t.columns.iter().find(|c| c.name.as_str() == field)),
                 _ => None,
             };
-            if !has_value
-                && column.is_some_and(|c| matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date))
-            {
-                out.push(expr.span);
+            let given = opts.unwrap_or_default().iter().any(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if matches!(value.as_str(), "value" | "min" | "max"))
+                    && crate::lower::view::is_temporal(v.ty.as_ref())
+            });
+            let read = !has_value
+                && column.is_some_and(|c| {
+                    matches!(c.col_type, crate::schema::ColumnType::DateTime | crate::schema::ColumnType::Date | crate::schema::ColumnType::Time)
+                });
+            if given || read {
+                // Measured off the ruby family for the first of these alone, and for a column's own value.
+                out.push((expr.span, method.clone(), given || kind != "datetime-local"));
             }
         }
         expr.node.for_each_child(&mut |child| visit(app, child, out));
@@ -503,6 +663,53 @@ fn unmodeled_object_renders(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+/// `form_with model: route` where `route` holds a list (`[:admin, @article]`): the form lowering reads the scope
+/// and the record from a literal list's elements, and would otherwise take the list itself for the record.
+fn unlowered_form_record_lists(app: &App) -> Vec<Diagnostic> {
+    fn is_list(ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { .. } | Ty::Tuple { .. } => true,
+            Ty::Union { variants } => variants.iter().any(is_list),
+            _ => false,
+        }
+    }
+    fn visit(e: &Expr, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
+            && matches!(method.as_str(), "form_with" | "form_for")
+            && !e.span.is_synthetic()
+        {
+            let model = if method.as_str() == "form_with" {
+                args.iter().find_map(|a| match &*a.node {
+                    ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| {
+                        matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "model")
+                            .then_some(v)
+                    }),
+                    _ => None,
+                })
+            } else {
+                args.first()
+            };
+            if let Some(model) = model
+                && !matches!(&*model.node, ExprNode::Array { .. })
+                && model.ty.as_ref().is_some_and(is_list)
+            {
+                out.push(Diagnostic::unsupported(
+                    model.span,
+                    None,
+                    "form record list",
+                    "a form whose record is a list held in a local or partial local (`[:admin, @article]`) cannot be lowered: the lowering reads the route scope and the record from a literal list's elements, and would take the list itself for the record",
+                ));
+            }
+        }
+        e.node.for_each_child(&mut |c| visit(c, out));
+    }
+    let mut out = Vec::new();
+    for view in &app.views {
+        visit(&view.body, &mut out);
+    }
+    out
+}
+
 fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
     use crate::lower::view::{classify_render_partial, RenderPartial};
     // Bare `yield`s, and whether any sits inside a loop: a `while`, or the
@@ -556,6 +763,17 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
             *count += if conditions == 0 && agree { bodies[0] } else { 2 };
             return;
         }
+        // An `if` runs one branch, so it yields as often as the branch
+        // that yields more (a yield in its condition runs every time).
+        if let ExprNode::If { cond, then_branch, else_branch } = &*e.node {
+            let mut conditions = 0;
+            yields(cond, nested, &mut conditions, in_block);
+            let (mut then_n, mut else_n) = (0, 0);
+            yields(then_branch, nested, &mut then_n, in_block);
+            yields(else_branch, nested, &mut else_n, in_block);
+            *count += if conditions == 0 { then_n.max(else_n) } else { 2 };
+            return;
+        }
         let iterates = match &*e.node {
             ExprNode::While { .. } => true,
             ExprNode::Send { method, block: Some(_), .. } => matches!(
@@ -594,18 +812,24 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
         };
         let full = format!("{dir}/_{base}");
         let partial = app.views.iter().find(|v| v.name.as_str() == full)?;
-        if partial.strict_locals.is_some() {
-            return Some("the partial declares strict locals, and the yielded body would take its first local's slot");
-        }
         let (mut count, mut in_block) = (0, false);
         yields(&partial.body, false, &mut count, &mut in_block);
         if count != 1 || in_block {
             return Some("the partial does not yield exactly once at its top level; Rails runs the block at each `yield`, which a captured string doesn't");
         }
         // The lowering's own answer (its effective record local, every
-        // format of the partial): a partial outside it reads that local.
+        // format of the partial): a partial outside it keeps its record
+        // (it reads it, or declares strict locals) and takes the captured
+        // body by name (`lower::view_to_library::YIELD_BODY`).
         let Some(record) = carrying.get(partial.name.as_str()) else {
-            return Some("the partial's yielded body rides its record local, which this partial (or another format of it) also reads");
+            let declares = |p: &crate::dialect::View| {
+                p.strict_locals.iter().flatten().any(|l| l.name.as_str() == crate::lower::view_to_library::YIELD_BODY)
+                    || crate::lower::view_to_library::reads_local(&p.body, crate::lower::view_to_library::YIELD_BODY)
+            };
+            if declares(partial) {
+                return Some("the partial has its own `yield_body` local, the name a block render passes the captured body in");
+            }
+            return None;
         };
         let passed = locals.is_some_and(|ls| {
             ls.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == record.as_str()))
@@ -908,7 +1132,7 @@ fn unlowered_turbo_refresh_tags(app: &App) -> Vec<Diagnostic> {
 /// `sanitize: false` in a template (`lower::view::simple_format_form`
 /// gives the reason), and every call in a library class, which nothing
 /// lowers (an `include ActionView::Helpers::TextHelper` there doesn't
-/// define it, #1824). No runtime defines the bare call, so it is refused
+/// define it, #1824) outside an app helper. No runtime defines the bare call, so it is refused
 /// rather than reaching the emit. The app's own `simple_format` is a call
 /// like any other.
 fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
@@ -940,7 +1164,9 @@ fn unlowered_simple_format(app: &App) -> Vec<Diagnostic> {
     for view in &app.views {
         visit(&view.body, Some(app.unreachable_views.contains(&view.name)), &mut out);
     }
-    for lc in &app.library_classes {
+    // An app helper's runs on CRuby and JRuby (`ViewHelpers.simple_format_text`), and so does one of a module a helper includes.
+    let in_a_view = |name: &ClassId| app.helper_modules.contains(name) || app.helper_method_index.values().any(|owner| owner == name);
+    for lc in app.library_classes.iter().filter(|lc| !(app.native_object_extend && in_a_view(&lc.name))) {
         for method in &lc.methods {
             visit(&method.body, None, &mut out);
         }
@@ -1068,7 +1294,7 @@ fn controller_shadowed_view_helpers(app: &App) -> Vec<Diagnostic> {
 
 /// Builder methods the view lowering serves outside
 /// `classify_form_builder_method`.
-const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object"];
+const FORM_BUILDER_HANDLED_ELSEWHERE: &[&str] = &["object", "index"];
 
 /// A `delegated_type` ingest did not expand (`ingest::delegated_type`
 /// fails closed on an option it does not model, or a `types:` list it
@@ -1321,6 +1547,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(super::alba::diagnose(app));
     out.extend(unmodeled_block_renders(app));
     out.extend(unmodeled_object_renders(app));
+    out.extend(unlowered_form_record_lists(app));
     out.extend(unmodeled_computed_partial_renders(app));
     out.extend(crate::gems::extension_gem_refusals(app, None));
     // graphql-ruby object types: their bodies, and each `null: false`
@@ -1433,6 +1660,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     }
     out.extend(attribute_macro_refusals(app));
     out.extend(unlowered_form_builder_calls(app));
+    out.extend(form_builders_chosen_at_render(app));
     out.extend(unlowered_current_page(app));
     out.extend(helper_stylesheet_link_tags(app));
     out.extend(unlowered_time_tags(app));
@@ -1526,12 +1754,15 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
             out.push(Diagnostic::unsupported(*span, None, "pagy", format!("{what} is not modeled; the emitted app paginates without it")));
         }
     }
+    out.extend(crate::lower::activerecord_import::refusals(app));
     out.extend(app.gem_middleware_refusals.iter().cloned());
     out.extend(app.included_hoist_conflicts.iter().cloned());
     out.extend(app.superclass_refusals.iter().cloned());
     out.extend(app.current_attribute_refusals.iter().cloned());
     out.extend(app.gem_route_gaps.iter().cloned());
     out.extend(app.sitemap_gaps.iter().cloned());
+    out.extend(app.paperclip_attachments.iter().cloned());
+    out.extend(crate::lower::aws_s3::unmodeled(app));
     // after_initialize bodies are the app's own code run at boot
     // (`ingest::after_initialize`): checked like a model method, not under
     // the library policy, so a call with no runtime behind it is an error.
@@ -2442,11 +2673,14 @@ fn diagnose_expr_in(expr: &Expr, out: &mut Vec<Diagnostic>, value_used: bool) {
         }
         ExprNode::Raise { value } => diagnose_expr(value, out),
         ExprNode::Return { value } => diagnose_expr(value, out),
-        ExprNode::Super { args } => {
+        ExprNode::Super { args, block } => {
             if let Some(args) = args {
                 for a in args {
                     diagnose_expr(a, out);
                 }
+            }
+            if let Some(b) = block {
+                diagnose_expr(b, out);
             }
         }
         ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {

@@ -119,6 +119,8 @@ pub(super) enum RegexRecipePart {
 
 #[derive(Default)]
 pub(in crate::ingest) struct EnumConstants {
+    /// What would answer a model's `column_names.include?` otherwise than its table does.
+    pub(in crate::ingest) column_exceptions: crate::ingest::schema_conditions::Exceptions,
     values: crate::det::HashMap<String, EnumConstant>,
     /// [`Names`] of `values`' keys, with how many keys that was: names are
     /// only ever added, so the count says whether it is still current.
@@ -156,14 +158,30 @@ pub(in crate::ingest) struct EnumConstants {
     /// `NAME = …`, mutates, or lets a variable hold ([`super::ConstTaint`]
     /// over the whole file). By name, whatever owner the write names.
     foreign_taint: crate::det::HashSet<String>,
+    /// [`Self::foreign_taint`] but for the names only an element read lets
+    /// out (`label = CHANNELS.fetch(c)`): the names whose keys may change.
+    foreign_key_taint: crate::det::HashSet<String>,
+    /// Subset of `foreign_taint` recording only constant rebindings/removals
+    /// and directed dependencies on tainted sources (used for immutable
+    /// `Regexp` constants so a mutable-value escape on an unrelated class's
+    /// same-named constant does not suppress a `Regexp` literal).
+    foreign_rebinding_taint: crate::det::HashSet<String>,
+    /// The part of `foreign_taint` a boot source wrote: its call is not in the compiled app, so no read there sees it.
+    boot_taint: crate::det::HashSet<String>,
+    /// [`Self::reflected`] without the owners only a dynamic `send` reaches.
+    reopened: crate::det::HashSet<String>,
+    foreign_aliases: Vec<(String, String)>,
+    foreign_derived: Vec<(String, String)>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
+    snapshot_derived: Vec<(String, String)>,
     snapshot_reflected: crate::det::HashSet<String>,
-    /// `ALIAS = KINDS` edges the boot sources write, across all of them:
-    /// closed over `foreign_taint` once they are all recorded, in
-    /// `finish`, so an alias one initializer writes and a later one
-    /// mutates through taints the original.
-    boot_aliases: Vec<(String, String)>,
+    /// `ALIAS = KINDS` and derived edges across inputs, boot, and mutation
+    /// sources: closed over `foreign_taint` and `foreign_key_taint` once all
+    /// sources are recorded, in `finish`, so an alias one file writes and
+    /// another mutates through taints the original.
+    taint_aliases: Vec<(String, String)>,
+    taint_derived: Vec<(String, String)>,
     /// Owner names a reflective call reaches (`Rule.const_set`,
     /// `Rule.send(:remove_const, …)`, `Kinds.const_get(:ALL) << x`,
     /// `"Kinds".constantize`, a receiverless `const_set` in the owner's
@@ -177,9 +195,11 @@ pub(in crate::ingest) struct EnumConstants {
     /// self; def m` in an owner's body.
     singleton_methods: crate::det::HashSet<(String, String)>,
     /// Singleton method names whose owner is not certain: `def Const.m`,
-    /// and an enum's class method declared in a body whose owner is not
-    /// certain.
+    /// `define_singleton_method(:m)`.
     uncertain_singleton_methods: crate::det::HashSet<String>,
+    /// The same for an enum's class method, declared in a body whose owner
+    /// is not certain (a concern's `included do`).
+    uncertain_enum_methods: crate::det::HashSet<String>,
     /// Owners (last segment) whose singleton class something opens:
     /// `singleton_class`, `define_singleton_method`, a non-`def` statement
     /// inside `class << self`.
@@ -237,6 +257,22 @@ impl EnumConstants {
         std::rc::Rc::new(found)
     }
 
+    /// `class` and every class and module recorded above it, or None where one of them includes what no source names.
+    pub(in crate::ingest) fn ancestry_of(&self, class: &str) -> Option<crate::det::HashSet<String>> {
+        let ancestry = self.resolved_ancestry(&self.names());
+        let mut pending = vec![class.to_string()];
+        let mut seen = crate::det::HashSet::default();
+        while let Some(owner) = pending.pop() {
+            if ancestry.unknown.contains(&owner) {
+                return None;
+            }
+            if seen.insert(owner.clone()) {
+                pending.extend(ancestry.edges.get(&owner).into_iter().flatten().cloned());
+            }
+        }
+        Some(seen)
+    }
+
     fn resolved_ancestry(&self, names: &Names) -> std::rc::Rc<ResolvedAncestry> {
         let state = (self.values.len(), self.ancestor_edges.len(), self.unknown_ancestors.len());
         if let Some((counted, resolved)) = &*self.resolved_ancestry.borrow() {
@@ -291,6 +327,47 @@ impl EnumConstants {
     /// must not fold it from a built-in table, whichever way it is spelled.
     pub(in crate::ingest) fn top_level_names(&self) -> std::rc::Rc<crate::det::HashSet<String>> {
         self.names().top_level.clone()
+    }
+
+    /// Qualified names of classes/modules declared with `class`/`module` in
+    /// certain positions across the app and never written via `NAME = ...`
+    /// or reached by reflective/rebinding taint. Each distinct canonical name
+    /// refers to a distinct Ruby `Class` or `Module` object.
+    pub(in crate::ingest) fn distinct_class_names(&self) -> std::rc::Rc<crate::det::HashSet<String>> {
+        if self.reflected.contains("Object") {
+            return std::rc::Rc::new(Default::default());
+        }
+        let mut out = crate::det::HashSet::default();
+        for (name, table) in &self.owner_consts {
+            if table.is_none()
+                || self.write_counts.contains_key(name)
+                || !matches!(self.values.get(name), Some(EnumConstant::Namespace))
+                || !self.namespace_chain_valid(name)
+            {
+                continue;
+            }
+            let last = name.rsplit("::").next().unwrap_or(name.as_str());
+            if self.foreign_rebinding_taint.contains(last) || self.reflected.contains(last) {
+                continue;
+            }
+            let mut ancestor = name.as_str();
+            let mut blocked = false;
+            while let Some((parent, _)) = ancestor.rsplit_once("::") {
+                let p_last = parent.rsplit("::").next().unwrap_or(parent);
+                if self.write_counts.contains_key(parent)
+                    || self.reflected.contains(p_last)
+                    || self.foreign_rebinding_taint.contains(p_last)
+                {
+                    blocked = true;
+                    break;
+                }
+                ancestor = parent;
+            }
+            if !blocked {
+                out.insert(name.clone());
+            }
+        }
+        std::rc::Rc::new(out)
     }
 
     /// The names of the constants recorded so far. Every model class asks,
@@ -467,6 +544,25 @@ impl EnumConstants {
         key: &str,
         owners: &[String],
     ) -> Option<(String, String, &super::ClassConsts)> {
+        self.owner_constant_in(key, owners, &self.foreign_taint)
+    }
+
+    /// [`Self::owner_constant`] for the Hash keys alone: a name only an
+    /// element read lets out still answers (its keys cannot change).
+    pub(in crate::ingest) fn owner_constant_keys(
+        &self,
+        key: &str,
+        owners: &[String],
+    ) -> Option<(String, String, &super::ClassConsts)> {
+        self.owner_constant_in(key, owners, &self.foreign_key_taint)
+    }
+
+    fn owner_constant_in(
+        &self,
+        key: &str,
+        owners: &[String],
+        taint: &crate::det::HashSet<String>,
+    ) -> Option<(String, String, &super::ClassConsts)> {
         let name = self.resolve_name(key, owners)?;
         if !self.namespace_chain_valid(&name) {
             return None;
@@ -480,10 +576,11 @@ impl EnumConstants {
         if crate::ruby_core::CORE_CONSTANTS.contains(&root) {
             return None;
         }
-        if self.foreign_taint.contains(member)
+        if taint.contains(member)
             || self.reflected.contains("Object")
             || owner.split("::").any(|segment| self.reflected.contains(segment))
             || self.write_counts.get(&name) != Some(&1)
+            || self.written_under_an_alias(owner, member)
         {
             return None;
         }
@@ -491,11 +588,150 @@ impl EnumConstants {
         Some((owner.to_string(), member.to_string(), table))
     }
 
+    /// Same lookup as [`Self::owner_constant`] for immutable `Regexp` values:
+    /// a `Regexp` cannot be mutated through a read/escape on another class's
+    /// same-named constant, so only actual rebindings (`foreign_rebinding_taint`),
+    /// reflection, or multiple writes disqualify it.
+    pub(in crate::ingest) fn owner_regex_constant(
+        &self,
+        key: &str,
+        owners: &[String],
+    ) -> Option<(String, String, &super::ClassConsts)> {
+        let name = self.resolve_name(key, owners)?;
+        if !self.namespace_chain_valid(&name) {
+            return None;
+        }
+        let (owner, member) = name.rsplit_once("::")?;
+        let root = owner.split("::").next().unwrap_or(owner);
+        if crate::ruby_core::CORE_CONSTANTS.contains(&root) {
+            return None;
+        }
+        if self.foreign_rebinding_taint.contains(member)
+            || self.reflected.contains("Object")
+            || owner.split("::").any(|segment| self.reflected.contains(segment))
+            || self.write_counts.get(&name) != Some(&1)
+        {
+            return None;
+        }
+        let table = self.owner_consts.get(owner)?.as_ref()?;
+        table.regexes.contains_key(member).then(|| (owner.to_string(), member.to_string(), table))
+    }
+
+    /// Same lookup as [`Self::owner_constant`] for immutable value constants
+    /// (integers, non-string scalars, ranges, and explicitly `.freeze`d literal
+    /// lists): passing or returning an immutable value cannot mutate it, so
+    /// only actual rebindings (`foreign_rebinding_taint`), reflection, or
+    /// multiple writes disqualify it.
+    pub(in crate::ingest) fn owner_immutable_constant(
+        &self,
+        key: &str,
+        owners: &[String],
+    ) -> Option<(String, String, &super::ClassConsts)> {
+        let name = self.resolve_name(key, owners)?;
+        if !self.namespace_chain_valid(&name) {
+            return None;
+        }
+        let (owner, member) = name.rsplit_once("::")?;
+        let root = owner.split("::").next().unwrap_or(owner);
+        if crate::ruby_core::CORE_CONSTANTS.contains(&root) {
+            return None;
+        }
+        if self.foreign_rebinding_taint.contains(member)
+            || self.reflected.contains("Object")
+            || owner.split("::").any(|segment| self.reflected.contains(segment))
+            || self.write_counts.get(&name) != Some(&1)
+        {
+            return None;
+        }
+        let table = self.owner_consts.get(owner)?.as_ref()?;
+        let immutable = table.integers.contains_key(member)
+            || (table.frozen_lists.contains(member)
+                && table.lists.get(member).is_some_and(|elems| {
+                    elems.iter().all(|lit| !matches!(lit, crate::expr::Literal::Str { .. }))
+                }))
+            || table.frozen_hash_keys.contains(member)
+            || table.ranges.contains_key(member)
+            || table.scalars.get(member).is_some_and(|v| {
+                matches!(
+                    v,
+                    crate::expr::Literal::Int { .. }
+                        | crate::expr::Literal::Float { .. }
+                        | crate::expr::Literal::Bool { .. }
+                        | crate::expr::Literal::Sym { .. }
+                )
+            });
+        immutable.then(|| (owner.to_string(), member.to_string(), table))
+    }
+
+    /// The owner of a list or Hash constant whose elements the app may change, so that a validation reads the constant
+    /// itself. `None` where that read could find another object than the one Rails was given as the class loaded: a
+    /// rebound name, an owner reopened by reflection or under another name, and a change only a boot source makes.
+    pub(in crate::ingest) fn owner_live_list(&self, key: &str, owners: &[String]) -> Option<String> {
+        let name = self.resolve_name(key, owners)?;
+        let (owner, member) = name.rsplit_once("::")?;
+        let table = self.owner_consts.get(owner)?.as_ref()?;
+        let list = table.lists.contains_key(member)
+            || table.hash_keys.contains_key(member)
+            || table.runtime_array_names.contains(member)
+            || table.changed_lists.contains(member);
+        let root = owner.split("::").next().unwrap_or(owner);
+        if !list
+            || crate::ruby_core::CORE_CONSTANTS.contains(&root)
+            || self.foreign_rebinding_taint.contains(member)
+            || self.boot_taint.contains(member)
+            || self.reopened.contains("Object")
+            || self.write_counts.get(&name) != Some(&1)
+        {
+            return None;
+        }
+        // Every body that writes the same member, not this owner alone: `ConfigText = Operation` makes them one.
+        let suffix = format!("::{member}");
+        let mut writers = self.write_counts.keys().filter_map(|written| written.strip_suffix(&suffix));
+        writers.all(|writer| self.owner_has_one_name(writer)).then(|| owner.to_string())
+    }
+
+    /// Whether a body opened under an alias of `owner` writes `member` too (`ConfigText = Operation`, then `class
+    /// ConfigText; KINDS = …`): the two writes are to one constant, though each name has one.
+    fn written_under_an_alias(&self, owner: &str, member: &str) -> bool {
+        let aliases: Vec<&str> = self
+            .foreign_aliases
+            .iter()
+            .filter(|(_, original)| owner.split("::").any(|segment| segment == original))
+            .map(|(alias, _)| alias.as_str())
+            .collect();
+        !aliases.is_empty()
+            && self.write_counts.keys().any(|written| {
+                written.rsplit_once("::").is_some_and(|(writer, name)| {
+                    name == member && writer != owner && writer.split("::").any(|segment| aliases.contains(&segment))
+                })
+            })
+    }
+
+    /// `class C::Sub::Leaf` where no body declares `C::Sub` and `C` has a superclass: Ruby may find the ancestor's `Sub`.
+    fn reaches_through_an_ancestor(&self, owner: &str) -> bool {
+        owner.match_indices("::").any(|(at, _)| {
+            let namespace = &owner[..at];
+            namespace.rsplit_once("::").is_some_and(|(outer, _)| self.parents.contains_key(outer))
+                && !self.owner_consts.contains_key(namespace)
+        })
+    }
+
+    fn owner_has_one_name(&self, owner: &str) -> bool {
+        self.owner_consts.get(owner).is_some_and(Option::is_some)
+            && self.namespace_chain_valid(&format!("{owner}::_"))
+            && !self.reaches_through_an_ancestor(owner)
+            && !owner.split("::").any(|segment| {
+                self.reopened.contains(segment)
+                    || self.foreign_rebinding_taint.contains(segment)
+                    || self.foreign_aliases.iter().any(|(alias, original)| alias == segment || original == segment)
+            })
+    }
+
     pub(in crate::ingest) fn snapshot_constant_is_stable(&self, key: &str, owners: &[String]) -> bool {
         let Some(name) = self.resolve_name(key, owners) else { return false };
         let Some((owner, member)) = name.rsplit_once("::") else { return false };
         let mut tainted = self.snapshot_taint.clone();
-        super::ConstTaint::close_aliases(&mut tainted, &self.snapshot_aliases);
+        super::ConstTaint::close_aliases(&mut tainted, &self.snapshot_aliases, &self.snapshot_derived);
         self.namespace_chain_valid(&name)
             && self.write_counts.get(&name) == Some(&1)
             && self.owner_consts.get(owner).is_some_and(Option::is_some)

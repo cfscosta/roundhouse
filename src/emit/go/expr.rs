@@ -875,7 +875,7 @@ fn try_string_builder(ctx: &EmitCtx, e: &Expr) -> Option<String> {
     use crate::expr::LValue;
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign {
                 target: LValue::Var { name, .. }, ..
@@ -1571,7 +1571,9 @@ pub(super) fn emit_send(
     // `Send { recv: a, method: "==", args: [b] }`. Emit them infix.
     if let (Some(r), Some(op)) = (recv, binary_op(method)) {
         if args.len() == 1 {
-            let lhs = emit_expr(ctx, r);
+            let bare = emit_expr(ctx, r);
+            let lhs = crate::emit::shared::operand::grouped_operand(method, r, false, bare.clone());
+            let grouped_rhs = crate::emit::shared::operand::grouped_operand(method, &args[0], true, args_s[0].clone());
             // An ordering against a nullable column reads its value
             // (callers test nil first), and an Integer side widens to
             // float64 against a Float literal bound: Go compares neither
@@ -1581,7 +1583,26 @@ pub(super) fn emit_send(
                 let int_lhs = nullable_field_go_ty(r).as_deref() == Some("*int64") || matches!(r.ty.as_ref(), Some(Ty::Int));
                 let float_rhs = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Float { .. } });
                 let lhs_v = if int_lhs && float_rhs { format!("float64({lhs_v})") } else { lhs_v };
-                return format!("{lhs_v} {op} {}", args_s[0]);
+                return format!("{lhs_v} {op} {grouped_rhs}");
+            }
+            // A number column against a Float literal (numericality's
+            // `equal_to:` / `other_than:`): an Integer side widens as for an
+            // ordering, and a nullable column equals no number when nil, as
+            // in Ruby. Its field read runs nothing, so reading it twice is safe.
+            if matches!(op, "==" | "!=") && matches!(&*args[0].node, ExprNode::Lit { value: Literal::Float { .. } }) {
+                let rhs = &args_s[0];
+                let nullable = nullable_field_go_ty(r);
+                if let Some(ptr @ ("*int64" | "*float64")) = nullable.as_deref() {
+                    let v = if ptr == "*int64" { format!("float64(*{lhs})") } else { format!("*{lhs}") };
+                    return if op == "==" {
+                        format!("({lhs} != nil && {v} == {rhs})")
+                    } else {
+                        format!("({lhs} == nil || {v} != {rhs})")
+                    };
+                }
+                if matches!(r.ty.as_ref(), Some(Ty::Int)) {
+                    return format!("float64({lhs}) {op} {rhs}");
+                }
             }
             // Two nullable string columns compare by content, and nil equals
             // only nil. Read from the columns, not the analyzer's types: a nil
@@ -1635,7 +1656,10 @@ pub(super) fn emit_send(
                     format!("({rhs} == nil || {lhs} != *{rhs})")
                 };
             }
-            return format!("{lhs} {} {}", op, args_s[0]);
+            if let Some(divides) = crate::emit::shared::operand::floors(method, r, &args[0]) {
+                return format!("{}({}, {})", if divides { "RhFloorDiv" } else { "RhFloorMod" }, bare, args_s[0]);
+            }
+            return format!("{lhs} {op} {grouped_rhs}");
         }
     }
 
@@ -2094,6 +2118,16 @@ pub(super) fn emit_send(
             }
             let pattern = emit_expr(ctx, &args[0]);
             let replacement = emit_expr(ctx, &args[1]);
+            // A String pattern is a needle, not a regexp; a backslash in the replacement is a Ruby back-reference
+            // that `strings.ReplaceAll` would write literally.
+            let string_pattern = matches!(&*args[0].node, ExprNode::Lit { value: Literal::Str { .. } })
+                || matches!(args[0].ty, Some(crate::ty::Ty::Str));
+            if string_pattern
+                && let ExprNode::Lit { value: Literal::Str { value: repl } } = &*args[1].node
+                && !repl.contains('\\')
+            {
+                return format!("strings.ReplaceAll({recv_s}, {pattern}, {replacement})");
+            }
             let is_string_repl = matches!(
                 &*args[1].node,
                 ExprNode::Lit { value: Literal::Str { .. } }
@@ -3796,6 +3830,8 @@ fn is_known_class_method(name: &str) -> bool {
         // `self_methods` set — without parens, `go vet` flags
         // `self.VerifyAuthenticityToken` as an unused method value.
         | "verify_authenticity_token"
+        // The after callback the same macro appends, inherited the same way.
+        | "verify_same_origin_request"
         // NOTE: do NOT force-parens `performed?` — Base emits it as the
         // `Performed` struct field (trivial ivar reader), so the call
         // site must stay a bare field read (`self.Performed`), not
@@ -4745,7 +4781,7 @@ fn static_is_a(r: &Expr, r_s: &str, class: &str) -> Option<String> {
 /// pointer, so unbox it (nil stays nil). Keyed by name because these
 /// are hand-written runtime functions, not LibraryClass methods with
 /// a param table.
-const UNTYPED_ARG_HELPERS: &[&str] = &["encode_value", "optional_value_attr", "value_attr", "color_value_attr", "color_field_value_attr", "datetime_local_value_attr"];
+const UNTYPED_ARG_HELPERS: &[&str] = &["encode_value", "optional_value_attr", "value_attr", "color_value_attr", "color_field_value_attr", "datetime_local_value_attr", "temporal_attr"];
 
 /// Unbox a nullable-column argument at an `interface{}` seam, in
 /// place — the call itself still renders through the normal path (its

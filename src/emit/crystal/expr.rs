@@ -342,7 +342,7 @@ fn rewrite_stdlib_const(name: &str) -> Option<&'static str> {
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
         IrHint::MutableStringLiteral => None, // emitted as the plain literal
-        IrHint::StrictLambdaBlock => None,
+        IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign {
                 target: LValue::Var { name, .. }, ..
@@ -748,7 +748,7 @@ fn emit_node(n: &ExprNode) -> String {
                 format!("return {}", emit_expr(value))
             }
         }
-        ExprNode::Super { args } => match args {
+        ExprNode::Super { args, .. } => match args {
             None => "super".to_string(),
             Some(args) => {
                 let args_s: Vec<String> = args.iter().map(emit_arg).collect();
@@ -1702,7 +1702,11 @@ pub(super) fn emit_send_base(
     match (recv, m) {
         (Some(r), "[]") => format!("{}[{}]", emit_expr(r), args_s.join(", ")),
         (Some(r), op) if is_binary_operator(op) && args_s.len() == 1 => {
-            format!("{} {op} {}", emit_expr(r), args_s[0])
+            let left = crate::emit::shared::operand::grouped_operand(op, r, false, emit_expr(r));
+            let right = crate::emit::shared::operand::grouped_operand(op, &args[0], true, args_s[0].clone());
+            // Not `/`, which answers a Float for two Integers; `//` floors as Ruby's does, and so does its `%`.
+            let op = if crate::emit::shared::operand::floors(op, r, &args[0]) == Some(true) { "//" } else { op };
+            format!("{left} {op} {right}")
         }
         (Some(r), name) if is_setter_method(name) && args_s.len() == 1 => {
             let attr = &name[..name.len() - 1];

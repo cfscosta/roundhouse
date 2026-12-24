@@ -15,6 +15,7 @@
 # `RouteTable`: a nested `RouteTable` hides the emitted top-level
 # `RouteTable` that `recognize_path` reads.
 require "uri"
+require "openssl"
 
 module ActionController
   # Raised by `recognize_path` for a verb that Rails does not accept.
@@ -27,8 +28,84 @@ end
 
 module Rails
   class Application
+    MAIN_LOAD_MUTEX = Mutex.new
+
     def routes
       RouteSet
+    end
+
+    # Rails' `ActiveSupport::CachingKeyGenerator` over `secret_key_base`
+    # (1000 iterations). Rails 8.1's `active_support.set_key_generator_hash_digest_class`
+    # switches `ActiveSupport::KeyGenerator.hash_digest_class` from SHA1 to SHA256
+    # inside `config.after_initialize` (AFTER `config/initializers/*.rb` run), so an
+    # initializer that calls `Rails.application.key_generator` constructs and caches a
+    # SHA1-backed generator for `secret_key_base`, while callers after boot get SHA256.
+    # Cached at the class level because `Rails.application` allocates a fresh
+    # `Application` wrapper on each call; secret is snapshotted (`dup.freeze`)
+    # so in-place mutations (`Rails.secret_key_base.replace(...)`) invalidate.
+    def key_generator
+      Rails::Application.cached_key_generator(secret_key_base.to_s)
+    end
+
+    def self.with_initializer_key_generator_digest
+      prev = @initializer_key_generator_digest
+      @initializer_key_generator_digest = true
+      yield
+    ensure
+      @initializer_key_generator_digest = prev
+    end
+
+    def self.cached_key_generator(secret)
+      if @key_generator.nil? || @key_generator_secret != secret
+        snapshot = secret.dup.freeze
+        @key_generator_secret = snapshot
+        digest = @initializer_key_generator_digest ? "SHA1" : "SHA256"
+        @key_generator = KeyGenerator.new(snapshot, digest: digest)
+      end
+      @key_generator
+    end
+
+    class KeyGenerator
+      def initialize(secret, iterations: 1000, digest: "SHA256")
+        @secret = secret
+        @iterations = iterations
+        @digest = digest
+        @cache = {}
+      end
+
+      def generate_key(salt, key_size = 64)
+        key = [salt.to_s, key_size]
+        @cache[key] ||= OpenSSL::KDF.pbkdf2_hmac(
+          @secret,
+          salt: salt.to_s,
+          iterations: @iterations,
+          length: key_size,
+          hash: @digest
+        )
+      end
+    end
+
+    # Rack interface (`Puma::Server.new(Rails.application, ...)`): lazily
+    # loads `main.rb` when invoked from a test process that only required
+    # `test_helper.rb`, serves `public/` static files on GET/HEAD, and
+    # dispatches dynamic requests through `Main.run_rack` inside a DB lease.
+    def call(env)
+      unless defined?(::Main) && ::Main.respond_to?(:run_rack)
+        MAIN_LOAD_MUTEX.synchronize do
+          unless defined?(::Main) && ::Main.respond_to?(:run_rack)
+            main_rb = File.join(Rails.root.to_s, "main.rb")
+            require main_rb if File.file?(main_rb)
+          end
+        end
+      end
+      verb = env["REQUEST_METHOD"].to_s
+      if (verb == "GET" || verb == "HEAD") && defined?(ActionController::PublicFiles)
+        file = ActionController::PublicFiles.lookup(env["PATH_INFO"].to_s)
+        if !file.empty? && defined?(Rack::Files)
+          return Rack::Files.new("public").call(env.merge("PATH_INFO" => ActionDispatch::Router.escape_path(file)))
+        end
+      end
+      Db.with_connection { ::Main.run_rack(env) }
     end
 
     module RouteSet
@@ -53,6 +130,34 @@ module Rails
 
       def self.url_helpers
         UrlHelpers
+      end
+
+      RoutePathSpec = Struct.new(:spec)
+      RouteDescriptor = Struct.new(:verb, :path, :defaults, :name, :internal)
+
+      # Rails' `Rails.application.routes.routes` enumerable of route objects
+      # exposing `verb`, `path.spec.to_s`, `defaults` (`{ controller:, action: }`),
+      # `name`, and `internal`.
+      def self.routes
+        (drawn_table + ActiveStorage::Routes.table).map do |route|
+          ctrl = CONTROLLER_PATHS[route.controller] ||
+                 (defined?(::RouteTable) && ::RouteTable.const_defined?(:CONTROLLER_PATHS) ? ::RouteTable::CONTROLLER_PATHS[route.controller] : nil) ||
+                 route.controller.to_s
+          defaults = if route.controller == :roundhouse_redirects
+            {}
+          else
+            { controller: ctrl, action: route.action.to_s }
+          end
+          spec_str = route.pattern.to_s
+          spec_str = "#{spec_str}(.:format)" unless spec_str.include?("(.:format)")
+          RouteDescriptor.new(
+            route.verb.to_s,
+            RoutePathSpec.new(spec_str),
+            defaults,
+            nil,
+            route.controller.to_s.start_with?("active_storage_")
+          )
+        end
       end
 
       # Rails' `recognize_path` for one path. The result has Symbol
@@ -175,9 +280,99 @@ module Rails
       include Dispatch
       extend Dispatch
 
-      def self.root_url(host: "localhost", protocol: "http")
-        "#{protocol}://#{host}#{RouteHelpers.root_path}"
+      def self.root_url(**kwargs)
+        opts = kwargs.key?(:host) || kwargs[:only_path] ? kwargs : { host: "localhost", protocol: "http" }.merge(kwargs)
+        method_missing(:root_url, **opts)
       end
     end
+  end
+
+  # CRuby/JRuby ActionMailer options object on `Rails.application.config.action_mailer`.
+  # Singleton per process so test stubs (`config.action_mailer.stub(:default_url_options, ...)`)
+  # apply across repeated `Rails.application.config` reads and also intercept
+  # compile-time lowered `Rails.application.action_mailer_default_url_options` calls.
+  class ActionMailerOptions
+    def self.shared
+      @shared ||= new
+    end
+
+    def default_url_options
+      Rails.application.action_mailer_default_url_options
+    end
+
+    def default_url_options=(value)
+      Thread.current[:__rh_action_mailer_default_url_options] = [-> { value }]
+      value
+    end
+
+    def delivery_method
+      Rails.application.action_mailer_delivery_method
+    end
+
+    def smtp_settings
+      Rails.application.action_mailer_smtp_settings
+    end
+
+    def raise_delivery_errors
+      Rails.application.action_mailer_raise_delivery_errors
+    end
+
+    def perform_deliveries
+      Rails.application.action_mailer_perform_deliveries
+    end
+
+    def stub(name, val_or_callable, *block_args, **block_kwargs, &block)
+      return super unless name.to_sym == :default_url_options
+      prev = Thread.current[:__rh_action_mailer_default_url_options]
+      getter = if val_or_callable.respond_to?(:call)
+        -> { val_or_callable.call(*block_args, **block_kwargs) }
+      else
+        -> { val_or_callable }
+      end
+      Thread.current[:__rh_action_mailer_default_url_options] = [getter]
+      begin
+        super
+      ensure
+        Thread.current[:__rh_action_mailer_default_url_options] = prev
+      end
+    end
+  end
+
+  class FrameworkConfig
+    def action_mailer
+      ActionMailerOptions.shared
+    end
+  end
+
+  module ActionMailerStubOverride
+    def action_mailer_default_url_options
+      override = Thread.current[:__rh_action_mailer_default_url_options]
+      return override.first.call unless override.nil?
+      defined?(super) ? super : {}
+    end
+  end
+
+  Application.prepend(ActionMailerStubOverride)
+end
+
+module ActionView
+  module ViewHelpers
+    # Extend `url_for_options(path, options)` on CRuby/JRuby via prepend
+    # (load-order independent of `action_view/view_helpers_ext.rb`) so dynamic
+    # `**options` calls append extra query params and `:anchor` via
+    # `RouteHelpers._append_extra_query` and honor `only_path: true`.
+    module UrlForOptionsQueryExt
+      def url_for_options(path, options)
+        if options.is_a?(Hash) && !options.empty?
+          if defined?(::RouteHelpers) && ::RouteHelpers.respond_to?(:_append_extra_query)
+            path = ::RouteHelpers._append_extra_query(path, options, true)
+          end
+          return path if options[:only_path]
+        end
+        super(path, options)
+      end
+    end
+
+    singleton_class.prepend(UrlForOptionsQueryExt)
   end
 end

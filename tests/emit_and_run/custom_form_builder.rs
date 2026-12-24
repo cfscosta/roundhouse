@@ -114,6 +114,30 @@ fn a_custom_builders_override_of_a_stock_field_is_reported_off_the_ruby_family()
     assert!(!errors.iter().any(|e| e.contains("form.hidden_field")), "{errors:#?}");
 }
 
+/// The page had Rails' plain fields, whichever builder the form chose, and no error said so.
+#[test]
+fn a_builder_chosen_at_render_is_reported() {
+    let form = |builder: &str| format!("<%= form_with(model: article{builder}) do |form| %>\n<%= form.text_field :title %>\n<% end %>\n");
+    for builder in [", builder: (article.title ? WrappingFormBuilder : nil)", ", builder: article.title.constantize", ", **{ builder: article.title.constantize }", ", builder: nil, builder: article.title.constantize"] {
+        let errors = overriding_app().write("app/views/articles/_form.html.erb", &form(builder)).check_errors();
+        assert!(errors.iter().any(|e| e.contains("chosen at render")), "{builder}: {errors:#?}");
+    }
+    for builder in ["", ", builder: nil", ", builder: (article.title ? WrappingFormBuilder : nil), builder: nil"] {
+        let errors = overriding_app().write("app/views/articles/_form.html.erb", &form(builder)).check_errors();
+        assert!(errors.is_empty(), "{builder}: {errors:#?}");
+    }
+    let errors = overriding_app()
+        .write("app/models/transcript.rb", "class Transcript\n  def self.fields(builder:) = builder.to_s\nend\n")
+        .write("app/views/articles/_form.html.erb", "<%= Transcript.fields(builder: article.title) %>\n")
+        .check_errors();
+    assert!(!errors.iter().any(|e| e.contains("chosen at render")), "{errors:#?}");
+    let errors = overriding_app()
+        .write("app/helpers/articles_helper.rb", "module ArticlesHelper\n  def fields(builder:) = builder.to_s\nend\n")
+        .write("app/views/articles/_form.html.erb", "<%= fields(builder: article.title) %>\n")
+        .check_errors();
+    assert!(!errors.iter().any(|e| e.contains("chosen at render")), "{errors:#?}");
+}
+
 /// maybe's `StyledFormBuilder` shape: a `class_attribute` whose default is `field_helpers` less some, and a
 /// `class_eval` loop over it, which defines the stock fields again, beside `select`/`collection_select` overrides
 /// calling `super`. Expected strings are Rails 8.1.4's for the same builder (Rails 8's `text_area` is an alias of the
@@ -451,7 +475,7 @@ fn fields_for_over_a_has_many_nested_attribute_names_as_rails_on_spinel() {
 fn nested_many_app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  accepts_nested_attributes_for :comments\n")
-        .write("app/views/articles/_form.html.erb", "<%= form_with(model: article) do |form| %>\n<%= form.fields_for :comments do |c| %>\n<%= c.text_field :body %>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"New\"), child_index: \"IDX\" do |c| %>\n<%= c.text_field :body %>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"Third\") do |c| %>\n<%= c.text_field :body %>\n<% end %>\n<% end %>\n")
+        .write("app/views/articles/_form.html.erb", "<%= form_with(model: article) do |form| %>\n<b>top=<%= form.index.nil? %>;</b>\n<%= form.fields_for :comments do |c| %>\n<%= c.text_field :body %>\n<b>i=<%= c.index %>:<%= c.index.is_a?(Integer) %>;</b>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"New\"), child_index: \"IDX\" do |c| %>\n<%= c.text_field :body %>\n<b>i=<%= c.index %>:<%= c.index.is_a?(Integer) %>;</b>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"Sh\"), child_index: \"S\" do |form| %>\n<b>sh=<%= form.index %>;</b>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"Or\"), index: nil, child_index: \"T\" do |c| %>\n<b>or=<%= c.index %>;</b>\n<% end %>\n<%= form.fields_for :comments, Comment.new(body: \"Third\") do |c| %>\n<%= c.text_field :body %>\n<b>i=<%= c.index %>;</b>\n<% end %>\n<%= form.fields_for :comments, [Comment.new(body: \"Nil\")], index: nil do |c| %>\n<b>nil=<%= c.index %>;</b>\n<% end %>\n<%= form.fields_for :comments, [Comment.new(body: \"False\")], index: false do |c| %>\n<b>false=<%= c.index %>;</b>\n<% end %>\n<%= form.fields_for :comments, [Comment.new(body: \"CNil\")], child_index: nil do |c| %>\n<%= c.text_field :body %>\n<b>cnil=<%= c.index %>;</b>\n<% end %>\n<%= form.fields_for :title, index: false do |t| %>\n<b>plain=<%= t.index.nil? %>;</b>\n<% end %>\n<% tokens = [7, 8] %>\n<%= form.fields_for :comments, [Comment.new(body: \"Ord\")], index: tokens.shift, child_index: tokens.shift do |c| %>\n<b>ord=<%= c.index %>;</b>\n<%= c.hidden_field :body %>\n<% end %>\n<% end %>\n<%= form_with(model: article, index: false) do |form| %>\n<b>topf=<%= form.index.nil? %>;</b>\n<% end %>\n")
 }
 
 fn nested_many_script() -> String {
@@ -473,6 +497,10 @@ Views::Articles.form_into(io, Article.find(a.id), nil, nil)
   raise "#{{name}}: #{{got}}" unless got == want.merge("name" => name)
 end
 raise "new record has no id:\n#{{io}}" if io.include?("article[comments_attributes][IDX][id]")
+raise "child_index after index: names [8]:\n#{{io}}" unless io.include?("[comments_attributes][8]")
+["top=true;", "i=0:true;", "i=1:true;", "i=IDX:false;", "sh=S;", "or=T;", "i=2;", "nil=3;", "false=4;", "cnil=5;", "plain=true;", "ord=7;", "topf=true;"].each do |index|
+  raise "builder index #{{index}}:\n#{{io}}" unless io.include?(index)
+end
 puts "has_many passed"
 "##
     )
@@ -592,4 +620,27 @@ puts "children passed"
         );
     run.assert_passes();
     assert!(run.stdout.contains("children passed"), "{}", run.stdout);
+}
+
+/// A builder of the app's own that defines `index` answers `form.index` itself, not the stock read.
+#[test]
+fn a_custom_builders_own_index_answers_form_index() {
+    let run = emit_and_run::real_blog()
+        .write("app/helpers/indexing_form_builder.rb", "class IndexingFormBuilder < ActionView::Helpers::FormBuilder\n  def index\n    \"custom\"\n  end\nend\n")
+        .write("app/views/articles/_form.html.erb", "<%= form_with(model: article, builder: IndexingFormBuilder) do |form| %>\n<b>idx=<%= form.index %>;</b>\n<% end %>\n")
+        .run_ruby("io = +\"\"\nViews::Articles.form_into(io, Article.new(title: \"Hi\"), nil, nil)\nraise \"stock index read:\\n#{io}\" unless io.include?(\"idx=custom;\")\nputs \"own index passed\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("own index passed"), "{}", run.stdout);
+}
+
+/// The same builder's `index` inside a has_many `fields_for` reads the child's index, handed to the nested builder.
+#[test]
+fn a_custom_builders_own_index_reads_the_childs_index_in_has_many_fields_for() {
+    let run = emit_and_run::real_blog()
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  accepts_nested_attributes_for :comments\n")
+        .write("app/helpers/indexing_form_builder.rb", "class IndexingFormBuilder < ActionView::Helpers::FormBuilder\n  def index\n    @index\n  end\nend\n")
+        .write("app/views/articles/_form.html.erb", "<%= form_with(model: article, builder: IndexingFormBuilder) do |form| %>\n<%= form.fields_for :comments do |c| %>\n<b>ci=<%= c.index %>;</b>\n<% end %>\n<%= form.fields_for :title, index: 5 do |t| %>\n<b>ti=<%= t.index %>;</b>\n<% end %>\n<% end %>\n")
+        .run_ruby("a = Article.create!(title: \"Hi\", body: \"A body long enough for validation.\")\nComment.create!(article_id: a.id, commenter: \"me\", body: \"One\")\nComment.create!(article_id: a.id, commenter: \"me\", body: \"Two\")\nio = +\"\"\nViews::Articles.form_into(io, Article.find(a.id), nil, nil)\n[\"ci=0;\", \"ci=1;\", \"ti=5;\"].each { |want| raise \"missing #{want}:\\n#{io}\" unless io.include?(want) }\nputs \"child index passed\"\n");
+    run.assert_passes();
+    assert!(run.stdout.contains("child index passed"), "{}", run.stdout);
 }

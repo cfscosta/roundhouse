@@ -167,6 +167,35 @@ pub fn lower_test_modules_with_inner_opts(
     direct_helpers: &crate::det::HashSet<String>,
     ruby_family: bool,
 ) -> Vec<LoweredTestModule> {
+    lower_test_modules_with_inner_full(
+        test_modules,
+        fixtures,
+        models,
+        extras,
+        route_id_segments,
+        direct_helpers,
+        ruby_family,
+        false,
+        false,
+    )
+}
+
+/// `lower_test_modules_with_inner_opts`, with `cruby` distinguishing CRuby
+/// (`--target ruby`) from Spinel: preserves scoped `has_many` `.create`/`.create!`
+/// chains on the association proxy and raises `Minitest::Assertion` from
+/// inlined assertions and `flunk`, and `native_object_extend` enabling native
+/// `Object#extend` lowering.
+pub fn lower_test_modules_with_inner_full(
+    test_modules: &[TestModule],
+    fixtures: &[Fixture],
+    models: &[Model],
+    extras: Vec<(ClassId, ClassInfo)>,
+    route_id_segments: &crate::det::HashMap<String, Vec<bool>>,
+    direct_helpers: &crate::det::HashSet<String>,
+    ruby_family: bool,
+    cruby: bool,
+    native_object_extend: bool,
+) -> Vec<LoweredTestModule> {
     let mut classes: HashMap<ClassId, ClassInfo> = HashMap::default();
     for (id, info) in extras {
         classes.insert(id, info);
@@ -198,9 +227,50 @@ pub fn lower_test_modules_with_inner_opts(
     // typed so `Validatable.new` resolves. Each inner class also
     // carries an inferred `new -> Self` constructor so the
     // typer sees `Validatable.new()` returning a Validatable.
+    let fixture_names: Vec<crate::ident::Symbol> =
+        fixtures.iter().map(|f| f.name.clone()).collect();
     let inner_classes_per_module: Vec<Vec<LibraryClass>> = test_modules
         .iter()
-        .map(|tm| tm.inner_classes.clone())
+        .map(|tm| {
+            let mut inners = tm.inner_classes.clone();
+            for inner in &mut inners {
+                if ruby_family {
+                    for method in &mut inner.methods {
+                        for p in &mut method.params {
+                            if p.from_keyword {
+                                p.keyword = true;
+                                p.from_keyword = false;
+                            }
+                            if p.from_kwrest {
+                                p.keyword = true;
+                                p.rest = true;
+                                p.default = None;
+                                p.from_kwrest = false;
+                            }
+                        }
+                    }
+                }
+                if inner.is_module && !fixture_names.is_empty() {
+                    let active_fixtures: Vec<crate::ident::Symbol> = fixture_names
+                        .iter()
+                        .filter(|f| !inner.methods.iter().any(|im| &im.name == *f))
+                        .cloned()
+                        .collect();
+                    if !active_fixtures.is_empty() {
+                        for method in &mut inner.methods {
+                            method.body =
+                                crate::lower::rewrite_fixture_calls(&method.body, &active_fixtures);
+                            for p in &mut method.params {
+                                if let Some(d) = p.default.as_mut() {
+                                    *d = crate::lower::rewrite_fixture_calls(d, &active_fixtures);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            inners
+        })
         .collect();
     for inner in inner_classes_per_module.iter().flatten() {
         let mut info = crate::lower::class_info_from_library_class(inner);
@@ -247,8 +317,6 @@ pub fn lower_test_modules_with_inner_opts(
     // so each call lands at concrete dispatch instead of relying on a
     // runtime fixture-lookup helper. Done before typing so the body-typer
     // sees the rewritten Const-receiver Sends.
-    let fixture_names: Vec<crate::ident::Symbol> =
-        fixtures.iter().map(|f| f.name.clone()).collect();
     let mut out: Vec<LoweredTestModule> = Vec::new();
     let mut all_lcs: Vec<LibraryClass> = test_modules
         .iter()
@@ -256,6 +324,11 @@ pub fn lower_test_modules_with_inner_opts(
         .map(|mut lc| {
             for m in &mut lc.methods {
                 m.body = crate::lower::rewrite_fixture_calls(&m.body, &fixture_names);
+                for p in &mut m.params {
+                    if let Some(d) = p.default.as_mut() {
+                        *d = crate::lower::rewrite_fixture_calls(d, &fixture_names);
+                    }
+                }
             }
             lc
         })
@@ -395,7 +468,7 @@ pub fn lower_test_modules_with_inner_opts(
     // The blank-predicate grounding this registry finally makes
     // possible — see `blank::ground_body`. Built once, outside the
     // per-method loop.
-    let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes);
+    let blank_defs = crate::lower::blank::AppDefinitions::from_class_registry(&classes, ruby_family);
 
     let own_to_param = if ruby_family { crate::lower::routes::own_to_param_models(models) } else { Default::default() };
     for (idx, mut lc) in all_lcs.into_iter().enumerate() {
@@ -428,7 +501,7 @@ pub fn lower_test_modules_with_inner_opts(
             // `lowered_real_blog_typing_residual` enforces a
             // 0-untyped ceiling.
             let mut rewritten = crate::lower::seeds_to_library::
-                rewrite_assoc_create_with_models_in_place(&mut method.body, models, ruby_family);
+                rewrite_assoc_create_with_models_in_place_opts(&mut method.body, models, ruby_family, cruby);
             // A record standing where a route helper wants an id.
             // Type-directed, so it must be here and not back where the
             // `RouteHelpers.` receiver was added: at THAT point a test
@@ -447,9 +520,11 @@ pub fn lower_test_modules_with_inner_opts(
             // ExprNode::Raise as its native halt-with-message (Ruby
             // `raise`, Crystal `raise`, TS `throw`, …) — see the
             // issue's "Cross-target benefits" table.
-            rewritten |= inline_assertions::inline_assertions_in_place(&mut method.body, &|name| {
-                test_modules[idx].defines_instance_method(test_modules, name)
-            });
+            rewritten |= inline_assertions::inline_assertions_in_place_opts(
+                &mut method.body,
+                &|name| test_modules[idx].defines_instance_method(test_modules, name),
+                cruby,
+            );
             // Ground `blank?`/`present?`/`presence` by receiver type,
             // AFTER the assertion inlining that wraps them in a `raise
             // … if !(…)` and BEFORE the re-type that stamps the result.
@@ -469,7 +544,8 @@ pub fn lower_test_modules_with_inner_opts(
             // `squish` on a typed String receiver — type-directed for
             // the same reason, and after the ordinal rewrite for no
             // reason but that the two are one re-type apart.
-            ordinal |= crate::lower::enumerable_ext::rewrite_body(&mut method.body);
+            ordinal |= crate::lower::enumerable_ext::rewrite_body_opts(&mut method.body, native_object_extend);
+            ordinal |= crate::lower::group_count::rewrite_body(&mut method.body);
             if ordinal {
                 crate::lower::typing::type_method_body(method, &classes, &ivars);
             }
@@ -923,8 +999,10 @@ fn build_library_class(
         includes: tm.includes.clone(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),

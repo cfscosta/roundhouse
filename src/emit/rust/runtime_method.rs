@@ -109,10 +109,15 @@ fn emit_squish_bang(m: &MethodDef) -> String {
     )
 }
 
+fn is_regexp(ty: &Ty) -> bool {
+    matches!(ty, Ty::Class { id, .. } if id.0.as_str() == "Regexp")
+}
+
 /// Parameter-position type: strings borrowed (`&str`) by idiom.
 fn rust_param_ty(ty: &Ty) -> String {
     match ty {
         ty if ty.is_stringish() => "&str".to_string(),
+        ty if is_regexp(ty) => "&regex::Regex".to_string(),
         _ => rust_ty(ty),
     }
 }
@@ -121,6 +126,7 @@ fn rust_param_ty(ty: &Ty) -> String {
 fn rust_return_ty(ty: &Ty) -> String {
     match ty {
         Ty::Nil => "()".to_string(),
+        ty if is_regexp(ty) => "regex::Regex".to_string(),
         _ => rust_ty(ty),
     }
 }
@@ -223,8 +229,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // pairs are refused.
         if method == "-" {
             use crate::emit::shared::sub::{classify_sub, SubCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_sub(r, arg) {
                 SubCase::ArrayDifference { elem } => {
                     let elem_ty = rust_ty(elem);
@@ -253,8 +259,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // pairs refuse.
         if method == "*" {
             use crate::emit::shared::mul::{classify_mul, MulCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_mul(r, arg) {
                 MulCase::StringRepeat => {
                     return format!("{ls}.repeat({rs} as usize)");
@@ -290,8 +296,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // for Float). Mixed numerics need explicit `as f64` casts.
         if method == "/" || method == "**" {
             use crate::emit::shared::div_pow::{classify_div_pow, DivPowCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_div_pow(r, arg) {
                 DivPowCase::NumericPromote => {
                     let (ls_cast, rs_cast) = match (r.ty.as_ref(), arg.ty.as_ref()) {
@@ -336,8 +342,8 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
         // emit a runtime panic with a clear message.
         if method == "%" {
             use crate::emit::shared::modulo::{classify_modulo, ModuloCase};
-            let ls = rt_emit_expr(r);
-            let rs = rt_emit_expr(arg);
+            let ls = crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r));
+            let rs = crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg));
             match classify_modulo(r, arg) {
                 ModuloCase::NumericPromote => {
                     let (ls_cast, rs_cast) = match (r.ty.as_ref(), arg.ty.as_ref()) {
@@ -364,7 +370,7 @@ fn rt_emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
             }
         }
         if is_rust_binop(method) {
-            return format!("{} {method} {}", rt_emit_expr(r), rt_emit_expr(arg));
+            return format!("{} {method} {}", crate::emit::shared::operand::grouped_operand(method, r, false, rt_emit_expr(r)), crate::emit::shared::operand::grouped_operand(method, arg, true, rt_emit_expr(arg)));
         }
     }
     // No Expr in scope here — approximate the site with the receiver's

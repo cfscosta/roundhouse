@@ -106,6 +106,17 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
         Ty::Array { elem: std::sync::Arc::new(Ty::Class { id: ClassId(Symbol::from("ActiveRecord::Column")), args: vec![].into() }) }
     });
     base.class_methods.entry(Symbol::from("column_names")).or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+    base.class_methods.entry(Symbol::from("attribute_names")).or_insert_with(|| Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+    base.class_methods.entry(Symbol::from("quoted_table_name")).or_insert(Ty::Str);
+    let raw_conn = classes.entry(ClassId(Symbol::from("ActiveRecord::RawConnection"))).or_default();
+    raw_conn.instance_methods.entry(Symbol::from("busy_handler_timeout=")).or_insert(Ty::Int);
+    raw_conn.instance_methods.entry(Symbol::from("busy_timeout=")).or_insert(Ty::Int);
+    raw_conn.instance_methods.entry(Symbol::from("busy_handler_timeout")).or_insert(Ty::Union {
+        variants: vec![Ty::Int, Ty::Nil].into(),
+    });
+    let type_val = classes.entry(ClassId(Symbol::from("ActiveRecord::Type::Value"))).or_default();
+    type_val.instance_methods.entry(Symbol::from("deserialize")).or_insert(Ty::Untyped);
+    type_val.instance_methods.entry(Symbol::from("cast")).or_insert(Ty::Untyped);
     const BASE: &str = include_str!("../../../runtime/ruby/active_record/base.rbs");
     const KEYS: &str = include_str!("../../../runtime/spinel/active_record_attribute_keys.rbs");
     let id = ClassId(Symbol::from("ActiveRecord::Base"));
@@ -121,6 +132,108 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
                 cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
             }
         }
+    }
+}
+
+/// `Paperclip::Attachment`, for an app with a `has_attached_file`: the surface the shipped runtime declares, so a call
+/// beyond it (`reprocess!`) is an error.
+pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>, stores: bool, bucket: bool) {
+    const RBS: &str = include_str!("../../../runtime/gems/paperclip/paperclip.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    // What a written validation asks of the module itself.
+    let module = ClassId(Symbol::from("Paperclip"));
+    if let Some(methods) = parsed.get(&module) {
+        let cls = classes.entry(module).or_default();
+        for name in ["type_among?", "type_allowed?", "type_names", "human_size"].map(Symbol::from) {
+            if let Some(ty) = methods.get(&name) {
+                cls.class_methods.entry(name).or_insert_with(|| ty.clone());
+            }
+        }
+    }
+    let id = ClassId(Symbol::from("Paperclip::Attachment"));
+    let Some(methods) = parsed.get(&id) else { return };
+    let self_ty = Ty::Class { id: id.clone(), args: vec![].into() };
+    let cls = classes.entry(id).or_default();
+    cls.class_methods.entry(Symbol::from("new")).or_insert(self_ty);
+    cls.class_methods.entry(Symbol::from("defaults=")).or_insert(Ty::Untyped);
+    for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && !matches!(m.as_str(), "defaults" | "defaults=")) {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    }
+    // Each half is shipped only with an attachment it keeps, so a call without one stays an error.
+    let mut halves = Vec::new();
+    if stores {
+        halves.push(include_str!("../../../runtime/gems/paperclip/storing.rbs"));
+    }
+    if bucket {
+        halves.push(include_str!("../../../runtime/gems/paperclip/s3.rbs"));
+    }
+    for half in halves {
+        let Ok(parsed) = crate::rbs::parse_app_signatures(half) else { continue };
+        for name in ["Attachment", "IoAdapters", "Source"] {
+            let id = ClassId(Symbol::from(format!("Paperclip::{name}")));
+            let Some(methods) = parsed.get(&id) else { continue };
+            let cls = classes.entry(id).or_default();
+            for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && m.as_str() != "initialize") {
+                cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        let module = ClassId(Symbol::from("Paperclip"));
+        if let Some(ty) = parsed.get(&module).and_then(|methods| methods.get(&Symbol::from("io_adapters"))) {
+            classes.entry(module).or_default().class_methods.entry(Symbol::from("io_adapters")).or_insert_with(|| ty.clone());
+        }
+    }
+}
+
+/// aws-sdk-s3's classes, as the shipped runtime declares them: a method beyond those is an error.
+pub(in crate::analyze) fn register_aws_s3(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/aws_sdk_s3/aws_sdk_s3.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    for (id, methods) in &parsed {
+        let cls = classes.entry(id.clone()).or_default();
+        for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && m.as_str() != "initialize") {
+            cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+        }
+    }
+    let class = |name: &str| ClassId(Symbol::from(name));
+    for name in ["Credentials", "S3::Client", "S3::Resource", "S3::Bucket", "S3::Object", "S3::Presigner"] {
+        let id = class(&format!("Aws::{name}"));
+        let own = Ty::Class { id: id.clone(), args: vec![].into() };
+        classes.entry(id).or_default().class_methods.entry(Symbol::from("new")).or_insert(own);
+    }
+    for name in ["AccessDenied", "Forbidden", "NoSuchBucket", "NoSuchKey", "NotFound", "SlowDown"] {
+        classes.entry(class(&format!("Aws::S3::Errors::{name}"))).or_default().parent = Some(class("Aws::S3::Errors::ServiceError"));
+    }
+    for (name, parent) in [
+        ("S3::Errors::ServiceError", "Aws::Errors::ServiceError"),
+        ("Errors::ServiceError", "StandardError"),
+        ("Errors::MissingCredentialsError", "StandardError"),
+        ("Errors::MissingRegionError", "ArgumentError"),
+    ] {
+        classes.entry(class(&format!("Aws::{name}"))).or_default().parent = Some(class(parent));
+    }
+}
+
+/// activerecord-import's class methods, which every model answers in an app that locks the gem.
+pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
+    let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };
+    crate::lower::activerecord_import::METHODS.iter().map(|m| (Symbol::from(*m), result.clone())).collect()
+}
+
+/// The same on `ActiveRecord::Base` itself, and the Result's readers.
+pub(in crate::analyze) fn register_activerecord_import(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/activerecord_import/activerecord_import.rbs");
+    let base = classes.entry(ClassId(Symbol::from("ActiveRecord::Base"))).or_default();
+    for (method, ty) in activerecord_import_methods() {
+        base.class_methods.entry(method).or_insert(ty);
+    }
+    let result = ClassId(Symbol::from(crate::lower::activerecord_import::RESULT));
+    let missing_column = classes.entry(ClassId(Symbol::from("ActiveRecord::Import::MissingColumnError"))).or_default();
+    missing_column.parent = Some(ClassId(Symbol::from("StandardError")));
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    let Some(methods) = parsed.get(&result) else { return };
+    let cls = classes.entry(result).or_default();
+    for (m, ty) in methods {
+        cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
     }
 }
 
@@ -189,6 +302,30 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         for m in ["sanitize_sql", "sanitize_sql_array", "sanitize_sql_for_order", "sanitize_sql_like"] {
             base.class_methods.entry(Symbol::from(m)).or_insert(Ty::Str);
         }
+        // PaperTrail runtime package (`runtime/gems/paper_trail`): model-side
+        // macro and config/record handles. Leave `versions` unregistered on
+        // Base so attribution for unmodeled/non-paper-trail models stays intact.
+        base.class_methods
+            .entry(Symbol::from("has_paper_trail"))
+            .or_insert(Ty::Untyped);
+        base.class_methods
+            .entry(Symbol::from("paper_trail_options"))
+            .or_insert(Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(Ty::Untyped),
+            });
+        base.class_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::ModelConfig")),
+                args: vec![].into(),
+            });
+        base.instance_methods
+            .entry(Symbol::from("paper_trail"))
+            .or_insert(Ty::Class {
+                id: ClassId(Symbol::from("PaperTrail::RecordTrail")),
+                args: vec![].into(),
+            });
         // Association / ActionText macro helpers call these on the
         // literal Base (and on every model via the AR catalog). Seed
         // Base itself so concern bodies typed with `self =
@@ -357,6 +494,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("blob", nilable(class_ty(&blob_id))),
             ("filename", nilable(class_ty(&filename_id))),
             ("content_type", nilable_str.clone()),
+            ("download", nilable_str.clone()),
             ("key", Ty::Str),
             ("signed_id", Ty::Str),
             ("byte_size", Ty::Int),
@@ -445,13 +583,57 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
                     Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                 ),
             );
+            let many_row_arr = Ty::Array {
+                elem: std::sync::Arc::new(class_ty(&many_row_id)),
+            };
+            many.instance_methods.insert(
+                Symbol::from("select"),
+                super::block_fn(&class_ty(&many_row_id), many_row_arr.clone()),
+            );
+            many.instance_methods.insert(
+                Symbol::from("reject"),
+                super::block_fn(&class_ty(&many_row_id), many_row_arr.clone()),
+            );
+            many.instance_methods.insert(
+                Symbol::from("find"),
+                super::block_fn(&class_ty(&many_row_id), nilable(class_ty(&many_row_id))),
+            );
+            many.instance_methods.insert(
+                Symbol::from("filter_map"),
+                super::block_fn(
+                    &class_ty(&many_row_id),
+                    Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
+                ),
+            );
             many.instance_methods.insert(Symbol::from("size"), Ty::Int);
+            many.instance_methods.insert(Symbol::from("length"), Ty::Int);
+            many.instance_methods.insert(
+                Symbol::from("count"),
+                super::block_fn(&class_ty(&many_row_id), Ty::Int),
+            );
             many.instance_methods.insert(Symbol::from("empty?"), Ty::Bool);
+            many.instance_methods.insert(
+                Symbol::from("any?"),
+                super::block_fn(&class_ty(&many_row_id), Ty::Bool),
+            );
+            many.instance_methods.insert(Symbol::from("present?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("blank?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("loaded?"), Ty::Bool);
+            many.instance_methods.insert(Symbol::from("includes"), class_ty(&many_id));
+            many.instance_methods.insert(Symbol::from("preload"), class_ty(&many_id));
+            many.instance_methods.insert(Symbol::from("to_a"), many_row_arr);
+            many.instance_methods.insert(
+                Symbol::from("blobs"),
+                Ty::Array {
+                    elem: std::sync::Arc::new(class_ty(&blob_id)),
+                },
+            );
             many.instance_methods.insert(Symbol::from("attach_blob"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("attach"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("purge"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("purge_later"), Ty::Nil);
             many.instance_methods.insert(Symbol::from("first"), nilable(class_ty(&many_row_id)));
+            many.instance_methods.insert(Symbol::from("last"), nilable(class_ty(&many_row_id)));
             many.instance_methods.insert(Symbol::from("destroy"), Ty::Nil);
             classes.insert(many_id, many);
         }
@@ -463,6 +645,7 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ("filename", class_ty(&filename_id)),
             ("content_type", Ty::Str),
             ("byte_size", Ty::Int),
+            ("checksum", Ty::Str),
             ("metadata", class_ty(&metadata_id)),
             ("signed_id", Ty::Str),
             ("download", Ty::Str),
@@ -678,12 +861,30 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
     let quoted = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Quoted")), args: vec![].into() };
     let case_node = Ty::Class { id: ClassId(Symbol::from("Arel::Nodes::Case")), args: vec![].into() };
+    let pred_and_alias: Vec<(&str, Ty)> = vec![
+        ("eq", arel_node.clone()),
+        ("not_eq", arel_node.clone()),
+        ("gt", arel_node.clone()),
+        ("gteq", arel_node.clone()),
+        ("lt", arel_node.clone()),
+        ("lteq", arel_node.clone()),
+        ("in", arel_node.clone()),
+        ("not_in", arel_node.clone()),
+        ("matches", arel_node.clone()),
+        ("as", sql_literal.clone()),
+        ("to_s", Ty::Str),
+        ("to_sql", Ty::Str),
+    ];
+    let mut sql_lit_methods = pred_and_alias.clone();
+    for agg in ["count", "sum", "minimum", "maximum", "average"] {
+        sql_lit_methods.push((agg, arel_node.clone()));
+    }
     register_node(classes, "Arel::Nodes", &[("build_quoted", quoted.clone())], &[]);
-    register_node(classes, "Arel::Nodes::Node", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
-    register_node(classes, "Arel::Nodes::SqlLiteral", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::Node", &[], &pred_and_alias);
+    register_node(classes, "Arel::Nodes::SqlLiteral", &[], &sql_lit_methods);
     register_node(classes, "Arel::Nodes::Quoted", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
     register_node(classes, "Arel::Nodes::Not", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
-    register_node(classes, "Arel::Nodes::NamedFunction", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
+    register_node(classes, "Arel::Nodes::NamedFunction", &[], &pred_and_alias);
     // An ordering's `expr` is what it sorts by: the column's attribute
     // for a term `relation.order_values` builds from a Symbol or Hash,
     // or the SQL literal an app ordering wraps
@@ -706,19 +907,19 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
             ],
         );
     }
-    register_node(classes, "Arel::Nodes::Predicate", &[], &[("to_s", Ty::Str), ("to_sql", Ty::Str)]);
-    register_node(
-        classes,
-        "Arel::Nodes::Case",
-        &[],
-        &[
-            ("when", case_node.clone()),
-            ("then", case_node.clone()),
-            ("else", case_node),
-            ("to_s", Ty::Str),
-            ("to_sql", Ty::Str),
-        ],
-    );
+    let mut predicate_methods = pred_and_alias.clone();
+    for comb in ["and", "or", "not"] {
+        predicate_methods.push((comb, arel_node.clone()));
+    }
+    register_node(classes, "Arel::Nodes::Predicate", &[], &predicate_methods);
+    let mut grouping_methods = pred_and_alias.clone();
+    grouping_methods.push(("expr", Ty::Untyped));
+    register_node(classes, "Arel::Nodes::Grouping", &[], &grouping_methods);
+    let mut case_methods = pred_and_alias;
+    case_methods.push(("when", case_node.clone()));
+    case_methods.push(("then", case_node.clone()));
+    case_methods.push(("else", case_node));
+    register_node(classes, "Arel::Nodes::Case", &[], &case_methods);
 
     // `Model.arel_table` → table; `table[:col]` → attribute. A table
     // also delegates query-builder calls to a select manager
@@ -738,25 +939,36 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
     for pred in [
         "eq", "not_eq", "in", "not_in", "gt", "gteq", "lt", "lteq",
         "matches", "does_not_match", "between", "eq_any", "in_any",
-        "asc", "desc", "count", "sum", "minimum", "maximum", "average",
+        "asc", "desc", "count", "sum", "minimum", "maximum", "average", "as",
     ] {
         arel_attribute.instance_methods.insert(Symbol::from(pred), arel_node.clone());
     }
     arel_attribute.instance_methods.insert(Symbol::from("name"), Ty::Str);
+    arel_attribute.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
+    arel_attribute.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
     classes.insert(ClassId(Symbol::from("Arel::Attribute")), arel_attribute);
 
-    // `Arel::Node` boolean combinators chain into nodes; `where(node)`
-    // already accepts any argument type.
+    // `Arel::Node` boolean combinators, predicates, and aggregates chain into nodes;
+    // `where(node)` already accepts any argument type.
     let mut arel_node_cls = ClassInfo::default();
-    for m in ["and", "or", "not"] {
+    for m in [
+        "and", "or", "not",
+        "eq", "not_eq", "gt", "gteq", "lt", "lteq", "in", "not_in", "matches",
+        "count", "sum", "minimum", "maximum", "average", "as",
+    ] {
         arel_node_cls.instance_methods.insert(Symbol::from(m), arel_node.clone());
     }
+    arel_node_cls.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
+    arel_node_cls.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
     classes.insert(ClassId(Symbol::from("Arel::Node")), arel_node_cls);
 
-    // `relation.arel` / `Model.arel` → select manager; `.exists` →
+    // `relation.arel` / `Model.arel` → select manager; `.exists` / `.as` →
     // node; further builder calls stay on the manager.
     let mut arel_select = ClassInfo::default();
     arel_select.instance_methods.insert(Symbol::from("exists"), arel_node.clone());
+    arel_select.instance_methods.insert(Symbol::from("as"), sql_literal);
+    arel_select.instance_methods.insert(Symbol::from("to_s"), Ty::Str);
+    arel_select.instance_methods.insert(Symbol::from("to_sql"), Ty::Str);
     for m in ["where", "project", "join", "on", "group", "order", "take", "skip"] {
         arel_select.instance_methods.insert(Symbol::from(m), arel_select_mgr.clone());
     }

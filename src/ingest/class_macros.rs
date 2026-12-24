@@ -225,8 +225,10 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                             items.extend(replay(&statement, &model.name, &mut defaults));
                         } else {
                             // At the call, not the gem's line: the model's body orders its statements by offset.
-                            if !matches!(&*statement.node, ExprNode::Assign { target: LValue::Const { .. }, .. }) {
-                                statement.span = expr.span;
+                            if let ExprNode::Assign { target: LValue::Const { .. }, value } = &mut *statement.node {
+                                place_captured(value, expr.span, index);
+                            } else {
+                                place(&mut statement, expr.span, index);
                             }
                             items.push(ModelBodyItem::Unknown { expr: statement, leading_comments: Vec::new(), leading_blank_line: false });
                         }
@@ -412,6 +414,8 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         let mut failed: HashSet<Symbol> = HashSet::default();
         let mut replayed_at: HashMap<usize, Vec<Expr>> = HashMap::default();
         let mut ivar_initializers: Vec<Expr> = Vec::new();
+        // By the call: what it ran on the class, in order.
+        let mut ran_at: Vec<(Span, Vec<crate::class_body::BodyStatement>)> = Vec::new();
         for (index, expr) in lc.unknown_calls.iter().enumerate() {
             let mut made: Vec<LibraryClass> = Vec::new();
             let ExprNode::Send { recv, method, args, block, .. } = &*expr.node else { continue };
@@ -462,9 +466,12 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let slots: Vec<(Symbol, Expr)> = run
                     .out
                     .iter()
-                    .filter_map(|st| match &*st.node {
+                    .enumerate()
+                    .filter_map(|(index, st)| match &*st.node {
                         ExprNode::Assign { target: LValue::Const { path }, value } if path.len() == 1 && path[0].as_str().starts_with(prefix.as_str()) => {
-                            Some((path[0].clone(), value.clone()))
+                            let mut value = value.clone();
+                            place_captured(&mut value, expr.span, index);
+                            Some((path[0].clone(), value))
                         }
                         _ => None,
                     })
@@ -486,7 +493,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let is_ivar_write = |st: &Expr| matches!(&*st.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
                 let mut ivar_writes: Vec<Expr> = Vec::new();
                 let mut replays: Vec<Expr> = Vec::new();
-                for st in run.out.iter().filter(|st| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || own_attribute_write(st)) {
+                for (index, st) in run.out.iter().enumerate().filter(|(_, st)| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || own_attribute_write(st)) {
                     if is_ivar_write(st) {
                         // Nor after a setter the program writes itself: its body may read the variable.
                         let user_setter = |st: &Expr| match &*st.node {
@@ -498,11 +505,9 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                             return Err("it writes the class's instance variable after a call that may read it".to_string());
                         }
                     }
-                    // At the call's end, not its start: the body places a captured value's constant at the value,
-                    // inside the call, and a replayed statement (`self.default_attributes[:tier] = ROUNDHOUSE_…_1`)
-                    // reads it.
-                    let at_end = Expr { span: Span { start: expr.span.end, ..expr.span }, ..st.clone() };
-                    if is_ivar_write(st) { ivar_writes.push(at_end) } else { replays.push(at_end) }
+                    let mut st = st.clone();
+                    place(&mut st, expr.span, index);
+                    if is_ivar_write(&st) { ivar_writes.push(st) } else { replays.push(st) }
                 }
                 let attribute_writes = run.out.iter().filter(|st| own_attribute_write(st)).count();
                 if slots.len() + replays.len() + ivar_writes.len() != run.out.len()
@@ -562,6 +567,12 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         return Err(format!("`{target}#{}` is defined twice", m.name.as_str()));
                     }
                 }
+                let mut ran: Vec<crate::class_body::BodyStatement> = slots.iter().map(|(_, value)| value).chain(&replays).chain(&ivar_writes)
+                    .map(|e| crate::class_body::BodyStatement { span: e.span, step: e.cold().macro_step, at: expr.span.end })
+                    .collect();
+                ran.sort_by_key(|s| s.step.map_or(0, |step| step.index));
+                ran.extend(run.methods.iter().filter(|m| !m.name_span.is_synthetic()).map(|m| crate::class_body::BodyStatement { at: expr.span.end, ..crate::class_body::BodyStatement::own(m.name_span) }));
+                ran_at.push((expr.span, ran));
                 slot_constants.extend(slots);
                 if !replays.is_empty() {
                     replayed_at.insert(index, replays);
@@ -620,6 +631,13 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
         lc.methods.extend(added);
         lc.constants.extend(slot_constants);
         lc.class_ivar_initializers.extend(ivar_initializers);
+        for (call, ran) in ran_at {
+            if let Some(i) = lc.ran.iter().position(|s| s.span == call) {
+                // A call a Concern's block made runs where the block does.
+                let at = if lc.ran[i].at == call.start { call.end } else { lc.ran[i].at };
+                lc.ran.splice(i..=i, ran.into_iter().map(|s| crate::class_body::BodyStatement { at, ..s }));
+            }
+        }
         let calls = std::mem::take(&mut lc.unknown_calls);
         lc.unknown_calls = calls
             .into_iter()
@@ -1478,6 +1496,31 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
         }
     }
     out
+}
+
+/// Where what a macro call computes stands in the class's body: after the call's own arguments, which it may read.
+fn call_end(call: Span) -> Span {
+    Span { start: call.end, ..call }
+}
+
+/// Records that `call` ran `statement`, as the `index`th thing it ran: what the class body orders it by.
+fn ran_by(statement: &mut Expr, call: Span, index: usize) {
+    let step = crate::expr::MacroStep { at: call_end(call), index: index as u32 + 1 };
+    crate::expr::ExprCold::update(&mut statement.cold, |cold| cold.macro_step = Some(step));
+}
+
+/// The same for a statement the class body holds as its own, whose span is the call's.
+fn place(statement: &mut Expr, call: Span, index: usize) {
+    statement.span = call_end(call);
+    ran_by(statement, call, index);
+}
+
+/// The same for a captured value, but one that is an argument of the call: that stands where it is written,
+/// evaluated ahead of all the call runs.
+fn place_captured(value: &mut Expr, call: Span, index: usize) {
+    if !call.contains(value.span) {
+        ran_by(value, call, index);
+    }
 }
 
 fn slot_prefix(class: &str) -> String {
@@ -3703,8 +3746,10 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
+        unopened_name_segments: Vec::new(),
         origin: None,
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
@@ -3744,6 +3789,7 @@ fn made_class(owner: &ClassId, name: &Symbol, base: &[Symbol], body: bool, call:
     class.includes = decl.includes;
     class.include_spans = decl.include_spans;
     class.include_statements = decl.include_statements;
+    class.ran = decl.ran;
     class.methods = decl.methods;
     class.constants = decl.constants;
     class.conditional_definitions = decl.conditional_definitions;

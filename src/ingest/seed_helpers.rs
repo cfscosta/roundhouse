@@ -54,6 +54,8 @@ pub(super) fn hoist(seeds: &mut Expr) -> Option<LibraryClass> {
         constants: Vec::new(),
         conditional_definitions: Vec::new(),
         unknown_calls: Vec::new(),
+        ran: Vec::new(),
+        unopened_name_segments: Vec::new(),
     })
 }
 
