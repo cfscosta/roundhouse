@@ -3,6 +3,8 @@
 # Each names a scalar or a container where a call or the body hands Spinel a value it holds boxed. Spinel then drops the
 # signature and derives every type of the program again, once per link of the chain: close to a third of real-blog's compile.
 # Not changed in the runtime's own .rbs: the other targets read those, and there they hold.
+# `ActionDispatch::Request.for params` is here for another reason: with its type, two of the toolchain lane's tests built as
+# one program are refused (test_helper.rb: "a method argument given a Hash, which no conversion keeps in its ... slot").
 ActionController.symbol_status_code ->
 ActionController::Base#head_status_code ->
 ActionController::Base#resolve_status ->
@@ -20,6 +22,7 @@ ActionDispatch::Cookies::CookieJar.new inbound
 ActionDispatch::Flash#initialize other
 ActionDispatch::Flash#merge other
 ActionDispatch::Http::Headers#initialize env
+ActionDispatch::Request.for params
 ActionDispatch::RequestPathParameters#initialize values
 ActionDispatch::Session#initialize other
 ActionDispatch::Session#merge other
