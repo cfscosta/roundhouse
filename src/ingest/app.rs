@@ -2414,13 +2414,33 @@ end
                     }
                 }
             }
+            fn prog_contains_def(prog: &str) -> bool {
+                struct HasDef(bool);
+                impl<'pr> ruby_prism::Visit<'pr> for HasDef {
+                    fn visit_def_node(&mut self, _: &ruby_prism::DefNode<'pr>) {
+                        self.0 = true;
+                    }
+                }
+                let parsed = ruby_prism::parse(prog.as_bytes());
+                let mut v = HasDef(false);
+                ruby_prism::Visit::visit(&mut v, &parsed.node());
+                v.0
+            }
             // Collect all distinct keys across application.rb, environments/*.rb,
-            // and initializers/*.rb in discovery order.
+            // and initializers/*.rb in discovery order. Skip environment-only
+            // entries whose program contains a nested `def` (test-only mocks
+            // that cannot be represented in method IR on any target).
             let mut all_assignments: Vec<(Vec<String>, String)> = Vec::new();
             let app_assignments = extract_config_assignments(&source, &app_path);
             all_assignments.extend(app_assignments.iter().cloned());
             for (_, path, bytes) in &environments {
-                all_assignments.extend(extract_config_assignments(bytes, path));
+                for (segments, value) in extract_config_assignments(bytes, path) {
+                    if setting_program(bytes, path, &segments)
+                        .is_some_and(|p| !prog_contains_def(&p))
+                    {
+                        all_assignments.push((segments, value));
+                    }
+                }
             }
             for (path, bytes) in &initializers {
                 all_assignments.extend(extract_config_assignments(bytes, path));
@@ -2462,23 +2482,22 @@ end
                 let env_progs: Vec<(&str, String)> = environments
                     .iter()
                     .filter_map(|(env, path, bytes)| {
-                        setting_program(bytes, path, segments).map(|p| (env.as_str(), p))
+                        setting_program(bytes, path, segments)
+                            .filter(|p| !prog_contains_def(p))
+                            .map(|p| (env.as_str(), p))
                     })
                     .collect();
                 let init_progs: Vec<String> = initializers
                     .iter()
                     .filter_map(|(path, bytes)| setting_program(bytes, path, segments))
                     .collect();
-                // Simple single-source assignment with no locals or env overrides:
-                // emit the direct expression so type inference stays exact.
-                let simple_app_only = env_progs.is_empty()
-                    && init_progs.is_empty()
-                    && app_prog.as_deref().is_some_and(|p| p.trim() == format!("__value = {}", raw_value.trim()));
-                let simple_init_only = app_prog.is_none()
-                    && env_progs.is_empty()
-                    && init_progs.len() == 1
-                    && init_progs[0].trim() == format!("__value = {}", raw_value.trim());
-                let (helpers, build_body) = if simple_app_only || simple_init_only {
+                // Keep single-source application/initializer assignments in their
+                // direct expression form when no environment file overrides them,
+                // so type inference stays exact (no `| nil` widening).
+                let single_non_env = env_progs.is_empty()
+                    && ((app_prog.is_some() && init_progs.is_empty())
+                        || (app_prog.is_none() && init_progs.len() == 1));
+                let (helpers, build_body) = if single_non_env {
                     (String::new(), format!("  {raw_value}"))
                 } else {
                     let mut helpers = String::new();

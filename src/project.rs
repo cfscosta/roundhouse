@@ -6491,7 +6491,6 @@ fn ruby_family_runtime_files(
             ));
             apply_database_pragmas(&mut files, app);
             apply_database_pool_sizes(&mut files, app);
-            apply_database_config_options(&mut files, app);
             apply_jruby_gemfile(&mut files)?;
         }
     }
@@ -6660,6 +6659,7 @@ fn ruby_family_runtime_files(
         "",
         &mut files,
     )?;
+    apply_database_config_options(&mut files, app);
     apply_seeds_boot_require(&mut files);
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
@@ -8882,7 +8882,7 @@ fn apply_database_pool_sizes(files: &mut [(String, String)], app: &App) {
 }
 
 /// Inject `config/database.yml`'s primary `timeout:` and `pragmas:` options
-/// into `runtime/active_record_db_config.rb` (for `HashConfig#configuration_hash`)
+/// into `runtime/active_record_db_config_cruby.rb` (for `HashConfig#configuration_hash`)
 /// and `runtime/db*.rb` (for SQLite's `busy_handler_timeout`).
 fn apply_database_config_options(files: &mut [(String, String)], app: &App) {
     if !app.database_timeouts.is_empty() || !app.database_pragma_options.is_empty() {
@@ -8897,7 +8897,7 @@ fn apply_database_config_options(files: &mut [(String, String)], app: &App) {
         envs.sort();
         envs.dedup();
         for (path, content) in files.iter_mut() {
-            if path != "runtime/active_record_db_config.rb" {
+            if path != "runtime/active_record_db_config_cruby.rb" {
                 continue;
             }
             let Some(mark) = content.find(MARK) else { continue };
