@@ -435,6 +435,8 @@ mod built_predicate_send_app;
 mod built_predicate_send;
 #[path = "support/built_accessor_send_app.rs"]
 mod built_accessor_send_app;
+#[path = "emit_and_run/alias_method_targets.rs"]
+mod alias_method_targets;
 #[path = "emit_and_run/built_accessor_send.rs"]
 mod built_accessor_send;
 #[path = "emit_and_run/time_zone_default.rs"]
@@ -7435,6 +7437,7 @@ fn rails_exception_classes_answer_their_status() {
     when "not_saved" then raise ActiveRecord::RecordNotSaved.new("not saved", Article.new)
     when "invalid" then Article.new(title: "").save!
     when "token" then raise ActionController::InvalidAuthenticityToken
+    when "stale" then raise ActiveRecord::StaleObjectError.new(Article.new, "update")
     when "readonly"
       begin
         raise ActiveRecord::ReadOnlyRecord, "frozen"
@@ -7458,6 +7461,7 @@ end
   "/fail/not_saved" => 422,
   "/fail/invalid" => 422,
   "/fail/token" => 422,
+  "/fail/stale" => 409,
   "/fail/none" => 200,
   "/fail/readonly" => 200,
 }.each do |path, want|
@@ -7468,6 +7472,43 @@ _, body = call("/fail/readonly")
 raise "readonly body #{body.inspect}" unless body.include?("frozen")
 "##,
         )
+        .assert_passes();
+}
+
+/// The same mapping inside an integration test, whose request helper answers it itself (#1519).
+#[test]
+fn an_integration_test_answers_rails_rescue_responses() {
+    emit_and_run::real_blog()
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  get \"/fail/:kind\", to: \"failures#show\"\n",
+        )
+        .write(
+            "app/controllers/failures_controller.rb",
+            r#"class FailuresController < ApplicationController
+  def show
+    raise ActionController::InvalidAuthenticityToken if params[:kind] == "token"
+    raise ActiveRecord::StaleObjectError.new(Article.new, "update")
+  end
+end
+"#,
+        )
+        .write(
+            "test/controllers/failures_controller_test.rb",
+            r#"require "test_helper"
+
+class FailuresControllerTest < ActionDispatch::IntegrationTest
+  test "rescued" do
+    get "/fail/token"
+    assert_response 422
+    get "/fail/stale"
+    assert_response :conflict
+  end
+end
+"#,
+        )
+        .run_test("test/controllers/failures_controller_test.rb")
         .assert_passes();
 }
 
@@ -17161,6 +17202,10 @@ mod pagy9;
 mod paperclip_app;
 #[path = "emit_and_run/paperclip.rs"]
 mod paperclip;
+#[path = "support/aws_s3_app.rs"]
+mod aws_s3_app;
+#[path = "emit_and_run/aws_s3.rs"]
+mod aws_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "emit_and_run/paperclip_store.rs"]
@@ -17185,6 +17230,8 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "emit_and_run/pluralize_words.rs"]
+mod pluralize_words;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 
@@ -21965,6 +22012,8 @@ mod stub_facade_source_gem;
 mod helper_render_partial;
 #[path = "emit_and_run/interpolated_partial.rs"]
 mod interpolated_partial;
+#[path = "emit_and_run/deep_hash_transforms.rs"]
+mod deep_hash_transforms;
 #[path = "emit_and_run/indifferent_ivar.rs"]
 mod indifferent_ivar;
 #[path = "emit_and_run/library_class_state.rs"]
@@ -24398,6 +24447,8 @@ gem_reader!(a_gems_shipped_sig_does_not_vouch_for_an_app_reopening, memoized_rea
 /// the framework's beside it.
 gem_reader!(a_relative_name_the_app_shadows_is_not_the_view_context, memoized_reader::RELATIVE_SHADOWED);
 gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::ROOTED_BESIDE_SHADOW);
+#[path = "emit_and_run/handed_values.rs"]
+mod handed_values;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 

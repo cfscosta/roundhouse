@@ -159,6 +159,35 @@ pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, Clas
     }
 }
 
+/// aws-sdk-s3's classes, as the shipped runtime declares them: a method beyond those is an error.
+pub(in crate::analyze) fn register_aws_s3(classes: &mut HashMap<ClassId, ClassInfo>) {
+    const RBS: &str = include_str!("../../../runtime/gems/aws_sdk_s3/aws_sdk_s3.rbs");
+    let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
+    for (id, methods) in &parsed {
+        let cls = classes.entry(id.clone()).or_default();
+        for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && m.as_str() != "initialize") {
+            cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+        }
+    }
+    let class = |name: &str| ClassId(Symbol::from(name));
+    for name in ["Credentials", "S3::Client", "S3::Resource", "S3::Bucket", "S3::Object", "S3::Presigner"] {
+        let id = class(&format!("Aws::{name}"));
+        let own = Ty::Class { id: id.clone(), args: vec![].into() };
+        classes.entry(id).or_default().class_methods.entry(Symbol::from("new")).or_insert(own);
+    }
+    for name in ["AccessDenied", "Forbidden", "NoSuchBucket", "NoSuchKey", "NotFound", "SlowDown"] {
+        classes.entry(class(&format!("Aws::S3::Errors::{name}"))).or_default().parent = Some(class("Aws::S3::Errors::ServiceError"));
+    }
+    for (name, parent) in [
+        ("S3::Errors::ServiceError", "Aws::Errors::ServiceError"),
+        ("Errors::ServiceError", "StandardError"),
+        ("Errors::MissingCredentialsError", "StandardError"),
+        ("Errors::MissingRegionError", "ArgumentError"),
+    ] {
+        classes.entry(class(&format!("Aws::{name}"))).or_default().parent = Some(class(parent));
+    }
+}
+
 /// activerecord-import's class methods, which every model answers in an app that locks the gem.
 pub(in crate::analyze) fn activerecord_import_methods() -> Vec<(Symbol, Ty)> {
     let result = Ty::Class { id: ClassId(Symbol::from(crate::lower::activerecord_import::RESULT)), args: vec![].into() };
