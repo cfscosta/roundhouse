@@ -36,6 +36,12 @@ const PT_BR_YML: &str = r#"pt-BR:
     duplicate_key: primeiro
     other_key: ok
     duplicate_key: segundo
+  admin:
+    items:
+      show:
+        days:
+          - mon
+          - tue
   items:
     shared_note: "Controller fallback for %{name}"
     show:
@@ -57,6 +63,14 @@ const HELPER_RB: &str = r#"module CalendarHelper
   def duplicate_value
     t("errors_demo.duplicate_key")
   end
+
+  def i18n_weekday(idx)
+    I18n.t("calendar.weekdays")[idx]
+  end
+
+  def other_value
+    I18n.t("errors_demo.other_key")
+  end
 end
 "#;
 
@@ -65,7 +79,8 @@ const CONTROLLER_RB: &str = r#"class ItemsController < ApplicationController
     render plain: [
       refuse(params[:reason] || "denied"),
       detail(params[:kind] || "missing", params[:name] || "demo"),
-      fallback_msg(params[:fallback] || "shared_note", params[:name] || "demo")
+      fallback_msg(params[:fallback] || "shared_note", params[:name] || "demo"),
+      scoped_days(params[:days_key] || "days").join(",")
     ].join("|")
   end
 
@@ -81,6 +96,10 @@ const CONTROLLER_RB: &str = r#"class ItemsController < ApplicationController
 
   def fallback_msg(key, name)
     t(".#{key}", name: name)
+  end
+
+  def scoped_days(key)
+    t(".#{key}", scope: :admin)
   end
 end
 "#;
@@ -101,16 +120,17 @@ fn bare_helper_subtree_regional_fallback_duplicate_yaml_and_lazy_controller_run(
 raise "number_word(2)" unless CalendarHelper.number_word(2) == "dois"
 raise "number_word(9)" unless CalendarHelper.number_word(9) == "9"
 raise "weekday_name(1)" unless CalendarHelper.weekday_name(1) == "segunda"
-raise "I18n.t array" unless I18n.t("calendar.weekdays")[2] == "terça"
+raise "I18n.t array" unless CalendarHelper.i18n_weekday(2) == "terça"
 raise "duplicate last-key-wins" unless CalendarHelper.duplicate_value == "segundo"
-raise "other_key intact" unless I18n.t("errors_demo.other_key") == "ok"
+raise "other_key intact" unless CalendarHelper.other_value == "ok"
 
 status, _headers, body = Main.run_rack("REQUEST_METHOD" => "GET", "PATH_INFO" => "/items", "QUERY_STRING" => "reason=expired&kind=missing&name=Ada")
 text = body.each.to_a.join
-raise "status=#{status} body=#{text.inspect}" unless status == 200 && text == "Link expired|Missing detail for Ada|Controller fallback for Ada"
+raise "status=#{status} body=#{text.inspect}" unless status == 200 && text == "Link expired|Missing detail for Ada|Controller fallback for Ada|mon,tue"
 puts "ok"
 "#,
-        );
+        )
+        .assert_passes();
 }
 
 #[test]

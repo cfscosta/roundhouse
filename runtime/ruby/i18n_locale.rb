@@ -242,12 +242,12 @@ module I18n
     end
     full = normalize_key(scope.empty? ? name : scope + "." + name)
     count = options[:count]
-    found = runtime_lookup(loc, full, count)
     considered = []
-    if found.nil? && !fallback_full.empty?
+    unless fallback_full.empty?
+      considered << loc + "." + full
       considered << loc + "." + fallback_full
-      found = runtime_lookup(loc, fallback_full, count)
     end
+    found = runtime_lookup(loc, full, count, fallback_full)
     defaults = options[:default]
     if found.nil? && !defaults.nil?
       list = defaults.is_a?(Array) ? defaults : [defaults]
@@ -266,7 +266,7 @@ module I18n
     if found.nil?
       shown = loc + "." + full
       return missing_translation_tag(shown, "", raises) if in_view
-      if defaults.is_a?(Array) && !considered.empty?
+      if (defaults.is_a?(Array) || !fallback_full.empty?) && !considered.empty?
         return missing_translation_among(shown, considered.map { |c| "\n- " + c }.join, raises)
       end
       return missing_translation(shown, raises)
@@ -296,13 +296,14 @@ module I18n
     nodes = runtime_nodes
     matched_full = ""
     matched_at = ""
-    candidates.each do |full|
+    runtime_chain(loc).each do |l|
       next unless matched_at.empty?
-      # Not each kind over the whole chain: the first locale that has the key answers, whatever it holds there.
-      first = runtime_chain(loc).find { |l| leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full) }
-      unless first.nil?
-        matched_full = full
-        matched_at = first + "." + full
+      candidates.each do |full|
+        next unless matched_at.empty?
+        if leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full)
+          matched_full = full
+          matched_at = l + "." + full
+        end
       end
     end
     unless matched_at.empty?
@@ -432,15 +433,18 @@ module I18n
 
   # The translation `full` names in the first locale of `loc`'s chain that
   # has it: a leaf, or the plural form `count` picks from its children.
-  def self.runtime_lookup(loc, full, count)
+  def self.runtime_lookup(loc, full, count, fallback = "")
     leaves = runtime_leaves
+    keys = fallback.empty? ? [full] : [full, fallback]
     runtime_chain(loc).each do |l|
-      text = leaves.fetch(l + "." + full, nil)
-      return text unless text.nil?
-      raise NotImplementedError, "I18n.t(\"#{full}\") answers a value that is not a String, which is not supported" if runtime_opaque.key?(l + "." + full)
-      next unless runtime_nodes.key?(l + "." + full)
-      return plural_form(leaves, l, l + "." + full, count) unless count.nil?
-      subtree_translation(full)
+      keys.each do |k|
+        text = leaves.fetch(l + "." + k, nil)
+        return text unless text.nil?
+        raise NotImplementedError, "I18n.t(\"#{k}\") answers a value that is not a String, which is not supported" if runtime_opaque.key?(l + "." + k)
+        next unless runtime_nodes.key?(l + "." + k)
+        return plural_form(leaves, l, l + "." + k, count) unless count.nil?
+        subtree_translation(k)
+      end
     end
     nil
   end

@@ -624,7 +624,7 @@ pub(crate) fn tree_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str, 
         return None;
     }
     let full = Translate::full_key(&call.lookup, &call.lookup.key).ok()?;
-    if crate::i18n::is_html_safe_key(&full) {
+    if recv.is_none() && crate::i18n::is_html_safe_key(&full) {
         return None;
     }
     let locales = match &call.locale {
@@ -661,7 +661,7 @@ pub(crate) fn value_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str,
         return None;
     }
     let full = Translate::full_key(&call.lookup, &call.lookup.key).ok()?;
-    if crate::i18n::is_html_safe_key(&full) {
+    if recv.is_none() && crate::i18n::is_html_safe_key(&full) {
         return None;
     }
     // Every variant below reads its value from a catalog `catalog_for` reaches: this one or one of `others`. A key
@@ -1328,12 +1328,66 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
 }
 
 pub(crate) fn runtime_key_may_name_a_value(catalog: &Catalog, args: &[Expr], site: Site<'_>) -> bool {
-    args.first().is_some_and(|key| may_name_a_value(catalog, key, site))
+    let Some(key) = args.first() else { return false };
+    let scope_prefix = match explicit_scope_prefix(&args[1..]) {
+        ExplicitScope::None => None,
+        ExplicitScope::Literal(prefix) => Some(prefix),
+        ExplicitScope::Dynamic => return true,
+    };
+    may_name_a_value(catalog, key, site, scope_prefix.as_deref())
 }
 
+enum ExplicitScope {
+    None,
+    Literal(String),
+    Dynamic,
+}
+
+fn explicit_scope_prefix(rest: &[Expr]) -> ExplicitScope {
+    for arg in rest {
+        let ExprNode::Hash { entries, .. } = &*arg.node else { continue };
+        for (k, v) in entries {
+            let is_scope = match &*k.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "scope",
+                ExprNode::Lit { value: Literal::Str { value } } => value == "scope",
+                _ => false,
+            };
+            if !is_scope {
+                continue;
+            }
+            if matches!(&*v.node, ExprNode::Lit { value: Literal::Nil }) {
+                return ExplicitScope::None;
+            }
+            if let Some(text) = literal_text(v) {
+                return if text.is_empty() {
+                    ExplicitScope::None
+                } else {
+                    ExplicitScope::Literal(text)
+                };
+            }
+            if let ExprNode::Array { elements, .. } = &*v.node {
+                let parts: Option<Vec<String>> = elements.iter().map(literal_text).collect();
+                if let Some(parts) = parts {
+                    let joined: String = parts
+                        .into_iter()
+                        .filter(|p| !p.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    return if joined.is_empty() {
+                        ExplicitScope::None
+                    } else {
+                        ExplicitScope::Literal(joined)
+                    };
+                }
+            }
+            return ExplicitScope::Dynamic;
+        }
+    }
+    ExplicitScope::None
+}
 
 /// Not false for a key with no literal head (faker's `I18n.translate(*args)`): it can reach any value.
-fn may_name_a_value(catalog: &Catalog, key: &Expr, site: Site<'_>) -> bool {
+fn may_name_a_value(catalog: &Catalog, key: &Expr, site: Site<'_>, scope_prefix: Option<&str>) -> bool {
     // Not a prefix match for a literal key: `message` is not `message_options`, and a run-time scope may sit in front of it.
     let names = |k: &str, whole: &str| k == whole || k.starts_with(&format!("{whole}.")) || k.ends_with(&format!(".{whole}")) || k.contains(&format!(".{whole}."));
     let literal = literal_text(key);
@@ -1343,6 +1397,13 @@ fn may_name_a_value(catalog: &Catalog, key: &Expr, site: Site<'_>) -> bool {
             Site::Controller(scope) | Site::Mailer(scope, _) => format!("{scope}."),
             Site::View(Some(view)) => format!("{}.", view.replace("/_", ".").replace('/', ".")),
             _ => String::new(),
+        };
+    }
+    if let Some(prefix) = scope_prefix {
+        head = if head.is_empty() {
+            format!("{prefix}.")
+        } else {
+            format!("{prefix}.{}", head.trim_start_matches('.'))
         };
     }
     let catalog = catalog.or_rails_default();
