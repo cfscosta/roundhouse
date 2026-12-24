@@ -742,6 +742,7 @@ fn refusal_is_carried_by(message: &str, errors: &[Diagnostic]) -> bool {
     (0..messages.len()).any(|start| (start + 1..=messages.len()).any(|end| messages[start..end].join("\n") == message))
 }
 
+#[must_use = "a run is not judged by itself: end it with `.assert_passes()`, or assert on `passed()` or its output"]
 pub struct Run {
     command: String,
     pub emitted: PathBuf,
