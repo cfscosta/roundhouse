@@ -3946,6 +3946,8 @@ end
     // below carry X's own block and class methods there.
     super::included_hook_includes::carry(&mut app);
     super::library_concern_items::splice(&mut app);
+    let mut carried_blocks = super::included_blocks::Carried::default();
+    super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     super::thread_mattr::lower_thread_mattr(&mut app);
     // Alba declarations become ordinary property-reading methods before
     // inference; validate complete original resource bodies, not just IR.
@@ -4027,6 +4029,8 @@ end
     super::channel_callbacks::lower_channel_callbacks(&mut app);
     super::channel_callbacks::lower_channel_names(&mut app);
     super::on_load_reopen::apply_pending(&mut app);
+    // The blocks of what an `on_load` hook or another class's body included since.
+    super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     class_methods_includes(&mut app, &mut concern_class_method_spans);
     splice_concerns_into_models(&mut app, &concern_class_method_spans);
     splice_concern_class_methods_into_includers(&mut app, &concern_class_method_spans);
@@ -4295,6 +4299,7 @@ end
     crate::lower::controller_test_case::prepare(&mut app);
     // Before the body statements, which ask whether a class-side writer
     // the class body writes through is defined.
+    super::included_blocks::finish(&mut app, &carried_blocks);
     super::hook_class_attribute::expand(&mut app);
     super::aliased_includes::resolve(&mut app);
     // Between the two: a class body's `respond_to?(:status=)` asks for the writers just made, and the settled branch's writes join the body statements.
@@ -5332,6 +5337,7 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
 
     let dependencies = concern_dependencies(app, carriers);
     let facts = super::gem_hooks::Facts::of(app);
+    let mut model_blocks: Vec<(crate::ident::ClassId, crate::app::IncludedBlock)> = Vec::new();
 
     for model in &mut app.models {
         if !only.is_empty() && !only.iter().any(|n| n == &model.name.0) {
@@ -5431,10 +5437,11 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
             // prepends them instead; such a prepend was refused above, so
             // nothing reaching here has one left to expand.
             //
-            // Ruby runs a multi-argument `prepend A, B` from the last
-            // argument back (B's `prepend_features`, then A's), so their
-            // `prepended do` items run in that order; separate statements
-            // run in source order.
+            // `prepend A, B` and `include A, B` run from the last argument
+            // back (`mods.reverse_each`: B's `prepended do` or `included do`,
+            // then A's), so A ends up ahead. The splice inserts the blocks in
+            // that order (`seed_order` below); separate statements run in
+            // source order.
             let ordered: Vec<crate::ident::ClassId> = if prepended {
                 named.iter().rev().cloned().collect()
             } else {
@@ -5596,7 +5603,45 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                     }
                 }
             }
-            let items: Vec<ModelBodyItem> = fresh
+            // An `include`'s blocks in the order they run, which `seed_order`
+            // already is; a `prepend`'s are `ordered` from the start.
+            let run_order: &[crate::ident::ClassId] = if prepended { &fresh } else { &seed_order };
+            // Where each block runs, for the emitter: its statements keep the
+            // Concern's spans (`App::block_position`). Only for an `include`
+            // the model's file writes: one a macro's body writes (devise's
+            // `devise :…`) stands where the macro call does, beside the
+            // macro's own statements, so its place among them is not read.
+            let written = |at: &crate::span::Span| {
+                let path = super::sources::path_of(at.file);
+                let text = path.and_then(|path| super::sources::with_text(&path, |text| text.get(at.start as usize..at.end as usize).map(str::to_string)));
+                text.flatten().is_some_and(|text| text.starts_with("include") || text.starts_with("prepend"))
+            };
+            if let Some(at) = seed_at.filter(|at| !at.is_synthetic() && written(at)) {
+                // One a recorded block writes runs where that block does,
+                // between the statements above it and those below it.
+                let outer = model_blocks.iter().position(|(m, block)| *m == model_name && block.part.contains(at));
+                let place = match outer {
+                    Some(k) => {
+                        let (model, block) = model_blocks[k].clone();
+                        let below = crate::span::Span { start: at.start, ..block.part };
+                        model_blocks[k].1.part.end = at.start;
+                        model_blocks.insert(k + 1, (model, crate::app::IncludedBlock { part: below, ..block }));
+                        Some((k + 1, block.at))
+                    }
+                    None if at.file == model.span.file => Some((model_blocks.len(), at)),
+                    None => None,
+                };
+                if let Some((k, at)) = place {
+                    let hook = if prepended { "prepended" } else { "included" };
+                    let ran: Vec<_> = run_order
+                        .iter()
+                        .flat_map(|id| super::included_blocks::block_spans(&app.library_classes, id, hook))
+                        .map(|part| (model_name.clone(), crate::app::IncludedBlock { part, at }))
+                        .collect();
+                    model_blocks.splice(k..k, ran);
+                }
+            }
+            let items: Vec<ModelBodyItem> = run_order
                 .iter()
                 .flat_map(|id| {
                     // The module's unconditional items with the guarded
@@ -5653,6 +5698,12 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
             }
             model.body.splice(i + 1..i + 1, items);
             i += 1;
+        }
+    }
+    for (model, block) in model_blocks {
+        let blocks = app.included_blocks.entry(model).or_default();
+        if !blocks.contains(&block) {
+            blocks.push(block);
         }
     }
 }
@@ -13230,7 +13281,7 @@ pub(super) fn append_concern_items(
     keep: impl Fn(&crate::ident::ClassId) -> bool,
 ) -> Vec<(crate::ident::ClassId, Vec<super::library_class::ConcernEnumDecl>)> {
     use super::library_class::ConcernModelScan;
-    let ConcernModelScan { items, enums, guarded, class_attrs, prepended, hook_aliases, hook_definers } = scan;
+    let ConcernModelScan { items, enums, guarded, class_attrs, prepended, hook_aliases, hook_definers, dropped } = scan;
     // A guarded item's `at` counts the unconditional items before it in
     // its own file; offset it by what earlier files already hold.
     for (id, items) in guarded.into_iter().filter(|(id, _)| keep(id)) {
@@ -13247,6 +13298,9 @@ pub(super) fn append_concern_items(
     }
     for (id, calls) in hook_aliases.into_iter().filter(|(id, _)| keep(id)) {
         app.concern_hook_aliases.entry(id).or_default().extend(calls);
+    }
+    for (id, spans) in dropped.into_iter().filter(|(id, _)| keep(id)) {
+        app.concern_dropped.entry(id).or_default().extend(spans);
     }
     for (id, definers) in hook_definers.into_iter().filter(|(id, _)| keep(id)) {
         app.concern_hook_definers.entry(id).or_default().extend(definers);

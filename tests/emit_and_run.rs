@@ -98,6 +98,10 @@ mod recurring_tasks;
 mod inertia_runtime_props;
 #[path = "emit_and_run/grouped_aggregates.rs"]
 mod grouped_aggregates;
+#[path = "support/form_choice_fields_app.rs"]
+mod form_choice_fields_app;
+#[path = "emit_and_run/form_choice_fields.rs"]
+mod form_choice_fields;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
@@ -22172,6 +22176,10 @@ mod solid_queue_worker_contract;
 mod solid_queue_surface;
 #[path = "emit_and_run/included_block_attribute_writes.rs"]
 mod included_block_attribute_writes;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "emit_and_run/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -23236,6 +23244,8 @@ mod load_time_constants;
 mod doorkeeper;
 #[path = "emit_and_run/message_bus.rs"]
 mod message_bus;
+#[path = "emit_and_run/sti_grandchild.rs"]
+mod sti_grandchild;
 #[path = "emit_and_run/content_security_policy.rs"]
 mod content_security_policy;
 #[path = "emit_and_run/find_or_create_variable_block.rs"]

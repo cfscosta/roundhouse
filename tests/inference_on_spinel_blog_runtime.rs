@@ -715,7 +715,7 @@ fn untyped_subexpressions_baseline() {
     // (+2 in active_record/relation.rb), so an unsaved record is
     // `IS NULL` as in Rails.
     // MEASURED 1470 on an unsaved record in a uuid IN list (1467): the
-    // list's untyped elements reach `uuid_record_key` (+3 in
+    // list's untyped elements reach `record_key` (+3 in
     // active_record/relation.rb), so the record is the list's nil arm.
     // MEASURED 1471 on merging main 2d9d16d0c (1465) with the uuid casts'
     // +6 (1470 less 1464), which add up.

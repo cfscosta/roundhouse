@@ -309,6 +309,8 @@ fn tiny_blog_round_trips() {
         concern_prepended_items: roundhouse::det::HashMap::default(),
         concern_hook_aliases: roundhouse::det::HashMap::default(),
         concern_hook_definers: roundhouse::det::HashMap::default(),
+        concern_dropped: roundhouse::det::HashMap::default(),
+        included_blocks: roundhouse::det::HashMap::default(),
         concern_included_redefs: roundhouse::det::HashMap::default(),
         validates_with_guards: Vec::new(),
         render_edges: roundhouse::det::HashMap::default(),

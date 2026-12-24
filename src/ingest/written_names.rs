@@ -183,6 +183,15 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
     }
 }
 
+/// The modules `extend` / `prepend` calls name, as Rubydex resolved them
+/// where they are written.
+pub(super) fn resolve_mixins(calls: &mut [Expr], sources: &[SourceFile], resolver: &ConstResolver) {
+    let names = Names { sources, resolver };
+    for call in calls {
+        names.rewrite_mixin_call(call, &["extend", "prepend"]);
+    }
+}
+
 struct Names<'a> {
     sources: &'a [SourceFile],
     resolver: &'a ConstResolver,

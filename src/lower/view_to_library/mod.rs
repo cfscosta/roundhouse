@@ -2377,6 +2377,10 @@ pub(crate) fn insert_framework_stubs(
         fn_sig(vec![(Symbol::from("name"), Ty::Str)], Ty::Str),
     );
     vh.class_methods.insert(
+        Symbol::from("sanitized_id_value"),
+        fn_sig(vec![(Symbol::from("text"), Ty::Str)], Ty::Str),
+    );
+    vh.class_methods.insert(
         Symbol::from("radio_button_tag"),
         fn_sig(
             vec![

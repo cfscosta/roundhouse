@@ -1879,6 +1879,26 @@ module ActionView
       name.bytes.map { |b| sanitize_id_byte(b) }.join("")
     end
 
+    # Rails' `sanitized_value`, a value's part of a radio button's or a
+    # check box's id. A character past ASCII is kept: Rails drops the
+    # ones that are no letter.
+    def self.sanitized_id_value(text)
+      # Not `chars`, which C# has no emit for.
+      out = ""
+      i = 0
+      while i < text.length
+        out = out + id_value_char(text[i, 1].to_s)
+        i += 1
+      end
+      out.downcase
+    end
+
+    def self.id_value_char(c)
+      return "_" if " .\t\n\r".include?(c)
+      return "" if "!\"\#$%&'()*+,/:;<=>?@[\\]^`{|}~".include?(c)
+      c
+    end
+
     # Rails' `tag` skips a nil name and writes any other, `""` included.
     def self.name_attr(name)
       if name.nil?
