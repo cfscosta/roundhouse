@@ -106,7 +106,7 @@ const LAYOUT_HTML_ERB: &str = r#"<!DOCTYPE html>
 </html>
 "#;
 
-const ITEMS_INDEX_HTML_ERB: &str = r#"<% turbo_refreshes_with(method: :morph, scroll: :preserve) %>
+const ITEMS_INDEX_HTML_ERB: &str = r#"<% content_for :head, turbo_refreshes_with(method: :morph, scroll: :preserve) %>
 <%= turbo_frame_tag "items-list", **@frame_attrs do %>
   <p class="item-body">Frame content</p>
 <% end %>
@@ -158,6 +158,7 @@ end
 
 const PARITY_TEST_RB: &str = r##"require "test_helper"
 require "stringio"
+require "tmpdir"
 
 class ItemsControllerTest < ActionDispatch::IntegrationTest
   test "turbo helpers render refreshes meta tags and splatted turbo_frame_tag" do
@@ -177,6 +178,17 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
     class_frame = ActionView::ViewHelpers.turbo_frame_tag(Item, src: item).to_s
     assert_includes class_frame, 'id="new_item"'
     assert_includes class_frame, %(src="/items/#{item.id}")
+
+    assert_equal '<turbo-frame id="empty-bool"></turbo-frame>', ActionView::ViewHelpers.turbo_frame_tag("empty-bool") { false }.to_s
+    assert_equal '<turbo-frame id="empty-int"></turbo-frame>', ActionView::ViewHelpers.turbo_frame_tag("empty-int") { 42 }.to_s
+    assert_equal '<turbo-frame id="safe-ok"><b>ok</b></turbo-frame>', ActionView::ViewHelpers.turbo_frame_tag("safe-ok") { SafeString.new("<b>ok</b>") }.to_s
+    tainted_frame = ActionView::ViewHelpers.turbo_frame_tag("tainted") do
+      buf = SafeString.new("<b>ok</b>")
+      buf.sub!("ok", "<script>x</script>")
+      buf
+    end.to_s
+    refute_includes tainted_frame, "<script>"
+    assert_includes tainted_frame, "&lt;script&gt;"
   end
 
   test "ActiveSupport::Logger kwargs and silence and Rails.logger.silence" do
@@ -224,6 +236,46 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
       Rails.logger.stop_broadcasting_to(broadcast_target)
     end
     assert_equal before_lvl, Rails.logger.level
+
+    # Primary delivery honors lowered silence level even when shared @level is stricter.
+    captured_lines = []
+    Rails.logger.level = :fatal
+    begin
+      Rails.singleton_class.alias_method :_test_orig_log_line, :log_line
+      Rails.define_singleton_method(:log_line) { |line| captured_lines << line }
+      Rails.logger.silence(:error) do
+        assert_equal true, Rails.logger.error?
+        Rails.logger.error("lowered_silence_kept")
+      end
+      assert_equal 4, Rails.logger.level
+      assert_equal ["[rails] ERROR lowered_silence_kept"], captured_lines
+    ensure
+      Rails.singleton_class.alias_method :log_line, :_test_orig_log_line
+      Rails.singleton_class.remove_method :_test_orig_log_line
+      Rails.logger.level = before_lvl
+    end
+
+    # File-backed logger: synchronous writes (shift_age = 0) and rotation (shift_age > 0).
+    Dir.mktmpdir do |dir|
+      sync_path = File.join(dir, "sync.log")
+      sync_logger = ActiveSupport::Logger.new(sync_path, 0, 1024)
+      begin
+        sync_logger.info("sync_visible_immediately")
+        assert_includes File.read(sync_path), "sync_visible_immediately"
+      ensure
+        sync_logger.close
+      end
+
+      rot_path = File.join(dir, "rot.log")
+      rot_logger = ActiveSupport::Logger.new(rot_path, 2, 32)
+      begin
+        rot_logger.info("a" * 40)
+        rot_logger.info("b" * 40)
+        assert_includes Dir.children(dir), "rot.log.0"
+      ensure
+        rot_logger.close
+      end
+    end
   end
 
   test "RouteHelpers accept keyword segments and raise UrlGenerationError when missing" do

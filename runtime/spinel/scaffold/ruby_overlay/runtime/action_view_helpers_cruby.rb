@@ -466,12 +466,12 @@ module ActionView
       end
       body = if block
         captured = block.call
-        if captured.nil?
-          ""
-        elsif captured.is_a?(SafeString)
-          captured.to_s
+        if captured.is_a?(SafeString)
+          captured.html_safe? ? captured.to_s : html_escape(captured.to_s)
+        elsif captured.is_a?(String)
+          html_escape(captured)
         else
-          html_escape(captured.to_s)
+          ""
         end
       else
         ""

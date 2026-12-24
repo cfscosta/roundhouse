@@ -465,16 +465,92 @@ if defined?(ActiveSupport::Logger)
             nil
           end
         end
+        class RotatingFileSink
+          def initialize(path, shift_age, shift_size)
+            @path = path
+            @shift_age = shift_age
+            @shift_size = shift_size || 1_048_576
+            @mutex = Mutex.new
+            @io = open_file
+          end
+
+          def <<(str)
+            data = str.to_s
+            @mutex.synchronize do
+              rotate_if_needed(data.bytesize)
+              @io << data
+            end
+            self
+          end
+
+          def write(str)
+            data = str.to_s
+            @mutex.synchronize do
+              rotate_if_needed(data.bytesize)
+              @io.write(data)
+            end
+          end
+
+          def close
+            @mutex.synchronize { @io.close unless @io.closed? }
+          end
+
+          private
+
+          def open_file
+            f = File.open(@path, "a")
+            f.sync = true
+            f
+          end
+
+          def rotate_if_needed(incoming_bytes)
+            if @shift_age.is_a?(Integer) && @shift_age > 0
+              return if @io.size + incoming_bytes <= @shift_size
+              @io.close unless @io.closed?
+              if @shift_age == 1
+                File.truncate(@path, 0) if File.exist?(@path)
+              else
+                (@shift_age - 3).downto(0) do |i|
+                  src = "#{@path}.#{i}"
+                  File.rename(src, "#{@path}.#{i + 1}") if File.exist?(src)
+                end
+                File.rename(@path, "#{@path}.0") if File.exist?(@path)
+              end
+              @io = open_file
+            elsif @shift_age.is_a?(String) || @shift_age.is_a?(Symbol)
+              prev = period_key(@io.mtime)
+              curr = period_key(Time.now)
+              return if prev.nil? || prev == curr
+              @io.close unless @io.closed?
+              File.rename(@path, "#{@path}.#{prev}") if File.exist?(@path)
+              @io = open_file
+            end
+          end
+
+          def period_key(t)
+            case @shift_age.to_s
+            when "daily" then t.strftime("%Y%m%d")
+            when "weekly" then (t - t.wday * 86_400).strftime("%Y%m%d")
+            when "monthly" then t.strftime("%Y%m")
+            end
+          end
+        end
       end
 
       alias_method :_rh_orig_initialize, :initialize unless method_defined?(:_rh_orig_initialize)
       alias_method :_rh_orig_write_entry, :write_entry unless method_defined?(:_rh_orig_write_entry)
 
-      def initialize(logdev = nil, _shift_age = 0, _shift_size = 1_048_576, level: ::Logger::DEBUG, progname: "", formatter: nil, **_rest)
+      def initialize(logdev = nil, shift_age = 0, shift_size = 1_048_576, level: ::Logger::DEBUG, progname: "", formatter: nil, **_rest)
         io = if logdev.nil?
           NullSink.new
         elsif logdev.is_a?(String)
-          File.open(logdev, "a")
+          if shift_age.nil? || shift_age == 0
+            f = File.open(logdev, "a")
+            f.sync = true
+            f
+          else
+            RotatingFileSink.new(logdev, shift_age, shift_size)
+          end
         else
           logdev
         end
@@ -543,6 +619,13 @@ if defined?(ActiveSupport::Logger)
         sev = SEVERITY_MAP[severity.to_s] || ::Logger::DEBUG
         return nil if sev < level
         _rh_orig_write_entry(severity, message)
+      end
+
+      unless method_defined?(:close)
+        def close
+          @io.close if @io.respond_to?(:close)
+          nil
+        end
       end
 
       def debug(message = nil, &block)

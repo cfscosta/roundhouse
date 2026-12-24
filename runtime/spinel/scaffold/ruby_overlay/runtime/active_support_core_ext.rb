@@ -1933,6 +1933,7 @@ if defined?(Rails::Logger)
         orig = :"_rh_orig_#{lvl}"
         next if method_defined?(orig)
         alias_method orig, lvl
+        tag = lvl.to_s.upcase.freeze
         define_method(lvl) do |message = nil, &block|
           silenced = local_level
           self_threshold = silenced || (@level || 0)
@@ -1940,7 +1941,13 @@ if defined?(Rails::Logger)
           targets = broadcasts.select { |b| _rh_target_accepts?(b, lvl, sev, silenced) }
           return nil unless self_accepts || !targets.empty?
           msg = message.nil? && block ? block.call : message
-          __send__(orig, msg) if self_accepts
+          if self_accepts
+            if silenced.nil?
+              __send__(orig, msg)
+            else
+              Rails.log_line("[rails] #{tag} #{msg}")
+            end
+          end
           targets.each { |b| b.public_send(lvl, msg) }
           nil
         end

@@ -78,8 +78,9 @@ module ActionView
     end
 
     def self.content_for_set(slot, value)
+      return nil if value.nil?
       prior = get_slot(slot)
-      __slots[slot] = prior + value
+      __slots[slot] = prior + value.to_s
       nil
     end
 
