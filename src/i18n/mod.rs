@@ -640,6 +640,20 @@ pub struct Translate {
     pub values: Vec<String>,
 }
 
+/// Strip synthetic `__yield<digits>` specialization suffixes from a partial
+/// template path (`api_docs/_page__yield34` → `api_docs/_page`) so lazy
+/// `t(".title")` lookups resolve under the original partial's I18n scope.
+pub(crate) fn strip_yield_view_suffix(mut view: &str) -> &str {
+    while let Some((prefix, suffix)) = view.rsplit_once("__yield") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            view = prefix;
+        } else {
+            break;
+        }
+    }
+    view
+}
+
 impl Translate {
     /// `key` as I18n normalizes it for this call: a view's lazy `.key`
     /// expanded from the template's path, then `scope:` in front.
@@ -647,6 +661,7 @@ impl Translate {
         let key = match key.strip_prefix('.') {
             Some(rest) => {
                 let view = call.view.as_deref().ok_or("a lazy key outside a template")?;
+                let view = strip_yield_view_suffix(view);
                 format!("{}.{rest}", view.replace("/_", ".").replace('/', "."))
             }
             None => key.to_string(),

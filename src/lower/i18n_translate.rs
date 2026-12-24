@@ -1290,7 +1290,12 @@ fn runtime_call(span: Span, args: &[Expr], catalog: &Catalog, site: Site<'_>) ->
         },
     };
     let lazy = match site {
-        Site::View(Some(view)) => lit(span, view.replace("/_", ".").replace('/', ".")),
+        Site::View(Some(view)) => lit(
+            span,
+            crate::i18n::strip_yield_view_suffix(view)
+                .replace("/_", ".")
+                .replace('/', "."),
+        ),
         Site::Controller(scope) => typed(Expr::new(span, ExprNode::StringInterp {
             parts: vec![
                 InterpPart::Text { value: format!("{scope}.") },
