@@ -1181,7 +1181,7 @@ fn answer_files(graph: &Graph, sources: &[SourceFile], order: &load_order::LoadO
 }
 
 fn has_unindexed_call_const_syntax(text: &str) -> bool {
-    if text.contains("include") || text.contains("extend") || text.contains("prepend") {
+    if text.contains("url_helpers") {
         return true;
     }
     let bytes = text.as_bytes();
@@ -1360,9 +1360,18 @@ fn shorthand_call_const_refs(text: &str) -> Vec<(u32, Vec<String>, bool, bool)> 
             let shorthand = node.message_loc().is_none() && node.call_operator_loc().is_some();
             // Rubydex v0.4.2 treats `include`/`extend`/`prepend` as mixin sites
             // and skips constant references inside non-constant call arguments
-            // such as `include Rails.application.routes.url_helpers`.
+            // such as `include Rails.application.routes.url_helpers`. Limit
+            // recovery to `url_helpers` mixin arguments so dynamic
+            // `extend(Object.class_eval(...))` keeps its diagnostic on unmodeled
+            // core classes.
             let mixin_call = node.receiver().is_none()
-                && matches!(node.name().as_slice(), b"include" | b"extend" | b"prepend");
+                && matches!(node.name().as_slice(), b"include" | b"extend" | b"prepend")
+                && node.arguments().is_some_and(|args| {
+                    args.arguments().iter().any(|arg| {
+                        arg.as_call_node()
+                            .is_some_and(|c| c.name().as_slice() == b"url_helpers")
+                    })
+                });
             if shorthand || mixin_call {
                 self.inside += 1;
             }
