@@ -132,25 +132,18 @@ fn a_block_parameter_shadows_the_captured_local() {
     assert_runs("    names = []\n    ignored = [[]].map { |names| names << :x }\n    define_method(:value) { names }", "", "Sprocket.new.value", "[]");
 }
 
-/// Read from the emitted source: the setter's class-level read has no type yet, which `run_ruby` refuses first.
+const SETTER: &str = "class Sprocket\n  @state = :old\n\n  def self.mode=(value)\n    @before = @state\n  end\nend\n\n";
+
+/// The setter reads the variable before the write after it. `check` reports that read, which has no type yet.
 #[test]
 fn an_instance_variable_write_after_a_program_setter_keeps_its_order() {
-    let prelude = "class Sprocket\n  @state = :old\n\n  def self.mode=(value)\n    @before = @state\n  end\nend\n\n";
-    let (emitted, _) = app("    self.mode = 1\n    @state = :new\n    define_method(:value) { 1 }", prelude).emit(roundhouse::project::BuildTarget::Ruby);
-    let source = walk(&emitted).into_iter().filter_map(|p| std::fs::read_to_string(p).ok()).find(|s| s.contains("class Sprocket")).expect("Sprocket emitted");
-    let (before, after) = (source.find("@before = @state"), source.rfind("@state = :new"));
-    assert!(matches!((before, after), (Some(b), Some(a)) if b < a), "{source}");
+    app("    self.mode = 1\n    @state = :new\n    define_method(:value) { 1 }", SETTER)
+        .run_ruby("got = [:@before, :@state].map { |name| Sprocket.instance_variable_get(name) }\nraise got.inspect unless got == [:old, :new]\nputs \"PASS\"\n")
+        .assert_runs_reporting("@state has no known type");
 }
 
-fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            out.extend(walk(&path));
-        } else if path.extension().is_some_and(|e| e == "rb") {
-            out.push(path);
-        }
-    }
-    out
+/// A setter given a value known only when it runs stays a call, which the class writes after the variable.
+#[test]
+fn an_instance_variable_write_after_a_replayed_setter_is_refused() {
+    assert_refused("    self.mode = Time.now\n    @state = :new\n    define_method(:value) { 1 }", SETTER, "writes the class's instance variable after a call that may read it");
 }
