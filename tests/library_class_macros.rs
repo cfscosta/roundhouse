@@ -77,24 +77,12 @@ fn block_definitions_run_on_cruby() {
         .assert_passes();
 }
 
+/// The emitted class, by its path: the tree also carries the app's own
+/// `lib/gadget.rb`, which still has the call.
 fn spinel_sprocket(gadget: &str) -> String {
     let (emitted, errors) = app(gadget).emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.is_empty(), "{errors:#?}");
-    let found = walk(&emitted).into_iter().find(|p| std::fs::read_to_string(p).is_ok_and(|s| s.contains("class Sprocket")));
-    std::fs::read_to_string(found.expect("Sprocket emitted")).unwrap()
-}
-
-fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            out.extend(walk(&path));
-        } else if path.extension().is_some_and(|e| e == "rb") {
-            out.push(path);
-        }
-    }
-    out
+    std::fs::read_to_string(emitted.join("app/models/gadget/sprocket.rb")).expect("Sprocket emitted")
 }
 
 #[test]
