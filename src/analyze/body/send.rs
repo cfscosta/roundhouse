@@ -5358,7 +5358,10 @@ fn int_arithmetic(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         return None;
     }
     let decimal = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "BigDecimal" | "Rational"));
+    let rational = |t: &Ty| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "Rational");
     match other.ty.as_ref()? {
+        // A Float or a Rational, by the exponent's value.
+        other if method.as_str() == "**" && (rational(other) || matches!(other, Ty::Union { variants } if variants.iter().any(rational))) => Some(Ty::Untyped),
         Ty::Float => Some(Ty::Float),
         other if decimal(other) => Some(other.clone()),
         // nil raises, so only the numbers are left.

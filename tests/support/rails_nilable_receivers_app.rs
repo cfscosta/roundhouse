@@ -23,6 +23,16 @@ pub fn app() -> Overlay {
     [n + 0.5, n - 0.5, n * 1.5, n / 2.0, n % 1.5, n ** 0.5].map { |x| x.to_s }
   end
 
+  def self.added(text)
+    n = "#{text}".to_i
+    n += 0.5
+    n
+  end
+
+  def self.root(text)
+    ("#{text}".to_i ** Rational(1, 2)).to_s
+  end
+
   def self.mean(text)
     n = "#{text}".to_i
     n / 2.0
@@ -46,6 +56,8 @@ check "numbers", Figure.shown("5000"), ["2,500.0", "5.000.000", "4.77 MB"]
 error = begin; Figure.shown("1"); rescue NoMethodError => e; e.message; end
 check "nil", error, "undefined method 'to_fs' for nil"
 check "an Integer with a Float", Figure.mixed("9"), ["9.5", "8.5", "13.5", "4.5", "0.0", "3.0"]
+check "added in place", Figure.added("9").to_s, "9.5"
+check "a root", Figure.root("9"), "3.0"
 check "a mean", Figure.mean("9").to_s, "4.5"
 check "a day", Figure.day("2020-02-29").to_s, "2020-02-29"
 check "a day in words", Figure.day("3rd Feb 2001 04:05").to_s, "2001-02-03"
