@@ -98,23 +98,30 @@ fn reopened_app() -> emit_and_run::Overlay {
 }
 
 /// A nearer reopened method whose `super` reaches a farther reopened
-/// base's definition is refused: each test gets the nearer method alone,
-/// so that `super` would reach nothing.
+/// base's definition chains to the farther definition via a private copy,
+/// matching Ruby's superclass dispatch across reopened Rails test bases.
 #[test]
 fn a_super_into_a_farther_reopened_base_is_refused() {
-    let errors = emit_and_run::real_blog()
-        .edit(
-            "test/test_helper.rb",
-            "    # Add more helper methods to be used by all tests here...\n",
-            "    def value\n      1\n    end\n",
-        )
-        .edit(
-            "test/test_helper.rb",
-            "  end\nend\n",
-            "  end\nend\n\nclass ActionDispatch::IntegrationTest\n  def value\n    super + 1\n  end\nend\n",
-        )
-        .check_errors();
-    assert_eq!(errors.iter().filter(|e| e.contains("calls `super` into `ActiveSupport::TestCase#value`")).count(), 1, "{errors:?}");
+    let app = || {
+        emit_and_run::real_blog()
+            .edit(
+                "test/test_helper.rb",
+                "    # Add more helper methods to be used by all tests here...\n",
+                "    def value\n      1\n    end\n",
+            )
+            .edit(
+                "test/test_helper.rb",
+                "  end\nend\n",
+                "  end\nend\n\nclass ActionDispatch::IntegrationTest\n  def value\n    super + 1\n  end\nend\n",
+            )
+            .write(
+                INTEGRATION_TEST,
+                "require \"test_helper\"\n\nclass ArticlePagesTest < ActionDispatch::IntegrationTest\n  test \"a reopened integration helper chains super into TestCase\" do\n    assert_equal 2, value\n  end\nend\n",
+            )
+    };
+    let errors = app().check_errors();
+    assert_eq!(errors.iter().filter(|e| e.contains("calls `super` into")).count(), 0, "{errors:?}");
+    app().run_tests(&["test/models/article_pages_test.rb"]).assert_passes();
 }
 
 /// The refusal follows what the splice keeps: a `super` in a parameter's

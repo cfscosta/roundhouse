@@ -205,7 +205,17 @@ module ActionView
     # `push_escaped_attr`); an inline `nil?` guard ran it twice. Same
     # shape as `to_query_value`, which the strict targets already compile.
     def self.tag_attr(key, value)
-      value.nil? ? "" : " #{key}=\"#{html_escape(value.to_s)}\""
+      value.nil? ? "" : " #{key}=\"#{attr_escape(attr_value_text(key, value))}\""
+    end
+
+    # The text side of `<%= text || tag %>`, escaped where there is one.
+    def self.escaped_or_nil(value)
+      value.nil? || value.is_a?(FalseClass) ? nil : html_escape(value.to_s)
+    end
+
+    # The same for a value inside a `data:` or `aria:` Hash.
+    def self.nested_tag_attr(key, value)
+      value.nil? ? "" : " #{key}=\"#{attr_escape(nested_attr_text(key, value))}\""
     end
 
     # Percent-encoding for a QUERY-STRING VALUE — what Rails' `url_for`
@@ -2437,12 +2447,7 @@ module ActionView
                 # included, after the dasherize.
                 inner_name = xml_name_escape(k.to_s + "-" + inner_k.to_s.tr("_", "-"))
                 unless inner_v.nil? || inner_name == ""
-                  # Coerce untyped Hash values to String before
-                  # html_escape; html_escape's contract is
-                  # `(String) -> String` and the untyped values flowing
-                  # through Hash[String, untyped] need explicit
-                  # stringification.
-                  out = out + " #{inner_name}=\"#{attr_escape(inner_v.to_s)}\""
+                  out = out + " #{inner_name}=\"#{attr_escape(nested_attr_text(inner_name, inner_v))}\""
                 end
               end
             end
@@ -2514,6 +2519,14 @@ module ActionView
     # reopen of THIS method required by both ruby-family boots — the
     # same split `to_query_value` makes for `Hash#to_query`.
     def self.attr_value_text(name, v)
+      v.to_s
+    end
+
+    # The same for a value under `data:` or `aria:`, named in full
+    # (`data-items`). Rails writes a list or a Hash there as JSON, or as
+    # an `aria:` one's tokens: the ruby families' reopen, beside the one
+    # above and for its reason.
+    def self.nested_attr_text(name, v)
       v.to_s
     end
 
