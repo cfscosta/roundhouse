@@ -4,5 +4,6 @@ module ActionView
   module ViewHelpers
     def self.attr_value_text: (String name, untyped v) -> String
     def self.nested_attr_text: (String name, untyped v) -> String
+    def self.temporal_attr: (String name, String kind, untyped value) -> String
   end
 end

@@ -2755,6 +2755,7 @@ fn struct_base_class(owner: &ClassId, members: &[Symbol], keyword_init: bool) ->
         crate::dialect::LibraryClassOrigin::StructSuperclass {
             owner: owner.0.clone(),
             members: members.to_vec(),
+            keyword_init,
         },
     )
 }
@@ -3324,7 +3325,11 @@ fn struct_constant_shell(id: &ClassId, spec: &StructConstant<'_>) -> (Option<Lib
     let base = struct_library_class(
         base_id,
         constructor,
-        crate::dialect::LibraryClassOrigin::StructSuperclass { owner: id.0.clone(), members: spec.members.clone() },
+        crate::dialect::LibraryClassOrigin::StructSuperclass {
+            owner: id.0.clone(),
+            members: spec.members.clone(),
+            keyword_init: spec.keyword_init,
+        },
     );
     class.origin = None;
     class.parent = Some(base.name.clone());
@@ -4780,6 +4785,12 @@ fn walk_decl_body_hosted<'pr>(
                     ExprNode::Range { begin, end: None, exclusive },
                 )
             } else if let Some(call) = super::data_factory::declaration(&stmt) {
+                if matches!(mode, DeclBodyMode::SingletonClass { .. }) {
+                    return Err(IngestError::Unsupported {
+                        file: file.into(),
+                        message: "Data.define block inside `class << self` is not modeled".into(),
+                    });
+                }
                 super::data_factory::head(&call, file)?
             } else {
                 ingest_expr(&cw.value(), file)?

@@ -12,6 +12,7 @@ module Rails
   def self.error: () -> ActiveSupport::ErrorReporter
   def self.event: () -> ActiveSupport::EventReporter
   def self.application: () -> Application
+  def self.backtrace_cleaner: () -> BacktraceCleaner
   def self.configuration: () -> FrameworkConfig
 
   module Command

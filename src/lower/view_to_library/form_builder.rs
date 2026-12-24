@@ -211,8 +211,12 @@ pub(super) fn emit_form_builder_inline(
             emit_color_field(positional.first().copied(), opts.as_slice(), binding, ctx)
         }
         FormBuilderMethod::DatetimeLocalField => {
-            emit_datetime_local_field(positional.first().copied(), opts.as_slice(), binding, ctx)
+            emit_temporal_field("datetime-local", positional.first().copied(), opts.as_slice(), binding, ctx)
         }
+        FormBuilderMethod::DateField => emit_temporal_field("date", positional.first().copied(), opts.as_slice(), binding, ctx),
+        FormBuilderMethod::MonthField => emit_temporal_field("month", positional.first().copied(), opts.as_slice(), binding, ctx),
+        FormBuilderMethod::WeekField => emit_temporal_field("week", positional.first().copied(), opts.as_slice(), binding, ctx),
+        FormBuilderMethod::TimeField => emit_temporal_field("time", positional.first().copied(), opts.as_slice(), binding, ctx),
         // Not `split_args`'s merge: the options and the html options are two Hashes, and only the second is markup.
         FormBuilderMethod::TimeSelect => emit_time_select(args, binding, ctx),
     };
@@ -3488,12 +3492,13 @@ fn append_attrs_with_value(parts: &mut Vec<InterpPart>, opts: &[(Expr, Expr)], a
     }
 }
 
-/// `<input type="datetime-local" …>` — Rails' `Tags::DatetimeLocalField`.
+/// `<input type="datetime-local" …>` — Rails' `Tags::DatetimeLocalField`, and the other `Tags::DatetimeField`s by `kind`.
 /// A String literal `value:` is written as given and `value: nil` writes
 /// none; with no `value:`, a datetime or date column's value is formatted
 /// `%Y-%m-%dT%T` (`datetime_local_value_attr`) and a string column's is
 /// written as given. Analyze refuses the rest (`datetime_local_refusal`).
-fn emit_datetime_local_field(
+fn emit_temporal_field(
+    kind: &str,
     field: Option<&Expr>,
     opts: &[(Expr, Expr)],
     binding: &FormBuilderBinding,
@@ -3503,20 +3508,36 @@ fn emit_datetime_local_field(
         return vec![accumulator_append_call(lit_str(String::new()), ctx)];
     };
     let field_str = field_sym.as_str();
-    let opts = &default_type_opt(opts, "datetime-local");
+    let opts = &default_type_opt(opts, kind);
     let mut parts = vec![InterpPart::Text { value: "<input".to_string() }];
-    if value_opt_position(opts).is_some() {
-        append_attr_parts(&mut parts, opts);
-    } else {
+    let attr = |name: &str, value: Expr| view_helpers_call("temporal_attr", vec![lit_str(name.to_string()), lit_str(kind.to_string()), value]);
+    // A date or a time given for one of these is formatted in its place; a String is written as given.
+    for (k, v) in opts {
+        match &*k.node {
+            ExprNode::Lit { value: Literal::Sym { value } }
+                if matches!(value.as_str(), "value" | "min" | "max") && crate::lower::view::is_temporal(v.ty.as_ref()) =>
+            {
+                parts.push(InterpPart::Expr { expr: attr(value.as_str(), v.clone()) });
+            }
+            _ => append_attr_parts(&mut parts, &[(k.clone(), v.clone())]),
+        }
+    }
+    if value_opt_position(opts).is_none() {
         let is_time = ctx
             .time_columns
             .get(binding.metadata_class(ctx).unwrap_or(""))
             .is_some_and(|names| names.contains(field_str));
-        let helper = if is_time { "datetime_local_value_attr" } else { "optional_value_attr" };
         let read = field_value_read(binding, field_sym.clone(), ctx);
-        append_attrs_with_value(&mut parts, opts, None, view_helpers_call(helper, vec![read]));
+        let value = if is_time && kind == "datetime-local" {
+            view_helpers_call("datetime_local_value_attr", vec![read])
+        } else if is_time {
+            attr("value", read)
+        } else {
+            view_helpers_call("optional_value_attr", vec![read])
+        };
+        parts.push(InterpPart::Expr { expr: value });
     }
-    push_input_tail(&mut parts, "datetime-local", None, binding, field_str, opts);
+    push_input_tail(&mut parts, kind, None, binding, field_str, opts);
     vec![accumulator_append_call(string_interp(parts), ctx)]
 }
 
@@ -5167,6 +5188,10 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
         FormBuilderMethod::TelephoneField => Some("telephone_field"),
         FormBuilderMethod::ColorField => Some("color_field"),
         FormBuilderMethod::DatetimeLocalField => Some("datetime_local_field"),
+        FormBuilderMethod::DateField => Some("date_field"),
+        FormBuilderMethod::MonthField => Some("month_field"),
+        FormBuilderMethod::WeekField => Some("week_field"),
+        FormBuilderMethod::TimeField => Some("time_field"),
         FormBuilderMethod::RichTextArea
         | FormBuilderMethod::Submit
         | FormBuilderMethod::Button
