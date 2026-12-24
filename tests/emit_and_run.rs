@@ -23308,6 +23308,10 @@ mod routing_method_boot_state;
 mod boot_base_mixins;
 #[path = "support/duration_calendar_app.rs"]
 mod duration_calendar_app;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "emit_and_run/relation_extremes.rs"]
+mod relation_extremes;
 #[path = "emit_and_run/duration_value.rs"]
 mod duration_value;
 #[path = "emit_and_run/duration_calendar.rs"]

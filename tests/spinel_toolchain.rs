@@ -558,6 +558,10 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "spinel_toolchain/relation_extremes.rs"]
+mod relation_extremes;
 #[path = "support/param_collections_app.rs"]
 mod param_collections_app;
 #[path = "spinel_toolchain/param_collections.rs"]
