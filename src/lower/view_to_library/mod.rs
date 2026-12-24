@@ -485,25 +485,26 @@ impl<'a> ViewLowerCtx<'a> {
     }
 
     pub fn lower(&self, view: &View) -> LibraryClass {
-        plain_text(view, build_library_class(view, self, /*type_body=*/ true))
+        plain_text(view, &self.html_safe_methods, build_library_class(view, self, /*type_body=*/ true))
     }
 
     pub(crate) fn lower_untyped(&self, view: &View) -> LibraryClass {
-        plain_text(view, build_library_class(view, self, /*type_body=*/ false))
+        plain_text(view, &self.html_safe_methods, build_library_class(view, self, /*type_body=*/ false))
     }
 }
 
 /// A text/plain template (`.text.erb`, `.txt.erb`) writes `<%= x %>` as
 /// it is: Rails' ERB handler escapes every other format but this one
 /// (`escape_ignore_list`), so the walker's `html_escape` comes back off.
-fn plain_text(view: &View, mut lc: LibraryClass) -> LibraryClass {
+fn plain_text(view: &View, marks: &HtmlSafeMarks, mut lc: LibraryClass) -> LibraryClass {
     if !matches!(view.format.as_str(), "text" | "txt") {
         return lc;
     }
-    fn unescape(e: &mut Expr) {
-        e.node.for_each_child_mut(&mut |c| unescape(c));
+    fn unescape(e: &mut Expr, marks: &HtmlSafeMarks) {
+        e.node.for_each_child_mut(&mut |c| unescape(c, marks));
         if let ExprNode::Send { recv: Some(_), method, .. } = &mut *e.node
             && let Some(own) = super::markup_text::of_twin(method.as_str())
+            && marks.twins.iter().any(|(_, m, _)| m == own)
         {
             *method = Symbol::from(own);
             return;
@@ -526,7 +527,7 @@ fn plain_text(view: &View, mut lc: LibraryClass) -> LibraryClass {
         };
     }
     for m in &mut lc.methods {
-        unescape(&mut m.body);
+        unescape(&mut m.body, marks);
     }
     lc
 }
@@ -8241,35 +8242,45 @@ impl HtmlSafeMarks {
     /// a class answers through a prepended module, or that an included
     /// or extended module this app doesn't have could define. An
     /// extended module's own method isn't trusted either.
-    pub(super) fn resolves_marked(&self, class: &str, method: &str, singleton: bool) -> bool {
+    pub(crate) fn resolves_marked(&self, class: &str, method: &str, singleton: bool) -> bool {
         self.resolves_in(&self.marked, class, method, singleton)
     }
 
     /// As `resolves_marked`, for a definition with a copy for the view.
-    pub(super) fn resolves_to_twin(&self, class: &str, method: &str, singleton: bool) -> bool {
+    pub(super) fn resolves_to_twin(&self, class: &str, method: &str, singleton: bool, given: bool) -> bool {
+        // A copy that only calls the method takes no arguments, and is made where a class under another answers for itself.
+        if given && (self.definer(class, method, singleton).is_none() || !self.overriders(class, method, singleton).is_empty()) {
+            return false;
+        }
         // Its own copy, though what answers there is an `attr_reader` or a module's method.
         let own = self.twins.contains(&(class.to_string(), method.to_string(), singleton));
         own && !self.overridden_outside(&self.twins, class, class, method, singleton) || self.resolves_in(&self.twins, class, method, singleton)
     }
 
     /// Whether a bare `method` in `class` is Action View's helper: the class, or one it inherits from, includes a module of
-    /// Rails' helpers, and nothing before that one defines the name.
+    /// Rails' helpers, and no class or module of the app's on the way defines the name.
     pub(crate) fn reaches_view_helper(&self, class: &str, method: &str, singleton: bool) -> bool {
         let mut order = Vec::new();
+        // Read on past it: which names that module has is not known here.
+        let mut found = false;
         self.lookup_order(class, singleton, Via::Class, &mut order);
         for (c, via) in &order {
             let Some(k) = self.classes.get(c) else {
                 if *via == Via::Class {
                     continue;
                 }
-                return c.starts_with("ActionView::Helpers");
+                if !c.starts_with("ActionView::Helpers") {
+                    return false;
+                }
+                found = true;
+                continue;
             };
             let side = singleton && *via == Via::Class;
             if k.opaque || k.shadows.contains(method) || k.defines.contains(&(method.to_string(), side)) {
                 return false;
             }
         }
-        false
+        found
     }
 
     /// Whether `class` inherits from, or mixes in, `above`.
@@ -8313,6 +8324,13 @@ impl HtmlSafeMarks {
             // Not one for code it evaluates alone, as nothing says it is about this name.
             .map(|name| (name.clone(), self.definer_past(name, method, singleton, true)))
             .filter(|(_, d)| d.as_deref() != Some(class)).collect()
+    }
+
+    /// Whether `method` on an object of `class` is that class's own `def` and no other: not the name's other side, nor a class's under it.
+    pub(crate) fn answers_alone(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.definer(class, method, singleton).as_deref() == Some(class)
+            && self.classes.get(class).is_some_and(|k| !k.defines.contains(&(method.to_string(), !singleton)))
+            && self.overriders(class, method, singleton).is_empty()
     }
 
     /// Whether what an object typed `class` answers is not known, a class under it answering `method` out of `set`.

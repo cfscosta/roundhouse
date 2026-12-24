@@ -146,6 +146,48 @@ end
 class LoudPresenter < FancyPresenter
   include Loudly
 end
+
+class SidedPresenter
+  def self.part = "<b>class</b>".html_safe
+
+  def initialize(article)
+    @article = article
+  end
+
+  def part = @article.title
+  def badge = part
+  def twice = "<b>1</b>".html_safe
+  def twice = @article.title
+end
+
+class PartPresenter
+  def initialize(article)
+    @article = article
+  end
+
+  def part = "<b>x</b>".html_safe
+  def badge = part
+  def written = "<b>w</b>".html_safe
+end
+
+class TitlePartPresenter < PartPresenter
+  def part = @article.title
+  def written = "old"
+  def written = @article.title
+end
+
+class SuffixPresenter < PartPresenter
+  def written(suffix) = super() + suffix
+end
+
+class NumberPresenter < BasePresenter
+  include ActionView::Helpers::NumberHelper
+
+  def shown
+    "".html_safe
+    tag.title
+  end
+end
 "##;
 
 const CONTROLLER: &str = r##"class MarkupsController < ApplicationController
@@ -210,6 +252,12 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [any_loud]<%= HelpfulPresenter.any(@article, "loud").strong %>
 [any_fancy]<%= HelpfulPresenter.any(@article, "").strong %>
 [loud]<%= LoudPresenter.new(@article).strong %>
+[sided]<%= SidedPresenter.new(@article).badge %>
+[sided_class]<%= SidedPresenter.part %>
+[twice]<%= SidedPresenter.new(@article).twice %>
+[part]<%= TitlePartPresenter.new(@article).badge %>
+[written]<%= TitlePartPresenter.new(@article).written %>
+[number]<%= NumberPresenter.new(@article).shown %>
 "##;
 
 const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
@@ -267,6 +315,12 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [any_loud]&lt;u&gt;t&lt;/u&gt;
 [any_fancy]<b>s</b>
 [loud]&lt;u&gt;t&lt;/u&gt;
+[sided]&lt;u&gt;t&lt;/u&gt;
+[sided_class]<b>class</b>
+[twice]&lt;u&gt;t&lt;/u&gt;
+[part]&lt;u&gt;t&lt;/u&gt;
+[written]&lt;u&gt;t&lt;/u&gt;
+[number]&lt;u&gt;t&lt;/u&gt;
 [plus]<b>x</b>&lt;a
 [shovel]<b>x</b>&lt;a
 [buffer]<i>&lt;a</i>
@@ -322,6 +376,12 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [any_loud]&lt;a
 [any_fancy]<b>s</b>
 [loud]&lt;a
+[sided]&lt;a
+[sided_class]<b>class</b>
+[twice]&lt;a
+[part]&lt;a
+[written]&lt;a
+[number]&lt;a
 "##;
 
 pub fn app() -> emit_and_run::Overlay {

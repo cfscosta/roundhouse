@@ -2085,7 +2085,7 @@ pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     if classes.iter().all(|c| marks.resolves_marked(c, method.as_str(), singleton)) {
         return Some(e.clone());
     }
-    if !classes.iter().all(|c| marks.resolves_to_twin(c, method.as_str(), singleton)) {
+    if !classes.iter().all(|c| marks.resolves_to_twin(c, method.as_str(), singleton, !args.is_empty())) {
         return None;
     }
     let mut shown = e.clone();
