@@ -4112,9 +4112,9 @@ fn dynamic_path_parts(e: &Expr) -> Option<(Vec<String>, Vec<&Expr>)> {
     (!values.is_empty() && texts.iter().any(|t| !t.is_empty())).then_some((texts, values))
 }
 
-/// Whether `candidate` is `texts` with a non-empty value in place of
-/// each interpolation between them. Leftmost placement of each fixed
-/// text decides it: a later one only leaves the rest less room.
+/// Whether `candidate` is `texts` with a value, which may be empty, in
+/// place of each interpolation between them. Leftmost placement of each
+/// fixed text decides it: a later one only leaves the rest less room.
 fn matches_dynamic_path(candidate: &str, texts: &[String]) -> bool {
     let (first, rest) = texts.split_first().expect("a text");
     let Some(mut tail) = candidate.strip_prefix(first.as_str()) else {
@@ -4122,16 +4122,12 @@ fn matches_dynamic_path(candidate: &str, texts: &[String]) -> bool {
     };
     let (last, middle) = rest.split_last().expect("an interpolation");
     for text in middle {
-        // At least one character for the value before it.
-        let Some(skip) = tail.char_indices().nth(1).map(|(i, _)| i) else {
+        let Some(at) = tail.find(text.as_str()) else {
             return false;
         };
-        let Some(at) = tail[skip..].find(text.as_str()) else {
-            return false;
-        };
-        tail = &tail[skip + at + text.len()..];
+        tail = &tail[at + text.len()..];
     }
-    tail.len() > last.len() && tail.ends_with(last.as_str())
+    tail.ends_with(last.as_str())
 }
 
 /// The locals of a `json.partial!` with a path built at run time:
@@ -4572,7 +4568,7 @@ fn raise_outside_set(construct: &str, models: &[&str]) -> Expr {
 /// `"widgets/widget"` for `widgets/_widget.json.jbuilder`, and also
 /// `"widget"` from a template in `widgets/`, where a path with no
 /// slash is looked up (`partial_target`). Each keeps the path's fixed
-/// text around a non-empty value.
+/// text around its values.
 fn dynamic_partial_candidates(path: &Expr, resource_dir: &str, partials: &[String]) -> Vec<String> {
     let Some((texts, _)) = dynamic_path_parts(path) else {
         return Vec::new();
