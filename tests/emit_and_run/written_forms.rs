@@ -1,0 +1,95 @@
+//! Source forms whose emitted Ruby meant something else: a lambda passed as a block, a wrapped `initialize` in a
+//! Struct's block, a belongs_to named beside its association's key, and a public helper's params.
+
+use super::emit_and_run;
+
+/// `&->(…)` keeps a yielded Array whole, where a literal block takes it apart (#2557). A Struct block's
+/// `private def initialize` reaches the generated one by `super`, as a bare `def` does (#2561).
+#[test]
+fn a_lambda_block_and_a_wrapped_struct_initialize_run_as_written() {
+    let run = emit_and_run::real_blog()
+        .write(
+            "app/models/rows.rb",
+            r#"class Rows
+  Pair = Struct.new(:a) do
+    private def initialize(a)
+      super(a * 10)
+    end
+  end
+
+  def self.rows = [["a", "b"]]
+  def self.stabby = rows.map(&->(row, unused = nil) { row })
+  def self.kernel = rows.map(&lambda { |row, unused = nil| row })
+  def self.grouped = rows.map(&(->(row, unused = nil) { row }))
+  def self.literal = rows.map { |row, unused = nil| row }
+  def self.summed = [1, 2].inject(0, &->(sum, n) { sum + n })
+  def self.returning
+    seen = rows.map(&->(row, unused = nil) { return row.size })
+    seen + [:after]
+  end
+  def self.pair = Pair.new(2).a
+end
+"#,
+        )
+        .run_ruby(
+            r##"got = [Rows.stabby, Rows.kernel, Rows.grouped, Rows.literal, Rows.summed, Rows.returning, Rows.pair]
+want = [[["a", "b"]], [["a", "b"]], [["a", "b"]], ["a"], 3, [2, :after], 20]
+raise "got #{got.inspect}" unless got == want
+puts "forms passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("forms passed"), "{}", run.stdout);
+}
+
+/// Rails sets the owner's key after the attributes a caller gives, whichever way they name the owner (#2706).
+#[test]
+fn a_belongs_to_named_in_a_create_does_not_replace_the_owner() {
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            r#"  validates :title, presence: true
+  has_many :notes, class_name: "Comment", foreign_key: :article_id
+
+  def self.looked_up = @looked_up || 0
+
+  def self.look_up(article)
+    @looked_up = looked_up + 1
+    article
+  end
+
+  def add_note(other) = notes.create!(commenter: "x", body: "y", article: other)
+  def build_note(other) = notes.build(commenter: "x", body: "y", article: other)
+  def add_looked_up_note(other) = notes.create!(commenter: "x", body: "y", article: Article.look_up(other))
+"#,
+        )
+        .run_ruby(
+            r##"mine = Article.create!(title: "t", body: "A body long enough.")
+other = Article.create!(title: "o", body: "A body long enough.")
+got = [mine.add_note(other), mine.build_note(other), mine.add_looked_up_note(other)].map { |c| [c.article_id == mine.id, c.commenter] }
+raise "got #{got.inspect}" unless got == [[true, "x"]] * 3
+raise "looked up #{Article.looked_up} times" unless Article.looked_up == 1
+puts "owner passed"
+"##,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("owner passed"), "{}", run.stdout);
+}
+
+/// A public method no route reaches is a helper: its params answer `to_json` with the keys it permits (#2703).
+#[test]
+fn a_public_params_helper_answers_to_json() {
+    emit_and_run::real_blog()
+        .edit("config/routes.rb", "  root \"articles#index\"\n", "  root \"articles#index\"\n  post \"probes/encoded\", to: \"probes#encoded\"\n")
+        .write(
+            "app/controllers/probes_controller.rb",
+            "class ProbesController < ApplicationController\n  skip_forgery_protection\n\n  def encoded\n    render plain: new_attrs.to_json\n  end\n\n  def new_attrs\n    params.require(:article).permit(:title, :body)\n  end\nend\n",
+        )
+        .write(
+            "test/controllers/probes_controller_test.rb",
+            "require \"test_helper\"\n\nclass ProbesControllerTest < ActionDispatch::IntegrationTest\n  test \"encoded\" do\n    post \"/probes/encoded\", params: { article: { title: \"b\", admin: \"1\" } }\n    assert_equal %({\"title\":\"b\"}), response.body\n  end\nend\n",
+        )
+        .run_test("test/controllers/probes_controller_test.rb")
+        .assert_passes();
+}
