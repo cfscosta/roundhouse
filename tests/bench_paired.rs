@@ -167,6 +167,11 @@ def serve(server, missing)
       payload = client.read(headers['content-length'].to_i)
       status = missing && line.include?('/missing') ? '404 Not Found' : '200 OK'
       body = case line.split[1]
+      when '/precise' then missing ? '{"n":[1.0000000000000001]}' : '{"n":[1.0]}'
+      when '/large' then missing ? '9007199254740993.0' : '9007199254740992.0'
+      when '/decimal' then missing ? '[1.0]' : '[1]'
+      when '/integer' then missing ? '[1]' : '[1.0]'
+      when '/equivalent' then missing ? '{"n":1.20}' : '{"n":1.2e0}'
       when '/empty' then status = '204 No Content'; ''
       when '/wrong' then missing ? '{"id":2}' : '{"id":1}'
       when '/redirect' then status = '302 Found'; '{}'
@@ -316,7 +321,9 @@ fn api_parity_requires_success_authentication_and_matching_rows_before_timing() 
     let refused = compare(writes, false);
     let empty = compare(r#"[{"path":"/empty","status":204}]"#, true);
     let impossible = compare(r#"[{"path":"/empty","status":204,"keys":["id"]}]"#, true);
-    let bad: Vec<_> = ["/wrong", "/unauthorized", "/redirect", "/malformed"].iter()
+    let equivalent = compare(r#"[{"path":"/equivalent"}]"#, true);
+    let bad: Vec<_> = ["/wrong", "/unauthorized", "/redirect", "/malformed",
+        "/precise", "/large", "/integer", "/decimal"].iter()
         .map(|path| compare(&format!(r#"[{{"path":"{path}"}}]"#), false)).collect();
     let timed = compare(r#"[{"path":"/api","query":{"ids[]":[1,2]},
         "headers_env":{"Authorization":"FIXTURE_AUTH"},"keys":["ids","count"]}]"#, false);
@@ -327,6 +334,7 @@ fn api_parity_requires_success_authentication_and_matching_rows_before_timing() 
     assert!(empty.status.success(), "{}", String::from_utf8_lossy(&empty.stderr));
     assert_eq!(impossible.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&impossible.stderr).contains("204 cannot require JSON keys"));
+    assert!(equivalent.status.success(), "{}", String::from_utf8_lossy(&equivalent.stderr));
     for failure in bad {
         assert_eq!(failure.status.code(), Some(2));
         assert!(!String::from_utf8_lossy(&failure.stderr).contains("warming up"));

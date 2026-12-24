@@ -3,6 +3,7 @@
 module PairedBench
   class ApiCases
     def initialize(opts)
+      require 'bigdecimal'
       @opts = opts
       @dir = File.dirname(opts.fetch(:api_cases))
       @cases = JSON.parse(File.read(opts[:api_cases]))
@@ -93,8 +94,25 @@ module PairedBench
 
     def check(side, c, expected)
       actual, elapsed = request(side, c)
-      raise Error, "#{label(c)}: #{side} JSON differs from reference" unless actual.eql?(expected)
+      raise Error, "#{label(c)}: #{side} JSON differs from reference" unless same_json?(actual, expected)
       elapsed
+    end
+
+    # BigDecimal#eql? can accept an Integer while Integer#eql? rejects
+    # a BigDecimal. Preserve the integer/decimal distinction at every depth.
+    def same_json?(actual, expected)
+      return false unless actual.class == expected.class
+
+      case actual
+      when Hash
+        actual.size == expected.size && actual.all? do |key, value|
+          expected.key?(key) && same_json?(value, expected[key])
+        end
+      when Array
+        actual.size == expected.size && actual.each_index.all? { |i| same_json?(actual[i], expected[i]) }
+      else
+        actual.eql?(expected)
+      end
     end
 
     def request(side, c)
@@ -125,7 +143,7 @@ module PairedBench
       unless response.content_type&.match?(%r{\Aapplication/(?:[\w.-]+\+)?json\z}i)
         raise Error, "#{label(c)}: #{side} did not return JSON"
       end
-      body = JSON.parse(response.body)
+      body = JSON.parse(response.body, decimal_class: BigDecimal)
       if c.key?('keys') && !(body.is_a?(Hash) && (c['keys'] - body.keys).empty?)
         raise Error, "#{label(c)}: #{side} missing required keys"
       end
