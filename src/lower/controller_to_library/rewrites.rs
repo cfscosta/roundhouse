@@ -809,6 +809,7 @@ pub(super) fn rewrite_render_to_views(
                             }
                         }
                         "format" => {}
+                        "formats" if extract_literal_format(v).is_some() => {}
                         "locals" => {
                             extract_template_locals_value(
                                 v,
@@ -1136,6 +1137,7 @@ pub(super) fn rewrite_render_to_views(
                             // The flattener's dispatch marker, read by
                             // `render_kwargs_have_format` above.
                             "format" => {}
+                            "formats" if extract_literal_format(v).is_some() => {}
                             "locals" => {
                                 extract_template_locals_value(
                                     v,
@@ -2331,20 +2333,27 @@ fn visit_render_kwarg_entries<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a [(Expr,
     }
 }
 
+fn extract_literal_format(v: &Expr) -> Option<&str> {
+    match &*v.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+        ExprNode::Array { elements, .. } => elements.first().and_then(|first| match &*first.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+            ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 fn render_kwargs_have_format(args: &[Expr], fmt: &str) -> bool {
     let mut last_fmt: Option<&str> = None;
     for arg in args {
         visit_render_kwarg_entries(arg, &mut |entries| {
             for (k, v) in entries {
-                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format") {
-                    match &*v.node {
-                        ExprNode::Lit { value: Literal::Sym { value } } => {
-                            last_fmt = Some(value.as_str());
-                        }
-                        ExprNode::Lit { value: Literal::Str { value } } => {
-                            last_fmt = Some(value.as_str());
-                        }
-                        _ => {}
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "format" | "formats")) {
+                    if let Some(name) = extract_literal_format(v) {
+                        last_fmt = Some(name);
                     }
                 }
             }

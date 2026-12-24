@@ -2032,14 +2032,35 @@ module ActiveRecord
       alias_method :rh_shared_reflect_on_association, :reflect_on_association
 
       def reflect_on_association(name)
-        refl = rh_shared_reflect_on_association(name)
-        return nil if refl.nil?
-        refl._target_class_name = _association_class_name(name)
-        refl
+        klass = self
+        while klass && klass != ActiveRecord::Base && klass < ActiveRecord::Base
+          refl = klass.rh_shared_reflect_on_association(name)
+          unless refl.nil?
+            refl._target_class_name = klass._association_class_name(name)
+            return refl
+          end
+          klass = klass.superclass
+        end
+        nil
       end
 
       def reflect_on_all_associations(macro = nil)
-        all = _association_names.map { |name| reflect_on_association(name) }.compact
+        chain = []
+        klass = self
+        while klass && klass != ActiveRecord::Base && klass < ActiveRecord::Base
+          chain << klass
+          klass = klass.superclass
+        end
+        by_name = {}
+        chain.reverse_each do |ancestor|
+          ancestor._association_names.each do |name|
+            refl = ancestor.rh_shared_reflect_on_association(name)
+            next if refl.nil?
+            refl._target_class_name = ancestor._association_class_name(name)
+            by_name[refl.name] = refl
+          end
+        end
+        all = by_name.values
         return all if macro.nil?
         want = macro.to_sym
         all.select { |r| r.macro == want }

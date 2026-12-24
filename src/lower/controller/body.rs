@@ -1946,12 +1946,11 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
             // Respect an explicit `format:` / `formats:` option already passed
             // to `render` / `render_to_string` instead of appending the arm's
             // default after it (where a trailing duplicate would override it).
-            let has_explicit_format = args.iter().any(|arg| {
-                matches!(&*arg.node, ExprNode::Hash { entries, .. }
-                    if entries.iter().any(|(k, _)| matches!(&*k.node,
-                        ExprNode::Lit { value: Literal::Sym { value } }
-                            if matches!(value.as_str(), "format" | "formats"))))
-            });
+            // Normalize a literal `formats:` option (`formats: :turbo_stream`
+            // or `formats: [:turbo_stream]`) into the singular `format:` marker
+            // that downstream template selection reads.
+            let (normalized_args, has_explicit_format, rewrote_formats) =
+                normalize_explicit_render_format(args);
             if !has_explicit_format
                 && (matches!(
                     &*args[0].node,
@@ -1965,6 +1964,14 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                     recv: None,
                     method: method.clone(),
                     args: new_args,
+                    block: block.clone(),
+                    parenthesized: *parenthesized,
+                }
+            } else if rewrote_formats {
+                ExprNode::Send {
+                    recv: None,
+                    method: method.clone(),
+                    args: normalized_args,
                     block: block.clone(),
                     parenthesized: *parenthesized,
                 }
@@ -2150,6 +2157,81 @@ fn add_content_type_kwarg(args: &[Expr], mime: &str, span: Span) -> Vec<Expr> {
         },
     ));
     out
+}
+
+/// Check whether `render` / `render_to_string` already carries an explicit
+/// `format:` or `formats:` option, normalizing literal `formats:` values
+/// (`formats: :turbo_stream`, `formats: [:turbo_stream]`) into the singular
+/// `format:` marker consumed by downstream template selection.
+fn normalize_explicit_render_format(args: &[Expr]) -> (Vec<Expr>, bool, bool) {
+    let mut has_explicit = false;
+    let mut rewrote = false;
+    let new_args = args
+        .iter()
+        .map(|arg| {
+            let ExprNode::Hash { entries, kwargs } = &*arg.node else {
+                return arg.clone();
+            };
+            let mut changed = false;
+            let new_entries: Vec<(Expr, Expr)> = entries
+                .iter()
+                .map(|(k, v)| {
+                    let key_name = match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                        _ => None,
+                    };
+                    match key_name {
+                        Some("format") => {
+                            has_explicit = true;
+                            (k.clone(), v.clone())
+                        }
+                        Some("formats") => {
+                            has_explicit = true;
+                            let extracted = match &*v.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                                ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                                ExprNode::Array { elements, .. } => elements.first().and_then(|first| match &*first.node {
+                                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                                    ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                                    _ => None,
+                                }),
+                                _ => None,
+                            };
+                            if let Some(name) = extracted {
+                                changed = true;
+                                rewrote = true;
+                                (
+                                    Expr::new(
+                                        k.span,
+                                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from("format") } },
+                                    ),
+                                    Expr::new(
+                                        v.span,
+                                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } },
+                                    ),
+                                )
+                            } else {
+                                (k.clone(), v.clone())
+                            }
+                        }
+                        _ => (k.clone(), v.clone()),
+                    }
+                })
+                .collect();
+            if changed {
+                Expr::new(
+                    arg.span,
+                    ExprNode::Hash {
+                        entries: new_entries,
+                        kwargs: *kwargs,
+                    },
+                )
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    (new_args, has_explicit, rewrote)
 }
 
 /// Append (or merge into) a trailing kwarg-Hash carrying `format:

@@ -282,7 +282,6 @@ module ActiveRecord
       refs = []
       select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").each do |row|
         other = row[0].to_s
-        next if other.downcase == target
         fks = select_rows("PRAGMA foreign_key_list(#{quote(other)})")
         refs << other if fks.any? { |fk| fk[2].to_s.downcase == target }
       end
@@ -638,7 +637,7 @@ module ActiveRecord
       add_check_constraint remove_check_constraint
       add_timestamps remove_timestamps
       enable_extension disable_extension
-      execute exec_query
+      execute exec_query update insert delete exec_update exec_delete exec_insert
     ].freeze
 
     def method_missing(name, *args, **kwargs, &block)
@@ -1179,25 +1178,8 @@ module ActiveRecord
       if mig.disable_ddl_transaction || ActiveRecord::Base.connection.transaction_open?
         execute_step.call
       else
-        conn = ActiveRecord::Base.connection
-        fk_was = conn.select_value("PRAGMA foreign_keys").to_i
-        disabled_fk = false
-        if fk_was == 1 && !Db.transaction_open?
-          conn.send(:execute_ddl_in_slot, "PRAGMA foreign_keys = OFF")
-          disabled_fk = (conn.select_value("PRAGMA foreign_keys").to_i == 0)
-        end
-        begin
-          ActiveRecord::Base.transaction do
-            execute_step.call
-            if disabled_fk
-              violations = conn.select_rows("PRAGMA foreign_key_check")
-              unless violations.empty?
-                raise ActiveRecord::StatementInvalid, "Foreign key violations after migration #{proxy.version}: #{violations.inspect}"
-              end
-            end
-          end
-        ensure
-          conn.send(:execute_ddl_in_slot, "PRAGMA foreign_keys = ON") if disabled_fk
+        ActiveRecord::Base.transaction do
+          execute_step.call
         end
       end
       proxy

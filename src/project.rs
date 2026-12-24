@@ -10965,7 +10965,7 @@ fn apply_controller_paths(files: &mut [(String, String)], flat: &[crate::lower::
 /// to `[verb, path_spec, controller_path, action]` so
 /// `Rails.application.routes.named_routes[:name]` exposes real route metadata.
 fn apply_named_routes(files: &mut [(String, String)], app: &App) {
-    let flat = crate::lower::flatten_routes(app);
+    let flat = crate::lower::routes::flatten_routes_for_helpers(app);
     let mut rows = std::collections::BTreeMap::new();
     for r in &flat {
         if !r.named || !r.helpers_enabled || r.as_name.is_empty() {
@@ -10976,7 +10976,7 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
         let ctrl_path = if class == "RoundhouseRedirects" || class.is_empty() {
             String::new()
         } else {
-            crate::naming::underscore(base)
+            crate::naming::rails_underscore(base)
         };
         let verb = match r.method {
             crate::dialect::HttpMethod::Get => "GET",
@@ -10988,7 +10988,7 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
             crate::dialect::HttpMethod::Options => "OPTIONS",
             crate::dialect::HttpMethod::Any => "ANY",
         };
-        let spec = if r.source_path.contains("(.:format)") {
+        let spec = if r.source_path.contains("(.:format)") || r.format_disabled {
             r.source_path.clone()
         } else {
             format!("{}(.:format)", r.source_path)

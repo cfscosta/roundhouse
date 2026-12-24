@@ -119,6 +119,9 @@ pub struct FlatRoute {
     /// inside, so the helper takes the format as a required last param.
     /// The router still peels the suffix off like any other.
     pub format_required: bool,
+    /// `format: false` on the route or enclosing scope: Rails rejects format
+    /// extensions and omits `(.:format)` from the route's path spec.
+    pub format_disabled: bool,
     /// The root of an isolated engine at its mount: Rails generates its
     /// helper as the mount's script name joined with `/` (`/catalog/`).
     pub mount_root: bool,
@@ -233,6 +236,32 @@ fn last_segment_param(path: &str) -> Option<&str> {
 /// request's extension against it, and a request with no extension is
 /// not held to it. A requirement outside the subset refuses the route,
 /// as any other does; a route already refused stays so.
+fn format_disabled_for(
+    constraints: &indexmap::IndexMap<Symbol, String>,
+    scope_defaults: &[(String, (String, crate::span::Span))],
+) -> bool {
+    if constraints
+        .get(&Symbol::from(crate::dialect::FORMAT_DISABLED))
+        .is_some_and(|v| v == "true")
+    {
+        return true;
+    }
+    if constraints
+        .get(&Symbol::from(crate::dialect::FORMAT_REQUIREMENT))
+        .is_some_and(|v| v == crate::dialect::FORMAT_NONE)
+    {
+        return true;
+    }
+    let own = constraints.contains_key(&Symbol::from(FORMAT_OPTION_GIVEN))
+        || constraints.contains_key(&Symbol::from("format"));
+    !own
+        && scope_defaults
+            .iter()
+            .rev()
+            .find(|(n, _)| n == crate::dialect::FORMAT_REQUIREMENT)
+            .is_some_and(|(_, (v, _))| v == crate::dialect::FORMAT_NONE)
+}
+
 fn with_format_requirement(
     constraints: &indexmap::IndexMap<Symbol, String>,
     scope_defaults: &[(String, (String, crate::span::Span))],
@@ -985,6 +1014,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     seg_patterns,
                     refused,
                     format_required: ctx.format_required(),
+                    format_disabled: format_disabled_for(constraints_map, &param_defaults),
                     mount_root: false,
                     guards: ctx.guards.clone(),
                 });
@@ -1061,6 +1091,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                     seg_patterns: seg_patterns.clone(),
                     refused: ctx.guard_refusal().or_else(|| refused.clone()),
                     format_required: false,
+                    format_disabled: format_disabled_for(constraints, &ctx.param_defaults),
                     guards: ctx.guards.clone(),
                 });
             }
@@ -1319,6 +1350,7 @@ fn collect_flat_routes(spec: &RouteSpec, out: &mut Vec<FlatRoute>, ctx: &Ctx) {
                             seg_patterns: seg_patterns.clone(),
                             refused: refused.clone().or_else(|| ctx.guard_refusal()),
                             format_required: ctx.format_required(),
+                            format_disabled: format_disabled_for(resource_constraints, &ctx.param_defaults),
                             mount_root: false,
                             guards: ctx.guards.clone(),
                         });

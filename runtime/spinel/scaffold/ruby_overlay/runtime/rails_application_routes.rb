@@ -806,6 +806,7 @@ module ActionDispatch
                 with_scope(
                   path: join_paths(seg, nested_param),
                   as: opts.key?(:as) ? singularize_segment(opts[:as].to_s) : singular,
+                  defaults: opts[:defaults],
                   resolved_controller: ctrl,
                   resource_controller: ctrl,
                   resource_base: join_paths(current_path, seg),
@@ -845,6 +846,7 @@ module ActionDispatch
                 with_scope(
                   path: seg,
                   as: as_name,
+                  defaults: opts[:defaults],
                   resolved_controller: ctrl,
                   resource_controller: ctrl,
                   resource_base: join_paths(current_path, seg),
