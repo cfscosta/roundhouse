@@ -284,6 +284,12 @@ fn emit_test_send_go(
                     cond = args_s[0]
                 );
             }
+            ("assert_nil", 1) if args_s[0].starts_with("AnyTime(") => {
+                return format!("if v := {}; v != nil {{ t.Errorf(\"expected nil, got %v\", v) }}", args_s[0]);
+            }
+            ("assert_not_nil", 1) if args_s[0].starts_with("AnyTime(") => {
+                return format!("if {} == nil {{ t.Errorf(\"expected non-nil\") }}", args_s[0]);
+            }
             ("assert_nil", 1) => {
                 // Go's "nil-ness" varies. Ints test against zero; pointers
                 // against nil. We pick based on whether the arg expression
@@ -393,6 +399,10 @@ fn emit_test_send_go(
             }
             let is_attr = args_s.is_empty()
                 && ctx.model_attrs.iter().any(|s| s.as_str() == method);
+            // Not a field: a datetime column's reader is a method, whose nil is the zero Time
+            if is_attr && is_datetime_attr(method, ctx) {
+                return format!("AnyTime({recv_s}.{}())", go_field_name(method));
+            }
             if is_attr {
                 // A nullable column is a Go pointer; test code reads it
                 // for comparison or printing, where "" for nil is the
@@ -589,6 +599,13 @@ fn try_emit_assoc_create_go(
             "func() *{target_class} {{ r := {struct_lit}; return r }}()"
         ))
     }
+}
+
+fn is_datetime_attr(attr: &str, ctx: GoTestCtx) -> bool {
+    let mut found = ctx.app.models.iter().filter_map(|m| {
+        ctx.app.schema.tables.get(&m.table.0)?.columns.iter().find(|c| c.name.as_str() == attr)
+    }).peekable();
+    found.peek().is_some() && found.all(|c| c.col_type == crate::schema::ColumnType::DateTime)
 }
 
 fn test_needs_runtime_unsupported_go(_test: &Test) -> bool {

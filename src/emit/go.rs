@@ -1268,7 +1268,9 @@ pub(super) fn nullable_column_go_tys(app: &crate::App) -> Vec<(String, String, S
         for c in &table.columns {
             if c.nullable && !c.primary_key {
                 let ty = crate::lower::model_to_library::ty_of_column_slot(c);
-                out.push((m.name.0.as_str().to_string(), c.name.as_str().to_string(), ty::go_ty_ptr(Some(&ty))));
+                // Not the reader's name for a datetime: that is a method answering time.Time, and the pointer is its `<col>_raw` text
+                let field = crate::lower::model_to_library::col_storage_name(c);
+                out.push((m.name.0.as_str().to_string(), field.as_str().to_string(), ty::go_ty_ptr(Some(&ty))));
             }
         }
     }

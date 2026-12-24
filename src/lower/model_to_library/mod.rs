@@ -1257,7 +1257,10 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         include_statements: Vec::new(),
         ran: crate::class_body::of_model(model),
         methods,
-        nullable_columns: nullable_column_names(table),
+        // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
+        nullable_columns: table.map_or_else(Vec::new, |t| {
+            t.columns.iter().filter(|c| c.nullable && !c.primary_key).map(schema::col_storage_name).collect()
+        }),
         unopened_name_segments: Vec::new(),
         origin: None,
         constants: {

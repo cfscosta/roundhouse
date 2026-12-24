@@ -438,6 +438,9 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
                         .iter()
                         .zip(parts)
                         .map(|((k, v), part)| {
+                            if v_ty == "interface{}" && is_time(v) {
+                                return format!("{}: AnyTime({})", emit_expr(ctx, k), emit_expr(ctx, v));
+                            }
                             match unbox_nullable_column(v, &emit_expr(ctx, v), &v_ty) {
                                 Some(unboxed) => format!("{}: {unboxed}", emit_expr(ctx, k)),
                                 None => part,
@@ -585,7 +588,12 @@ pub(super) fn emit_expr(ctx: &EmitCtx, e: &Expr) -> String {
                     }
                     InterpPart::Expr { expr } => {
                         fmt.push_str("%v");
-                        args.push(emit_expr_as_value(ctx, expr));
+                        let value = emit_expr_as_value(ctx, expr);
+                        args.push(if is_time(expr) {
+                            format!("RhTimeToS({value})")
+                        } else {
+                            value
+                        });
                     }
                 }
             }
@@ -942,6 +950,8 @@ fn emit_interp_appends(ctx: &EmitCtx, var: &str, parts: &[crate::expr::InterpPar
                 let s = emit_expr(ctx, expr);
                 if matches!(expr.ty, Some(Ty::Str)) {
                     lines.push(format!("{var}.WriteString({s})"));
+                } else if is_time(expr) {
+                    lines.push(format!("{var}.WriteString(RhTimeToS({s}))"));
                 } else {
                     lines.push(format!("{var}.WriteString(fmt.Sprintf(\"%v\", {s}))"));
                 }
@@ -1412,6 +1422,9 @@ pub(super) fn emit_send(
             && ctx.self_methods.as_ref().is_some_and(|m| m.contains(method))
         {
             let name = super::library::pascalize_instance_method_name(method);
+            if is_nil_lit(&args[0]) && is_nullable_time_field(&format!("{}_raw", &method[..method.len() - 1])) {
+                return format!("{recv_s}.{name}(time.Time{{}})");
+            }
             return format!("{recv_s}.{name}({})", args_s[0]);
         }
         let field_ruby = &method[..method.len() - 1];
@@ -1459,6 +1472,9 @@ pub(super) fn emit_send(
                     if id.0.as_str().rsplit("::").next() == Some(cls)
             );
         if writes_own_class {
+            if let Some(stored) = nullable_time_store(ctx, field_ruby, value) {
+                return format!("{recv_s}.{field_go} = {stored}");
+            }
             if let Some(conv) = nullable_column_converter(field_ruby, value) {
                 return format!("{recv_s}.{field_go} = {conv}({v})");
             }
@@ -2205,6 +2221,9 @@ pub(super) fn emit_send(
                     return format!("{recv_s} == nil");
                 }
             }
+            if is_time(r) {
+                return format!("{recv_s}.IsZero()");
+            }
             return match r.ty.as_ref() {
                 Some(Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Bool) => {
                     "false".to_string()
@@ -2268,6 +2287,9 @@ pub(super) fn emit_send(
                     return format!("func() string {{ if p := {recv_s}; p != nil {{ return fmt.Sprintf(\"{verb}\", *p) }}; return \"\" }}()");
                 }
                 _ => {}
+            }
+            if is_time(r) {
+                return format!("RhTimeToS({recv_s})");
             }
             return match r.ty.as_ref() {
                 Some(Ty::Str | Ty::Sym) => recv_s,
@@ -2587,7 +2609,8 @@ pub(super) fn emit_send(
                 // (runtime/go/v2/rh_datetime.go), not a transpiled
                 // `ActiveSupport_*` function (no such unit exists).
                 if class_name == "ActiveSupport" && method == "parse_db_time" {
-                    return format!("Rh_parse_db_time({})", args_s.join(", "));
+                    let text = deref_nullable(&args[0], &args_s[0]).unwrap_or_else(|| args_s[0].clone());
+                    return format!("Rh_parse_db_time({text})");
                 }
                 // Temporal writer intrinsic: `ActiveSupport.db_now` —
                 // current UTC time in Rails' exact storage form
@@ -2625,6 +2648,9 @@ pub(super) fn emit_send(
                         "JsonBuilder_encode_datetime_time({})",
                         args_s.join(", "),
                     );
+                }
+                if class_name == "JsonBuilder" && method == "encode_datetime" && nullable_read_go_ty(&args[0]).as_deref() == Some("*string") {
+                    return format!("JsonBuilder_encode_datetime(DerefString({}))", args_s[0]);
                 }
                 let method_sanitized = super::library::sanitize_method_name(method);
                 return format!(
@@ -2833,6 +2859,9 @@ fn emit_cast(ctx: &EmitCtx, value: &Expr, target_ty: &Ty) -> String {
     if target_ty.is_stringish() {
         if already_typed {
             return inner;
+        }
+        if is_time(value) {
+            return format!("RhTimeToS({inner})");
         }
         return format!("fmt.Sprintf(\"%v\", {inner})");
     }
@@ -3051,6 +3080,7 @@ fn emit_cond(ctx: &EmitCtx, cond: &Expr) -> String {
             }
             _ => format!("{cond_s} != nil"),
         },
+        Some(Ty::Time) => format!("!{cond_s}.IsZero()"),
         _ => cond_s,
     }
 }
@@ -3332,6 +3362,9 @@ fn emit_assign(ctx: &EmitCtx, target: &crate::expr::LValue, value: &Expr) -> Str
                 format!("{} = {v}", name.as_str())
             } else {
                 let pascal = go_field_name(name.as_str());
+                if let Some(stored) = nullable_time_store(ctx, name.as_str(), value) {
+                    return format!("self.{pascal} = {stored}");
+                }
                 // A plain scalar into a nullable column's pointer field (a
                 // column held unset: `@<col>_raw = value`, the column's own type).
                 if matches!(value.ty, Some(Ty::Int | Ty::Float | Ty::Str | Ty::Bool))
@@ -3352,6 +3385,9 @@ fn emit_assign(ctx: &EmitCtx, target: &crate::expr::LValue, value: &Expr) -> Str
         // the pass-4 note in project_overlay_emitter_migration).
         LValue::Attr { recv, name } if matches!(&*recv.node, ExprNode::SelfRef) => {
             let pascal = go_field_name(name.as_str());
+            if let Some(stored) = nullable_time_store(ctx, name.as_str(), value) {
+                return format!("self.{pascal} = {stored}");
+            }
             format!("self.{pascal} = {v}")
         }
         _ => crate::emit::diagnostics::report_unsupported(value.span, "go2", "Assign-target", ""),
@@ -4483,6 +4519,13 @@ fn emit_return_at(ctx: &EmitCtx, e: &Expr, out: &mut String, depth: usize) {
                     }
                 }
                 LValue::Var { name, .. } => super::library::sanitize(name.as_str()),
+                LValue::Attr { recv, name } if matches!(&*recv.node, ExprNode::SelfRef) => {
+                    let field = format!("self.{}", go_field_name(name.as_str()));
+                    match nullable_column_go_ty(name.as_str()).as_deref() {
+                        Some("*string") => format!("AnyString({field})"),
+                        _ => field,
+                    }
+                }
                 // Attr/Index — fall back to re-emitting rhs. Rare at
                 // tail position and the double-eval risk is bounded
                 // by the same caveat as Ruby's own block-tail return.
@@ -4569,6 +4612,31 @@ mod predicate_naming_tests {
     }
 }
 
+fn nullable_time_store(ctx: &EmitCtx, field_ruby: &str, value: &Expr) -> Option<String> {
+    if !is_nullable_time_field(field_ruby) {
+        return None;
+    }
+    let value = match &*value.node {
+        ExprNode::Cast { value: inner, .. } => inner,
+        _ => value,
+    };
+    // Not OptString: the conditional is a form's text, and Rails casts a blank one to nil
+    if matches!(&*value.node, ExprNode::If { .. }) {
+        return Some(format!("RhOptDbTime({})", emit_expr_as_value(ctx, value)));
+    }
+    let ExprNode::Send { recv: Some(r), method, args, .. } = &*value.node else { return None };
+    let ExprNode::Const { path } = &*r.node else { return None };
+    if method.as_str() != "format_db_time" || args.len() != 1 || path.last()?.as_str() != "ActiveSupport" {
+        return None;
+    }
+    // Not the Cast: it asserts time.Time, and a String the caller assigned would become the zero Time
+    let source = match &*args[0].node {
+        ExprNode::Cast { value: inner, target_ty: Ty::Time } => inner,
+        _ => &args[0],
+    };
+    Some(format!("RhOptDbTime({})", emit_expr_as_value(ctx, source)))
+}
+
 /// Runtime converter for assigning an untyped value into a nullable
 /// COLUMN's pointer field (`interface{}` → `*string` / `*int64` / …).
 /// `None` when the field isn't one, or the value is already typed.
@@ -4605,8 +4673,21 @@ thread_local! {
     static NULLABLE_COLUMNS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(super) fn set_nullable_columns(cols: Vec<(String, String)>) {
+thread_local! {
+    static TIME_FIELDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn set_nullable_columns(cols: Vec<(String, String)>, time_fields: Vec<String>) {
     NULLABLE_COLUMNS.with(|c| *c.borrow_mut() = cols);
+    TIME_FIELDS.with(|c| *c.borrow_mut() = time_fields);
+}
+
+fn is_nullable_time_field(field_ruby: &str) -> bool {
+    nullable_column_go_ty(field_ruby).is_some() && TIME_FIELDS.with(|c| c.borrow().iter().any(|f| f == field_ruby))
+}
+
+fn is_time(e: &Expr) -> bool {
+    e.ty.as_ref().and_then(union_non_nil_core).is_some_and(|t| matches!(t, Ty::Time))
 }
 
 thread_local! {

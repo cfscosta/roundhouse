@@ -3113,6 +3113,14 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_flash_each_yields.json" \
             --select go_toolchain::real_blog_flash_each_yields
+      - name: cargo test --test go_toolchain a_nullable_datetime_column_builds_and_keeps_null
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-a_nullable_datetime_column_builds_and_keeps_null.json" \
+            --select go_toolchain::a_nullable_datetime_column_builds_and_keeps_null
       - name: cargo test --test emit_and_run render json writer on go
         if: ${{ !cancelled() && matrix.target == 'go' }}
         run: |

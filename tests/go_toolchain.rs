@@ -1006,3 +1006,148 @@ fn a_namespaced_models_fixture_loads() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("--- PASS: TestTheNamespacedFixtureLoads"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
+
+fn assert_probe_passes(app: emit_and_run::Overlay, name: &str, probe: &str) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Go);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(emitted.join("app/v2/probe_test.go"), probe).expect("write probe");
+    assert_go_passes(name, &emitted);
+    let output = Command::new("go")
+        .args(["test", "-count=1", "-v", "./app/v2/"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run go test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(&format!("--- PASS: {name}")), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+#[ignore]
+fn a_nullable_datetime_column_builds_and_keeps_null() {
+    let app = emit_and_run::real_blog()
+        .edit("db/schema.rb", "    t.string \"title\"\n", "    t.string \"title\"\n    t.datetime \"published_at\"\n")
+        .edit("test/fixtures/articles.yml", "one:\n", "one:\n  published_at: 2024-05-15 21:14:56\n")
+        .edit("app/views/articles/_article.json.jbuilder", ":body,", ":body, :published_at,")
+        .edit("app/views/articles/_form.html.erb", "  <div class=\"inline\">", "  <%= form.datetime_local_field :published_at %>\n  <div class=\"inline\">")
+        .edit(
+            "app/views/articles/show.html.erb",
+            "<div id=\"comments\"",
+            "<p>AT[<%= @article.published_at %>]<%= @article.published_state %>/<%= @article.published_flag %></p>\n<div id=\"comments\"",
+        )
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            r#"  validates :title, presence: true
+
+  def published_state
+    published_at.nil? ? "draft" : "live"
+  end
+
+  def published_flag
+    if published_at
+      "yes"
+    else
+      "no"
+    end
+  end
+
+  def unpublish
+    self.published_at = nil
+    save
+  end
+"#,
+        )
+        .write(
+            "test/models/article_published_test.rb",
+            r#"require "test_helper"
+
+class ArticlePublishedTest < ActiveSupport::TestCase
+  test "reads the datetime a fixture stores" do
+    article = articles(:one)
+    assert_not_nil article.published_at
+    assert_equal "live", article.published_state
+  end
+
+  test "keeps an unset datetime nil" do
+    article = articles(:two)
+    assert_nil article.published_at
+    assert_equal "draft", article.published_state
+  end
+end
+"#,
+        );
+    assert_probe_passes(app, "TestNullableDatetime", r#"package v2
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNullableDatetime(t *testing.T) {
+	setupTest()
+	stored := func(a *Article) string {
+		stmt := Db_prepare(fmt.Sprintf("SELECT published_at FROM articles WHERE id = %d", a.ID))
+		defer Db_finalize(stmt)
+		Db_step_pred(stmt)
+		if text := Db_column_text_opt(stmt, 0); text != nil {
+			return *text
+		}
+		return "NULL"
+	}
+	create := func(attrs map[string]interface{}) *Article {
+		attrs["title"] = "T"
+		attrs["body"] = "Valid body content here."
+		a := NewArticle(attrs)
+		if !a.Save() {
+			t.Fatal("not saved")
+		}
+		return a
+	}
+	check := func(got, want string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	unset := create(map[string]interface{}{})
+	check(stored(unset), "NULL")
+	for value, want := range map[string]string{
+		"2024-05-15 21:14:56": "2024-05-15 21:14:56 UTC",
+		"2024-05-15T21:14":    "2024-05-15 21:14:00 UTC",
+		"2024-05-15":          "2024-05-15 00:00:00 UTC",
+		"":                    "",
+		"nope":                "",
+	} {
+		a := create(map[string]interface{}{"published_at": value})
+		check(RhTimeToS(Article_find(a.ID).PublishedAt()), want)
+		if want == "" {
+			check(stored(a), "NULL")
+		}
+	}
+	a := create(map[string]interface{}{"published_at": time.Date(2024, 5, 15, 21, 14, 56, 0, time.UTC)})
+	show := func(a *Article) string {
+		html := ViewsArticles_show(a)
+		return html[strings.Index(html, "AT["):strings.Index(html, "</p>\n<div id=\"comments\"")]
+	}
+	check(show(a), "AT[2024-05-15 21:14:56 UTC]live/yes")
+	check(show(unset), "AT[]draft/no")
+	if json := ViewsArticles_article_json(a); !strings.Contains(json, `"published_at":"2024-05-15T21:14:56.000Z"`) {
+		t.Error(json)
+	}
+	if json := ViewsArticles_article_json(unset); !strings.Contains(json, `"published_at":null`) {
+		t.Error(json)
+	}
+	if v := unset.SerializableHash()["published_at"]; v != nil {
+		t.Errorf("%v", v)
+	}
+	a.Update(map[string]interface{}{"published_at": nil})
+	check(stored(a), "NULL")
+	a.Update(map[string]interface{}{"published_at": "2024-01-02 03:04:05"})
+	check(RhTimeToS(Article_find(a.ID).PublishedAt()), "2024-01-02 03:04:05 UTC")
+	a.Unpublish()
+	check(stored(a), "NULL")
+}
+"#);
+}

@@ -105,6 +105,7 @@ pub fn emit_library_class_with_registry(
             .filter(|f| class.nullable_columns.iter().any(|c| c.as_str() == f.ruby_name))
             .map(|f| (f.ruby_name.clone(), f.go_ty.clone()))
             .collect(),
+        class.methods.iter().filter(|m| is_temporal_reader(m)).map(|m| format!("{}_raw", m.name.as_str())).collect(),
     );
     // Q1 — when emitting `ActiveRecordBase` itself, inject a
     // back-pointer `Self Modeler` field for polymorphic dispatch.
@@ -210,12 +211,7 @@ pub fn emit_library_class_with_registry(
         // field, so it emits as a real method
         // (`func (self *Article) CreatedAt() time.Time`); call sites
         // route to it via the temporal fall-through in `emit_send`.
-        let is_temporal_reader = m.kind == AccessorKind::AttributeReader
-            && matches!(
-                m.signature.as_ref(),
-                Some(Ty::Fn(fn_ty)) if fn_ty.ret.contains_time()
-            );
-        if !is_temporal_reader
+        if !is_temporal_reader(m)
             && matches!(
                 m.kind,
                 AccessorKind::AttributeReader | AccessorKind::AttributeWriter
@@ -289,6 +285,17 @@ pub fn emit_library_class_with_registry(
         ));
     }
     Ok(out)
+}
+
+fn is_temporal_reader(m: &MethodDef) -> bool {
+    m.kind == AccessorKind::AttributeReader
+        && matches!(m.signature.as_ref(), Some(Ty::Fn(fn_ty)) if fn_ty.ret.contains_time())
+}
+
+fn column_ptr_ty(ty: &Ty) -> String {
+    let go_ty = super::ty::go_ty_ptr(Some(ty));
+    // Not the bare scalar: a datetime's `<col>_raw` accessors are typed String though the column is nullable
+    if matches!(go_ty.as_str(), "string" | "int64" | "float64" | "bool") { format!("*{go_ty}") } else { go_ty }
 }
 
 /// True when the lowerer synthesized per-model `_adapter_*` class
@@ -447,7 +454,7 @@ fn collect_fields(methods: &[MethodDef], nullable_columns: &[Symbol]) -> Vec<Fie
                         continue;
                     }
                     if col_ptr {
-                        super::ty::go_ty_ptr(Some(ret))
+                        column_ptr_ty(ret)
                     } else {
                         go_ty_stub(Some(ret))
                     }
@@ -462,7 +469,7 @@ fn collect_fields(methods: &[MethodDef], nullable_columns: &[Symbol]) -> Vec<Fie
                         .first()
                         .map(|p| {
                             if col_ptr {
-                                super::ty::go_ty_ptr(Some(&p.ty))
+                                column_ptr_ty(&p.ty)
                             } else {
                                 go_ty_stub(Some(&p.ty))
                             }
