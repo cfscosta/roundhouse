@@ -13,7 +13,9 @@ pub fn overlay() -> super::emit_and_run::Overlay {
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
-        .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
+        // Not without a model: Spinel cannot type the runtime's `schema_columns` when no class answers it.
+        .write("app/models/shift.rb", "class Shift < ApplicationRecord\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"shifts\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n")
         .write("app/models/clock.rb", CLOCK)
         .write("app/models/slot.rb", SLOT)
 }
