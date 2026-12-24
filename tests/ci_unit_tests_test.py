@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -153,8 +154,21 @@ class UnitInventoryTests(unittest.TestCase):
             child = int(mark.read_text())
             self.assertIn(child, described.call_args.args[0])
             self.assertNotIn(child, unit.descendants(os.getpid()))
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child, 0)
+            # Not at once: the killed child stays a zombie until init reaps it.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not self.ended(child):
+                time.sleep(0.05)
+            self.assertTrue(self.ended(child))
+
+    @staticmethod
+    def ended(pid):
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, stdout=subprocess.PIPE).stdout.strip()
+        return not state or state.startswith("Z")
+
+    def test_a_hang_that_cannot_be_described_is_still_killed(self):
+        with patch.object(unit, "describe_stuck", side_effect=FileNotFoundError("sudo")), \
+                self.assertRaisesRegex(unit.ContractError, "twice"):
+            unit.check_bounded(["sleep", "60"], limit=0.3)
 
     def test_a_command_that_hangs_twice_fails(self):
         with patch.object(unit, "describe_stuck"), self.assertRaisesRegex(unit.ContractError, "twice"):

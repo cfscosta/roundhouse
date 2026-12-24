@@ -59,6 +59,17 @@ def describe_stuck(pids: list[int]) -> None:
                             "sh", str(thread)], stdout=sys.stderr, check=False)
 
 
+def kill_tree(child: subprocess.Popen) -> None:
+    # Not killpg: nextest gives each test binary a process group of its own. Stopped first, so it starts no more of them.
+    child.send_signal(signal.SIGSTOP)
+    try:
+        for pid in reversed(descendants(child.pid)):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+    finally:
+        child.kill()
+
+
 def check_bounded(command: list[str], *, env: dict | None = None, limit: float) -> str:
     """The command's output; one that outlasts `limit` seconds is described, killed and run once more."""
     for attempt in (1, 2):
@@ -66,14 +77,13 @@ def check_bounded(command: list[str], *, env: dict | None = None, limit: float) 
             try:
                 output, _ = child.communicate(timeout=limit)
             except subprocess.TimeoutExpired:
-                stuck = descendants(child.pid)
                 print(f"::warning::attempt {attempt} made no answer in {limit:g} s: {' '.join(command[:3])}",
                       file=sys.stderr, flush=True)
-                describe_stuck(stuck)
-                # Not the child alone: nextest's own children keep the pipe open.
-                for pid in stuck:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.kill(pid, signal.SIGKILL)
+                try:
+                    describe_stuck(descendants(child.pid))
+                except (OSError, subprocess.SubprocessError) as error:
+                    print(f"could not describe it: {error}", file=sys.stderr, flush=True)
+                kill_tree(child)
                 continue
         if child.returncode:
             raise ChildFailure(child.returncode)
@@ -375,8 +385,8 @@ def select(args: argparse.Namespace, report: dict) -> int:
     wanted = ignored_selection(expected, selectors)
     expression = selection_filter(selectors)
     filters = ["--ignore-default-filter", "--run-ignored", "only", "-E", expression]
-    listed = json.loads(check_command(nextest("list", *metadata, "--profile", "ci", *filters,
-                                              "--message-format=json"), capture=True))
+    listed = json.loads(check_bounded(nextest("list", *metadata, "--profile", "ci", *filters,
+                                              "--message-format=json"), limit=LIST_SECONDS))
     if listed_matches(listed) != wanted:
         raise ContractError("the filter selects different cases than the inventory names")
     report.update(coverage_verified=True, source_sha=manifest["source_sha"], selectors=args.select,
