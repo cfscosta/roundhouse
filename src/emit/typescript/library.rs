@@ -880,6 +880,7 @@ const RUNTIME_SRC_IMPORTS: &[(&str, &str)] = &[
     ("MatchResult", "router"),
     ("RecordNotFound", "errors"),
     ("RecordInvalid", "errors"),
+    ("DeleteRestrictionError", "errors"),
     ("ErrorDetail", "active_record_base"),
     ("FormBuilder", "view_helpers"),
     ("I18n", "i18n_locale"),

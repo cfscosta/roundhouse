@@ -6892,7 +6892,8 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
                         "delete" => Some(Dependent::Delete),
                         "delete_all" => Some(Dependent::DeleteAll),
                         "nullify" => Some(Dependent::Nullify),
-                        "restrict_with_exception" | "restrict_with_error" => Some(Dependent::Restrict),
+                        "restrict_with_exception" => Some(Dependent::RestrictWithException),
+                        "restrict_with_error" => Some(Dependent::RestrictWithError),
                         _ => return None,
                     };
                 }
@@ -7799,7 +7800,8 @@ pub(crate) fn dependent_from_sym(s: &str) -> Option<crate::dialect::Dependent> {
         "delete" => Dependent::Delete,
         "delete_all" => Dependent::DeleteAll,
         "nullify" => Dependent::Nullify,
-        "restrict_with_exception" | "restrict_with_error" => Dependent::Restrict,
+        "restrict_with_exception" => Dependent::RestrictWithException,
+        "restrict_with_error" => Dependent::RestrictWithError,
         _ => return None,
     })
 }

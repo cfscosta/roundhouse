@@ -2390,6 +2390,13 @@ impl<'a> BodyTyper<'a> {
         Some(self.dispatch_on(Some(&ty), method, None, std::slice::from_ref(operand), true))
     }
 
+    pub(super) fn rebinds_block_self(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
+        matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
+            && !self.owns_operator(ty, method, class_object)
+            && !(matches!(ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
+                && self.owns_operator(ty, method, false))
+    }
+
     fn owns_operator(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
         match ty {
             Some(Ty::Union { variants }) => !variants.is_empty()
@@ -3643,11 +3650,7 @@ impl<'a> BodyTyper<'a> {
                         class_object_receiver,
                         b,
                     );
-                    if matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
-                        && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver)
-                        && !(matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
-                            && self.owns_operator(recv_ty.as_ref(), method, false))
-                    {
+                    if self.rebinds_block_self(recv_ty.as_ref(), method, class_object_receiver) {
                         if let Some(receiver) = recv.as_ref() {
                             block_ctx.self_ty = recv_ty.clone();
                             block_ctx.class_side = self.is_class_object(receiver, ctx);

@@ -46,7 +46,7 @@ use crate::schema::{Column, ColumnType, Schema, Table};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
 
-use self::associations::{push_association_methods, push_dependent_destroy, ThroughJoins};
+use self::associations::{push_association_methods, ThroughJoins};
 pub(crate) use self::associations::{ThroughWriterJoin, fk_sentinel, through_writer_join};
 pub(crate) use self::associations::model_defines_instance_method;
 pub(crate) use self::markers::attribute_api_decls;
@@ -681,11 +681,54 @@ pub(crate) fn lower_models_inner_with_ruby_values(
         .collect();
     let mut all_methods: Vec<(Vec<MethodDef>, ClassId, Option<&Table>, &Model)> = Vec::new();
     let string_enums = if ruby_read_values { crate::lower::arel::StringEnums::of_models(models, schema) } else { Default::default() };
+    let extra_info_map: HashMap<&ClassId, &crate::analyze::ClassInfo> = extra_class_infos
+        .iter()
+        .map(|(id, info)| (id, info))
+        .collect();
+    let persisted_sym = Symbol::from("persisted?");
+    let ancestor_defines_persisted = |model: &Model| -> bool {
+        let mut queue: Vec<ClassId> = Vec::new();
+        if let Some(p) = &model.parent {
+            queue.push(p.clone());
+        }
+        queue.extend(crate::analyze::model_includes(model));
+        let mut seen: HashSet<ClassId> = HashSet::default();
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if matches!(cur.0.as_str(), "ActiveModel::Model" | "ActiveModel::API" | "ActiveRecord::Base") {
+                continue;
+            }
+            if let Some(info) = extra_info_map.get(&cur) {
+                if info.instance_methods.contains_key(&persisted_sym) {
+                    return true;
+                }
+                if let Some(p) = &info.parent {
+                    queue.push(p.clone());
+                }
+                queue.extend(info.includes.iter().cloned());
+            }
+            if let Some(m) = models.iter().find(|m| m.name == cur) {
+                if m.methods().any(|md| md.receiver == MethodReceiver::Instance && md.name == persisted_sym) {
+                    return true;
+                }
+                if let Some(p) = &m.parent {
+                    queue.push(p.clone());
+                }
+                queue.extend(crate::analyze::model_includes(m));
+            }
+        }
+        false
+    };
     let mut classes: HashMap<ClassId, crate::analyze::ClassInfo> = HashMap::default();
     let _body_names = schema::share_model_body_names(models, &Default::default());
     for model in models {
         let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
         let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults);
+        if ancestor_defines_persisted(model) {
+            methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == persisted_sym && m.name_span.is_synthetic()));
+        }
         if let Some(ignored) = model_ignored.get(&model.name) {
             if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
                 methods.push(synth_ignored_columns(&model.name, ignored));
@@ -2209,7 +2252,6 @@ fn build_methods_with_finder_inputs(
         .unwrap_or_else(|| Symbol::from("id"));
     push_validate_method(&mut methods, model, errors_readers, runtime_relation, &primary_key, schema.tables.get(&model.table.0), schema);
     push_association_methods(&mut methods, model, models, &through_joins, runtime_relation, schema.tables.get(&model.table.0));
-    push_dependent_destroy(&mut methods, model, &through_joins);
     push_unknown_marker_methods(&mut methods, model);
     push_attr_accessor_methods(&mut methods, model);
     // AFTER the accessors: the constructor assigns exactly what they
@@ -2296,7 +2338,7 @@ fn build_methods_with_finder_inputs(
     // runtime. After the user methods, so a model's own
     // `generate_token_for` wins.
     crate::lower::generates_token_for::push_token_for_methods(&mut methods, model);
-    push_callback_methods(&mut methods, model, partial_stems, runtime_relation);
+    push_callback_methods(&mut methods, model, partial_stems, &through_joins, runtime_relation);
 
     // File-grain catch-all (mirrors view_to_library's
     // build_library_class): whatever the synthesizers left span-less —

@@ -736,34 +736,44 @@ pub(super) fn rewrite_render_to_views(
                 Local(usize),
             }
             let mut source_items: Vec<RenderSourceItem> = Vec::new();
-            // (outer_locals_group, key, value_expr) — outer `locals:` is last-wins,
+            // (outer_locals_group, key, value_expr, compacted) — outer `locals:` is last-wins,
             // so earlier groups still evaluate their non-literal expressions in
             // source order while only the final group's entries bind template locals.
-            let mut template_locals: Vec<(usize, Symbol, Expr)> = Vec::new();
+            // `compacted` records `{ ... }.compact`, where a `nil` value behaves as an
+            // omitted key (so template `locals:` defaults apply instead of binding `nil`).
+            let mut template_locals: Vec<(usize, Symbol, Expr, bool)> = Vec::new();
             let mut locals_group: usize = 0;
             let mut dynamic_locals_span: Option<Span> = None;
             fn extract_template_locals_value(
                 v: &Expr,
                 locals_group: &mut usize,
-                out: &mut Vec<(usize, Symbol, Expr)>,
+                out: &mut Vec<(usize, Symbol, Expr, bool)>,
                 items: &mut Vec<RenderSourceItem>,
                 dynamic_span: &mut Option<Span>,
             ) {
                 *locals_group += 1;
                 let group = *locals_group;
-                match &*v.node {
-                    ExprNode::Lit { value: Literal::Nil } => {}
+                let (target, compacted) = match &*v.node {
+                    ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                        if method.as_str() == "compact" && args.is_empty() =>
+                    {
+                        (inner, true)
+                    }
+                    _ => (v, false),
+                };
+                match &*target.node {
+                    ExprNode::Lit { value: Literal::Nil } if !compacted => {}
                     ExprNode::Hash { entries: le, .. } => {
                         for (lk, lv) in le {
                             match &*lk.node {
                                 ExprNode::Lit { value: Literal::Sym { value } } => {
                                     let idx = out.len();
-                                    out.push((group, value.clone(), lv.clone()));
+                                    out.push((group, value.clone(), lv.clone(), compacted));
                                     items.push(RenderSourceItem::Local(idx));
                                 }
                                 ExprNode::Lit { value: Literal::Str { value } } => {
                                     let idx = out.len();
-                                    out.push((group, Symbol::from(value.as_str()), lv.clone()));
+                                    out.push((group, Symbol::from(value.as_str()), lv.clone(), compacted));
                                     items.push(RenderSourceItem::Local(idx));
                                 }
                                 _ => {
@@ -783,7 +793,7 @@ pub(super) fn rewrite_render_to_views(
                 strip_target: bool,
                 found_target: &mut Option<Symbol>,
                 locals_group: &mut usize,
-                template_locals: &mut Vec<(usize, Symbol, Expr)>,
+                template_locals: &mut Vec<(usize, Symbol, Expr, bool)>,
                 source_items: &mut Vec<RenderSourceItem>,
                 dynamic_locals_span: &mut Option<Span>,
             ) {
@@ -823,7 +833,7 @@ pub(super) fn rewrite_render_to_views(
                 strip_target: bool,
                 found_target: &mut Option<Symbol>,
                 locals_group: &mut usize,
-                template_locals: &mut Vec<(usize, Symbol, Expr)>,
+                template_locals: &mut Vec<(usize, Symbol, Expr, bool)>,
                 source_items: &mut Vec<RenderSourceItem>,
                 dynamic_locals_span: &mut Option<Span>,
             ) {
@@ -887,7 +897,7 @@ pub(super) fn rewrite_render_to_views(
                 strip_target: bool,
                 found_target: &mut Option<Symbol>,
                 locals_group: &mut usize,
-                template_locals: &mut Vec<(usize, Symbol, Expr)>,
+                template_locals: &mut Vec<(usize, Symbol, Expr, bool)>,
                 source_items: &mut Vec<RenderSourceItem>,
                 dynamic_locals_span: &mut Option<Span>,
             ) {
@@ -1735,15 +1745,15 @@ pub(super) fn rewrite_render_to_views(
                 let non_lit_source: Vec<usize> = template_locals
                     .iter()
                     .enumerate()
-                    .filter(|(_, (_, _, v))| !matches!(&*v.node, ExprNode::Lit { .. }))
+                    .filter(|(_, (_, _, v, _))| !matches!(&*v.node, ExprNode::Lit { .. }))
                     .map(|(idx, _)| idx)
                     .collect();
                 let local_order_changed = if subclass_hook.is_some() {
-                    for (idx, (grp, k, _)) in template_locals.iter().enumerate() {
+                    for (idx, (grp, k, _, _)) in template_locals.iter().enumerate() {
                         if *grp == locals_group
                             && template_locals
                                 .iter()
-                                .rposition(|(og, ok, _)| *og == locals_group && ok == k)
+                                .rposition(|(og, ok, _, _)| *og == locals_group && ok == k)
                                 == Some(idx)
                         {
                             hook_winners.push((k.clone(), idx));
@@ -1762,7 +1772,7 @@ pub(super) fn rewrite_render_to_views(
                         .map(|(local_name, _)| {
                             template_locals
                                 .iter()
-                                .rposition(|(grp, k, _)| *grp == locals_group && k == local_name)
+                                .rposition(|(grp, k, _, _)| *grp == locals_group && k == local_name)
                         })
                         .collect();
                     let non_lit_emitted: Vec<usize> = direct_winners
@@ -1795,11 +1805,12 @@ pub(super) fn rewrite_render_to_views(
                         },
                         RenderSourceItem::Local(_) => false,
                     });
-                let has_computed_local = template_locals.iter().any(|(_, _, v)| {
-                    !matches!(
-                        &*v.node,
-                        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. }
-                    )
+                let has_computed_local = template_locals.iter().any(|(_, _, v, compacted)| {
+                    (*compacted && !matches!(&*v.node, ExprNode::Lit { .. }))
+                        || !matches!(
+                            &*v.node,
+                            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. }
+                        )
                 });
                 let needs_hoist = local_order_changed
                     || has_computed_local
@@ -1955,20 +1966,61 @@ pub(super) fn rewrite_render_to_views(
                 {
                     for ((_, needs_presence), winner) in c.locals.iter().zip(direct_winners.iter())
                     {
-                        let arg = match winner {
-                            Some(idx) => bound_refs[*idx]
-                                .clone()
-                                .unwrap_or_else(|| template_locals[*idx].2.clone()),
-                            None => Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }),
+                        let (arg, presence) = match winner {
+                            Some(idx) => {
+                                let val = bound_refs[*idx]
+                                    .clone()
+                                    .unwrap_or_else(|| template_locals[*idx].2.clone());
+                                let is_compacted = template_locals[*idx].3;
+                                let pres = if is_compacted {
+                                    match &*val.node {
+                                        ExprNode::Lit { value: Literal::Nil } => Expr::new(
+                                            e.span,
+                                            ExprNode::Lit { value: Literal::Bool { value: false } },
+                                        ),
+                                        ExprNode::Lit { .. } => Expr::new(
+                                            e.span,
+                                            ExprNode::Lit { value: Literal::Bool { value: true } },
+                                        ),
+                                        _ => Expr::new(
+                                            e.span,
+                                            ExprNode::Send {
+                                                recv: Some(Expr::new(
+                                                    e.span,
+                                                    ExprNode::Send {
+                                                        recv: Some(val.clone()),
+                                                        method: Symbol::from("nil?"),
+                                                        args: vec![],
+                                                        block: None,
+                                                        parenthesized: false,
+                                                    },
+                                                )),
+                                                method: Symbol::from("!"),
+                                                args: vec![],
+                                                block: None,
+                                                parenthesized: false,
+                                            },
+                                        ),
+                                    }
+                                } else {
+                                    Expr::new(
+                                        e.span,
+                                        ExprNode::Lit { value: Literal::Bool { value: true } },
+                                    )
+                                };
+                                (val, pres)
+                            }
+                            None => (
+                                Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }),
+                                Expr::new(
+                                    e.span,
+                                    ExprNode::Lit { value: Literal::Bool { value: false } },
+                                ),
+                            ),
                         };
                         view_args.push(arg);
                         if *needs_presence {
-                            view_args.push(Expr::new(
-                                e.span,
-                                ExprNode::Lit {
-                                    value: Literal::Bool { value: winner.is_some() },
-                                },
-                            ));
+                            view_args.push(presence);
                         }
                     }
                 }
@@ -1979,6 +2031,7 @@ pub(super) fn rewrite_render_to_views(
             let view_call = match subclass_hook {
                 Some(hook) => {
                     let hook_args = if !hook_winners.is_empty() {
+                        let any_compacted = hook_winners.iter().any(|(_, idx)| template_locals[*idx].3);
                         let entries: Vec<(Expr, Expr)> = hook_winners
                             .iter()
                             .map(|(k, idx)| {
@@ -1988,7 +2041,22 @@ pub(super) fn rewrite_render_to_views(
                                 (str_lit(e.span, k.as_str()), val)
                             })
                             .collect();
-                        vec![Expr::new(e.span, ExprNode::Hash { entries, kwargs: false })]
+                        let hash = Expr::new(e.span, ExprNode::Hash { entries, kwargs: false });
+                        let hash = if any_compacted {
+                            Expr::new(
+                                e.span,
+                                ExprNode::Send {
+                                    recv: Some(hash),
+                                    method: Symbol::from("compact"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                },
+                            )
+                        } else {
+                            hash
+                        };
+                        vec![hash]
                     } else {
                         vec![]
                     };
@@ -5397,12 +5465,13 @@ fn rewrite_expect(
 ) -> Expr {
     if args.len() == 1 {
         let arg = &args[0];
-        // Single-symbol ID form (`params.expect(:id)`, `params.expect(:article_id)`) → @params[:sym].to_i.
-        // On CRuby/JRuby (where `Hash#expect` is in the overlay), non-ID scalars (`params.expect(:board)`)
-        // stay `@params.expect(:sym)` so they preserve String values and raise ParameterMissing when absent.
-        // Spinel and strict targets keep the legacy `.to_i` lowering for every single-symbol expect.
+        // On CRuby/JRuby (where `Hash#expect` is in the overlay), single-symbol scalar
+        // `params.expect(:sym)` (including `:id` / `:*_id`) stays `@params.expect(:sym)`
+        // so non-integer IDs (ISO dates, domains, slugs) keep their String values and
+        // absent keys raise ActionController::ParameterMissing. Spinel and strict targets
+        // keep the legacy `.to_i` lowering for single-symbol expect.
         if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node
-            && (!preserve_scalar_expect || value.as_str() == "id" || value.as_str().ends_with("_id"))
+            && !preserve_scalar_expect
         {
             return params_index_to_i(value, span);
         }

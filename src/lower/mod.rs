@@ -188,6 +188,7 @@ pub mod route_format_suffix;
 pub mod route_url_options;
 pub mod route_helper_receiver;
 pub mod config_reader;
+pub(crate) mod deep_merge;
 pub mod symbolize_keys;
 pub mod enum_mapping_keys;
 pub mod exists_conditions;
@@ -389,6 +390,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // After the ledger, which reads the calls this rewrites; before the controller lowering turns `params` into `@params`.
     ("params_permit", &["params_residue"]),
     ("params_value_reads", &["params_permit"]),
+    // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
+    ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -947,6 +950,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
     );
     ran!("params_value_reads");
+    if symbolize_keys::guards_untyped_keys(target) {
+        deep_merge::apply(app);
+    }
+    ran!("deep_merge");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
@@ -954,7 +961,15 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     crate::timings::phase("post-analyze: fused send rewrites", || {
         fused::apply_fused_independent_rewrites(app, target);
     });
-    save_without_validation::apply_bare_model_saves(app);
+    save_without_validation::apply_bare_model_saves_for(
+        app,
+        matches!(
+            target,
+            crate::build_target::BuildTarget::Ruby
+                | crate::build_target::BuildTarget::Jruby
+                | crate::build_target::BuildTarget::Spinel
+        ),
+    );
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
     ran!("pathname_ctor");
     ran!("array_ordinal");

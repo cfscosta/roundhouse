@@ -470,7 +470,7 @@ pub(crate) fn attributes_assign_attributes(
     }
 }
 
-fn constant_predicate(owner: &ClassId, name: &str, value: bool) -> MethodDef {
+pub(crate) fn constant_predicate(owner: &ClassId, name: &str, value: bool) -> MethodDef {
     MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,

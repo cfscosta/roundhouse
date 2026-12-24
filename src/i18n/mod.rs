@@ -93,12 +93,21 @@ pub struct Catalog {
     pub customize_full_message: bool,
 }
 
-/// A non-String value as I18n answers it: an Array of Strings and
-/// Symbols (`order: [:year, :month, :day]`), a number or a boolean.
+/// An element of a YAML sequence inside an I18n catalog (`date.month_names`,
+/// `date.order`): a String, a Symbol, or YAML null (`~`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum OpaqueItem {
+    Str(String),
+    Sym(String),
+    Nil,
+}
+
+/// A non-String value as I18n answers it: an Array of Strings, Symbols, and
+/// nulls (`date.order: [:year, :month, :day]`, `date.month_names: [~, Jan, …]`),
+/// a number or a boolean.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Opaque {
-    /// Each item's text, `true` for a Symbol.
-    Array(Vec<(bool, String)>),
+    Array(Vec<OpaqueItem>),
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -112,27 +121,32 @@ impl Opaque {
             // Not `as_f64` for one past i64: a Float would not be the Integer I18n answers.
             Value::Number(n) => n.as_i64().map(Opaque::Int),
             Value::Sequence(items) => items.iter().map(|i| match i {
+                Value::Null => Some(OpaqueItem::Nil),
                 // The run-time table separates its fields and records with these.
                 Value::String(s) if s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => None,
                 Value::String(s) if s.chars().count() > 1 && s.starts_with(':') => match (colons.quoted.contains(s), colons.plain.contains(s)) {
                     (true, true) => None,
-                    (true, false) => Some((false, s.clone())),
+                    (true, false) => Some(OpaqueItem::Str(s.clone())),
                     // A plain `:year` loads as a Symbol in Psych; serde's YAML keeps it a String with the colon.
-                    _ => Some((true, s[1..].to_string())),
+                    _ => Some(OpaqueItem::Sym(s[1..].to_string())),
                 },
-                Value::String(s) => Some((false, s.clone())),
+                Value::String(s) => Some(OpaqueItem::Str(s.clone())),
                 _ => None,
             }).collect::<Option<_>>().map(Opaque::Array),
             _ => None,
         }
     }
 
-    /// The run-time table's kind letter, then the value's fields (an
-    /// item's `y` or `s` before its text).
+    /// The run-time table's kind letter, then the value's fields (`y` for a
+    /// Symbol, `s` for a String, `n` for nil).
     pub fn fields(&self) -> Vec<String> {
         match self {
             Opaque::Array(items) => std::iter::once("A".to_string())
-                .chain(items.iter().map(|(sym, text)| format!("{}{text}", if *sym { 'y' } else { 's' })))
+                .chain(items.iter().map(|item| match item {
+                    OpaqueItem::Sym(text) => format!("y{text}"),
+                    OpaqueItem::Str(text) => format!("s{text}"),
+                    OpaqueItem::Nil => "n".to_string(),
+                }))
                 .collect(),
             Opaque::Int(n) => vec!["I".into(), n.to_string()],
             Opaque::Float(f) => vec!["F".into(), f.to_string()],
@@ -1688,10 +1702,11 @@ mod tests {
     fn an_opaque_value_keeps_what_psych_loads() {
         let c = catalog(&[(
             "config/locales/en.yml",
-            "en:\n  plain:\n    - :year\n    - day\n  quoted:\n    - \":month\"\n    - ':day'\n  both:\n    - \":x\"\n    - :x\n  big: 18446744073709551615\n  ratio: 1.5\n  count: 3\n  split: [\"a\\x1Fb\"]\n",
+            "en:\n  plain:\n    - :year\n    - day\n  quoted:\n    - \":month\"\n    - ':day'\n  months:\n    - ~\n    - January\n  both:\n    - \":x\"\n    - :x\n  big: 18446744073709551615\n  ratio: 1.5\n  count: 3\n  split: [\"a\\x1Fb\"]\n",
         )]);
-        assert_eq!(c.values.get("plain"), Some(&Opaque::Array(vec![(true, "year".into()), (false, "day".into())])));
-        assert_eq!(c.values.get("quoted"), Some(&Opaque::Array(vec![(false, ":month".into()), (false, ":day".into())])));
+        assert_eq!(c.values.get("plain"), Some(&Opaque::Array(vec![OpaqueItem::Sym("year".into()), OpaqueItem::Str("day".into())])));
+        assert_eq!(c.values.get("quoted"), Some(&Opaque::Array(vec![OpaqueItem::Str(":month".into()), OpaqueItem::Str(":day".into())])));
+        assert_eq!(c.values.get("months"), Some(&Opaque::Array(vec![OpaqueItem::Nil, OpaqueItem::Str("January".into())])));
         assert_eq!(c.values.get("ratio"), Some(&Opaque::Float(1.5)));
         assert_eq!(c.values.get("count"), Some(&Opaque::Int(3)));
         for key in ["both", "big", "split"] {

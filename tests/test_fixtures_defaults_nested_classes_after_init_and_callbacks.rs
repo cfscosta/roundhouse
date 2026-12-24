@@ -138,8 +138,16 @@ class SecretSuiteTest < ActiveSupport::TestCase
     end
     retagged = create_secret_for(label: "again")
     assert_equal "again!", retagged.label
-    assert_raises(ArgumentError) { Secret.skip_callback(:save, :before, :never_defined_cb) }
+    missing = assert_raises(ArgumentError) { Secret.skip_callback(:save, :before, :never_defined_cb) }
+    assert_equal "Before save callback :never_defined_cb has not been defined", missing.message
     assert_nil Secret.skip_callback(:save, :before, :never_defined_cb, raise: false)
+
+    # No filter names no callback, so Rails skips none: neither the model's own nor one set at run time.
+    Secret.set_callback(:save, :before, cb)
+    Secret.skip_callback(:save, :before)
+    assert_equal "kept!", create_secret_for(label: "  kept  ").label
+    Secret.skip_callback(:save, :before, cb)
+    assert_equal 2, events.size
   end
 end
 "#;

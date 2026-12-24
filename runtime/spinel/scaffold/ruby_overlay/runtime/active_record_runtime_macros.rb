@@ -76,7 +76,6 @@ module ActiveRecord
           # Rails runs callbacks in declaration order, and a gem's `include` comes before the app's own.
           define_method(kind) do
             __run_runtime_callbacks_once(kind) do
-              next nil if self.class.__compiled_callback_skipped?(kind, :__all__)
               prev_kind = Thread.current[:__rh_active_callback_kind]
               Thread.current[:__rh_active_callback_kind] = kind
               begin
@@ -92,7 +91,7 @@ module ActiveRecord
 
     def self.__compiled_callback_skipped?(kind, filter)
       skipped = @__skipped_compiled_callbacks && @__skipped_compiled_callbacks[kind]
-      return true if skipped && (skipped.include?(:__all__) || skipped.include?(filter))
+      return true if skipped && skipped.include?(filter)
       superclass.respond_to?(:__compiled_callback_skipped?) && superclass.__compiled_callback_skipped?(kind, filter)
     end
 
@@ -143,49 +142,35 @@ module ActiveRecord
       end
       kind = __normalize_callback_kind(name, type)
       changed = false
-      if filter_list.empty?
-        if @__runtime_callbacks && @__runtime_callbacks[kind] && !@__runtime_callbacks[kind].empty?
-          @__runtime_callbacks[kind].clear
+      effective_runtime = __runtime_callbacks_for(kind).map(&:first)
+      has_compiled_hook = kind == :after_initialize || method_defined?(kind) || private_method_defined?(kind)
+      filter_list.each do |filter|
+        in_runtime = effective_runtime.include?(filter)
+        in_compiled = has_compiled_hook && filter.is_a?(Symbol) && (method_defined?(filter) || private_method_defined?(filter))
+        if !in_runtime && !in_compiled
+          raise ArgumentError, "#{type.to_s.capitalize} #{name} callback #{filter.inspect} has not been defined" if raise_if_missing
+          next
+        end
+        if @__runtime_callbacks && @__runtime_callbacks[kind]
+          before_len = @__runtime_callbacks[kind].length
+          @__runtime_callbacks[kind].reject! { |callback, _| callback == filter }
+          changed = true if @__runtime_callbacks[kind].length != before_len
+        end
+        if @__prepended_runtime_callbacks && @__prepended_runtime_callbacks[kind]
+          before_len = @__prepended_runtime_callbacks[kind].length
+          @__prepended_runtime_callbacks[kind].reject! { |callback, _| callback == filter }
+          changed = true if @__prepended_runtime_callbacks[kind].length != before_len
+        end
+        if in_runtime && superclass.respond_to?(:__runtime_callbacks_for) && superclass.__runtime_callbacks_for(kind).any? { |cb, _| cb == filter }
+          ((@__skipped_runtime_callbacks ||= {})[kind] ||= []) << filter
           changed = true
         end
-        if @__prepended_runtime_callbacks && @__prepended_runtime_callbacks[kind] && !@__prepended_runtime_callbacks[kind].empty?
-          @__prepended_runtime_callbacks[kind].clear
+        if in_compiled
+          list = ((@__skipped_compiled_callbacks ||= {})[kind] ||= [])
+          list << filter unless list.include?(filter)
+          __ensure_callback_hook!(kind)
+          __ensure_compiled_filter_wrapper!(filter)
           changed = true
-        end
-        ((@__skipped_compiled_callbacks ||= {})[kind] ||= []) << :__all__
-        __ensure_callback_hook!(kind)
-        changed = true
-      else
-        effective_runtime = __runtime_callbacks_for(kind).map(&:first)
-        has_compiled_hook = kind == :after_initialize || method_defined?(kind) || private_method_defined?(kind)
-        filter_list.each do |filter|
-          in_runtime = effective_runtime.include?(filter)
-          in_compiled = has_compiled_hook && filter.is_a?(Symbol) && (method_defined?(filter) || private_method_defined?(filter))
-          if !in_runtime && !in_compiled
-            raise ArgumentError, "Callback #{filter.inspect} has not been defined" if raise_if_missing
-            next
-          end
-          if @__runtime_callbacks && @__runtime_callbacks[kind]
-            before_len = @__runtime_callbacks[kind].length
-            @__runtime_callbacks[kind].reject! { |callback, _| callback == filter }
-            changed = true if @__runtime_callbacks[kind].length != before_len
-          end
-          if @__prepended_runtime_callbacks && @__prepended_runtime_callbacks[kind]
-            before_len = @__prepended_runtime_callbacks[kind].length
-            @__prepended_runtime_callbacks[kind].reject! { |callback, _| callback == filter }
-            changed = true if @__prepended_runtime_callbacks[kind].length != before_len
-          end
-          if in_runtime && superclass.respond_to?(:__runtime_callbacks_for) && superclass.__runtime_callbacks_for(kind).any? { |cb, _| cb == filter }
-            ((@__skipped_runtime_callbacks ||= {})[kind] ||= []) << filter
-            changed = true
-          end
-          if in_compiled
-            list = ((@__skipped_compiled_callbacks ||= {})[kind] ||= [])
-            list << filter unless list.include?(filter)
-            __ensure_callback_hook!(kind)
-            __ensure_compiled_filter_wrapper!(filter)
-            changed = true
-          end
         end
       end
       ActiveRecord::Base.__bump_runtime_callbacks_version! if changed

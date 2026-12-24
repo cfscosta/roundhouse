@@ -38,9 +38,10 @@
 //! and a stream or `target:` that isn't a String expression.
 
 use crate::app::App;
-use crate::dialect::{LibraryClass, MethodReceiver, Model, ModelBodyItem};
+use crate::dialect::{LibraryClass, MethodReceiver, Model};
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
+use crate::lower::broadcasts::{broadcasts_to, broadcasts_to_args, BroadcastsTo, BroadcastsToStream};
 use crate::span::Span;
 use crate::ty::Ty;
 
@@ -67,59 +68,19 @@ fn enabled(app: &App) -> bool {
     app.queue_adapter.as_deref() == Some("sidekiq")
 }
 
-/// The `broadcasts_to` declarations of `model`, as the expansion in
-/// `model_to_library::broadcasts` reads them: the first argument a
-/// one-parameter lambda or a String literal.
-fn declarations(model: &Model) -> Vec<&Expr> {
+fn declarations(model: &Model) -> Vec<(&Expr, BroadcastsTo)> {
     model
         .body
         .iter()
         .filter_map(|item| {
-            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
-            let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return None };
-            if method.as_str() != "broadcasts_to" || args.is_empty() {
-                return None;
-            }
-            match &*args[0].node {
-                ExprNode::Lambda { extra_params, .. } if extra_params.is_empty() => Some(expr),
-                ExprNode::Lit { value: Literal::Str { .. } } => Some(expr),
-                _ => None,
-            }
+            let (expr, args) = broadcasts_to_args(item)?;
+            Some((expr, broadcasts_to(model, args).ok()?))
         })
         .collect()
 }
 
-/// Whether a declaration's create and update broadcasts can go through
-/// the job: its stream (a String literal, or the lambda's body) and its
-/// `target:` override, when it gives one, are String expressions, which
-/// is what [`rewrite`] asks of their lowered forms. The lambda rewrite in
-/// `model_to_library::broadcasts` turns only a bare parameter or a
-/// `param.attr` read into something else (`self`, an ivar), and neither
-/// is a String expression before or after it.
-fn job_eligible(decl: &Expr) -> bool {
-    let ExprNode::Send { args, .. } = &*decl.node else { return false };
-    let Some(first) = args.first() else { return false };
-    let stream_ok = match &*first.node {
-        ExprNode::Lit { value: Literal::Str { .. } } => true,
-        ExprNode::Lambda { body, .. } => stringish(single(body)),
-        _ => false,
-    };
-    let target_ok = match args.get(1).map(|o| &*o.node) {
-        Some(ExprNode::Hash { entries, .. }) => entries.iter().all(|(k, v)| {
-            !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "target")
-                || stringish(single(v))
-        }),
-        _ => true,
-    };
-    stream_ok && target_ok
-}
-
-/// A one-expression `Seq` (a lambda body as written) as that expression.
-fn single(e: &Expr) -> &Expr {
-    match &*e.node {
-        ExprNode::Seq { exprs } if exprs.len() == 1 => single(&exprs[0]),
-        _ => e,
-    }
+fn job_eligible(decl: &BroadcastsTo) -> bool {
+    matches!(&decl.stream, BroadcastsToStream::Text(name) if stringish(name)) && stringish(&decl.target)
 }
 
 /// Every model whose `broadcasts_to` enqueues the job, in name order:
@@ -133,7 +94,7 @@ pub fn models(app: &App) -> Vec<BroadcastModel> {
     let mut out: Vec<BroadcastModel> = app
         .models
         .iter()
-        .filter(|m| declarations(m).iter().any(|d| job_eligible(d)))
+        .filter(|m| declarations(m).iter().any(|(_, d)| job_eligible(d)))
         .filter(|m| !sti.contains_key(&m.name) && !sti.values().any(|b| *b == m.name))
         .map(|m| {
             let name = m.name.0.as_str();
@@ -167,8 +128,8 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
             continue;
         }
         let Some(plan) = planned.iter().find(|p| p.model == model.name.0.as_str()) else {
-            let sti = decls.iter().any(|d| job_eligible(d));
-            for d in decls {
+            let sti = decls.iter().any(|(_, d)| job_eligible(d));
+            for (d, _) in decls {
                 let why = if sti {
                     format!("`{}` is an STI model, so its partial and local name follow each row's class", model.name.0.as_str())
                 } else {
@@ -182,10 +143,10 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
         // Only the eligible declarations' calls are rewritten: an
         // ineligible one keeps BOTH its broadcasts inline, though its
         // update call's canonical target is a String expression.
-        let (eligible, ineligible): (Vec<&Expr>, Vec<&Expr>) = decls.iter().partition(|d| job_eligible(d));
-        let spans: Vec<Span> = eligible.iter().map(|d| d.span).collect();
+        let (eligible, ineligible): (Vec<_>, Vec<_>) = decls.iter().partition(|(_, d)| job_eligible(d));
+        let spans: Vec<Span> = eligible.iter().map(|(e, _)| e.span).collect();
         let mut html: Option<Expr> = None;
-        let mut kept: Vec<Span> = ineligible.iter().map(|d| d.span).collect();
+        let mut kept: Vec<Span> = ineligible.iter().map(|(e, _)| e.span).collect();
         for m in lc.methods.iter_mut() {
             if m.receiver != MethodReceiver::Instance {
                 continue;
