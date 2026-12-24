@@ -3073,6 +3073,17 @@ fn emit_fields_for(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, &nested_param_str, &record_var, &model_name);
+    let body = if binding.overridden.contains("field_id") {
+        body
+    } else {
+        super::form_with::rewrite_form_field_id_reads(
+            &body,
+            &nested_param_str,
+            &binding.id_prefix,
+            &model_name,
+            ctx.dynamic_form_fields,
+        )
+    };
     let body = if binding.overridden.contains("index") {
         body
     } else {
@@ -3168,6 +3179,17 @@ fn emit_nested_collection_fields(
         child_counters: Default::default(),
     });
     let body = super::form_with::rewrite_form_object_reads(body, param, &record_var, &model_name);
+    let body = if binding.overridden.contains("field_id") {
+        body
+    } else {
+        super::form_with::rewrite_form_field_id_reads(
+            &body,
+            param,
+            &binding.id_prefix,
+            &model_name,
+            ctx.dynamic_form_fields,
+        )
+    };
     let tag = body.span.start;
     let assign = |name: &str, value: Expr| Expr::new(Span::synthetic(), ExprNode::Assign {
         target: super::LValue::Var { id: VarId(0), name: Symbol::from(name) },

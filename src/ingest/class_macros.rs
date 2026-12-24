@@ -170,7 +170,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             if !macros.contains(method) || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
                 continue;
             }
-            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), aliases: Vec::new(), strings: HashMap::default(), owner: model.name.0.clone(), sources, instance_methods: None, cvars: HashMap::default(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: HashSet::default(), class_side_known: false, framework_side: None, block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
+            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), owner: model.name.0.clone(), sources, instance_methods: None, cvars: HashMap::default(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: HashSet::default(), class_side_known: false, framework_side: None, block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
             let result = if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lambda { .. })) {
                 Err("it is passed a block other than a literal one".to_string())
             } else if redefined {
@@ -220,20 +220,34 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         });
                         items.extend(replay(&extend, &model.name, &mut defaults));
                     }
+                    let method_item = |method| ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: false };
+                    // Each where the run defined it, among the statements.
+                    let mut methods: Vec<(usize, MethodDef)> = std::mem::take(&mut run.methods).into_iter().map(|m| (run.ran_before(&m), m)).collect();
+                    methods.sort_by_key(|(before, _)| *before);
+                    let mut methods = methods.into_iter().peekable();
+                    // The call's own arguments, which Ruby evaluates ahead of all it runs.
+                    let mut arguments = items.len();
                     for (index, mut statement) in run.out.into_iter().enumerate() {
+                        while let Some((_, method)) = methods.next_if(|(before, _)| *before <= index) {
+                            items.push(method_item(method));
+                        }
                         if run.replayed.contains(&index) {
                             items.extend(replay(&statement, &model.name, &mut defaults));
                         } else {
                             // At the call, not the gem's line: the model's body orders its statements by offset.
                             if let ExprNode::Assign { target: LValue::Const { .. }, value } = &mut *statement.node {
-                                place_captured(value, expr.span, index);
+                                if !place_captured(value, expr.span, index) {
+                                    items.insert(arguments, ModelBodyItem::Unknown { expr: statement, leading_comments: Vec::new(), leading_blank_line: false });
+                                    arguments += 1;
+                                    continue;
+                                }
                             } else {
                                 place(&mut statement, expr.span, index);
                             }
                             items.push(ModelBodyItem::Unknown { expr: statement, leading_comments: Vec::new(), leading_blank_line: false });
                         }
                     }
-                    items.extend(run.methods.into_iter().map(|method| ModelBodyItem::Method { method, leading_comments: Vec::new(), leading_blank_line: false }));
+                    items.extend(methods.map(|(_, method)| method_item(method)));
                     for code in &run.evaluated {
                         items.extend(replay_source(code, &model.name, &mut defaults));
                     }
@@ -422,7 +436,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             if !macros.contains(method) || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
                 continue;
             }
-            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), aliases: Vec::new(), strings: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), class_side_known, framework_side: framework_side.as_ref(), block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
+            let mut run = Run { table: &table, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), class_side_known, framework_side: framework_side.as_ref(), block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new() };
             let result = if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lambda { .. })) {
                 Err("it is passed a block other than a literal one".to_string())
             } else if redefined {
@@ -434,14 +448,15 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             }
             .and_then(|()| {
                 // `attr_accessor name` with the name the call gave: the reader and writer it defines, the class's own.
-                let mut accessors: Vec<MethodDef> = Vec::new();
-                run.out.retain(|st| {
-                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*st.node else { return true };
+                let mut accessors: Vec<(usize, MethodDef)> = Vec::new();
+                let mut declares: HashSet<usize> = HashSet::default();
+                for (index, st) in run.out.iter().enumerate() {
+                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*st.node else { continue };
                     let (reader, writer) = match method.as_str() {
                         "attr_reader" => (true, false),
                         "attr_writer" => (false, true),
                         "attr_accessor" => (true, true),
-                        _ => return true,
+                        _ => continue,
                     };
                     // Not a name Ruby refuses (`attr_reader :ok?` raises NameError): that one stays, reported.
                     let names: Option<Vec<Symbol>> = args
@@ -451,17 +466,17 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                             _ => None,
                         })
                         .collect();
-                    let Some(names) = names else { return true };
+                    let Some(names) = names else { continue };
                     for name in &names {
                         if reader {
-                            accessors.push(MethodDef { name_span: st.span, ..super::library_class::synth_attr_reader(&lc.name, name, MethodReceiver::Instance) });
+                            accessors.push((index, MethodDef { name_span: st.span, ..super::library_class::synth_attr_reader(&lc.name, name, MethodReceiver::Instance) }));
                         }
                         if writer {
-                            accessors.push(MethodDef { name_span: st.span, ..super::library_class::synth_attr_writer(&lc.name, name, MethodReceiver::Instance) });
+                            accessors.push((index, MethodDef { name_span: st.span, ..super::library_class::synth_attr_writer(&lc.name, name, MethodReceiver::Instance) }));
                         }
                     }
-                    false
-                });
+                    declares.insert(index);
+                }
                 // A value the defined bodies capture is the class's constant (`precedence BASE` -> `ROUNDHOUSE_MACRO_…_1 = BASE`).
                 let slots: Vec<(Symbol, Expr)> = run
                     .out
@@ -493,7 +508,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let is_ivar_write = |st: &Expr| matches!(&*st.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
                 let mut ivar_writes: Vec<Expr> = Vec::new();
                 let mut replays: Vec<Expr> = Vec::new();
-                for (index, st) in run.out.iter().enumerate().filter(|(_, st)| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || own_attribute_write(st)) {
+                for (index, st) in run.out.iter().enumerate().filter(|(index, _)| !declares.contains(index)).filter(|(_, st)| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || own_attribute_write(st)) {
                     if is_ivar_write(st) {
                         // Nor after a setter the program writes itself: its body may read the variable.
                         let user_setter = |st: &Expr| match &*st.node {
@@ -510,7 +525,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                     if is_ivar_write(&st) { ivar_writes.push(st) } else { replays.push(st) }
                 }
                 let attribute_writes = run.out.iter().filter(|st| own_attribute_write(st)).count();
-                if slots.len() + replays.len() + ivar_writes.len() != run.out.len()
+                if slots.len() + replays.len() + ivar_writes.len() + declares.len() != run.out.len()
                     || !run.aliases.is_empty()
                     || !run.extended.is_empty()
                     || (!run.class_attrs.is_empty() && attribute_writes == 0)
@@ -545,7 +560,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 // Not ordered against the run's `define_method`s: one of the same name is refused below as defined twice.
                 // Against the class's own `def` of the name, the later in its body wins, as Ruby has it.
                 let mut replacing: HashSet<(Symbol, MethodReceiver)> = HashSet::default();
-                for m in accessors {
+                for (index, m) in accessors {
                     let own_at = lc.methods.iter().find(|d| d.name == m.name && d.receiver == m.receiver).map(|d| d.name_span).filter(|at| at.file == expr.span.file);
                     if let Some(at) = own_at {
                         if at.start >= expr.span.end {
@@ -553,6 +568,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         }
                         replacing.insert((m.name.clone(), m.receiver));
                     }
+                    run.defined_after.insert((m.name.clone(), m.receiver), index);
                     run.methods.push(m);
                 }
                 for m in &run.methods {
@@ -567,11 +583,15 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                         return Err(format!("`{target}#{}` is defined twice", m.name.as_str()));
                     }
                 }
-                let mut ran: Vec<crate::class_body::BodyStatement> = slots.iter().map(|(_, value)| value).chain(&replays).chain(&ivar_writes)
-                    .map(|e| crate::class_body::BodyStatement { span: e.span, step: e.cold().macro_step, at: expr.span.end })
-                    .collect();
-                ran.sort_by_key(|s| s.step.map_or(0, |step| step.index));
-                ran.extend(run.methods.iter().filter(|m| !m.name_span.is_synthetic()).map(|m| crate::class_body::BodyStatement { at: expr.span.end, ..crate::class_body::BodyStatement::own(m.name_span) }));
+                // Statements and methods in the order the run came to them, after the call's own arguments.
+                let at = expr.span.end;
+                let statements = slots.iter().map(|(_, value)| value).chain(&replays).chain(&ivar_writes)
+                    .map(|e| (e.cold().macro_step.map_or(0, |step| step.index as usize), crate::class_body::BodyStatement { span: e.span, step: e.cold().macro_step, at }));
+                let methods = run.methods.iter().filter(|m| !m.name_span.is_synthetic())
+                    .map(|m| (run.ran_before(m), crate::class_body::BodyStatement { at, ..crate::class_body::BodyStatement::own(m.name_span) }));
+                let mut ran: Vec<(usize, crate::class_body::BodyStatement)> = statements.chain(methods).collect();
+                ran.sort_by_key(|(index, _)| *index);
+                let ran = ran.into_iter().map(|(_, statement)| statement).collect();
                 ran_at.push((expr.span, ran));
                 slot_constants.extend(slots);
                 if !replays.is_empty() {
@@ -1516,11 +1536,13 @@ fn place(statement: &mut Expr, call: Span, index: usize) {
 }
 
 /// The same for a captured value, but one that is an argument of the call: that stands where it is written,
-/// evaluated ahead of all the call runs.
-fn place_captured(value: &mut Expr, call: Span, index: usize) {
-    if !call.contains(value.span) {
+/// evaluated ahead of all the call runs, and the answer is false.
+fn place_captured(value: &mut Expr, call: Span, index: usize) -> bool {
+    let run = !call.contains(value.span);
+    if run {
         ran_by(value, call, index);
     }
+    run
 }
 
 fn slot_prefix(class: &str) -> String {
@@ -1567,6 +1589,8 @@ struct Run<'a> {
     /// by name: the index of its declaration in `out`.
     unset_cattrs: HashMap<Symbol, usize>,
     methods: Vec<MethodDef>,
+    /// How many statements of `out` ran before each of `methods` was (first) defined.
+    defined_after: HashMap<(Symbol, MethodReceiver), usize>,
     aliases: Vec<(Symbol, Symbol, Span)>,
     /// One constant per captured String, so every method shares it.
     strings: HashMap<(String, usize), Symbol>,
@@ -1953,7 +1977,7 @@ impl Run<'_> {
                             if let Some(def) = statement.nested_def() {
                                 let mut def = def.clone();
                                 def.enclosing_class = Some(self.owner.clone());
-                                self.methods.push(def);
+                                self.keep(def);
                                 continue;
                             }
                             if self.exec(statement, env, depth)? {
@@ -2183,7 +2207,7 @@ impl Run<'_> {
                 let Some(old) = self.methods.iter().rev().find(|m| m.receiver == MethodReceiver::Class && m.name == old_name).cloned() else {
                     return Err(format!("it aliases `{}`, which it did not define", old_name.as_str()));
                 };
-                self.methods.push(MethodDef { name: new_name, ..old });
+                self.keep(MethodDef { name: new_name, ..old });
                 Ok(false)
             }
             // Not replayed as written: in the model's body `@@x` would name the model's class variable, not the macro module's.
@@ -2438,8 +2462,19 @@ impl Run<'_> {
         def.name = name;
         def.receiver = MethodReceiver::Instance;
         def.enclosing_class = Some(self.owner.clone());
-        self.methods.push(def);
+        self.keep(def);
         Ok(())
+    }
+
+    /// Defines `def` on the class, where the run is now.
+    fn keep(&mut self, def: MethodDef) {
+        self.defined_after.entry((def.name.clone(), def.receiver)).or_insert(self.out.len());
+        self.methods.push(def);
+    }
+
+    /// How many of the run's statements ran before it defined `method`: all, for one not read from the run itself.
+    fn ran_before(&self, method: &MethodDef) -> usize {
+        self.defined_after.get(&(method.name.clone(), method.receiver)).copied().unwrap_or(self.out.len())
     }
 
     fn define(&mut self, receiver: MethodReceiver, name: &Expr, block: &Expr, env: &Env) -> Result<(), String> {
@@ -2497,7 +2532,7 @@ impl Run<'_> {
         };
         match &self.target {
             Some(target) => self.foreign.push((target.clone(), def)),
-            None => self.methods.push(def),
+            None => self.keep(def),
         }
         Ok(())
     }

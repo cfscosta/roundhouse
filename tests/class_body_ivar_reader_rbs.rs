@@ -99,3 +99,31 @@ fn neither_sides_writes_reach_the_other() {
     assert!(declares(&rbs, "def self.value: () -> String?"), "{rbs}");
     assert!(declares(&rbs, "def value: () -> Integer?"), "{rbs}");
 }
+
+/// Only a call the class body makes on this class can read the variable early: not another class's method of the name,
+/// nor the body of a lambda it keeps.
+#[test]
+fn a_class_body_value_is_set_for_a_reader_the_body_does_not_call() {
+    let store = |body: &str| rbs(&format!("class Other\n  def self.value\n    0\n  end\nend\n\nclass Store\n  def self.value\n    @value\n  end\n\n{body}  @value = 1\nend\n"));
+    for body in ["  EARLY = Other.value\n", "  CALLBACK = -> { value }\n", "  CALLBACK = lambda { value }.freeze\n", "  @callback = proc { value }\n"] {
+        let rbs = store(body);
+        assert!(declares(&rbs, "def self.value: () -> Integer"), "{body}{rbs}");
+    }
+    for body in ["  EARLY = Store.value\n", "  EARLY = self.value\n", "  EARLY = -> { value }.call\n", "  EARLY = [1].map { value }\n"] {
+        let rbs = store(body);
+        assert!(declares(&rbs, "def self.value: () -> Integer?"), "{body}{rbs}");
+    }
+}
+
+/// A Concern sets the variable at its `include`, wherever its block is written: above in the same file, or in another.
+#[test]
+fn a_concerns_value_is_set_where_the_class_includes_it() {
+    let concern = |indent: &str| format!("{indent}module Counted\n{indent}  extend ActiveSupport::Concern\n{indent}  included do\n{indent}    @value = 1\n{indent}  end\n{indent}end\n\n");
+    let reader = "  def self.value\n    @value\n  end\n\n";
+    for (outside, inside) in [(String::new(), concern("  ")), (concern(""), String::new())] {
+        for (body, returns) in [("  EARLY = value\n  include Counted\n", "Integer?"), ("  include Counted\n  LATE = value\n", "Integer")] {
+            let rbs = rbs(&format!("{outside}class Store\n{inside}{reader}{body}end\n"));
+            assert!(declares(&rbs, &format!("def self.value: () -> {returns}")), "{outside}{inside}{body}{rbs}");
+        }
+    }
+}
