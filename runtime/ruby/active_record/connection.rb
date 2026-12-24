@@ -2671,11 +2671,7 @@ module ActiveRecord
       self[name] = value
       status = false
       self.class.transaction do
-        begin
-          status = create_or_update
-        rescue ActiveRecord::RecordInvalid
-          status = false
-        end
+        status = create_or_update
         raise ActiveRecord::Rollback unless status
       end
       status
@@ -2768,6 +2764,13 @@ module ActiveRecord
     # `update_attribute`.
     def save_after_validation
       create_or_update
+    end
+
+    def save_after_validation!
+      @_save_halted = false
+      return self if save_after_validation
+      raise RecordNotSaved.new("Failed to save the record", self) if @_save_halted
+      raise RecordInvalid, self
     end
 
     # base.rb's body with each before_* hook able to halt the save, as
@@ -2899,6 +2902,21 @@ module ActiveRecord
         done = true
       end
       !done
+    end
+
+    # Records a `dependent: :restrict_with_error` message on `:base`.
+    # Lives on the Ruby/JRuby/Spinel connection reopen (not shared `base.rb`)
+    # because strict targets report `dependent: :restrict_with_error` instead
+    # of emitting Ruby `throw(:abort)` / `ErrorDetail`. The CRuby overlay
+    # overrides this to resolve current-locale I18n and `human_attribute_name`.
+    def _restrict_dependent_destroy_error(_assoc_name, kind, human_record)
+      has_one = kind == "has_one"
+      prefix = has_one ? "Cannot delete record because a dependent " : "Cannot delete record because dependent "
+      suffix = has_one ? " exists" : " exist"
+      msg = prefix + human_record + suffix
+      @errors << msg
+      @error_details << ErrorDetail.new("base", has_one ? "restrict_dependent_destroy.has_one" : "restrict_dependent_destroy.has_many", msg, msg, true, false)
+      nil
     end
 
     # Rails' `touch` runs in a transaction too, and is an update as far

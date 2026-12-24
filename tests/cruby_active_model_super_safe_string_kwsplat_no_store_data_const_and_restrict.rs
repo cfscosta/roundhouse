@@ -63,8 +63,13 @@ const SCHEMA: &str = r#"ActiveRecord::Schema[8.1].define(version: 2026_12_24_000
     t.integer "vault_id", null: false
   end
 
+  create_table "boxes", force: :cascade do |t|
+    t.string "name", null: false
+  end
+
   create_table "folders", force: :cascade do |t|
     t.string "name", null: false
+    t.integer "box_id"
   end
 
   create_table "folder_items", force: :cascade do |t|
@@ -213,7 +218,13 @@ end
 "#;
 const VAULT_KEY_MODEL: &str = "class VaultKey < ApplicationRecord\n  belongs_to :vault\nend\n";
 
+const BOX_MODEL: &str = r#"class Box < ApplicationRecord
+  has_many :folders, dependent: :destroy
+end
+"#;
+
 const FOLDER_MODEL: &str = r#"class Folder < ApplicationRecord
+  belongs_to :box, optional: true
   before_destroy :clear_folder_items
   has_many :folder_items, dependent: :restrict_with_error
 
@@ -238,6 +249,25 @@ const BADGE_MODEL: &str = r#"class Badge < ApplicationRecord
 
   def save_unvalidated
     save(validate: false)
+  end
+
+  def save_unvalidated!
+    save!(validate: false)
+  end
+end
+"#;
+
+const REFUSING_BADGE_MODEL: &str = r#"class RefusingBadge < ApplicationRecord
+  self.table_name = "badges"
+
+  def save_unvalidated!
+    save!(validate: false)
+  end
+
+  private
+
+  def create_or_update(...)
+    false
   end
 end
 "#;
@@ -446,6 +476,16 @@ begin
   FolderItem.create!(folder: locked_folder)
   check("custom human_attribute_name restrict blocks", locked_folder.destroy, false)
   check("custom human_attribute_name label used", locked_folder.errors[:base], ["Não é possível excluir pois existem custom entries dependentes"])
+
+  # Cascading dependent: :destroy aborts parent destroy when a child is restricted
+  box = Box.create!(name: "archive")
+  clearable = Folder.create!(name: "auto", box: box)
+  FolderItem.create!(folder: clearable)
+  restricted_child = Folder.create!(name: "locked-in-box", box: box)
+  FolderItem.create!(folder: restricted_child)
+  check("cascading dependent: :destroy aborts parent on restricted child", box.destroy, false)
+  check("parent box rolled back and kept", Box.exists?(box.id), true)
+  check("earlier sibling folder rolled back too", Folder.exists?(clearable.id), true)
 ensure
   I18n.locale = prev_locale
 end
@@ -500,8 +540,23 @@ check("save(validate: false) routes through create_or_update", raised_invalid_no
 
 existing_badge = Badge.create!(code: "COPPER")
 race_update = Badge.create!(code: "IRON")
-check("update_attribute routes through create_or_update", race_update.update_attribute(:code, existing_badge.code), false)
-check("update_attribute race populates errors", race_update.errors[:code].any?, true)
+raised_update_invalid = false
+begin
+  race_update.update_attribute(:code, existing_badge.code)
+rescue ActiveRecord::RecordInvalid => e
+  raised_update_invalid = e.record == race_update && race_update.errors[:code].any?
+end
+check("update_attribute routes through create_or_update and propagates RecordInvalid", raised_update_invalid, true)
+
+# save!(validate: false) raises when create_or_update returns false
+refusing = RefusingBadge.new(code: "PLATINUM")
+raised_bang_noval = false
+begin
+  refusing.save_unvalidated!
+rescue ActiveRecord::RecordInvalid => e
+  raised_bang_noval = e.record == refusing
+end
+check("save!(validate: false) raises when create_or_update returns false", raised_bang_noval, true)
 
 puts "ALL_8_BUCKETS_PASSED"
 "##;
@@ -525,9 +580,11 @@ fn cruby_active_model_super_safe_string_kwsplat_no_store_data_const_and_restrict
         .write("app/models/note.rb", NOTE_MODEL)
         .write("app/models/vault.rb", VAULT_MODEL)
         .write("app/models/vault_key.rb", VAULT_KEY_MODEL)
+        .write("app/models/box.rb", BOX_MODEL)
         .write("app/models/folder.rb", FOLDER_MODEL)
         .write("app/models/folder_item.rb", FOLDER_ITEM_MODEL)
         .write("app/models/badge.rb", BADGE_MODEL)
+        .write("app/models/refusing_badge.rb", REFUSING_BADGE_MODEL)
         .write("app/controllers/concerns/redirect_tools.rb", REDIRECT_CONCERN)
         .write("app/controllers/parity_controller.rb", PARITY_CONTROLLER)
         .run_ruby(SCRIPT);
@@ -551,6 +608,7 @@ fn strict_target_reports_dependent_restrict_with_error_without_emitting_throw() 
         errors.iter().any(|e| e.contains("dependent: :restrict_with_error")),
         "expected unsupported diagnostic for dependent: :restrict_with_error on TypeScript, got: {errors:#?}"
     );
-    let owner_ts = std::fs::read_to_string(emitted.join("src/models/owner.ts")).unwrap_or_default();
+    let owner_ts = std::fs::read_to_string(emitted.join("app/models/owner.ts"))
+        .expect("app/models/owner.ts should be emitted");
     assert!(!owner_ts.contains("this.throw("), "must not emit invalid this.throw in TS:\n{owner_ts}");
 }

@@ -3226,7 +3226,10 @@ pub(super) fn dependent_destroy_stmt(
                 return None;
             }
             // assoc_name.each { |c| c.destroy }
-            let iter_body = Expr::new(
+            // On targets with runtime abort semantics, halt parent destruction if a child refuses destroy
+            // (e.g. a grandchild `dependent: :restrict_with_error` or halted `before_destroy`) so the parent
+            // transaction rolls back instead of deleting the parent while the child remains.
+            let destroy_call = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
                     recv: Some(var_ref(Symbol::from("c"))),
@@ -3236,6 +3239,32 @@ pub(super) fn dependent_destroy_stmt(
                     parenthesized: false,
                 },
             );
+            let iter_body = if matches!(runtime_relation, super::RuntimeRelation::Present) {
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: destroy_call,
+                        then_branch: nil_lit(),
+                        else_branch: Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Send {
+                                recv: None,
+                                method: Symbol::from("throw"),
+                                args: vec![Expr::new(
+                                    Span::synthetic(),
+                                    ExprNode::Lit {
+                                        value: Literal::Sym { value: Symbol::from("abort") },
+                                    },
+                                )],
+                                block: None,
+                                parenthesized: true,
+                            },
+                        ),
+                    },
+                )
+            } else {
+                destroy_call
+            };
             let block = Expr::new(
                 Span::synthetic(),
                 ExprNode::Lambda {
@@ -3268,8 +3297,11 @@ pub(super) fn dependent_destroy_stmt(
                 },
             );
             // Each cascade attributes to its `dependent: :destroy` declaration.
+            // Trail with `nil` so `each` stays in statement position rather than
+            // becoming `before_destroy`'s return expression (Python has no
+            // expression form for an `each` block).
             cascade.inherit_span(span);
-            return Some(cascade);
+            return Some(seq(vec![cascade, nil_lit()]));
         }
     } else if let Association::HasOne { name, dependent, .. } = assoc {
         if matches!(dependent, Dependent::RestrictWithException | Dependent::RestrictWithError) {
@@ -3315,24 +3347,87 @@ pub(super) fn dependent_destroy_stmt(
                     parenthesized: false,
                 },
             );
-            let destroy = Expr::new(
-                Span::synthetic(),
-                ExprNode::Send {
-                    recv: Some(reader.clone()),
-                    method: Symbol::from("destroy"),
-                    args: Vec::new(),
-                    block: None,
-                    parenthesized: false,
-                },
-            );
-            let mut cascade = Expr::new(
-                Span::synthetic(),
-                ExprNode::If {
-                    cond: reader,
-                    then_branch: destroy,
-                    else_branch: nil_lit(),
-                },
-            );
+            let mut cascade = if matches!(runtime_relation, super::RuntimeRelation::Present) {
+                let dep_var = Symbol::from(format!("__rh_dep_{}", name.as_str()));
+                let bind = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var {
+                            id: crate::ident::VarId(0),
+                            name: dep_var.clone(),
+                        },
+                        value: reader,
+                    },
+                );
+                let destroy = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(var_ref(dep_var.clone())),
+                        method: Symbol::from("destroy"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                let abort_call = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("throw"),
+                        args: vec![Expr::new(
+                            Span::synthetic(),
+                            ExprNode::Lit {
+                                value: Literal::Sym { value: Symbol::from("abort") },
+                            },
+                        )],
+                        block: None,
+                        parenthesized: true,
+                    },
+                );
+                let check_destroy = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: destroy,
+                        then_branch: nil_lit(),
+                        else_branch: abort_call,
+                    },
+                );
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Seq {
+                        exprs: vec![
+                            bind,
+                            Expr::new(
+                                Span::synthetic(),
+                                ExprNode::If {
+                                    cond: var_ref(dep_var),
+                                    then_branch: check_destroy,
+                                    else_branch: nil_lit(),
+                                },
+                            ),
+                        ],
+                    },
+                )
+            } else {
+                let destroy = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: Some(reader.clone()),
+                        method: Symbol::from("destroy"),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: reader,
+                        then_branch: destroy,
+                        else_branch: nil_lit(),
+                    },
+                )
+            };
             cascade.inherit_span(span);
             return Some(cascade);
         }

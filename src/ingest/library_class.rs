@@ -1106,6 +1106,7 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+                .chain(class.include_spans.iter().map(|span| span.start))
         })
         .collect();
     for opening in openings {

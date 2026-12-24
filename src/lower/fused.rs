@@ -35,6 +35,12 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
     let skip_string_access = app.native_object_extend;
     let token_generators = super::secure_token::Generators::of(app);
     let fold = super::errors_full_messages::Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
+    let bang_save_after_validation = matches!(
+        target,
+        crate::build_target::BuildTarget::Ruby
+            | crate::build_target::BuildTarget::Jruby
+            | crate::build_target::BuildTarget::Spinel
+    );
 
     let controllers: HashSet<crate::ident::ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
     let own_redirect_back = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "redirect_back"));
@@ -43,7 +49,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
         let tokens = (owner, &token_generators);
         let in_controller = !own_redirect_back && owner.is_some_and(|o| controllers.contains(o));
         walk_postorder(body, &mut |e| {
-            rewrite_hook_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &tokens, &site);
+            rewrite_hook_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, bang_save_after_validation, &tokens, &site);
             if in_controller {
                 super::redirect_back::rewrite_node(e);
             }
@@ -58,7 +64,7 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
     }
     super::for_each_test_body(app, &mut |body| {
         let site = (None, &fold);
-        walk_postorder(body, &mut |e| rewrite_test_node(e, skip_string_access, &site));
+        walk_postorder(body, &mut |e| rewrite_test_node(e, skip_string_access, bang_save_after_validation, &site));
     });
     // Every emit-bound root of a test module is a generator call site —
     // a helper's parameter default (`def token(value =
@@ -541,12 +547,13 @@ fn rewrite_hook_node(
     skip_to_date: bool,
     skip_including: bool,
     skip_string_access: bool,
+    bang_save_after_validation: bool,
     tokens: &super::secure_token::Site<'_>,
     full_messages: &super::errors_full_messages::Site<'_>,
 ) {
     super::pathname_ctor::rewrite_node(e);
     super::array_ordinal::rewrite_node(e);
-    super::save_without_validation::rewrite_node(e);
+    super::save_without_validation::rewrite_node_for(e, bang_save_after_validation);
     super::random_formatter::rewrite_node(e);
     super::number_to_fs::rewrite_node(e);
     super::string_core_ext::rewrite_fused_node(e);
@@ -637,8 +644,8 @@ fn rewrite_view_node(
     super::time_calendar::rewrite_node(e);
 }
 
-fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, full_messages: &super::errors_full_messages::Site<'_>) {
-    super::save_without_validation::rewrite_node(e);
+fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, bang_save_after_validation: bool, full_messages: &super::errors_full_messages::Site<'_>) {
+    super::save_without_validation::rewrite_node_for(e, bang_save_after_validation);
     super::preloader::rewrite_node(e);
     super::bigdecimal::rewrite_node(e);
     super::range_enumerable::rewrite_node(e);

@@ -373,7 +373,6 @@ module ActiveRecord
     def after_update: () -> void
     def before_destroy: () -> void
     def after_destroy: () -> void
-    def _restrict_dependent_destroy_error: (String _assoc_name, String kind, String human_record) -> nil
     def after_commit: () -> void
     def after_rollback: () -> void
     def after_create_commit: () -> void

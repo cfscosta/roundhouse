@@ -1575,20 +1575,6 @@ module ActiveRecord
     def after_update;      end
     def before_destroy;    end
     def after_destroy;     end
-
-    # Records a `dependent: :restrict_with_error` message on `:base`.
-    # The CRuby overlay overrides this to resolve I18n translations
-    # (`activerecord.errors.messages.restrict_dependent_destroy.*`) and
-    # `human_attribute_name`.
-    def _restrict_dependent_destroy_error(_assoc_name, kind, human_record)
-      has_one = kind == "has_one"
-      prefix = has_one ? "Cannot delete record because a dependent " : "Cannot delete record because dependent "
-      suffix = has_one ? " exists" : " exist"
-      msg = prefix + human_record + suffix
-      @errors << msg
-      @error_details << ErrorDetail.new("base", has_one ? "restrict_dependent_destroy.has_one" : "restrict_dependent_destroy.has_many", msg, msg, true, false)
-      nil
-    end
     def after_commit;      end
     def after_rollback;    end
     def after_create_commit;  end

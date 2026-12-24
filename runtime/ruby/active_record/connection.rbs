@@ -334,7 +334,9 @@ module ActiveRecord
     def destroy: () -> (Base | false)
     def destroy!: () -> Base
     def save_after_validation: () -> bool
+    def save_after_validation!: () -> Base
     def _halted_by_abort: () { () -> untyped } -> bool
+    def _restrict_dependent_destroy_error: (String _assoc_name, String kind, String human_record) -> nil
     def touch: () -> bool
     def touch_written: () -> bool
     def _note_touched: () -> nil

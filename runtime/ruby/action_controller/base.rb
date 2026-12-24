@@ -1264,8 +1264,10 @@ module ActionController
 
     # Rails' `no_store` (actionpack 8.1.4): clears existing cache-control
     # directives and marks the response `Cache-Control: no-store`.
+    # Explicit `()` so targets that separate method calls from bare field
+    # reads emit a call.
     def no_store
-      @cache_control.clear
+      @cache_control.clear()
       @cache_control.no_store = true
       nil
     end
