@@ -331,6 +331,7 @@ module ActiveRecord
     def preloaded: (untyped records, bool loaded) -> Relation
     def _null_without: (Symbol key) -> Relation
     def refuse_unsaved_owner: () -> void
+    def list_owner: () -> Base?
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def klass: () -> Class
     def model: () -> Class

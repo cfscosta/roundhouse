@@ -997,6 +997,11 @@ module ActiveRecord
       self
     end
 
+    # A list read through its reader's proxy is given its owner here.
+    def list_owner
+      @inverse_owner || @__assoc_owner
+    end
+
     # Collection-proxy builders/creators with optional args, block, and `<<`.
     def build(conditions = {}, &block)
       if conditions.is_a?(Array)
@@ -1046,9 +1051,6 @@ module ActiveRecord
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
       refuse_unsaved_owner
-      if @__assoc_owner && @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
-        raise ActiveRecord::RecordNotSaved, "You cannot call create unless the parent is saved"
-      end
       rec = build(conditions, &block)
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name

@@ -333,20 +333,23 @@ end
 }
 
 const CREATES: &str = r##"Probe.orphans
-shelf = Shelf.new
+shelf = nil
 forms = {
   "create!" => -> { shelf.add_long_or_fail("written") },
   "find_or_create_by!" => -> { shelf.long_list.find_or_create_by!(title: "written") },
   "create_or_find_by!" => -> { shelf.insist_on_or_fail("written") },
   "first_or_create!" => -> { shelf.first_titled("written") },
 }
-wrote = forms.reject do |_, form|
-  form.call
-  false
-rescue ActiveRecord::RecordNotSaved
-  true
+[Shelf.new, Shelf.new(id: 77)].each do |owner|
+  shelf = owner
+  wrote = forms.reject do |_, form|
+    form.call
+    false
+  rescue ActiveRecord::RecordNotSaved
+    true
+  end
+  raise "#{wrote.keys.inspect} not refused with the id #{owner.id.inspect}, Rails refuses all" unless wrote.empty?
 end
-raise "#{wrote.keys.inspect} not refused, Rails refuses all" unless wrote.empty?
 raise "rows #{Probe.rows.inspect}, Rails as they were" unless Probe.rows == [["orphan", "of a crate"], ["loose"]]
 Book.none.create!(title: "of none")
 Book.where(id: []).create!(title: "of no id")

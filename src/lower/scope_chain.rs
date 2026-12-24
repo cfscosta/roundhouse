@@ -4676,7 +4676,7 @@ fn build_association_seed(
     owner: &Expr,
     name: &Symbol,
     scope_attributes: bool,
-    inversed: bool,
+    owned: bool,
 ) -> Expr {
     // An owner key other than `id` can be NULL, and
     // `where(fk: nil)` would match the child rows
@@ -4792,11 +4792,12 @@ fn build_association_seed(
             },
         );
     }
-    // The rows it loads hold the owner through the association's
-    // automatic inverse, as an `AssociationRelation`'s do
-    // (`Relation#_inversed_from`), the create-scope spelling's too: a
-    // class method reached through the association queries on it.
-    if inversed {
+    // The relation knows whose list it is, as an `AssociationRelation` does
+    // (`Relation#_inversed_from`): the rows it loads hold the owner through
+    // the association's automatic inverse, and it creates only while the
+    // owner is saved. The create-scope spelling's too: a class method
+    // reached through the association queries on it.
+    if owned {
         seed = syn(
             span,
             ExprNode::Send {
@@ -6916,12 +6917,15 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             _ => None,
                         };
                         if let Some(ctor_name) = ctor {
-                            // A built record's owner is named twice, to hold it and as its key.
                             let holds = held
                                 && (ctor_name == "new"
                                     || (matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir)));
+                            // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
+                            // (`RecordNotSaved`) rather than saving the owner first.
+                            let guard_unsaved = matches!(ctor_name, "create" | "create!") && (ctx.owner_objects || owner_repeats_safely(ir));
+                            // The owner is named to ask it that, or to hold the record, and again as the record's key.
                             let (owner_first, owner_again) =
-                                if holds { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
+                                if holds || guard_unsaved { owner_read_once(ir, aname, span) } else { (ir.clone(), ir.clone()) };
                             // With an automatic inverse the OWNER goes in
                             // under the `belongs_to` name (`room: room`),
                             // as Rails sets the inverse: the record's
@@ -7114,15 +7118,12 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 // held: the owner saves it, so a memoized
                                 // owner reader (`current_shelf.books.build`)
                                 // must hold it, read once into a local.
-                                // Not saved through the owner's belongs_to on a new owner: Rails refuses `create` there
-                                // (`RecordNotSaved`) rather than saving the owner first. Only an owner that reads the same twice.
-                                let guard_unsaved = matches!(ctor_name, "create" | "create!") && owner_repeats_safely(ir);
                                 if holds {
                                     let ty = expr.ty.clone();
                                     let built = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
                                     *expr = put(
                                         span,
-                                        Some(owner_first),
+                                        Some(if guard_unsaved { owner_again.clone() } else { owner_first.clone() }),
                                         Symbol::from(format!("__hold_{aname}")),
                                         vec![built],
                                         None,
@@ -7133,7 +7134,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                 if guard_unsaved {
                                     let ty = expr.ty.clone();
                                     let created = std::mem::replace(expr, syn(span, ExprNode::Lit { value: Literal::Nil }));
-                                    let owner_new = put(span, Some(ir.clone()), Symbol::from("new_record?"), vec![], None, false);
+                                    let owner_new = put(span, Some(owner_first), Symbol::from("new_record?"), vec![], None, false);
                                     let refusal = put(
                                         span,
                                         None,
@@ -7214,7 +7215,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             let seed_keyed_by = |key_owner: &Expr| {
                                 build_association_seed(
                                     span, &target, fk.clone(), with_owner(&owner_id, ir, key_owner), type_entry.clone(), &rest, aname,
-                                    assoc_cm.is_some(), inverse.is_some(),
+                                    assoc_cm.is_some(), ctx.owner_objects,
                                 )
                             };
                             let seed = seed_keyed_by(&first);

@@ -2302,9 +2302,19 @@ module ActiveRecord
       none!
     end
 
-    # Rails creates nothing through the list of an owner that is not saved.
+    # Rails creates nothing through the list of an owner that is not saved: a
+    # new one, given an id or not, and one destroyed. It is asked when a record
+    # is created, not when the list was read, unless the owner had no key then.
     def refuse_unsaved_owner
-      raise RecordNotSaved, "You cannot call create unless the parent is saved" if @unsaved_owner
+      owner = list_owner
+      unsaved = @unsaved_owner
+      unsaved = true if !owner.nil? && !owner.persisted?
+      raise RecordNotSaved, "You cannot call create unless the parent is saved" if unsaved
+    end
+
+    # The record whose has_many this relation was built off, nil for any other relation.
+    def list_owner
+      @inverse_owner
     end
 
     # A relation built off `owner`'s has_many `name` (`owner.items.where(…)`)
