@@ -8,6 +8,9 @@ require "bigdecimal/util"
 # The app's boot sets one. Active Support's own tests run with none, and `Date.tomorrow` is then the machine's.
 ActiveSupport::DEFAULT_ZONE.clear
 
+# The runtime's own class for one; `check` reports an app that names Rails'.
+ActiveSupport::SafeBuffer = SafeString unless defined?(ActiveSupport::SafeBuffer)
+
 module ActiveSupport
   remove_const(:TestCase) if const_defined?(:TestCase, false)
 

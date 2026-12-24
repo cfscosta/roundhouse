@@ -801,7 +801,8 @@ end
 class String
   unless method_defined?(:camelize)
     def camelize(first_letter = :upper)
-      s = sub(/^[a-z\d]*/) { |m| first_letter == :lower ? m : m.capitalize }
+      raise ArgumentError, "Invalid option, use either :upper or :lower." unless first_letter == :upper || first_letter == :lower
+      s = first_letter == :lower ? sub(/\A\w/) { |m| m.downcase } : sub(/^[a-z\d]*/) { |m| m.capitalize }
       s.gsub(%r{(?:_|(/))([a-z\d]*)}i) { "#{$1}#{$2.capitalize}" }.gsub("/", "::")
     end
   end
@@ -816,7 +817,7 @@ class String
   unless method_defined?(:humanize)
     def humanize(capitalize: true, keep_id_suffix: false)
       s = tr("_", " ").lstrip
-      s = s.delete_suffix(" id") unless keep_id_suffix
+      s = s.delete_suffix(" id") if !keep_id_suffix && end_with?("_id")
       s = s.downcase
       capitalize ? s.sub(/\A[[:alpha:]]/) { |m| m.upcase } : s
     end

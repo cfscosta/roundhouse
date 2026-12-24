@@ -84,6 +84,20 @@ const MODEL: &str = r##"
     [filtered[:token], filtered[:id], filtered["id"], filtered[:user][:name], filtered[:user][:token], given[:token]]
   end
 
+  def self.core_ext_string_options
+    name = "Capital"
+    [
+      name.camelize(:lower), "HTMLTidy".camelize(:lower), "admin/post_item".camelcase(:lower), "a_b".camelize(:upper),
+      "employee id".humanize, "employee_id".humanize, "author id".titleize,
+      name.foreign_key(false), "Admin::Post".foreign_key(true), "foo bar baz".remove(" bar", "z"),
+    ]
+  end
+
+  def self.core_ext_range_in_range
+    range = 3..5
+    [(1..10).include?(range), (1..10) === range, (1..4).include?(range), (1..10).include?(4), (1..10) === 11]
+  end
+
   def self.core_ext_from(source)
     from(source).count
   end
@@ -118,6 +132,10 @@ got = Article.core_ext_cache_keys
 raise got.inspect unless got == ["a/1/2/3", "x/y/7", "b/2/"]
 got = Article.core_ext_filtered
 raise got.inspect unless got == ["[FILTERED]", 2, 2, "n", "[FILTERED]", "t"]
+got = Article.core_ext_string_options
+raise got.inspect unless got == ["capital", "hTMLTidy", "admin::PostItem", "AB", "Employee id", "Employee", "Author Id", "capitalid", "post_id", "foo ba"]
+got = Article.core_ext_range_in_range
+raise got.inspect unless got == [true, true, false, true, false]
 raise "from" unless Article.core_ext_from("articles") == 3
 puts "core ext calls passed"
 "##;

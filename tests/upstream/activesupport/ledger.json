@@ -28,10 +28,6 @@
       "kind": "unsupported",
       "reason": "`Array#to_fs(:db)` has no runtime: a call raises NoMethodError."
     },
-    "ToSentenceTest#test_always_returns_string": {
-      "kind": "unsupported",
-      "reason": "`ActiveSupport::SafeBuffer` has no runtime; `check` reports the constant."
-    },
     "ToXmlTest#test_to_xml_dups_options": {
       "kind": "unsupported",
       "reason": "`Hash#to_xml`, `Array#to_xml` and `Hash.from_xml` have no runtime: a call raises NoMethodError."
