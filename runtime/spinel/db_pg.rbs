@@ -148,6 +148,8 @@ module Db
   def self.column_count: (Integer stmt) -> Integer
   def self.column_name: (Integer stmt, Integer i) -> String
   def self.cell: (Integer stmt, Integer i) -> String?
+  def self._current_row: (Integer stmt) -> nil
+  def self._stmt_columns: (Integer stmt) -> nil
   def self.column_bool: (Integer stmt, Integer i) -> bool
   def self.column_value: (Integer stmt, Integer i) -> (Integer | Float | String | nil)
   def self.int_value: (String v) -> Integer

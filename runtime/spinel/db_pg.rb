@@ -1302,6 +1302,14 @@ module Db
   # optional exponent, booleans as "t"/"f", timestamps as
   # "YYYY-MM-DD HH:MM:SS[.ffffff]" (ActiveSupport.parse_db_time's input).
 
+  def self._current_row(_stmt)
+    nil
+  end
+
+  def self._stmt_columns(_stmt)
+    nil
+  end
+
   def self.column_int(stmt, i)
     v = Db.cell(stmt, i)
     return 0 if v.nil?

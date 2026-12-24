@@ -563,6 +563,122 @@ class Advance(unittest.TestCase):
             self.assertEqual((calls, pin), ([], self.PINNED))
 
 
+class Campfire(unittest.TestCase):
+    REFUSAL = "spinel: app/controllers/messages_controller.rb:29: a typed Hash is passed to `create_with_attachment!`"
+
+    def built(self, directory, emit=0, candidate=None, baseline=None, said=REFUSAL):
+        directory = Path(directory)
+        (directory / "emit.status").write_text(f"{emit}\n")
+        (directory / "emit.log").write_text("roundhouse: error: no such app\n")
+        for name, code in (("candidate", candidate), ("baseline", baseline)):
+            if code is not None:
+                (directory / f"{name}.status").write_text(f"{code}\n")
+                (directory / f"{name}.log").write_text(
+                    "spin build\n"
+                    "spinel: warning: --rbs ivar pin @id dropped on Account: ancestor ApplicationRecord holds it as poly\n"
+                    f"{said}\nspinel: 1 refusal, nothing written\nspinel: the generated C is kept at /tmp/x.c\nmake: *** [build] Error 1\n"
+                )
+        (directory / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
+        return roll.campfire_verdict(directory)
+
+    def test_a_build_the_candidate_passes_holds_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=0), (None, ""))
+
+    def test_a_build_only_the_candidate_fails_is_a_regression_and_says_what_was_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=2, baseline=0), ("regressions", f"Campfire's build: {self.REFUSAL}"))
+
+    def test_a_build_both_revisions_fail_is_not_the_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=2, baseline=2)[0], "shared")
+
+    def test_an_emit_that_fails_is_not_the_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key, note = self.built(directory, emit=1)
+            self.assertEqual(key, "shared")
+            self.assertIn("no such app", note)
+
+    def test_what_is_quoted_is_the_refusal_not_a_warning_before_it_nor_makes_last_word(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "build.log"
+            log.write_text("spinel: warning: a seed is ignored\nspinel: 2 refusals, nothing written\nmake: *** [build] Error 1\n")
+            self.assertEqual(roll.said(log), "spinel: 2 refusals, nothing written")
+            log.write_text("cc -c app.c\napp.c:12:3: error: use of undeclared identifier 'x'\nwarning: unused\nmake: *** [build] Error 1\n")
+            self.assertEqual(roll.said(log), "app.c:12:3: error: use of undeclared identifier 'x'")
+            log.write_text("Killed\n")
+            self.assertEqual(roll.said(log), "Killed")
+            self.assertEqual(roll.said(Path(directory) / "absent.log"), "no output")
+
+    def test_a_build_without_an_answer_holds_the_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(roll.campfire_verdict(directory), ("undetermined", "Campfire's build: no result"))
+            self.assertEqual(self.built(directory)[0], "undetermined")
+            self.assertEqual(self.built(directory, candidate=124)[0], "undetermined")
+
+    def test_a_pinned_build_that_was_stopped_has_not_shown_it_fails_too(self):
+        for code in (124, 137):
+            with tempfile.TemporaryDirectory() as directory:
+                key, note = self.built(directory, candidate=2, baseline=code)
+                self.assertEqual(key, "undetermined", f"exit {code} is timeout(1)'s, not the build's")
+                self.assertIn("was stopped at the build's limit on the pinned revision", note)
+                self.assertIn(self.REFUSAL, note)
+
+    def test_a_candidate_stopped_at_the_limit_that_the_pinned_revision_builds_within_is_held(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=124, baseline=0), ("regressions", "Campfire's build: stopped at the build's limit"))
+
+    def test_an_emit_without_a_result_is_not_read_as_a_failure_both_share(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
+            self.assertEqual(roll.campfire_verdict(directory), ("undetermined", "Campfire's build: the emit left no result"))
+
+    def test_the_verdict_reads_campfire_only_where_it_was_built(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_work(directory)
+            result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40)
+            self.assertTrue(result["advance"])
+            result, report = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertFalse(result["advance"])
+            self.assertIn("Campfire's build: no result", report)
+            self.built(directory, candidate=2, baseline=0)
+            result, report = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertFalse(result["advance"])
+            self.assertIn(f"- Campfire's build: {self.REFUSAL}", report)
+            self.built(directory, candidate=0)
+            self.assertTrue(roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)[0]["advance"])
+
+    @unittest.skipUnless(shutil.which("timeout"), "the build step runs under timeout(1)")
+    def test_the_step_builds_on_the_pinned_revision_only_when_the_candidate_fails(self):
+        for candidate_code, expected in ((0, {"candidate": True, "baseline": None}), (2, {"candidate": False, "baseline": True})):
+            with tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                emitter = executable(directory / "roundhouse", '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nmkdir -p "$2"\necho emitted\n')
+                for name, code in (("candidate", candidate_code), ("baseline", 0)):
+                    (directory / name).mkdir()
+                    for tool in ("spinel", "spin", "spinel_rbs_extract", "spinel-cext-build"):
+                        executable(directory / name / tool, "#!/bin/sh\nexit 0\n")
+                    executable(directory / name / "make", f'#!/bin/sh\necho "spinel: refused by {name}"\nexit {code}\n')
+                # What an earlier run left where this one writes: a tree and an answer that are not this run's.
+                (directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").mkdir(parents=True)
+                (directory / "out").mkdir()
+                (directory / "out/baseline.status").write_text("2\n")
+                done = subprocess.run(
+                    ["bash", str(ROOT / "scripts/ci-spinel-roll-campfire.sh"), str(directory / "app"), str(directory / "candidate"), str(directory / "baseline"), str(directory / "out")],
+                    cwd=ROOT,
+                    env={**os.environ, "ROUNDHOUSE_BIN": str(emitter), "RUNNER_TEMP": str(directory / "tmp")},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                built = json.loads((directory / "out/campfire.json").read_text())
+                self.assertTrue(built["emitted"])
+                self.assertEqual({k: (None if built[k] is None else built[k]["ok"]) for k in ("candidate", "baseline")}, expected)
+                if candidate_code:
+                    self.assertEqual(built["candidate"]["said"], "spinel: refused by candidate")
+                self.assertFalse((directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").exists())
+
+
 class WorkCount(unittest.TestCase):
     """ci-spinel-roll-work.sh with a git, make and setarch that only lay out files, and a counting compiler that prints a count."""
 
