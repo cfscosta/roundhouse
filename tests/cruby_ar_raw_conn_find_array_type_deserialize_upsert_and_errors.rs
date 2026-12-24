@@ -157,6 +157,9 @@ class ArRuntimeParityTest < ActiveSupport::TestCase
     assert_equal 2, [ *held ].size
     assert_equal 2, meeting.attendees.size
 
+    held.reset.build(email: "c@example.com")
+    assert_equal 3, held.size
+
     unsaved = Meeting.new(title: "Unsaved")
     assert_equal 0, unsaved.public_send([ "attend", "ees" ].join).reset.size
   end
