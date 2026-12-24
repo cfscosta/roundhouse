@@ -9,6 +9,15 @@ fn a_nilable_value_answers_as_rails_does() {
     assert!(run.stdout.contains("nilable receivers passed"), "{}", run.stdout);
 }
 
+/// CRuby's own `Numeric#to_fs` would answer for a call the lowering missed.
+#[test]
+fn a_nilable_numbers_to_fs_is_lowered() {
+    let (tree, errors) = app().emit(roundhouse::project::BuildTarget::Ruby);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let figure = std::fs::read_to_string(tree.join("app/models/figure.rb")).unwrap();
+    assert!(!figure.contains(".to_fs(") && figure.contains("ActiveSupport.string_to_date("), "{figure}");
+}
+
 /// A String the analysis did not type reaches CRuby's own `to_date`.
 #[test]
 fn a_string_of_no_known_type_is_read_as_a_day() {
