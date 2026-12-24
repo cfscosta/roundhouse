@@ -3,6 +3,8 @@
 set -uo pipefail
 app=$1 candidate=$2 baseline=$3 out=$4
 work=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/spinel-roll-campfire-work
+# Not what an earlier run left: `cp -R` into a tree that is there copies beside it, and an old status would be read as this run's.
+rm -rf "$out" "$work"
 mkdir -p "$out" "$work"
 
 "${ROUNDHOUSE_BIN:?}" --target spinel "$app" -o "$work/tree" --allow-unsupported > "$out/emit.log" 2>&1

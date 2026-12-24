@@ -616,6 +616,23 @@ class Campfire(unittest.TestCase):
             self.assertEqual(self.built(directory)[0], "undetermined")
             self.assertEqual(self.built(directory, candidate=124)[0], "undetermined")
 
+    def test_a_pinned_build_that_was_stopped_has_not_shown_it_fails_too(self):
+        for code in (124, 137):
+            with tempfile.TemporaryDirectory() as directory:
+                key, note = self.built(directory, candidate=2, baseline=code)
+                self.assertEqual(key, "undetermined", f"exit {code} is timeout(1)'s, not the build's")
+                self.assertIn("was stopped at the build's limit on the pinned revision", note)
+                self.assertIn(self.REFUSAL, note)
+
+    def test_a_candidate_stopped_at_the_limit_that_the_pinned_revision_builds_within_is_held(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=124, baseline=0), ("regressions", "Campfire's build: stopped at the build's limit"))
+
+    def test_an_emit_without_a_result_is_not_read_as_a_failure_both_share(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
+            self.assertEqual(roll.campfire_verdict(directory), ("undetermined", "Campfire's build: the emit left no result"))
+
     def test_the_verdict_reads_campfire_only_where_it_was_built(self):
         with tempfile.TemporaryDirectory() as directory:
             write_work(directory)
@@ -642,6 +659,10 @@ class Campfire(unittest.TestCase):
                     for tool in ("spinel", "spin", "spinel_rbs_extract", "spinel-cext-build"):
                         executable(directory / name / tool, "#!/bin/sh\nexit 0\n")
                     executable(directory / name / "make", f'#!/bin/sh\necho "spinel: refused by {name}"\nexit {code}\n')
+                # What an earlier run left where this one writes: a tree and an answer that are not this run's.
+                (directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").mkdir(parents=True)
+                (directory / "out").mkdir()
+                (directory / "out/baseline.status").write_text("2\n")
                 done = subprocess.run(
                     ["bash", str(ROOT / "scripts/ci-spinel-roll-campfire.sh"), str(directory / "app"), str(directory / "candidate"), str(directory / "baseline"), str(directory / "out")],
                     cwd=ROOT,
@@ -655,6 +676,7 @@ class Campfire(unittest.TestCase):
                 self.assertEqual({k: (None if built[k] is None else built[k]["ok"]) for k in ("candidate", "baseline")}, expected)
                 if candidate_code:
                     self.assertEqual(built["candidate"]["said"], "spinel: refused by candidate")
+                self.assertFalse((directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").exists())
 
 
 class WorkCount(unittest.TestCase):

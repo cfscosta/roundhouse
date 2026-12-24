@@ -176,7 +176,9 @@ def read_campfire(directory):
     built = {}
     for revision in REVISIONS:
         code = status(revision)
-        built[revision] = None if code is None else {"ok": code == 0, "said": "" if code == 0 else said(directory / f"{revision}.log")}
+        # Not a failure: timeout(1) ends a build at its limit with 124, or 137 once it has to kill it, and a build that was stopped has not said whether it builds.
+        stopped = code in (124, 137)
+        built[revision] = None if code is None else {"ok": code == 0, "stopped": stopped, "said": "" if code == 0 else "stopped at the build's limit" if stopped else said(directory / f"{revision}.log")}
     emitted = status("emit")
     return {"emitted": None if emitted is None else emitted == 0, "emit_said": "" if emitted in (None, 0) else said(directory / "emit.log"), **built}
 
@@ -186,7 +188,9 @@ def campfire_verdict(directory):
     if not path.is_file():
         return "undetermined", "Campfire's build: no result"
     built = json.loads(path.read_text())
-    if built.get("emitted") is not True:
+    if built.get("emitted") is None:
+        return "undetermined", "Campfire's build: the emit left no result"
+    if built["emitted"] is not True:
         # Not the candidate's: the tree is roundhouse's to emit, before either compiler reads it.
         return "shared", f"Campfire was not emitted, so neither revision built it: {built.get('emit_said') or 'no result'}"
     candidate, baseline = built.get("candidate"), built.get("baseline")
@@ -194,8 +198,10 @@ def campfire_verdict(directory):
         return "undetermined", "Campfire's build: no result on the candidate"
     if candidate["ok"]:
         return None, ""
-    if baseline is None:
-        return "undetermined", f"Campfire does not build on the candidate, and was not built on the pinned revision: {candidate['said']}"
+    # Not shared: a pinned revision's build that was stopped, or never ran, has not shown that it fails too.
+    if baseline is None or baseline.get("stopped"):
+        why = "was not built" if baseline is None else "was stopped at the build's limit"
+        return "undetermined", f"Campfire does not build on the candidate, and {why} on the pinned revision: {candidate['said']}"
     if baseline["ok"]:
         return "regressions", f"Campfire's build: {candidate['said']}"
     return "shared", f"Campfire's build: {candidate['said']}"
