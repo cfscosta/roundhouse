@@ -4227,6 +4227,11 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         // Not only an exact String: a request parameter's other arms (nil, an Array, nested params) raise in Rails too, as `Time.parse` accepts.
         Some(Ty::Union { variants }) if *expected == Ty::Str => variants.iter().any(|v| *v == Ty::Str || is_param_value(v)),
         Some(actual) if *expected == Ty::Str && is_param_value(actual) => true,
+        // A nil part raises in Ruby too.
+        Some(Ty::Union { variants }) if matches!(expected, Ty::Union { .. }) && variants.iter().any(|v| !matches!(v, Ty::Nil)) => {
+            let Ty::Union { variants: parts } = expected else { unreachable!() };
+            variants.iter().all(|v| matches!(v, Ty::Nil) || parts.contains(v))
+        }
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
     Some(if args.len() <= expected.len()
