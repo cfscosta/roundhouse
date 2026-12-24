@@ -477,6 +477,7 @@ if defined?(ActiveSupport::Logger)
           def <<(str)
             data = str.to_s
             @mutex.synchronize do
+              @io = open_file if @io.nil? || @io.closed?
               rotate_if_needed(data.bytesize)
               @io << data
             end
@@ -486,13 +487,14 @@ if defined?(ActiveSupport::Logger)
           def write(str)
             data = str.to_s
             @mutex.synchronize do
+              @io = open_file if @io.nil? || @io.closed?
               rotate_if_needed(data.bytesize)
               @io.write(data)
             end
           end
 
           def close
-            @mutex.synchronize { @io.close unless @io.closed? }
+            @mutex.synchronize { @io.close unless @io.nil? || @io.closed? }
           end
 
           private
@@ -507,30 +509,36 @@ if defined?(ActiveSupport::Logger)
             if @shift_age.is_a?(Integer) && @shift_age > 0
               return if @io.size + incoming_bytes <= @shift_size
               @io.close unless @io.closed?
-              if @shift_age == 1
-                File.truncate(@path, 0) if File.exist?(@path)
-              else
-                (@shift_age - 3).downto(0) do |i|
-                  src = "#{@path}.#{i}"
-                  File.rename(src, "#{@path}.#{i + 1}") if File.exist?(src)
+              begin
+                if @shift_age == 1
+                  File.truncate(@path, 0) if File.exist?(@path)
+                else
+                  (@shift_age - 3).downto(0) do |i|
+                    src = "#{@path}.#{i}"
+                    File.rename(src, "#{@path}.#{i + 1}") if File.exist?(src)
+                  end
+                  File.rename(@path, "#{@path}.0") if File.exist?(@path)
                 end
-                File.rename(@path, "#{@path}.0") if File.exist?(@path)
+              ensure
+                @io = open_file
               end
-              @io = open_file
             elsif @shift_age.is_a?(String) || @shift_age.is_a?(Symbol)
               prev = period_key(@io.mtime)
               curr = period_key(Time.now)
               return if prev.nil? || prev == curr
               @io.close unless @io.closed?
-              File.rename(@path, "#{@path}.#{prev}") if File.exist?(@path)
-              @io = open_file
+              begin
+                File.rename(@path, "#{@path}.#{prev}") if File.exist?(@path)
+              ensure
+                @io = open_file
+              end
             end
           end
 
           def period_key(t)
             case @shift_age.to_s
             when "daily" then t.strftime("%Y%m%d")
-            when "weekly" then (t - t.wday * 86_400).strftime("%Y%m%d")
+            when "weekly" then (Date.new(t.year, t.month, t.day) - t.wday).strftime("%Y%m%d")
             when "monthly" then t.strftime("%Y%m")
             end
           end

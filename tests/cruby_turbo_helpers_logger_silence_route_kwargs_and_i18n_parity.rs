@@ -275,6 +275,21 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
       ensure
         rot_logger.close
       end
+
+      # Stream recovers after a failed rotation rename (e.g. obstacle directory at .0).
+      rec_path = File.join(dir, "rec.log")
+      obstacle = "#{rec_path}.0"
+      Dir.mkdir(obstacle)
+      rec_logger = ActiveSupport::Logger.new(rec_path, 2, 32)
+      begin
+        rec_logger.info("x" * 20)
+        assert_raises(SystemCallError) { rec_logger.info("y" * 40) }
+        Dir.rmdir(obstacle)
+        rec_logger.info("recovered_after_obstacle")
+        assert_includes File.read(rec_path), "recovered_after_obstacle"
+      ensure
+        rec_logger.close
+      end
     end
   end
 
