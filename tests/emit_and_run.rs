@@ -24152,6 +24152,8 @@ mod module_method_missing_includer;
 // Declarations: a rooted class or module name inside a module.
 #[path = "emit_and_run/rooted_class_declarations.rs"]
 mod rooted_class_declarations;
+#[path = "emit_and_run/compact_module_lookup.rs"]
+mod compact_module_lookup;
 // A model whose include defines `method_missing`: ActiveRecord's own methods still answer.
 #[path = "emit_and_run/model_method_missing_active_record.rs"]
 mod model_method_missing_active_record;

@@ -222,14 +222,6 @@ pub(super) fn find_all_classes_with_scope<'pr>(
 /// `Catalog::Item::Detail` a plain nested class with no table. A
 /// class with no superclass whose body holds nothing but class and module
 /// declarations is such a wrapper; its first nested class is meant.
-pub(super) fn primary_class_with_scope<'pr>(
-    node: &Node<'pr>,
-) -> Option<(Vec<String>, ruby_prism::ClassNode<'pr>)> {
-    primary_class_with_nesting(node).map(|(scope, _, class)| (scope, class))
-}
-
-/// [`primary_class_with_scope`], plus the class's lexical nesting (see
-/// [`find_all_classes_with_nesting`]).
 pub(super) fn primary_class_with_nesting<'pr>(
     node: &Node<'pr>,
 ) -> Option<(Vec<String>, Vec<String>, ruby_prism::ClassNode<'pr>)> {
