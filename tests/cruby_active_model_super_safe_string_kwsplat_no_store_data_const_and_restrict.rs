@@ -548,6 +548,20 @@ rescue ActiveRecord::RecordNotSaved => e
 end
 check("save!(validate: false) raises RecordNotSaved when create_or_update returns false", raised_bang_noval, true)
 
+# save!(validate: false) raises RecordNotSaved when a callback raises ActiveRecord::Rollback
+rolling_back = Badge.new(code: "COBALT")
+rolling_back.define_singleton_method(:after_save) do
+  raise ActiveRecord::Rollback
+end
+raised_bang_rollback = false
+begin
+  rolling_back.save_unvalidated!
+rescue ActiveRecord::RecordNotSaved => e
+  raised_bang_rollback = e.record == rolling_back
+end
+check("save!(validate: false) raises RecordNotSaved on ActiveRecord::Rollback", raised_bang_rollback, true)
+check("rolled-back badge is not persisted in DB", Badge.find_by(code: "COBALT"), nil)
+
 puts "ALL_8_BUCKETS_PASSED"
 "##;
 

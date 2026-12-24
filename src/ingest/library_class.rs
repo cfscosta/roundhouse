@@ -1098,6 +1098,12 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
     let file_defines_rails = classes.iter().chain(factories).chain(openings.iter()).any(|c| {
         c.name.0.as_str() == "Rails" || c.name.0.as_str().ends_with("::Rails")
     });
+    let file_defines_name = |target: &str| {
+        classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+            let cname = c.name.0.as_str();
+            cname == target || cname.ends_with(&format!("::{target}"))
+        })
+    };
     const SAFE_STDLIB_INCLUDES: &[&str] = &[
         "Enumerable",
         "Comparable",
@@ -1118,8 +1124,13 @@ fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[Library
                 .collect();
             if class.includes.len() == class.include_spans.len() {
                 for (inc, span) in class.includes.iter().zip(&class.include_spans) {
-                    let name = inc.0.as_str().trim_start_matches("::");
-                    if !SAFE_STDLIB_INCLUDES.contains(&name) {
+                    let raw = inc.0.as_str();
+                    let rooted = raw.starts_with("::");
+                    let name = raw.trim_start_matches("::");
+                    let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
+                        && !file_defines_name(name)
+                        && (rooted || !class.name.0.as_str().contains("::"));
+                    if !resolves_to_stdlib {
                         spans.push(span.start);
                     }
                 }

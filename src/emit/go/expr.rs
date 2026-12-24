@@ -2553,7 +2553,7 @@ pub(super) fn emit_send(
                 // name that is no local is a send to self: a real method
                 // takes parens, anything else is the field.
                 if let Some(set) = ctx.self_methods.as_ref().filter(|_| !ctx.in_class_method) {
-                    if set.contains(method) || method == "no_store" {
+                    if set.contains(method) {
                         return format!("self.{go_m}()");
                     }
                     return format!("self.{}", go_field_ident(method));

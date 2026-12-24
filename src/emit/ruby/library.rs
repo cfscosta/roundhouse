@@ -4641,6 +4641,19 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             _ => false,
         })
     });
+    let has_restrict_dependent = app.models.iter().any(|m| {
+        m.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ModelBodyItem::Association {
+                assoc: crate::dialect::Association::HasMany { dependent, .. }
+                    | crate::dialect::Association::HasOne { dependent, .. },
+                ..
+            } if matches!(
+                dependent,
+                crate::dialect::Dependent::RestrictWithError | crate::dialect::Dependent::RestrictWithException
+            )
+        ))
+    });
     // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
     // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
     // bound, no copy of a shared concern's methods.
@@ -4652,6 +4665,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         && !crate::lower::scope_chain::any_assoc_extensions(&assocs)
         && !wants_model_chain
         && !has_uniqueness_conditions
+        && !has_restrict_dependent
         && query_arguments.is_empty()
         && app.relation_params.chained.is_empty();
     if cardinality_alone && !wants_cardinality {
