@@ -233,3 +233,35 @@ fn roda_preserves_combined_create_and_update_on_context_validation() {
         roda.content
     );
 }
+
+#[test]
+fn rust_model_shim_provides_validation_context_for_on_create_and_update() {
+    let rust_schema = r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "clients", force: :cascade do |t|
+    t.string "name"
+  end
+end
+"#;
+    let (emitted, errors) = emit_and_run::empty_app()
+        .write("db/schema.rb", rust_schema)
+        .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/client.rb",
+            "class Client < ApplicationRecord\n  validates :name, presence: true, on: :create\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "rust emit errors: {errors:?}");
+    let client_rs = std::fs::read_to_string(emitted.join("src/models/client.rs")).expect("emitted src/models/client.rs");
+    assert!(
+        client_rs.contains("pub fn validation_context(&self) -> Option<String> { None }"),
+        "Rust model shim must provide validation_context:\n{client_rs}"
+    );
+    assert!(
+        client_rs.contains("self.validation_context()"),
+        "Rust validate method should call self.validation_context():\n{client_rs}"
+    );
+}
