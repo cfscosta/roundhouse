@@ -774,70 +774,91 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
         let mut stmts = Vec::new();
         if cruby && has_extra && !positional_segs.is_empty() {
             // On CRuby, Rails accepts route path segments by keyword as well as
-            // positionally (e.g. `edit_item_path(id: 0)`). Default required
-            // positional segments to `nil`, pull matching keys out of
-            // `**__rh_extra` before coercion and the missing-segment guard so
-            // missing keys still raise `ActionController::UrlGenerationError`.
-            let mut made_optional: crate::det::HashSet<Symbol> = Default::default();
-            for (idx, name, _, is_req) in &positional_segs {
-                if *is_req {
-                    f.params[*idx].default = Some(nil_lit());
-                    made_optional.insert(name.clone());
-                }
-            }
-            if !made_optional.is_empty()
-                && let Some(Ty::Fn(fn_ty)) = &mut f.signature
-            {
-                let updated: Vec<crate::ty::Param> = fn_ty
-                    .params
-                    .iter()
-                    .cloned()
-                    .map(|mut tp| {
-                        if made_optional.contains(&tp.name) {
-                            tp.kind = crate::ty::ParamKind::Optional;
-                        }
-                        tp
-                    })
-                    .collect();
-                fn_ty.params = updated.into();
+            // positionally (e.g. `edit_item_path(id: 0)` or overriding a route
+            // default `account_item_path(account_id: 1, id: 7)`). Default
+            // positional segments to `nil` in the Ruby method body (leaving
+            // `f.signature` unchanged so emitted `.rbs` keeps the route's
+            // required/optional contract), extract matching keys from
+            // `**__rh_extra`, and fall back to any original segment default
+            // before coercion and the missing-segment guard.
+            let mut orig_defaults: Vec<Option<Expr>> = Vec::with_capacity(positional_segs.len());
+            for (idx, _, _, _) in &positional_segs {
+                let prev = f.params[*idx].default.take();
+                f.params[*idx].default = Some(nil_lit());
+                orig_defaults.push(prev);
             }
             let extra_sym = Symbol::from("__rh_extra");
             let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
-            for (_, name, pty, _) in &positional_segs {
+            for ((_, name, pty, _), orig_default) in positional_segs.iter().zip(orig_defaults) {
                 let sym_key = lit_sym(name.clone());
                 let is_nil = send(read(name, pty), "nil?", vec![], Ty::Bool);
                 let has_key = send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool);
-                let cond = with_ty(
-                    Expr::new(
-                        span,
-                        ExprNode::BoolOp {
-                            op: crate::expr::BoolOpKind::And,
-                            surface: crate::expr::BoolOpSurface::Symbol,
-                            left: is_nil,
-                            right: has_key,
-                        },
-                    ),
-                    Ty::Bool,
-                );
                 let extracted = send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped);
-                let assign = Expr::new(
-                    span,
-                    ExprNode::Assign {
-                        target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
-                        value: extracted,
-                    },
-                );
-                stmts.push(with_ty(
-                    Expr::new(
+                let non_nil_default = orig_default
+                    .filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
+                let stmt = if let Some(default_expr) = non_nil_default {
+                    let chosen = with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond: has_key,
+                                then_branch: extracted,
+                                else_branch: default_expr,
+                            },
+                        ),
+                        pty.clone(),
+                    );
+                    let assign = Expr::new(
                         span,
-                        ExprNode::If {
-                            cond,
-                            then_branch: assign,
-                            else_branch: nil_lit(),
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
+                            value: chosen,
                         },
-                    ),
-                    Ty::Nil,
-                ));
+                    );
+                    with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond: is_nil,
+                                then_branch: assign,
+                                else_branch: nil_lit(),
+                            },
+                        ),
+                        Ty::Nil,
+                    )
+                } else {
+                    let cond = with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: is_nil,
+                                right: has_key,
+                            },
+                        ),
+                        Ty::Bool,
+                    );
+                    let assign = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
+                            value: extracted,
+                        },
+                    );
+                    with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond,
+                                then_branch: assign,
+                                else_branch: nil_lit(),
+                            },
+                        ),
+                        Ty::Nil,
+                    )
+                };
+                stmts.push(stmt);
             }
         }
         if cruby {

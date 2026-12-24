@@ -42,6 +42,10 @@ const ITEM_RB: &str = r#"class Item < ApplicationRecord
     I18n.t("catalog.items.#{key}.description", default: [:"catalog.items.absent.description", nil])
   end
 
+  def self.description_with_leading_nil(key)
+    I18n.t("catalog.items.#{key}.description", default: [nil, "Leading nil fallback"])
+  end
+
   def self.month_name(index)
     I18n.t("date.month_names")[index]
   end
@@ -60,6 +64,11 @@ const ITEMS_CONTROLLER_RB: &str = r#"class ItemsController < ApplicationControll
       target: "_top",
       data: { controller: "frame-loader", action: "turbo:frame-load->frame-loader#ready" }
     }
+  end
+
+  def show
+    @item = Item.find(params[:id])
+    render plain: "show #{@item.id}"
   end
 
   def edit
@@ -97,7 +106,7 @@ const LAYOUT_HTML_ERB: &str = r#"<!DOCTYPE html>
 </html>
 "#;
 
-const ITEMS_INDEX_HTML_ERB: &str = r#"<% content_for :head, turbo_refreshes_with(method: :morph, scroll: :preserve) %>
+const ITEMS_INDEX_HTML_ERB: &str = r#"<% turbo_refreshes_with(method: :morph, scroll: :preserve) %>
 <%= turbo_frame_tag "items-list", **@frame_attrs do %>
   <p class="item-body">Frame content</p>
 <% end %>
@@ -132,7 +141,8 @@ const LOCALE_EN_YML: &str = r#"en:
 "#;
 
 const ROUTES_RB: &str = r#"Rails.application.routes.draw do
-  resources :items, only: [:index, :edit, :update]
+  resources :items, only: [:index, :show, :edit, :update]
+  get "/accounts/:account_id/items/:id", to: "items#edit", defaults: { id: "latest" }, as: :account_item
   get "/missing", to: "items#missing", as: :missing
   root "items#index"
 end
@@ -162,7 +172,11 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
     assert_includes response.body, 'data-controller="frame-loader"'
     assert_includes response.body, "<p class=\"item-body\">Frame content</p>\n</turbo-frame>"
     assert_includes response.body, %(id="card_item_#{item.id}")
-    assert_equal '<meta name="turbo-visit-control" content="reload">', ActionView::ViewHelpers.turbo_page_requires_reload.to_s
+    assert_nil ActionView::ViewHelpers.turbo_page_requires_reload
+    assert_includes ActionView::ViewHelpers.content_for_get(:head).to_s, '<meta name="turbo-visit-control" content="reload">'
+    class_frame = ActionView::ViewHelpers.turbo_frame_tag(Item, src: item).to_s
+    assert_includes class_frame, 'id="new_item"'
+    assert_includes class_frame, %(src="/items/#{item.id}")
   end
 
   test "ActiveSupport::Logger kwargs and silence and Rails.logger.silence" do
@@ -195,8 +209,19 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
     assert_includes buf2.string, "tagged_kept"
 
     before_lvl = Rails.logger.level
-    Rails.logger.silence(::Logger::ERROR) do
-      assert_equal 3, Rails.logger.level
+    broadcast_buf = StringIO.new
+    broadcast_target = ActiveSupport::Logger.new(broadcast_buf, level: :info)
+    Rails.logger.broadcast_to(broadcast_target)
+    begin
+      Rails.logger.silence(::Logger::ERROR) do
+        assert_equal 3, Rails.logger.level
+        Rails.logger.info("broadcast_silenced_info")
+        Rails.logger.error("broadcast_kept_error")
+      end
+      refute_includes broadcast_buf.string, "broadcast_silenced_info"
+      assert_includes broadcast_buf.string, "broadcast_kept_error"
+    ensure
+      Rails.logger.stop_broadcasting_to(broadcast_target)
     end
     assert_equal before_lvl, Rails.logger.level
   end
@@ -207,6 +232,8 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "/items/#{item.id}/edit", RouteHelpers.edit_item_path(id: item)
     assert_equal "/items/9/edit", RouteHelpers.edit_item_path(9)
     assert_equal "/items/4/edit?tab=details", RouteHelpers.edit_item_path(id: 4, tab: "details")
+    assert_equal "/accounts/1/items/latest", RouteHelpers.account_item_path(1)
+    assert_equal "/accounts/1/items/7", RouteHelpers.account_item_path(account_id: 1, id: 7)
 
     assert_raises(ActionController::UrlGenerationError) do
       RouteHelpers.edit_item_path
@@ -251,6 +278,7 @@ class ItemsControllerTest < ActionDispatch::IntegrationTest
     assert_nil Item.description_of(:missing)
     assert_equal "Fallback description", Item.description_with_chain(:missing)
     assert_nil Item.description_with_missing_chain(:missing)
+    assert_equal "Leading nil fallback", Item.description_with_leading_nil(:missing)
 
     assert_equal [nil, "January", "February", "March"], Item.month_names_all
     assert_equal "January", Item.month_name(1)

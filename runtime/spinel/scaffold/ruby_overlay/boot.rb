@@ -484,18 +484,31 @@ if defined?(ActiveSupport::Logger)
         self.level = level
       end
 
+      def _rh_local_level_key
+        @__rh_local_level_key ||= :"__rh_as_logger_local_level_#{object_id}"
+      end
+
+      def _rh_coerce_level(value)
+        return value if value.is_a?(Integer)
+        idx = SEVERITY_NAMES.index(value.to_s.downcase)
+        raise ArgumentError, "invalid log level: #{value}" if idx.nil?
+        idx
+      end
+
+      def local_level
+        Thread.current[_rh_local_level_key]
+      end
+
+      def local_level=(value)
+        Thread.current[_rh_local_level_key] = value.nil? ? nil : _rh_coerce_level(value)
+      end
+
       def level
-        @level ||= ::Logger::DEBUG
+        local_level || (@level ||= ::Logger::DEBUG)
       end
 
       def level=(value)
-        if value.is_a?(Integer)
-          @level = value
-        else
-          idx = SEVERITY_NAMES.index(value.to_s.downcase)
-          raise ArgumentError, "invalid log level: #{value}" if idx.nil?
-          @level = idx
-        end
+        @level = _rh_coerce_level(value)
       end
 
       def debug?
@@ -519,11 +532,11 @@ if defined?(ActiveSupport::Logger)
       end
 
       def silence(temporary_level = ::Logger::ERROR)
-        previous = level
-        self.level = temporary_level
+        previous = local_level
+        self.local_level = temporary_level
         yield self
       ensure
-        @level = previous
+        Thread.current[_rh_local_level_key] = previous
       end
 
       def write_entry(severity, message)
@@ -693,7 +706,7 @@ if defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
           return super unless found.nil?
           return nil if default_opt.nil?
           default_opt.each do |entry|
-            return nil if entry.nil?
+            next if entry.nil?
             if entry.is_a?(Symbol)
               k = normalize_key(scope.empty? ? entry.to_s : scope + "." + entry.to_s)
               unless runtime_lookup(loc, k, count).nil?

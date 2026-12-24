@@ -1862,32 +1862,69 @@ if defined?(Rails::Logger)
         self
       end
 
+      def _rh_local_level_key
+        @__rh_local_level_key ||= :"__rh_rails_logger_local_level_#{object_id}"
+      end
+
+      def _rh_coerce_level(value)
+        return value if value.is_a?(Integer)
+        idx = Rails::Logger::SEVERITIES.index(value.to_s.downcase)
+        raise ArgumentError, "invalid log level: #{value}" if idx.nil?
+        idx
+      end
+
+      def local_level
+        Thread.current[_rh_local_level_key]
+      end
+
+      def local_level=(value)
+        Thread.current[_rh_local_level_key] = value.nil? ? nil : _rh_coerce_level(value)
+      end
+
+      def level
+        local_level || (@level || 0)
+      end
+
+      def _rh_target_accepts?(target, lvl, sev, silenced)
+        return false unless target.respond_to?(lvl)
+        base = target.respond_to?(:level) && target.level.is_a?(Integer) ? target.level : 0
+        threshold = silenced ? (base > silenced ? base : silenced) : base
+        threshold <= sev
+      end
+
+      def _rh_accepts?(lvl, sev)
+        silenced = local_level
+        self_threshold = silenced || (@level || 0)
+        return true if lvl != :debug && self_threshold <= sev
+        broadcasts.any? { |b| _rh_target_accepts?(b, lvl, sev, silenced) }
+      end
+
       def debug?
-        (@level || 0) <= 0
+        _rh_accepts?(:debug, 0)
       end
 
       def info?
-        (@level || 0) <= 1
+        _rh_accepts?(:info, 1)
       end
 
       def warn?
-        (@level || 0) <= 2
+        _rh_accepts?(:warn, 2)
       end
 
       def error?
-        (@level || 0) <= 3
+        _rh_accepts?(:error, 3)
       end
 
       def fatal?
-        (@level || 0) <= 4
+        _rh_accepts?(:fatal, 4)
       end
 
       def silence(temporary_level = 3)
-        previous = @level || 0
-        self.level = temporary_level
+        previous = local_level
+        self.local_level = temporary_level
         yield self
       ensure
-        @level = previous
+        Thread.current[_rh_local_level_key] = previous
       end
 
       { debug: 0, info: 1, warn: 2, error: 3, fatal: 4 }.each do |lvl, sev|
@@ -1895,10 +1932,10 @@ if defined?(Rails::Logger)
         next if method_defined?(orig)
         alias_method orig, lvl
         define_method(lvl) do |message = nil, &block|
-          self_accepts = lvl != :debug && (@level || 0) <= sev
-          targets = broadcasts.select do |b|
-            b.respond_to?(lvl) && (!b.respond_to?(:level) || !b.level.is_a?(Integer) || b.level <= sev)
-          end
+          silenced = local_level
+          self_threshold = silenced || (@level || 0)
+          self_accepts = lvl != :debug && self_threshold <= sev
+          targets = broadcasts.select { |b| _rh_target_accepts?(b, lvl, sev, silenced) }
           return nil unless self_accepts || !targets.empty?
           msg = message.nil? && block ? block.call : message
           __send__(orig, msg) if self_accepts

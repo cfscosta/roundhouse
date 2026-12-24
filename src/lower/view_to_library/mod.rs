@@ -4201,7 +4201,8 @@ fn reads_only_locals_inner(
         ExprNode::Case { scrutinee, arms } => {
             reads_only_locals_inner(scrutinee, locals, assigned)
                 && arms.iter().all(|arm| {
-                    arm.guard.as_ref().is_none_or(|g| reads_only_locals_inner(g, locals, assigned))
+                    pattern_reads_only_locals(&arm.pattern, locals, assigned)
+                        && arm.guard.as_ref().is_none_or(|g| reads_only_locals_inner(g, locals, assigned))
                         && reads_only_locals_inner(&arm.body, locals, assigned)
                 })
         }
@@ -4220,6 +4221,33 @@ fn reads_only_locals_inner(
             all
         }
         _ => false,
+    }
+}
+
+fn pattern_reads_only_locals(
+    pattern: &crate::expr::Pattern,
+    locals: &[Param],
+    assigned: &mut crate::det::HashSet<Symbol>,
+) -> bool {
+    match pattern {
+        crate::expr::Pattern::Wildcard | crate::expr::Pattern::Lit { .. } => true,
+        crate::expr::Pattern::Bind { name } => {
+            assigned.insert(name.clone());
+            true
+        }
+        crate::expr::Pattern::Array { elems, rest } => {
+            if !elems.iter().all(|p| pattern_reads_only_locals(p, locals, assigned)) {
+                return false;
+            }
+            if let Some(r) = rest {
+                assigned.insert(r.clone());
+            }
+            true
+        }
+        crate::expr::Pattern::Record { fields, .. } => {
+            fields.iter().all(|(_, p)| pattern_reads_only_locals(p, locals, assigned))
+        }
+        crate::expr::Pattern::Expr { expr } => reads_only_locals_inner(expr, locals, assigned),
     }
 }
 

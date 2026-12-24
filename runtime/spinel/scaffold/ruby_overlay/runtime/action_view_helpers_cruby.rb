@@ -414,26 +414,31 @@ module ActionView
     end
 
     def self.turbo_refreshes_with(method: :replace, scroll: :reset)
-      SafeString.new("#{turbo_refresh_method_tag(method)}\n#{turbo_refresh_scroll_tag(scroll)}")
+      content_for_set(:head, turbo_refresh_method_tag(method).to_s)
+      content_for_set(:head, turbo_refresh_scroll_tag(scroll).to_s)
+      nil
     end
 
     def self.turbo_page_requires_reload
-      SafeString.new('<meta name="turbo-visit-control" content="reload">')
+      content_for_set(:head, '<meta name="turbo-visit-control" content="reload">')
+      nil
     end
 
     def self.turbo_exempts_page_from_cache
-      SafeString.new('<meta name="turbo-cache-control" content="no-cache">')
+      content_for_set(:head, '<meta name="turbo-cache-control" content="no-cache">')
+      nil
     end
 
     def self.turbo_exempts_page_from_preview
-      SafeString.new('<meta name="turbo-cache-control" content="no-preview">')
+      content_for_set(:head, '<meta name="turbo-cache-control" content="no-preview">')
+      nil
     end
 
     def self.turbo_frame_tag(*ids, src: nil, target: nil, **attributes, &block)
       attrs = {}
       attributes.each { |k, v| attrs[k] = v }
       unless ids.empty?
-        id = if ids.first.respond_to?(:to_key)
+        id = if ids.first.is_a?(Class) || ids.first.respond_to?(:to_key)
           ids.length > 1 ? dom_id(ids[0], ids[1]) : dom_id(ids[0])
         else
           ids.map(&:to_s).join("_")
@@ -443,7 +448,12 @@ module ActionView
       end
       unless src.nil?
         attrs.delete("src")
-        attrs[:src] = src
+        resolved_src = if !src.is_a?(String) && (src.respond_to?(:to_model) || src.class.respond_to?(:table_name))
+          url_for(src)
+        else
+          src
+        end
+        attrs[:src] = resolved_src
       end
       unless target.nil?
         attrs.delete("target")
