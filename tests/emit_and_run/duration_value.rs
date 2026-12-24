@@ -23,3 +23,12 @@ puts "duration value passed"
     run.assert_passes();
     assert!(run.stdout.contains("duration value passed"), "{}", run.stdout);
 }
+
+/// `x + 1.year - 1.day` on a value of no known type becomes calls of the runtime's own `add` and `sub`.
+#[test]
+fn a_duration_moves_a_value_of_no_known_type() {
+    super::emit_and_run::real_blog()
+        .write("app/models/span.rb", "class Span\n  def self.last_day(from)\n    from + 1.year - 1.day\n  end\n\n  def self.last_time(from)\n    Time.at(from.to_i).utc + 1.month - 1.day\n  end\nend\n")
+        .run_ruby("raise Span.last_day(Date.new(2020, 1, 1)).to_s unless Span.last_day(Date.new(2020, 1, 1)).to_s == \"2020-12-31\"\nraise Span.last_time(0).to_s unless Span.last_time(0).to_i == 30 * 86400\n")
+        .assert_passes();
+}
