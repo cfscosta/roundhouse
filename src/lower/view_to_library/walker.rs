@@ -3131,7 +3131,8 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         Some(ExprNode::Send { recv: None, method, args, block: None, .. }) if method.as_str() == "tag" && args.is_empty() && !ctx.is_local("tag"));
     let name = if builder { "tag" } else { method.as_str() };
     let form = matches!(method.as_str(), "button" | "label")
-        && matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::Var { name, .. }) if ctx.form_records.iter().any(|b| b.form_param == name.as_str() && !b.overridden.contains(method.as_str())));
+        && recv.as_ref().and_then(|r| super::form_with::form_param_ref_name(r))
+            .is_some_and(|name| ctx.form_records.iter().any(|b| b.form_param == name && !b.overridden.contains(method.as_str())));
     let helper = builder || form || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to");
     if !helper || !form && ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
         return None;
@@ -3151,12 +3152,19 @@ fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         ExprNode::Seq { exprs } => exprs.last_mut()?,
         _ => body,
     };
+    // Not a jump, which has no value to show: `(next "x").to_s` does not parse.
+    if matches!(&*last.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. }) {
+        return None;
+    }
     let span = last.span;
     let content = std::mem::replace(last, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
     // `capture` keeps a String only: `tag.p { 5 }` is an empty paragraph.
-    let no_text = matches!(&*content.node, ExprNode::Lit { value } if !matches!(value, Literal::Str { .. }))
-        || matches!(&content.ty, Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool | crate::ty::Ty::Sym | crate::ty::Ty::Nil));
-    let content = if no_text { Expr::new(span, ExprNode::Lit { value: Literal::Str { value: String::new() } }) } else { content };
+    let literal = matches!(&*content.node, ExprNode::Lit { value } if !matches!(value, Literal::Str { .. }));
+    let no_text = literal || matches!(&content.ty, Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool | crate::ty::Ty::Sym | crate::ty::Ty::Nil));
+    if no_text {
+        *last.node = ExprNode::Seq { exprs: if literal { vec![] } else { vec![content] } };
+        return Some(out);
+    }
     let buf = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
     let text = Expr::new(
         span,

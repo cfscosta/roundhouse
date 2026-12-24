@@ -142,6 +142,14 @@ pub(crate) fn push_nested_attr(parts: &mut Vec<InterpPart>, key: &str, value: &E
 }
 
 fn push_attr_by(parts: &mut Vec<InterpPart>, key: &str, value: &Expr, at_run_time: &str) {
+    // A String has no `html_safe` on Spinel, where the mark is `raw`'s.
+    let marked = match &*value.node {
+        ExprNode::Send { recv: Some(text), method, args, block: None, .. } if method.as_str() == "html_safe" && args.is_empty() => {
+            Some(view_helpers_call("raw", vec![text.clone()]))
+        }
+        _ => None,
+    };
+    let value = marked.as_ref().unwrap_or(value);
     let open = InterpPart::Text { value: format!(" {key}=\"") };
     let escaped = InterpPart::Expr {
         expr: view_helpers_call("html_escape", vec![lit_str_coerce(value.clone())]),

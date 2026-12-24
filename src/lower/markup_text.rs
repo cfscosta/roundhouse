@@ -463,6 +463,34 @@ impl<'a> Body<'a> {
         self.tags(e);
     }
 
+    /// Marks a shown value that answers markup on some path, its text escaped, and says whether it did.
+    fn mark_shown(&mut self, shown: &mut Expr) -> bool {
+        let chooses = matches!(&*unwrapped(shown).node, ExprNode::BoolOp { .. });
+        let picks = chooses || matches!(&*unwrapped(shown).node, ExprNode::If { .. });
+        let joins = matches!(&*unwrapped(shown).node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "safe_join");
+        let marks = (picks
+            && match self.kind(shown) {
+                Kind::Mixed => true,
+                // The walker writes an `if` whose every path is a tag itself, but not one an app helper answers.
+                Kind::Markup => chooses || self.calls_markup_helper(shown),
+                _ => false,
+            })
+            || (joins && self.app_helper(&Symbol::from("safe_join")).is_none());
+        if marks {
+            self.flow(shown, false);
+            text_or_markup(shown, |e| self.kind(e));
+            self.escape(shown);
+            raw_marks(shown);
+            let span = shown.span;
+            let inner = std::mem::replace(shown, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+            *shown = Expr::new(
+                span,
+                ExprNode::Send { recv: None, method: Symbol::from("raw"), args: vec![inner], block: None, parenthesized: true },
+            );
+        }
+        marks
+    }
+
     fn tags(&mut self, e: &mut Expr) {
         if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &mut *e.node
             && name.as_str() == "_buf"
@@ -474,17 +502,26 @@ impl<'a> Body<'a> {
                 ExprNode::Send { recv: Some(inner), method, args, block: None, .. } if method.as_str() == "to_s" && args.is_empty() => inner,
                 _ => shown,
             };
-            let picks = matches!(&*unwrapped(shown).node, ExprNode::If { .. } | ExprNode::BoolOp { .. });
-            let joins = matches!(&*unwrapped(shown).node, ExprNode::Send { recv: None, method, .. } if method.as_str() == "safe_join");
-            if (picks && self.calls_markup_helper(shown) && matches!(self.kind(shown), Kind::Markup | Kind::Mixed)) || (joins && self.app_helper(&Symbol::from("safe_join")).is_none()) {
-                self.flow(shown, false);
-                self.escape(shown);
-                let span = shown.span;
-                let inner = std::mem::replace(shown, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
-                *shown = Expr::new(
-                    span,
-                    ExprNode::Send { recv: None, method: Symbol::from("raw"), args: vec![inner], block: None, parenthesized: true },
-                );
+            if self.mark_shown(shown) {
+                return;
+            }
+        }
+        // A tag helper's block that answers its content shows it as a tag would.
+        if let ExprNode::Send { recv, method, block: Some(block), .. } = &mut *e.node
+            && let ExprNode::Lambda { body, .. } = &mut *block.node
+            && !writes_template(body)
+            && match recv.as_ref().map(|r| &*r.node) {
+                None => matches!(method.as_str(), "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to"),
+                Some(ExprNode::Send { recv: None, method, args, .. }) => method.as_str() == "tag" && args.is_empty(),
+                Some(ExprNode::Var { .. }) => matches!(method.as_str(), "button" | "label"),
+                _ => false,
+            }
+        {
+            let shown = match &mut *body.node {
+                ExprNode::Seq { exprs } => exprs.last_mut(),
+                _ => Some(body),
+            };
+            if shown.is_some_and(|shown| self.mark_shown(shown)) {
                 return;
             }
         }
@@ -561,6 +598,9 @@ impl<'a> Body<'a> {
                 return self.answered(&module, method, args);
             }
         }
+        if self.tag_builder(recv) {
+            return Kind::Markup;
+        }
         if is_view_context(recv) {
             return match self.app.helper_method_index.get(method) {
                 Some(owner) => self.answered(owner, method, args),
@@ -588,6 +628,12 @@ impl<'a> Body<'a> {
             }
             _ => Kind::Text,
         }
+    }
+
+    /// The bare `tag` of `tag.div`.
+    fn tag_builder(&self, recv: &Expr) -> bool {
+        matches!(&*recv.node, ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "tag" && args.is_empty())
+            && self.app_helper(&Symbol::from("tag")).is_none()
     }
 
     /// The helper module a bare call reaches: its own before another's.
@@ -766,6 +812,42 @@ fn writable(e: &mut Expr) {
         && matches!(&*literal.node, ExprNode::Lit { value: Literal::Str { .. } })
     {
         literal.set_hint(Some(crate::expr::IrHint::MutableStringLiteral));
+    }
+}
+
+/// `title.presence || tag.i("none")` as `title.presence ? title.presence : tag.i("none")`, whose text can be escaped alone.
+/// Only for a value read without arguments or a block, as it is read twice.
+fn text_or_markup(e: &mut Expr, kind: impl Fn(&Expr) -> Kind) {
+    fn plain_read(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Var { .. } | ExprNode::Ivar { .. } => true,
+            ExprNode::Send { recv: Some(recv), args, block: None, .. } => args.is_empty() && plain_read(recv),
+            _ => false,
+        }
+    }
+    let e = match &mut *e.node {
+        ExprNode::Seq { exprs } if exprs.len() == 1 => &mut exprs[0],
+        _ => e,
+    };
+    if let ExprNode::BoolOp { op: BoolOpKind::Or, left, right, .. } = &*e.node
+        && !matches!(kind(left), Kind::Markup | Kind::Empty | Kind::Mixed)
+        && kind(right) == Kind::Markup
+        && plain_read(left)
+    {
+        let chosen = ExprNode::If { cond: left.clone(), then_branch: left.clone(), else_branch: right.clone() };
+        *e.node = chosen;
+    }
+}
+
+/// `x.html_safe` as `raw(x)`: a String has no `html_safe` on Spinel.
+fn raw_marks(e: &mut Expr) {
+    e.node.for_each_child_mut(&mut |c| raw_marks(c));
+    if let ExprNode::Send { recv: recv @ Some(_), method, args, block: None, .. } = &mut *e.node
+        && method.as_str() == "html_safe"
+        && args.is_empty()
+    {
+        args.extend(recv.take());
+        *method = Symbol::from("raw");
     }
 }
 

@@ -55,11 +55,18 @@ const VIEW: &str = r##"[0]<%= tag.div data: { c: [1, 2] } %>
 [42]<%= tag.p { @article.title.length } %>
 [43]<%= tag.p { "5" } %>
 [44]<%= link_to("/", { class: "c" }) { "<i>" } %>
+[45]<%= tag.p(data: { q: "\" onclick=\"x".html_safe }) { "q" } %>
+[46]<%= @article.title == "q" ? "<z>" : link_to("a", "/") %>
+[47]<%= @article.title.presence || tag.i("none") %>
+[48]<%= @article.title && tag.i("n") %>
+[49]<%= @article.title == "q" ? "<z>" : "<b>".html_safe %>
+[50]<%= tag.p { (@article.title = "z").size } %>
+[51]<%= tag.p { @article.title } %>
 <%= form_with(url: "/x") do |f| %>
-[45]<%= f.button(type: "button") { "<x>" } %>
-[46]<%= f.label(:title, class: "k") { "<L>" } %>
-[47]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
-[48]<%= f.text_field :q, data: { optional: nil, off: false }, aria: { label: nil } %>
+[52]<%= f.button(type: "button") { "<x>" } %>
+[53]<%= f.label(:title, class: "k") { "<L>" } %>
+[54]<%= f.text_field :q, data: { a: [1], b: { c: 1 } } %>
+[55]<%= f.text_field :q, data: { optional: nil, off: false }, aria: { label: nil } %>
 <% end %>
 "##;
 
@@ -109,10 +116,17 @@ x</textarea>
 [42]<p></p>
 [43]<p>5</p>
 [44]<a class="c" href="/">&lt;i&gt;</a>
-[45]<button name="button" type="button">&lt;x&gt;</button>
-[46]<label class="k" for="title">&lt;L&gt;</label>
-[47]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
-[48]<input data-off="false" type="text" name="q" id="q" />
+[45]<p data-q="&quot; onclick=&quot;x">q</p>
+[46]<a href="/">a</a>
+[47]&lt;i&gt;abc&lt;/i&gt;
+[48]<i>n</i>
+[49]<b>
+[50]<p></p>
+[51]<p>z</p>
+[52]<button name="button" type="button">&lt;x&gt;</button>
+[53]<label class="k" for="title">&lt;L&gt;</label>
+[54]<input data-a="[1]" data-b="{&quot;c&quot;:1}" type="text" name="q" id="q" />
+[55]<input data-off="false" type="text" name="q" id="q" />
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -125,7 +139,7 @@ pub fn app() -> emit_and_run::Overlay {
 pub fn script() -> String {
     format!(
         "page = Views::DataAttributes.show(Article.new(title: \"<i>abc</i>\", body: \"A body long enough.\"))\nwant = {WANT:?}\n\
-         page = page[0...page.index(\"<form\")] + page[page.index(\"[45]\")...page.index(\"</form>\")]\n\
+         page = page[0...page.index(\"<form\")] + page[page.index(\"[52]\")...page.index(\"</form>\")]\n\
          page.lines.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }}\n\
          raise \"size\" unless page.lines.size == want.lines.size\nputs \"data attributes passed\"\n"
     )
