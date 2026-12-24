@@ -551,11 +551,7 @@ module Db
     # Any exec is (per the Db contract) DDL or a write — Rails
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
-    Fiber[:rh_qc_gen] = qc_generation + 1
-    # The slot, not `own_qcache`: a write made by a fiber or a thread the
-    # request started still empties the cache the request reads through.
-    qcache = Fiber[:rh_qcache]
-    qcache.clear unless qcache.nil?
+    empty_query_cache
     word = sql.strip.split(" ", 2).first.to_s.upcase
     reserve_txn_connection if word == "BEGIN" && !in_lease?
     conn = current_dbh
@@ -577,6 +573,8 @@ module Db
     rescue Java::JavaSql::SQLException => e
       Db.raise_statement_error(e.message, e.message.include?("SQLITE_BUSY"))
     ensure
+      # Again: another thread sharing the cache can read the old rows while the write runs.
+      empty_query_cache
       st.close
       release_txn_pin_if_idle(conn)
     end
@@ -594,10 +592,7 @@ module Db
     end
     record_query(sql)
     complete_before_write(sql)
-    Fiber[:rh_qc_gen] = qc_generation + 1
-    # The slot, as in `exec`.
-    qcache = Fiber[:rh_qcache]
-    qcache.clear unless qcache.nil?
+    empty_query_cache
     rows = []
     names = []
     st = current_dbh.raw.create_statement
@@ -618,6 +613,8 @@ module Db
     rescue Java::JavaSql::SQLException => e
       Db.raise_statement_error(e.message, e.message.include?("SQLITE_BUSY"))
     ensure
+      # Again: another thread sharing the cache can read the old rows while the write runs.
+      empty_query_cache
       st.close
     end
     handle = Stmt.new(nil, false)
@@ -899,6 +896,8 @@ module Db
     # (`release_open_statements`).
     Fiber[:rh_qcache_owner] = Fiber.current
     Fiber[:rh_qcache] = {}
+    # Shared, not an integer in the slot: a child thread copies the slot, and its write must reach this fiber's captures.
+    Fiber[:rh_qc_gen] = [Object.new]
   end
 
   # This fiber's query cache, or nil. Fiber storage is copied into a
@@ -954,9 +953,7 @@ module Db
       # A ROLLBACK runs even when a completion fails, as through `Db.write`.
       complete_before_write(sql.to_s.sub(QC_LEADING_TRIVIA, ""))
     end
-    Fiber[:rh_qc_gen] = qc_generation + 1
-    qcache = Fiber[:rh_qcache]
-    qcache.clear unless qcache.nil?
+    empty_query_cache
     nil
   end
 
@@ -965,12 +962,21 @@ module Db
   ensure
     # Off even when a completion raised, as the Spinel shim's `qc_end`.
     Fiber[:rh_qcache] = nil
+    Fiber[:rh_qc_gen] = nil
   end
 
-  # Writes this fiber has made, for `finalize` to tell a capture a write
-  # crossed.
   def self.qc_generation
-    Fiber[:rh_qc_gen] || 0
+    gen = Fiber[:rh_qc_gen]
+    gen.nil? ? nil : gen[0]
+  end
+
+  # The slots, not `own_qcache`: a write by a fiber or thread the request started must reach the request's cache too.
+  def self.empty_query_cache
+    gen = Fiber[:rh_qc_gen]
+    # A new object, not a count: two threads adding to one count can lose a write.
+    gen[0] = Object.new unless gen.nil?
+    qcache = Fiber[:rh_qcache]
+    qcache.clear unless qcache.nil?
   end
 
   # A replay handle over a cached result. One whose result is partial (the
@@ -1219,7 +1225,7 @@ module Db
       key = c[:key] || stmt.sql
       # A capture a write crossed holds rows from both sides of it; Rails'
       # cache never sees those, so it is not published.
-      if !c[:names].nil? && !qcache.nil? && !qcache.key?(key) && c[:gen] == qc_generation
+      if !c[:names].nil? && !qcache.nil? && !qcache.key?(key) && c[:gen].equal?(qc_generation)
         qcache[key] = c
       end
     end

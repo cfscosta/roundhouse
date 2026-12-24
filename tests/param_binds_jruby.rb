@@ -88,6 +88,51 @@ begin
   expect_text("a thread the request started reads the row as it is now", "new", started_inside.value)
   puts "jruby: a thread a request starts does not read the request's query cache"
 
+  # A child thread's write stops the parent's open capture from being published (#2490).
+  Db.with_connection do
+    Db.query_cache_begin
+    begin
+      body_sql = "SELECT body FROM cache_owner_rows WHERE id = 1"
+      {
+        "exec" => ->(v) { Db.exec("UPDATE cache_owner_rows SET body = '#{v}' WHERE id = 1") },
+        "exec_returning" => ->(v) { Db.finalize(Db.exec_returning("UPDATE cache_owner_rows SET body = '#{v}' WHERE id = 1 RETURNING id")) },
+      }.each do |name, write|
+        open = Db.prepare(body_sql)
+        nil while Db.step?(open)
+        Thread.new { Db.with_connection { write.call(name) } }.join
+        Db.finalize(open)
+        expect_text("a capture a child thread's #{name} crossed", name, read_body.call)
+
+        running = Queue.new
+        finish = Queue.new
+        writer = Thread.new do
+          Db.with_connection do
+            conn = Db.current_dbh
+            raw = conn.raw
+            conn.define_singleton_method(:raw) do
+              running << true
+              finish.pop
+              raw
+            end
+            begin
+              write.call("late #{name}")
+            ensure
+              conn.singleton_class.send(:remove_method, :raw)
+            end
+          end
+        end
+        raise "the child's write did not start" if running.pop(timeout: 10).nil?
+        expect_text("a read beside the child's running #{name}", name, read_body.call)
+        finish << true
+        writer.join
+        expect_text("the same read once that #{name} is done", "late #{name}", read_body.call)
+      end
+    ensure
+      Db.query_cache_end
+    end
+  end
+  puts "jruby: a child thread's write stops the parent's open capture"
+
   # The same copy carries the transaction state. A thread started
   # inside a request's transaction leases a connection of its own with
   # nothing open on it: it is in no transaction, and what it enlists is
