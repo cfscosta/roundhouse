@@ -3037,8 +3037,125 @@ pub(super) fn push_dependent_destroy(
     methods: &mut Vec<MethodDef>,
     model: &Model,
     through_joins: &ThroughJoins,
+    runtime_relation: super::RuntimeRelation,
 ) {
     let mut stmts: Vec<Expr> = Vec::new();
+    let has_many_non_empty = |name: &Symbol| -> Expr {
+        let reader = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: None,
+                method: name.clone(),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        match runtime_relation {
+            super::RuntimeRelation::Present => Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(reader),
+                    method: Symbol::from("exists?"),
+                    args: Vec::new(),
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+            super::RuntimeRelation::Absent => Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Send {
+                            recv: Some(reader),
+                            method: Symbol::from("length"),
+                            args: Vec::new(),
+                            block: None,
+                            parenthesized: false,
+                        },
+                    )),
+                    method: Symbol::from(">"),
+                    args: vec![Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lit { value: Literal::Int { value: 0 } },
+                    )],
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+        }
+    };
+    let restrict_exception_stmt = |name: &Symbol| -> Expr {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("raise"),
+                args: vec![
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Const {
+                            path: vec![
+                                Symbol::from("ActiveRecord"),
+                                Symbol::from("DeleteRestrictionError"),
+                            ],
+                        },
+                    ),
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lit {
+                            value: Literal::Str {
+                                value: format!("Cannot delete record because of dependent {}", name.as_str()),
+                            },
+                        },
+                    ),
+                ],
+                block: None,
+                parenthesized: true,
+            },
+        )
+    };
+    let restrict_error_stmt = |name: &Symbol, kind: &str| -> Expr {
+        let human = name.as_str().replace('_', " ");
+        let add_error = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("_restrict_dependent_destroy_error"),
+                args: vec![
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lit { value: Literal::Str { value: name.as_str().to_string() } },
+                    ),
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lit { value: Literal::Str { value: kind.to_string() } },
+                    ),
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Lit { value: Literal::Str { value: human } },
+                    ),
+                ],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let abort = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("throw"),
+                args: vec![Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from("abort") } },
+                )],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        seq(vec![add_error, abort])
+    };
 
     for (span, assoc) in model.spanned_associations() {
         if let Some(mut statement) = dependent_rows_statement(model, assoc) {
@@ -3047,6 +3164,33 @@ pub(super) fn push_dependent_destroy(
             continue;
         }
         if let Association::HasMany { name, dependent, through, .. } = assoc {
+            if matches!(dependent, Dependent::RestrictWithException | Dependent::RestrictWithError) {
+                if through.is_some() {
+                    let has_reader = model_defines_instance_method(model, name)
+                        || methods.iter().any(|m| {
+                            m.name == *name && m.receiver == MethodReceiver::Instance
+                        });
+                    if !has_reader {
+                        continue;
+                    }
+                }
+                let then_branch = if matches!(dependent, Dependent::RestrictWithException) {
+                    restrict_exception_stmt(name)
+                } else {
+                    restrict_error_stmt(name, "has_many")
+                };
+                let mut check = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: has_many_non_empty(name),
+                        then_branch,
+                        else_branch: nil_lit(),
+                    },
+                );
+                check.inherit_span(span);
+                stmts.push(check);
+                continue;
+            }
             if matches!(dependent, Dependent::Destroy) {
                 if through.is_some() {
                     // A refused through association has no reader. Cascading
@@ -3123,6 +3267,34 @@ pub(super) fn push_dependent_destroy(
                 stmts.push(cascade);
             }
         } else if let Association::HasOne { name, dependent, .. } = assoc {
+            if matches!(dependent, Dependent::RestrictWithException | Dependent::RestrictWithError) {
+                let reader = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Send {
+                        recv: None,
+                        method: name.clone(),
+                        args: Vec::new(),
+                        block: None,
+                        parenthesized: false,
+                    },
+                );
+                let then_branch = if matches!(dependent, Dependent::RestrictWithException) {
+                    restrict_exception_stmt(name)
+                } else {
+                    restrict_error_stmt(name, "has_one")
+                };
+                let mut check = Expr::new(
+                    Span::synthetic(),
+                    ExprNode::If {
+                        cond: reader,
+                        then_branch,
+                        else_branch: nil_lit(),
+                    },
+                );
+                check.inherit_span(span);
+                stmts.push(check);
+                continue;
+            }
             if matches!(dependent, Dependent::Destroy) {
                 let reader = Expr::new(
                     Span::synthetic(),

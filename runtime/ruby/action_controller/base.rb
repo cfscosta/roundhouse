@@ -1262,6 +1262,13 @@ module ActionController
       nil
     end
 
+    # Rails' `no_store` (actionpack 8.1.4): marks the response
+    # `Cache-Control: no-store`.
+    def no_store
+      @cache_control.no_store = true
+      nil
+    end
+
     def set_header(name, value)
       @headers[name] = value
       value

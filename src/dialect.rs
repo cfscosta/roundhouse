@@ -753,7 +753,8 @@ pub enum Dependent {
     Delete,
     DeleteAll,
     Nullify,
-    Restrict,
+    RestrictWithException,
+    RestrictWithError,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

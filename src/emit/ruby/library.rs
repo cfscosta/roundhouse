@@ -16070,6 +16070,7 @@ fn emit_library_class_decl_inner(
                 }
                 writeln!(s, "{body_pad}end").unwrap();
                 // `X::NAME = …` below the factory: in its block, a bare write would be the owner's.
+                below_constants.sort_by_key(|(_, value)| value.span.start);
                 for (name, value) in below_constants {
                     writeln!(s, "{body_pad}{}::{} = {}", cname.as_str(), name.as_str(), super::emit_expr(value).trim_end()).unwrap();
                 }

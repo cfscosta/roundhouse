@@ -716,6 +716,50 @@ module ActiveRecord
       @destroyed = false
     end
 
+    # Accept arbitrary forwarded arguments (`def create_or_update(...); super; end`)
+    # from concerns and subclasses overriding Rails' `ActiveRecord::Persistence#create_or_update`.
+    def create_or_update(*, **, &)
+      save_after_validation
+    end
+
+    def _restrict_dependent_destroy_error(assoc_name, kind, human_record)
+      record_label = nil
+      if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
+        loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
+        scope = self.class.respond_to?(:i18n_scope) ? self.class.i18n_scope.to_s : "activerecord"
+        klass = self.class
+        while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
+          mk = if klass.respond_to?(:model_name) && klass.model_name.respond_to?(:i18n_key)
+            klass.model_name.i18n_key.to_s
+          elsif klass.name
+            klass.name.to_s.gsub("::", "/").gsub(/([A-Z\d]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
+          end
+          if mk
+            found = ::I18n.runtime_lookup(loc, "#{scope}.attributes.#{mk}.#{assoc_name}", nil)
+            unless found.nil?
+              record_label = found.to_s.downcase
+              break
+            end
+          end
+          break unless klass.respond_to?(:superclass)
+          klass = klass.superclass
+        end
+        if record_label.nil?
+          found = ::I18n.runtime_lookup(loc, "attributes.#{assoc_name}", nil)
+          record_label = found.to_s.downcase unless found.nil?
+        end
+      end
+      if record_label.nil?
+        record_label = if self.class.respond_to?(:human_attribute_name)
+          self.class.human_attribute_name(assoc_name).downcase
+        else
+          human_record
+        end
+      end
+      errors.add(:base, :"restrict_dependent_destroy.#{kind}", record: record_label)
+      nil
+    end
+
     NO_ATTRIBUTE_API_NAMES = [].freeze
 
     # The shared body (base.rb) builds this empty list at each ask, and a chain on an association asks

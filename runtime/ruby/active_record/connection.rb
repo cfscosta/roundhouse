@@ -2694,7 +2694,7 @@ module ActiveRecord
           # Ahead of valid?, as base.rb's save explains.
           _autosave_belongs_to
           ok = validate ? (context.nil? ? valid? : valid?(context)) : true
-          status = ok ? save_after_validation : false
+          status = ok ? create_or_update : false
         rescue ActiveRecord::RecordInvalid
           # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
           # after the owner's), rolled back. Not one an after_commit raises: the transaction has committed by then.
@@ -2703,6 +2703,13 @@ module ActiveRecord
         raise ActiveRecord::Rollback unless status
       end
       status
+    end
+
+    # Rails' persistence hook inside `save`'s transaction so models and
+    # concerns overriding `def create_or_update(...)` (e.g. rescuing
+    # `ActiveRecord::RecordNotUnique`) intercept inserts and updates.
+    def create_or_update
+      save_after_validation
     end
 
     # base.rb's body, frozen as Rails answers `errors.full_messages_for`, empty or not.

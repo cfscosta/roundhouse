@@ -2093,7 +2093,7 @@ fn build_methods_with_finder_inputs(
         .unwrap_or_else(|| Symbol::from("id"));
     push_validate_method(&mut methods, model, errors_readers, runtime_relation, &primary_key, schema.tables.get(&model.table.0), schema);
     push_association_methods(&mut methods, model, models, &through_joins, runtime_relation, schema.tables.get(&model.table.0));
-    push_dependent_destroy(&mut methods, model, &through_joins);
+    push_dependent_destroy(&mut methods, model, &through_joins, runtime_relation);
     push_unknown_marker_methods(&mut methods, model);
     push_attr_accessor_methods(&mut methods, model);
     // AFTER the accessors: the constructor assigns exactly what they
