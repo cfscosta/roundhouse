@@ -22462,6 +22462,8 @@ mod validates_rule_gaps;
 
 #[path = "emit_and_run/render_partial_block.rs"]
 mod render_partial_block;
+#[path = "emit_and_run/partial_request_local.rs"]
+mod partial_request_local;
 
 #[path = "emit_and_run/python_route_format.rs"]
 mod python_route_format;
