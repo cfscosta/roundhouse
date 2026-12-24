@@ -92,7 +92,7 @@ fn accessors_render_over_the_serialized_column() {
     // where the schema says boolean, exactly as for typed_store.
     assert!(
         src.contains(
-            r#"SchematizedJson.write_boolean(@settings, "restrict_room_creation_to_administrators", value.to_s != "0" && value.to_s != "" && value.to_s != "false")"#
+            r#"SchematizedJson.write_boolean(@settings, "restrict_room_creation_to_administrators", value.to_s != "0".freeze && value.to_s != "".freeze && value.to_s != "false".freeze)"#
         ),
         "boolean writer casts rather than storing the form value verbatim:\n{src}"
     );

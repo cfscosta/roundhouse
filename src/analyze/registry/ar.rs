@@ -126,7 +126,7 @@ fn register_record_key_surface(classes: &mut HashMap<ClassId, ClassInfo>) {
 
 /// `Paperclip::Attachment`, for an app with a `has_attached_file`: the surface the shipped runtime declares, so a call
 /// beyond it (`reprocess!`) is an error.
-pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>, stores: bool) {
+pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, ClassInfo>, stores: bool, bucket: bool) {
     const RBS: &str = include_str!("../../../runtime/gems/paperclip/paperclip.rbs");
     let Ok(parsed) = crate::rbs::parse_app_signatures(RBS) else { return };
     // What a written validation asks of the module itself.
@@ -148,13 +148,27 @@ pub(in crate::analyze) fn register_paperclip(classes: &mut HashMap<ClassId, Clas
     for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && !matches!(m.as_str(), "defaults" | "defaults=")) {
         cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
     }
-    // Shipped only with an attachment whose files are kept here, so a call without one stays an error.
-    if stores
-        && let Ok(parsed) = crate::rbs::parse_app_signatures(include_str!("../../../runtime/gems/paperclip/storing.rbs"))
-        && let Some(methods) = parsed.get(&ClassId(Symbol::from("Paperclip::Attachment")))
-    {
-        for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_')) {
-            cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+    // Each half is shipped only with an attachment it keeps, so a call without one stays an error.
+    let mut halves = Vec::new();
+    if stores {
+        halves.push(include_str!("../../../runtime/gems/paperclip/storing.rbs"));
+    }
+    if bucket {
+        halves.push(include_str!("../../../runtime/gems/paperclip/s3.rbs"));
+    }
+    for half in halves {
+        let Ok(parsed) = crate::rbs::parse_app_signatures(half) else { continue };
+        for name in ["Attachment", "IoAdapters", "Source"] {
+            let id = ClassId(Symbol::from(format!("Paperclip::{name}")));
+            let Some(methods) = parsed.get(&id) else { continue };
+            let cls = classes.entry(id).or_default();
+            for (m, ty) in methods.iter().filter(|(m, _)| !m.as_str().starts_with('_') && m.as_str() != "initialize") {
+                cls.instance_methods.entry(m.clone()).or_insert_with(|| ty.clone());
+            }
+        }
+        let module = ClassId(Symbol::from("Paperclip"));
+        if let Some(ty) = parsed.get(&module).and_then(|methods| methods.get(&Symbol::from("io_adapters"))) {
+            classes.entry(module).or_default().class_methods.entry(Symbol::from("io_adapters")).or_insert_with(|| ty.clone());
         }
     }
 }

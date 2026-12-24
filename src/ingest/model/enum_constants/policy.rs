@@ -11,6 +11,11 @@ impl EnumConstants {
             &self.taint_derived,
         );
         super::super::ConstTaint::close_aliases(
+            &mut self.boot_taint,
+            &self.taint_aliases,
+            &self.taint_derived,
+        );
+        super::super::ConstTaint::close_aliases(
             &mut self.foreign_key_taint,
             &self.taint_aliases,
             &self.taint_derived,

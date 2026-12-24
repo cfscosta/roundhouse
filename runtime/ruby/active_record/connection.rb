@@ -736,6 +736,7 @@ module ActiveRecord
     end
 
     def create_or_find_by(conditions, &block)
+      refuse_unsaved_owner
       created = build(conditions)
       begin
         model.transaction(requires_new: true) do
@@ -750,6 +751,7 @@ module ActiveRecord
     end
 
     def create_or_find_by!(conditions, &block)
+      refuse_unsaved_owner
       created = build(conditions)
       begin
         model.transaction(requires_new: true) do

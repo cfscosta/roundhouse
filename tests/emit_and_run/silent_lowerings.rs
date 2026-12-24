@@ -27,24 +27,23 @@ fn schema(tables: &str) -> String {
     format!("ActiveRecord::Schema.define do\n{tables}end\n")
 }
 
-/// `sum(:col)` on a collection association read sums each record's
-/// column in Ruby: a writer stages an unsaved owner's records as a plain
-/// Array, where `Array#sum(:score)` would add to the Symbol. (On a plain
-/// Array Rails raises that NoMethodError too, so only an association
-/// read is rewritten.)
+/// `sum(:col)` on a has_many is SQL whatever the list holds, as in Rails:
+/// the records of an unsaved owner count for nothing, and one built on a
+/// saved owner is not among the rows.
 #[test]
-fn symbol_sum_totals_each_record_once_in_order() {
+fn symbol_sum_of_a_has_many_is_the_tables() {
     let run = app()
         .write(
             "db/schema.rb",
             &schema(
-                "  create_table \"articles\", force: :cascade do |t|\n    t.integer \"score\", default: 0, null: false\n  end\n  create_table \"comments\", force: :cascade do |t|\n    t.integer \"article_id\"\n    t.integer \"score\", default: 0, null: false\n  end\n",
+                "  create_table \"articles\", force: :cascade do |t|\n    t.integer \"score\", default: 0, null: false\n  end\n  create_table \"comments\", force: :cascade do |t|\n    t.integer \"article_id\"\n    t.integer \"score\", default: 0, null: false\n  end\n  create_table \"notes\", force: :cascade do |t|\n    t.string \"subject_type\"\n    t.integer \"subject_id\"\n    t.integer \"score\", default: 0, null: false\n  end\n",
             ),
         )
         .write(
             "app/models/article.rb",
             r#"class Article < ApplicationRecord
   has_many :comments
+  has_many :notes, as: :subject
 
   def stage_pair
     self.comments = [Comment.new(score: 2), Comment.new(score: 3)]
@@ -53,21 +52,96 @@ fn symbol_sum_totals_each_record_once_in_order() {
   def scored_total
     comments.sum(:score)
   end
+
+  def other_totals
+    [self.comments.sum(:score), comments.sum("score"), notes.sum(:score)]
+  end
 end
 "#,
         )
+        .write("app/models/note.rb", "class Note < ApplicationRecord\n  belongs_to :subject, polymorphic: true\nend\n")
         .write("app/models/comment.rb", "class Comment < ApplicationRecord\n  belongs_to :article\nend\n")
         .run_ruby(
             r#"
 article = Article.new(score: 0)
 article.stage_pair
 total = article.scored_total
-raise "staged sum #{total.inspect}" unless total == 5
+raise "staged sum #{total.inspect}" unless total.eql?(0)
+raise "staged sums #{article.other_totals.inspect}" unless article.other_totals.eql?([0, 0, 0])
+saved = Article.create!(score: 0)
+Comment.create!(article_id: saved.id, score: 10)
+Comment.create!(article_id: Article.create!(score: 0).id, score: 100)
+saved.comments.build(score: 7)
+total = saved.scored_total
+raise "sum beside a built record #{total.inspect}" unless total.eql?(10)
+Note.create!(subject: saved, score: 20)
+loaded = Article.includes(:comments, :notes).find(saved.id)
+Note.create!(subject: saved, score: 1)
+Comment.create!(article_id: saved.id, score: 1)
+total = loaded.scored_total
+raise "sum of a loaded list #{total.inspect}" unless total.eql?(11)
+raise "sums of loaded lists #{loaded.other_totals.inspect}" unless loaded.other_totals.eql?([11, 11, 21])
 puts "symbol sum passed"
 "#,
         );
     run.assert_passes();
     assert!(run.stdout.contains("symbol sum passed"), "{}", run.stdout);
+}
+
+/// A reader a concern defines over the association's is the one summed.
+#[test]
+fn a_symbol_sum_asks_the_reader_the_app_defines() {
+    let run = app()
+        .write(
+            "db/schema.rb",
+            &schema(
+                r#"  create_table "stands", force: :cascade do |t|
+    t.string "label"
+  end
+  create_table "books", force: :cascade do |t|
+    t.integer "stand_id"
+    t.integer "pages", default: 0, null: false
+    t.boolean "hidden", default: false, null: false
+  end
+"#,
+            ),
+        )
+        .write(
+            "app/models/visible_books.rb",
+            "module VisibleBooks
+  def books
+    super.where(hidden: false)
+  end
+end
+",
+        )
+        .write(
+            "app/models/stand.rb",
+            r#"class Stand < ApplicationRecord
+  has_many :books
+  include VisibleBooks
+
+  def pages
+    books.sum(:pages)
+  end
+end
+"#,
+        )
+        .write("app/models/book.rb", "class Book < ApplicationRecord
+  belongs_to :stand
+end
+")
+        .run_ruby(
+            r#"
+stand = Stand.create!(label: "s")
+Book.create!(stand_id: stand.id, pages: 2)
+Book.create!(stand_id: stand.id, pages: 30, hidden: true)
+raise "pages #{stand.pages.inspect}, Rails 2" unless stand.pages.eql?(2)
+puts "own reader passed"
+"#,
+        );
+    run.assert_passes();
+    assert!(run.stdout.contains("own reader passed"), "{}", run.stdout);
 }
 
 #[test]

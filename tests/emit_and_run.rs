@@ -98,6 +98,10 @@ mod recurring_tasks;
 mod inertia_runtime_props;
 #[path = "emit_and_run/grouped_aggregates.rs"]
 mod grouped_aggregates;
+#[path = "support/form_choice_fields_app.rs"]
+mod form_choice_fields_app;
+#[path = "emit_and_run/form_choice_fields.rs"]
+mod form_choice_fields;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
@@ -151,6 +155,10 @@ mod create_block;
 mod active_model_attribute_alias;
 #[path = "emit_and_run/frozen_view_literals.rs"]
 mod frozen_view_literals;
+#[path = "emit_and_run/frozen_compared_literals.rs"]
+mod frozen_compared_literals;
+#[path = "emit_and_run/request_path_allocations.rs"]
+mod request_path_allocations;
 #[path = "emit_and_run/active_model_attributes.rs"]
 mod active_model_attributes;
 #[path = "emit_and_run/active_model_attributes_form.rs"]
@@ -720,6 +728,10 @@ mod routing_redirect_host;
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
 mod time_zone_missing_zonefile;
+#[path = "emit_and_run/rails_nilable_receivers.rs"]
+mod rails_nilable_receivers;
+#[path = "support/rails_nilable_receivers_app.rs"]
+mod rails_nilable_receivers_app;
 #[path = "emit_and_run/time_to_date.rs"]
 mod time_to_date;
 #[path = "emit_and_run/concurrent_map.rs"]
@@ -17202,6 +17214,10 @@ mod paperclip;
 mod aws_s3_app;
 #[path = "emit_and_run/aws_s3.rs"]
 mod aws_s3;
+#[path = "support/paperclip_s3_app.rs"]
+mod paperclip_s3_app;
+#[path = "emit_and_run/paperclip_s3.rs"]
+mod paperclip_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "emit_and_run/paperclip_store.rs"]
@@ -17226,6 +17242,10 @@ mod to_json_escapes_app;
 mod to_json_escapes;
 #[path = "emit_and_run/string_to_d.rs"]
 mod string_to_d;
+#[path = "emit_and_run/helper_text_methods.rs"]
+mod helper_text_methods;
+#[path = "emit_and_run/pluralize_words.rs"]
+mod pluralize_words;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 
@@ -22219,6 +22239,10 @@ mod solid_queue_worker_contract;
 mod solid_queue_surface;
 #[path = "emit_and_run/included_block_attribute_writes.rs"]
 mod included_block_attribute_writes;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "emit_and_run/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "emit_and_run/controller_surface.rs"]
 mod controller_surface;
 #[path = "emit_and_run/rack_attack.rs"]
@@ -23275,6 +23299,8 @@ mod rails_settings_cached;
 mod simple_form;
 #[path = "emit_and_run/classvar_block_initializers.rs"]
 mod classvar_block_initializers;
+#[path = "emit_and_run/conditional_model_declaration.rs"]
+mod conditional_model_declaration;
 #[path = "emit_and_run/concern_class_settings.rs"]
 mod concern_class_settings;
 #[path = "emit_and_run/load_time_constants.rs"]
@@ -23283,6 +23309,8 @@ mod load_time_constants;
 mod doorkeeper;
 #[path = "emit_and_run/message_bus.rs"]
 mod message_bus;
+#[path = "emit_and_run/sti_grandchild.rs"]
+mod sti_grandchild;
 #[path = "emit_and_run/content_security_policy.rs"]
 mod content_security_policy;
 #[path = "emit_and_run/find_or_create_variable_block.rs"]
@@ -23353,6 +23381,14 @@ mod mime_extension_lookup;
 mod self_class_argument;
 #[path = "emit_and_run/form_for_record.rs"]
 mod form_for_record;
+#[path = "support/inclusion_live_list.rs"]
+mod inclusion_live_list_contract;
+#[path = "emit_and_run/inclusion_live_list.rs"]
+mod inclusion_live_list;
+#[path = "support/template_locals_values.rs"]
+mod template_locals_values_contract;
+#[path = "emit_and_run/template_locals_values.rs"]
+mod template_locals_values;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "emit_and_run/library_concern_included_include.rs"]
@@ -23437,6 +23473,8 @@ mod has_many_add_remove_callbacks;
 mod has_many_as_inverse_of_belongs_to;
 #[path = "emit_and_run/has_many_create_then_update.rs"]
 mod has_many_create_then_update;
+#[path = "emit_and_run/has_many_list_answers.rs"]
+mod has_many_list_answers;
 #[path = "emit_and_run/has_many_load_merges_held_records.rs"]
 mod has_many_load_merges_held_records;
 #[path = "emit_and_run/has_many_through_before_add.rs"]

@@ -638,9 +638,9 @@ fn widen_key_contract(app: &App, files: &mut [(String, String)]) -> Result<(), S
         ));
     }
     *relation = relation.replace(ids_narrow, ids_wide);
-    // Relation#uuid_record_key answers a record's key, nil when unsaved.
-    let key_narrow = "    def uuid_record_key: (Base record) -> Integer?\n";
-    let key_wide = "    def uuid_record_key: (Base record) -> (Integer | String)?\n";
+    // Relation#record_key answers a record's key, nil when unsaved.
+    let key_narrow = "    def record_key: (Base record) -> Integer?\n";
+    let key_wide = "    def record_key: (Base record) -> (Integer | String)?\n";
     if !relation.contains(key_narrow) {
         return Err(format!(
             "widen_key_contract: relation.rbs no longer declares {key_narrow:?}"
@@ -12279,6 +12279,16 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         for validation in model.validations() {
             for rule in &validation.rules {
                 if let crate::dialect::ValidationRule::InclusionCall { set } | crate::dialect::ValidationRule::ExclusionCall { set } = rule {
+                    // Not left to the emitters: Rust and Elixir spell a class's constant as if it were a type.
+                    if !matches!(target, BuildTarget::Blog | BuildTarget::Futamura | BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Roda)
+                        && matches!(&*set.node, crate::expr::ExprNode::Const { .. }) {
+                        emit::diagnostics::report_unsupported(
+                            set.span,
+                            target.as_str(),
+                            "validates in:",
+                            format!("a list the app may change is read when the validation runs, which the {} emit cannot do", target.as_str()),
+                        );
+                    }
                     visit(set);
                 }
                 if let crate::dialect::ValidationRule::Comparison { checks } = rule {
@@ -13994,10 +14004,12 @@ fn apply_pagy_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(),
 /// The gems whose runtime under `runtime/gems/` ships for what the app uses, on the Ruby family and Spinel alike. Not
 /// `GEM_PACKAGES`, which are Spinel's alone and ship on the lockfile's word.
 fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    let bucket = app.paperclip_bucket;
     let gems = [
+        // Before Paperclip, whose bucket storage calls it.
+        ("aws_sdk_s3", bucket || !crate::lower::aws_s3::uses(app).is_empty()),
         ("activerecord_import", crate::lower::activerecord_import::called(app)),
         ("paperclip", crate::ingest::paperclip::used(app)),
-        ("aws_sdk_s3", !crate::lower::aws_s3::uses(app).is_empty()),
     ];
     for (gem, _) in gems.into_iter().filter(|(_, used)| *used) {
         let dir = format!("runtime/gems/{gem}");
@@ -14011,6 +14023,9 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
         if gem == "paperclip" && app.paperclip_stores {
             active_record.push_str("require_relative \"gems/paperclip/storing\"\n");
         }
+        if gem == "paperclip" && bucket {
+            active_record.push_str("require_relative \"gems/paperclip/s3\"\n");
+        }
     }
     if app.paperclip_stores {
         let (_, public) = files
@@ -14018,6 +14033,9 @@ fn apply_gem_runtime_demand(files: &mut Vec<(String, String)>, app: &App) -> Res
             .find(|(p, _)| p == "runtime/public_files.rb")
             .ok_or("spinel tree has no runtime/public_files.rb to serve a stored file from")?;
         public.push_str("\nActionController::PublicFiles.watch!\n");
+    }
+    if !bucket {
+        files.retain(|(p, _)| !p.starts_with("runtime/gems/paperclip/s3."));
     }
     if !app.paperclip_stores {
         files.retain(|(p, _)| !p.starts_with("runtime/gems/paperclip/storing."));
