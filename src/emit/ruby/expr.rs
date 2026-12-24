@@ -643,6 +643,8 @@ fn emit_node(n: &ExprNode) -> String {
             // arguments in parentheses.
             let brace = block.as_ref().is_some_and(|b| {
                 matches!(&*b.node, ExprNode::Lambda { block_style: crate::expr::BlockStyle::Brace, .. })
+                    // A lambda passed as the block is an argument, whichever way its body is written.
+                    || b.hint() == &Some(crate::expr::IrHint::StrictLambdaBlock)
             });
             // `self.[](key, &blk)` (Hashie's `method_missing`): the bracket form takes no block, so a call with one is
             // written as the method call it is.

@@ -321,3 +321,15 @@ puts "ALL OK"
         ))
         .assert_passes();
 }
+
+/// A list of names known at run time keeps `list || []`, which TypeScript has, where only a value that may be one name
+/// needs Ruby's splat.
+#[test]
+fn jbuilder_extract_with_a_list_of_names_lowers_on_typescript() {
+    let (_emitted, errors) = emit_and_run::real_blog()
+        .edit("app/controllers/articles_controller.rb", "  def show\n", "  def show\n    @names = %i[id title]\n")
+        .write("app/views/articles/_article.json.jbuilder", "json.extract! article, :id\n")
+        .write("app/views/articles/show.json.jbuilder", "json.extract!(@article, *@names)\n")
+        .emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+}

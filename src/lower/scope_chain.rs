@@ -6972,7 +6972,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             } else if args.len() == 1 {
                                 match &*args[0].node {
                                     ExprNode::Hash { entries, kwargs: true }
-                                        if entries.iter().all(|(k, v)| !names_owner(k) || evaluates_without_effects(v)) =>
+                                        // Not `evaluates_without_effects`, whose `merge` may be the app's: this value is not run at all.
+                                        if entries.iter().all(|(k, v)| !names_owner(k) || matches!(&*v.node,
+                                            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef)) =>
                                     {
                                         let mut entries = entries.clone();
                                         entries.retain(|(k, _)| !names_owner(k));

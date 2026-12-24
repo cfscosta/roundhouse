@@ -23,6 +23,9 @@ fn a_lambda_block_and_a_wrapped_struct_initialize_run_as_written() {
   def self.grouped = rows.map(&(->(row, unused = nil) { row }))
   def self.literal = rows.map { |row, unused = nil| row }
   def self.summed = [1, 2].inject(0, &->(sum, n) { sum + n })
+  def self.command
+    [1, 2].inject 0, &->(sum, n) do sum + n end
+  end
   def self.returning
     seen = rows.map(&->(row, unused = nil) { return row.size })
     seen + [:after]
@@ -32,8 +35,8 @@ end
 "#,
         )
         .run_ruby(
-            r##"got = [Rows.stabby, Rows.kernel, Rows.grouped, Rows.literal, Rows.summed, Rows.returning, Rows.pair]
-want = [[["a", "b"]], [["a", "b"]], [["a", "b"]], ["a"], 3, [2, :after], 20]
+            r##"got = [Rows.stabby, Rows.kernel, Rows.grouped, Rows.literal, Rows.summed, Rows.command, Rows.returning, Rows.pair]
+want = [[["a", "b"]], [["a", "b"]], [["a", "b"]], ["a"], 3, 3, [2, :after], 20]
 raise "got #{got.inspect}" unless got == want
 puts "forms passed"
 "##,
@@ -94,9 +97,8 @@ fn a_public_params_helper_answers_to_json() {
         .assert_passes();
 }
 
-/// A gem brought in from source by an app that names 33 of them still brings the one it requires (#2085).
-#[test]
-fn a_gem_s_dependency_is_compiled_however_many_gems_the_app_names() {
+/// An app that names 33 gems, one of which requires a gem the app does not name.
+fn many_gems_app() -> emit_and_run::Overlay {
     let gems = "vendor/bundle/ruby/3.4.0/gems";
     let mut app = emit_and_run::real_blog().write(".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
     let mut specs = String::from("  specs:\n    exclaim (0.1)\n    greetings (1.0)\n      exclaim\n");
@@ -120,6 +122,25 @@ fn a_gem_s_dependency_is_compiled_however_many_gems_the_app_names() {
         "  validates :title, presence: true\n",
         &format!("  validates :title, presence: true\n\n  def self.shouted\n    [Greetings.shout(\"hi\"), {sum}]\n  end\n"),
     )
-    .run_ruby("raise Article.shouted.inspect unless Article.shouted == [\"HI!\", 32]\n")
-    .assert_passes();
+}
+
+/// A gem brought in from source by an app that names 33 of them still brings the one it requires (#2085). Asked of
+/// the Spinel tree: a Ruby one runs the installed gems.
+#[test]
+fn a_gem_s_dependency_is_compiled_however_many_gems_the_app_names() {
+    fn defines(dir: &std::path::Path, text: &str) -> bool {
+        std::fs::read_dir(dir).expect("emitted dir").any(|entry| {
+            let path = entry.expect("entry").path();
+            if path.is_dir() { defines(&path, text) } else { std::fs::read_to_string(&path).is_ok_and(|source| source.contains(text)) }
+        })
+    }
+    let (emitted, errors) = many_gems_app().emit(roundhouse::project::BuildTarget::Spinel);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(defines(&emitted, "module Greetings") && defines(&emitted, "module Exclaim"));
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_gem_s_dependency_runs_on_spinel_beside_32_others() {
+    many_gems_app().run_spinel("raise Article.shouted.inspect unless Article.shouted == [\"HI!\", 32]\n").assert_passes();
 }

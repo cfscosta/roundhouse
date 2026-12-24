@@ -95,8 +95,8 @@ read_to_end = lambda do |h|
   body = Db.column_text(h, 0) while Db.step?(h)
   body
 end
-read_child_write = lambda do
-  h = Db.prepare(child_write_sql)
+read_child_write = lambda do |sql = child_write_sql|
+  h = Db.prepare(sql)
   begin
     read_to_end.call(h)
   ensure
@@ -111,11 +111,13 @@ Db.with_connection do
       ["exec_returning", ->(v) { Db.finalize(Db.exec_returning("UPDATE qc_child_writes SET body = '#{v}' RETURNING id")) }],
       ["prepared", ->(v) { h = Db.prepare("UPDATE qc_child_writes SET body = '#{v}' RETURNING id"); read_to_end.call(h); Db.finalize(h) }],
     ].each do |name, write|
-      open = Db.prepare(child_write_sql)
+      # Its own SQL: one read before would answer from the cache, with no capture open.
+      sql = "#{child_write_sql} AND '#{name}' = '#{name}'"
+      open = Db.prepare(sql)
       read_to_end.call(open)
       Thread.new { Db.with_connection { write.call(name) } }.join
       Db.finalize(open)
-      expect_text("a capture a child thread's #{name} crossed", name, read_child_write.call)
+      expect_text("a capture a child thread's #{name} crossed", name, read_child_write.call(sql))
     end
 
     running = Queue.new

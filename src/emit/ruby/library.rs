@@ -7266,17 +7266,17 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
     // called bare, so a receiver never reaches one. The index names one
     // module per method, so a second helper defining it is only in
     // `app.helper_modules`.
-    let app_defined = |name: &str| {
+    let defined = |name: &str, in_helpers: bool| {
         app.models.iter().any(|m| m.methods().any(|d| d.name.as_str() == name))
             || lcs
                 .iter()
                 .chain(app.library_classes.iter())
-                .filter(|lc| !helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name))
+                .filter(|lc| in_helpers || (!helper_modules.contains(&lc.name) && !app.helper_modules.contains(&lc.name)))
                 .any(|lc| lc.methods.iter().any(|m| m.name.as_str() == name))
     };
-    let app_defines_pluralize = app_defined("pluralize");
+    let app_defines_pluralize = defined("pluralize", false);
     let inflections: Vec<&'static str> =
-        crate::lower::string_core_ext::INFLECTION_ONLY_NAMES.iter().copied().filter(|name| !app_defined(name)).collect();
+        crate::lower::string_core_ext::INFLECTION_ONLY_NAMES.iter().copied().filter(|name| !defined(name, true)).collect();
     let app_framework_helper_names: BTreeSet<String> = app
         .models
         .iter()

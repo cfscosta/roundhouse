@@ -39,8 +39,8 @@ begin
   # rows that request cached.
   Db.exec("CREATE TABLE cache_owner_rows (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
   Db.exec("INSERT INTO cache_owner_rows (id, body) VALUES (1, 'old')")
-  read_body = lambda do
-    stmt = Db.prepare("SELECT body FROM cache_owner_rows WHERE id = 1")
+  read_body = lambda do |sql = "SELECT body FROM cache_owner_rows WHERE id = 1"|
+    stmt = Db.prepare(sql)
     begin
       Db.step?(stmt) ? Db.column_text(stmt, 0) : ""
     ensure
@@ -92,16 +92,17 @@ begin
   Db.with_connection do
     Db.query_cache_begin
     begin
-      body_sql = "SELECT body FROM cache_owner_rows WHERE id = 1"
       {
         "exec" => ->(v) { Db.exec("UPDATE cache_owner_rows SET body = '#{v}' WHERE id = 1") },
         "exec_returning" => ->(v) { Db.finalize(Db.exec_returning("UPDATE cache_owner_rows SET body = '#{v}' WHERE id = 1 RETURNING id")) },
       }.each do |name, write|
+        # Its own SQL: one read before would answer from the cache, with no capture open.
+        body_sql = "SELECT body FROM cache_owner_rows WHERE id = 1 AND '#{name}' = '#{name}'"
         open = Db.prepare(body_sql)
         nil while Db.step?(open)
         Thread.new { Db.with_connection { write.call(name) } }.join
         Db.finalize(open)
-        expect_text("a capture a child thread's #{name} crossed", name, read_body.call)
+        expect_text("a capture a child thread's #{name} crossed", name, read_body.call(body_sql))
 
         running = Queue.new
         finish = Queue.new

@@ -5853,7 +5853,12 @@ fn rewrite_ivars_to_locals(expr: &Expr) -> Expr {
             }
         }
         // `*@names` in a call's arguments (`json.extract!(r, *@names)`).
-        ExprNode::Splat { value } => ExprNode::Splat { value: rewrite_ivars_to_locals(value) },
+        ExprNode::Splat { value } => {
+            let mut names = rewrite_ivars_to_locals(value);
+            // `extract!(record, *@names)` turns on whether the value is a list or one name.
+            names.ty = value.ty.clone();
+            ExprNode::Splat { value: names }
+        }
         other => other.clone(),
     };
     let mut out = Expr::new(expr.span, new_node);
