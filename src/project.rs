@@ -11052,7 +11052,41 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         // `Observable` is `require "observer"`, which `SPINEL_LACKS` keeps
         // out of the spinel boot.rb. `URI::MailTo` is omitted by spinel's
         // `packages/uri`.
-        return if matches!(name, "JSON::GeneratorError" | "Observable" | "URI::MailTo") {
+        return if matches!(
+            name,
+            "JSON::GeneratorError"
+                | "Observable"
+                | "URI::MailTo"
+                | "Date::Infinity"
+                | "Net::HTTPAccepted"
+                | "Net::HTTPNoContent"
+                | "Net::HTTPPartialContent"
+                | "Net::HTTPMovedPermanently"
+                | "Net::HTTPFound"
+                | "Net::HTTPSeeOther"
+                | "Net::HTTPNotModified"
+                | "Net::HTTPTemporaryRedirect"
+                | "Net::HTTPPermanentRedirect"
+                | "Net::HTTPBadRequest"
+                | "Net::HTTPUnauthorized"
+                | "Net::HTTPForbidden"
+                | "Net::HTTPNotFound"
+                | "Net::HTTPMethodNotAllowed"
+                | "Net::HTTPNotAcceptable"
+                | "Net::HTTPRequestTimeout"
+                | "Net::HTTPConflict"
+                | "Net::HTTPGone"
+                | "Net::HTTPPreconditionFailed"
+                | "Net::HTTPPayloadTooLarge"
+                | "Net::HTTPUnprocessableEntity"
+                | "Net::HTTPUnprocessableContent"
+                | "Net::HTTPTooManyRequests"
+                | "Net::HTTPInternalServerError"
+                | "Net::HTTPNotImplemented"
+                | "Net::HTTPBadGateway"
+                | "Net::HTTPServiceUnavailable"
+                | "Net::HTTPGatewayTimeout"
+        ) {
             Some("bundled_constant")
         } else {
             None
@@ -11076,6 +11110,16 @@ fn unavailable_class_module_construct(name: &str, target: &str) -> Option<&'stat
         | "Net::HTTPClientException" | "Net::HTTPFatalError" | "Net::ProtocolError"
         | "Net::ProtoFatalError" | "Net::ProtoServerError" | "Net::ProtoRetriableError"
         | "Net::WriteTimeout" | "Net::HTTPInformation" | "Net::HTTPClientError" | "Net::HTTPServerError"
+        | "Net::HTTPCreated" | "Net::HTTPAccepted" | "Net::HTTPNoContent" | "Net::HTTPPartialContent"
+        | "Net::HTTPMovedPermanently" | "Net::HTTPFound" | "Net::HTTPSeeOther" | "Net::HTTPNotModified"
+        | "Net::HTTPTemporaryRedirect" | "Net::HTTPPermanentRedirect"
+        | "Net::HTTPBadRequest" | "Net::HTTPUnauthorized" | "Net::HTTPForbidden" | "Net::HTTPNotFound"
+        | "Net::HTTPMethodNotAllowed" | "Net::HTTPNotAcceptable" | "Net::HTTPRequestTimeout"
+        | "Net::HTTPConflict" | "Net::HTTPGone" | "Net::HTTPPreconditionFailed" | "Net::HTTPPayloadTooLarge"
+        | "Net::HTTPUnprocessableEntity" | "Net::HTTPUnprocessableContent" | "Net::HTTPTooManyRequests"
+        | "Net::HTTPInternalServerError" | "Net::HTTPNotImplemented" | "Net::HTTPBadGateway"
+        | "Net::HTTPServiceUnavailable" | "Net::HTTPGatewayTimeout"
+        | "Date::Infinity"
         // `packages/strscan` and `packages/zlib` on spinel; no strict runtime carries either.
         | "StringScanner" | "Zlib::GzipWriter" | "Zlib::Deflate" | "Zlib::GzipReader" | "Zlib::Error"
         | "Zlib::BEST_COMPRESSION" | "Zlib::MAX_WBITS" | "Zlib::FINISH"
@@ -11856,9 +11900,17 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
         // and Spinel (`spinel-nokogiri`), while `Loofah::VERSION` and
         // `Rails::HTML::Sanitizer::VERSION` exist only on Ruby/JRuby.
         if let crate::expr::ExprNode::Const { path } = &*expr.node {
-            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| s.is_empty()).collect();
+            let rooted = matches!(path.first().map(|s| s.as_str()), Some("" | "Object"));
+            let app_defines_const = |owner: &str, name: &str| -> bool {
+                let suffix = format!("::{owner}");
+                let matches_owner = |cls: &str| cls == owner || (!rooted && cls.ends_with(&suffix));
+                app.library_classes
+                    .iter()
+                    .any(|c| matches_owner(c.name.0.as_str()) && c.constants.iter().any(|(k, _)| k.as_str() == name))
+            };
+            let segs: Vec<&str> = path.iter().map(|s| s.as_str()).skip_while(|s| matches!(*s, "" | "Object")).collect();
             match segs.as_slice() {
-                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") => {
+                ["Nokogiri", "VERSION"] if !matches!(target, "jruby" | "spinel") && !app_defines_const("Nokogiri", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
@@ -11866,7 +11918,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         format!("Nokogiri::VERSION is a gem version constant, which the {target} runtime does not supply"),
                     );
                 }
-                ["Loofah", "VERSION"] if target != "jruby" => {
+                ["Loofah", "VERSION"] if target != "jruby" && !app_defines_const("Loofah", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
@@ -11874,12 +11926,29 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                         format!("Loofah::VERSION is a gem version constant, which the {target} runtime does not supply"),
                     );
                 }
-                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" => {
+                ["Rails", "HTML", "Sanitizer", "VERSION"] if target != "jruby" && !app_defines_const("Rails::HTML::Sanitizer", "VERSION") => {
                     emit::diagnostics::report_unsupported(
                         expr.span,
                         target,
                         "bundled_constant",
                         format!("Rails::HTML::Sanitizer::VERSION is a gem version constant, which the {target} runtime does not supply"),
+                    );
+                }
+                ["BigDecimal", mode @ (
+                    "ROUND_UP"
+                    | "ROUND_DOWN"
+                    | "ROUND_HALF_UP"
+                    | "ROUND_HALF_DOWN"
+                    | "ROUND_HALF_EVEN"
+                    | "ROUND_CEILING"
+                    | "ROUND_FLOOR"
+                    | "ROUND_MODE"
+                )] if target != "jruby" && !app_defines_const("BigDecimal", mode) => {
+                    emit::diagnostics::report_unsupported(
+                        expr.span,
+                        target,
+                        "bundled_constant",
+                        format!("BigDecimal::{mode} is a bundled bigdecimal constant, which the {target} runtime does not supply"),
                     );
                 }
                 _ => {}
