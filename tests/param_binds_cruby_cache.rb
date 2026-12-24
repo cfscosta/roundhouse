@@ -150,6 +150,29 @@ end
 Db.exec("DROP TABLE qc_child_writes")
 puts "runtime: a child thread's write stops the parent's open capture passed"
 
+# A comment before COMMIT or ROLLBACK does not keep the write permit held (#2493).
+[
+  ["ROLLBACK", false], ["/* cleanup */ ROLLBACK", false], ["-- end\nCOMMIT", false],
+  [" \n/* a */ -- b\n end", false], ["/* c */ ROLLBACK TRANSACTION", false],
+  ["ROLLBACK TO sp", true], ["/* c */ ROLLBACK TO sp", true],
+  ["ROLLBACK /* c */ TRANSACTION TO SAVEPOINT sp", true], ["/* ROLLBACK */ SELECT 1", true],
+].each do |sql, open|
+  Db.with_connection do
+    Db.exec("BEGIN")
+    Db.exec("SAVEPOINT sp")
+    generation = Db.write_generation
+    Db.exec(sql)
+    raise "#{sql.inspect} left the transaction #{open ? "closed" : "open"}" unless Db.current_dbh.transaction_active? == open
+    raise "#{sql.inspect} left the write permit #{open ? "free" : "held"}" unless Db.permit_owned? == open
+    raise "#{sql.inspect} counted as a data write" unless Db.write_generation == generation || sql.end_with?("SELECT 1")
+    Db.exec("ROLLBACK") if open
+  end
+end
+# A long run of spaces before a write is read once, not backtracked over.
+raise "spaces read as a transaction" unless Db.txn_word(" " * 50_000 + "x").nil?
+raise "invalid UTF-8 before a write was refused" unless Db.txn_word("INSERT '\xFF'").nil?
+puts "runtime: a commented COMMIT or ROLLBACK releases the write permit passed"
+
 # Gem-level lifecycle observations complement the cross-runtime row checks.
 Db.with_connection do
   outer = Db.prepare("SELECT ? AS transient_ownership")

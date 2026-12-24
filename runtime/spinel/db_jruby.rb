@@ -552,7 +552,7 @@ module Db
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
     empty_query_cache
-    word = sql.strip.split(" ", 2).first.to_s.upcase
+    word = txn_word(sql)
     reserve_txn_connection if word == "BEGIN" && !in_lease?
     conn = current_dbh
     # IMMEDIATE, as db_cruby.rb and Rails 8's SQLite adapter begin: the
@@ -568,8 +568,7 @@ module Db
     begin
       st.execute(sql)
       conn.in_txn = true if word == "BEGIN"
-      rollback_to_savepoint = word == "ROLLBACK" && sql.strip.upcase.start_with?("ROLLBACK TO ")
-      conn.in_txn = false if word == "COMMIT" || word == "END" || (word == "ROLLBACK" && !rollback_to_savepoint)
+      conn.in_txn = false if word == "COMMIT" || word == "END" || word == "ROLLBACK"
     rescue Java::JavaSql::SQLException => e
       Db.raise_statement_error(e.message, e.message.include?("SQLITE_BUSY"))
     ensure
@@ -919,6 +918,20 @@ module Db
   # these bindings do not expose it, so the leading verb decides (past any
   # leading comments), and for a CTE the verb after its definitions.
   QC_LEADING_TRIVIA = %r{\A(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*}m
+  # Atomic, unlike QC_LEADING_TRIVIA: more follows it here, and backtracking over a long run of spaces is exponential.
+  SQL_TRIVIA = %r{(?>(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*)}m
+  TXN_WORD = /\A#{SQL_TRIVIA}(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i
+  ROLLBACK_TO = /\A#{SQL_TRIVIA}ROLLBACK\b#{SQL_TRIVIA}(?:TRANSACTION\b#{SQL_TRIVIA})?TO\b/i
+
+  def self.txn_word(sql)
+    # Bytes: a bound value may hold invalid UTF-8, which a regexp refuses.
+    raw = sql.to_s.b
+    word = raw[TXN_WORD, 1]
+    return nil if word.nil?
+    word = word.upcase
+    word == "ROLLBACK" && raw.match?(ROLLBACK_TO) ? "ROLLBACK TO" : word
+  end
+
   QC_WRITE_VERB = /\A(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ROLLBACK)\b/i
   # Quoted literals, quoted identifiers and comments, whose words are not verbs.
   QC_NOT_SQL_WORDS = %r{'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|/\*.*?\*/|--[^\n]*}m

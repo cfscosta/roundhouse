@@ -133,6 +133,33 @@ begin
   end
   puts "jruby: a child thread's write stops the parent's open capture"
 
+  # A comment before COMMIT or ROLLBACK does not keep the connection pinned (#2493).
+  [
+    ["ROLLBACK", false], ["/* cleanup */ ROLLBACK", false], ["-- end\nCOMMIT", false],
+    [" \n/* a */ -- b\n end", false], ["/* c */ ROLLBACK TRANSACTION", false],
+    ["ROLLBACK TO sp", true], ["/* c */ ROLLBACK TO sp", true],
+    ["ROLLBACK /* c */ TRANSACTION TO SAVEPOINT sp", true], ["/* ROLLBACK */ SELECT 1", true],
+  ].each do |sql, open|
+    # Its own thread: outside a lease, the BEGIN pins a connection to it.
+    Thread.new do
+      free_before = Db.instance_variable_get(:@free).size
+      Db.exec("BEGIN")
+      Db.exec("SAVEPOINT sp")
+      conn = Db.current_dbh
+      Db.exec(sql)
+      raise "#{sql.inspect} left in_txn #{conn.in_txn}" unless conn.in_txn == open
+      pinned = Db.instance_variable_get(:@free).size < free_before
+      raise "#{sql.inspect} left the connection #{pinned ? "pinned" : "free"}" unless pinned == open
+      Db.exec("ROLLBACK") if open
+    end.join
+  end
+  Db.with_connection do
+    Db.exec("/* c */ BEGIN")
+    raise "a commented BEGIN is not seen as open" unless Db.current_dbh.in_txn
+    Db.exec("/* c */ ROLLBACK")
+  end
+  puts "jruby: a commented COMMIT or ROLLBACK ends the transaction"
+
   # The same copy carries the transaction state. A thread started
   # inside a request's transaction leases a connection of its own with
   # nothing open on it: it is in no transaction, and what it enlists is

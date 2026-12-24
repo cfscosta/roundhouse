@@ -473,13 +473,7 @@ module Db
 
   def self.note_data_write(sql)
     return nil if sql.nil?
-    # A bound blob may carry a NUL. Splitting that as UTF-8 raises
-    # ArgumentError and aborts the write. The first word is ASCII
-    # either way; anything else is a real write.
-    bytes = sql.to_s.b
-    bytes = bytes.sub(/\A[ \t\r\n]+/, "")
-    word = bytes.split(" ".b, 2).first.to_s.upcase
-    return nil if word == "BEGIN" || word == "COMMIT" || word == "ROLLBACK" || word == "SAVEPOINT" || word == "RELEASE" || word == "END"
+    return nil unless txn_word(sql).nil?
     @write_generation = write_generation + 1
     nil
   end
@@ -933,7 +927,8 @@ module Db
         begin
           yield(conn, sql)
         ensure
-          release_permit if sql == "ROLLBACK" || (sql == "COMMIT" && !conn.transaction_active?)
+          word = txn_word(sql)
+          release_permit if word == "ROLLBACK" || ((word == "COMMIT" || word == "END") && !conn.transaction_active?)
         end
       elsif conn.transaction_active?
         # Inside a transaction that began WITHOUT the permit (its wait
@@ -1476,6 +1471,20 @@ module Db
   # these bindings do not expose it, so the leading verb decides (past any
   # leading comments), and for a CTE the verb after its definitions.
   QC_LEADING_TRIVIA = %r{\A(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*}m
+  # Atomic, unlike QC_LEADING_TRIVIA: more follows it here, and backtracking over a long run of spaces is exponential.
+  SQL_TRIVIA = %r{(?>(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*)}m
+  TXN_WORD = /\A#{SQL_TRIVIA}(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i
+  ROLLBACK_TO = /\A#{SQL_TRIVIA}ROLLBACK\b#{SQL_TRIVIA}(?:TRANSACTION\b#{SQL_TRIVIA})?TO\b/i
+
+  def self.txn_word(sql)
+    # Bytes: a bound value may hold invalid UTF-8, which a regexp refuses.
+    raw = sql.to_s.b
+    word = raw[TXN_WORD, 1]
+    return nil if word.nil?
+    word = word.upcase
+    word == "ROLLBACK" && raw.match?(ROLLBACK_TO) ? "ROLLBACK TO" : word
+  end
+
   QC_WRITE_VERB = /\A(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ROLLBACK)\b/i
   # Quoted literals, quoted identifiers and comments, whose words are not verbs.
   QC_NOT_SQL_WORDS = %r{'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|/\*.*?\*/|--[^\n]*}m
