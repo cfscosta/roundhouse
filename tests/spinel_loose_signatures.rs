@@ -28,6 +28,9 @@ fn the_spinel_tree_alone_ships_the_listed_signatures_untyped() {
     let spinel = signatures(BuildTarget::Spinel);
     // A method renamed or removed leaves its line behind: take it out of `src/spinel_loose_signatures.txt`.
     assert_eq!(roundhouse::spinel_signatures::undeclared(&spinel), Vec::<String>::new());
+    let mut again = spinel.clone();
+    roundhouse::spinel_signatures::loosen(&mut again);
+    assert!(again == spinel, "a listed signature of the tree still has its type");
     let base = |files: &[(String, String)], end: &str| files.iter().find(|(p, _)| p.ends_with(end)).unwrap().1.clone();
     assert!(base(&spinel, "runtime/active_record/base.rbs").contains("def id=: (untyped) -> Integer"));
     assert!(base(&signatures(BuildTarget::Ruby), "runtime/active_record/base.rbs").contains("def id=: (Integer) -> Integer"));
