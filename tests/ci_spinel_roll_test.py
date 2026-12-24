@@ -732,6 +732,25 @@ class Said(unittest.TestCase):
         self.assertEqual(self.quoted(self.TOOLCHAIN, "toolchain", "absent::test"), "")
         self.assertEqual(roll.said_by(Path("no/such.log"), "toolchain", "x"), "")
 
+    def test_an_assertion_that_prints_the_word_error_is_not_the_compilers(self):
+        log = (
+            "thread 'api_parity_round3::api_parity_round3_fixes_run_on_spinel' (7) panicked at tests/spinel_toolchain/api_parity_round3.rs:169:5:\n"
+            "assertion `left == right` failed\n"
+            '  left: "{\\"error\\":\\"not found\\"}"\n'
+            ' right: "{\\"error\\":\\"missing\\"}"\n'
+            "test api_parity_round3::api_parity_round3_fixes_run_on_spinel ... FAILED\n"
+        )
+        self.assertEqual(self.quoted(log, "toolchain", "api_parity_round3::api_parity_round3_fixes_run_on_spinel"), "")
+
+    def test_a_test_with_only_warnings_keeps_the_plain_word(self):
+        log = (
+            "thread 'quiet::runs_natively' (7) panicked at tests/spinel_toolchain/quiet.rs:9:5:\n"
+            "spinel: runtime/tep/app.rb:122: warning: uninitialized constant Main\n"
+            "spinel: warning: --rbs ivar pin @id dropped on Account\n"
+            "test quiet::runs_natively ... FAILED\n"
+        )
+        self.assertEqual(self.quoted(log, "toolchain", "quiet::runs_natively"), "")
+
     def test_a_suite_is_quoted_from_its_own_group(self):
         self.assertIn("runtime/active_support_ext.rb:74: JSON is provided", self.quoted(self.FRAMEWORK, "framework", "untyped_key_conversion"))
         self.assertEqual(self.quoted(self.FRAMEWORK, "framework", "quiet_suite"), "")
