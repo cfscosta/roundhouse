@@ -5,6 +5,7 @@ module Inflector
 
   def self.parameterize: (String) -> String
   def self.remove_matches: (String text, Regexp pattern) -> String
+  def self.inflection_receiver: (untyped word, String name) -> String
   def self.pluralize_formatted: (String count, String word) -> String
   def self.pluralize_formatted_with: (String count, String singular, (String | bool | nil) plural) -> String
   def self.pluralize_word: (String? word, untyped count) -> String

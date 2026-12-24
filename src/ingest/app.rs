@@ -856,7 +856,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
                 .into_iter()
                 .filter(|g| !auto.contains(g))
                 .collect();
-                if more.is_empty() || auto.len() >= 32 {
+                if more.is_empty() {
                     super::prism::rewind(strict);
                     if let (Some(source), IngestError::Unsupported { file, .. }) = (source, &err) {
                         super::sources::register(file, &source);
@@ -871,7 +871,7 @@ pub fn ingest_app_with_vfs<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult
         };
         let (more, extensions) = super::auto_source_gems::candidates_with_extensions(&app, vfs, dir);
         let more: Vec<String> = more.into_iter().filter(|g| !auto.contains(g)).collect();
-        if more.is_empty() || auto.len() >= 32 {
+        if more.is_empty() {
             if let Some(lock) = app.gem_lock.as_ref() {
                 let roots = crate::i18n::gems::gem_roots(vfs, dir);
                 for gem in &extensions {

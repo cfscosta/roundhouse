@@ -1,5 +1,5 @@
 //! Source forms whose emitted Ruby meant something else: a lambda passed as a block, a wrapped `initialize` in a
-//! Struct's block, a belongs_to named beside its association's key, and a public helper's params.
+//! Struct's block, a belongs_to named beside its association's key, a public helper's params, and a gem's dependency among many gems.
 
 use super::emit_and_run;
 
@@ -92,4 +92,34 @@ fn a_public_params_helper_answers_to_json() {
         )
         .run_test("test/controllers/probes_controller_test.rb")
         .assert_passes();
+}
+
+/// A gem brought in from source by an app that names 33 of them still brings the one it requires (#2085).
+#[test]
+fn a_gem_s_dependency_is_compiled_however_many_gems_the_app_names() {
+    let gems = "vendor/bundle/ruby/3.4.0/gems";
+    let mut app = emit_and_run::real_blog().write(".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
+    let mut specs = String::from("  specs:\n    exclaim (0.1)\n    greetings (1.0)\n      exclaim\n");
+    let mut direct = String::from("DEPENDENCIES\n  greetings\n");
+    let mut sum = String::from("0");
+    for i in 1..=32 {
+        app = app.write(&format!("{gems}/filler{i:02}-1.0/lib/filler{i:02}.rb"), &format!("module Filler{i:02}\n  def self.n\n    1\n  end\nend\n"));
+        specs.push_str(&format!("    filler{i:02} (1.0)\n"));
+        direct.push_str(&format!("  filler{i:02}\n"));
+        sum.push_str(&format!(" + Filler{i:02}.n"));
+    }
+    app.write(
+        &format!("{gems}/greetings-1.0/lib/greetings.rb"),
+        "require \"exclaim\"\n\nmodule Greetings\n  def self.shout(text)\n    Exclaim.mark(text.upcase)\n  end\nend\n",
+    )
+    .write(&format!("{gems}/exclaim-0.1/lib/exclaim.rb"), "module Exclaim\n  def self.mark(text)\n    text + \"!\"\n  end\nend\n")
+    .edit("Gemfile.lock", "  specs:\n", &specs)
+    .edit("Gemfile.lock", "DEPENDENCIES\n", &direct)
+    .edit(
+        "app/models/article.rb",
+        "  validates :title, presence: true\n",
+        &format!("  validates :title, presence: true\n\n  def self.shouted\n    [Greetings.shout(\"hi\"), {sum}]\n  end\n"),
+    )
+    .run_ruby("raise Article.shouted.inspect unless Article.shouted == [\"HI!\", 32]\n")
+    .assert_passes();
 }
