@@ -3,6 +3,13 @@
 
 use super::emit_and_run;
 
+const CONTROLLER: &str = r##"class ChoiceFieldsController < ApplicationController
+  def show
+    @article = Article.find(params[:id])
+  end
+end
+"##;
+
 const VIEW: &str = r##"<%= form_with(model: @article, url: "/x") do |f| %>
 [1]<%= f.check_box :comment_ids, { multiple: true }, 2, nil %>
 [2]<%= f.check_box :comment_ids, { multiple: true, id: "z" }, 4 %>
@@ -70,14 +77,17 @@ const WANT: &str = r##"[1]<input type="checkbox" value="2" checked="checked" nam
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
-    emit_and_run::real_blog().write("app/views/articles/show.html.erb", VIEW)
+    emit_and_run::real_blog()
+        .write("app/controllers/choice_fields_controller.rb", CONTROLLER)
+        .write("app/views/choice_fields/show.html.erb", VIEW)
+        .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"/choice_fields/:id\", to: \"choice_fields#show\"\n")
 }
 
 pub fn script() -> String {
     format!(
         "article = Article.new(title: \"2\", body: \"A body long enough.\")\narticle.save!\n\
          2.times {{ |i| Comment.new(article_id: article.id, commenter: \"c#{{i}}\", body: \"b\").save! }}\n\
-         page = Views::Articles.show(Article.find(article.id))\nwant = {WANT:?}\n\
+         page = Views::ChoiceFields.show(Article.find(article.id))\nwant = {WANT:?}\n\
          got = page.lines.select {{ |line| line.start_with?(\"[\") }}\n\
          got.zip(want.lines).each {{ |line, other| raise \"want #{{other}}got  #{{line}}\" unless line == other }}\n\
          raise \"size\" unless got.size == want.lines.size\nputs \"form choices passed\"\n"
