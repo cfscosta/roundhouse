@@ -1396,10 +1396,7 @@ pub mod bundle {
         }
         let (head, mut merged) = listing(std::str::from_utf8(before).ok()?)?;
         let (other_head, added) = listing(std::str::from_utf8(content).ok()?)?;
-        // Not one head for both: a schema's version is part of what it declares.
-        if head != other_head {
-            return None;
-        }
+        let head = common_head(head, other_head)?;
         for statement in added {
             let name = listing_name(&statement);
             match merged.iter().find(|s| listing_name(s) == name) {
@@ -1414,6 +1411,22 @@ pub mod bundle {
         }
         text.push_str("end\n");
         Some(text.into_bytes())
+    }
+
+    /// The first line two listings can share. Not one for two versions: a schema's version is part of what it declares.
+    /// A schema that names none declares nothing by it, and `Schema[8.1]` is the release its bare form means.
+    fn common_head<'a>(one: &'a str, other: &'a str) -> Option<&'a str> {
+        fn version(head: &str) -> Option<&str> {
+            let rest = head.strip_prefix("ActiveRecord::Schema")?;
+            rest.strip_prefix("[8.1]").unwrap_or(rest).strip_prefix(".define")?.strip_suffix(" do")
+        }
+        match (one == other, version(one), version(other)) {
+            (true, ..) => Some(one),
+            (_, Some(""), Some(_)) => Some(other),
+            (_, Some(_), Some("")) => Some(one),
+            (_, Some(a), Some(b)) if a == b => Some(one),
+            _ => None,
+        }
     }
 
     fn listing(text: &str) -> Option<(&str, Vec<String>)> {

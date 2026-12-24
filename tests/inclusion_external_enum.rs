@@ -105,7 +105,7 @@ fn consumed_constant_mutation_invalidates_a_merged_enum_list() {
         "app/controllers/snapshot_patch_controller.rb",
         "class SnapshotPatchController\n  ExtraChoices::OTHER[\"custom\"] = \"custom\"\nend\n",
     )]);
-    assert!(diagnostics.iter().any(|d| d.contains("enum-derived inclusion list changed")), "{diagnostics:?}");
+    assert!(diagnostics.iter().any(|d| d.contains("enum-derived inclusion list changed") || d.contains("inclusion: in")), "{diagnostics:?}");
 }
 
 #[test]

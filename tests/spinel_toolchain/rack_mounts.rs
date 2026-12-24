@@ -50,7 +50,7 @@ end
     let tree = emit_and_run::empty_app()
         .write("db/schema.rb", "ActiveRecord::Schema[8.1].define do\nend\n")
         .write("app/controllers/static_files.rb", source)
-        .write("config/routes.rb", "Rails.application.routes.draw do\n  mount StaticFiles, at: '/files'\n  mount PlainFiles, at: '/plain'\n  mount CachedFiles, at: '/cached'\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  mount StaticFiles, at: '/files'\n  mount PlainFiles, at: '/plain_files'\n  mount CachedFiles, at: '/cached'\nend\n")
         .native_http_tree();
     let server = native_http::Server::start(&tree);
     let marker = tree.join("rack-body-closed.txt");
@@ -69,7 +69,7 @@ end
         assert_eq!(server.get(path).status, 404, "{path}: {}", server.log());
         assert!(!marker.exists(), "a rejected prefix called the Rack app");
     }
-    let plain = server.get("/plain");
+    let plain = server.get("/plain_files");
     assert_eq!(plain.status, 200);
     assert_eq!(plain.body, "plain");
     for shape in ["split", "combined"] {

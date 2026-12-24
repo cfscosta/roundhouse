@@ -270,8 +270,11 @@ SPINEL_TOOLCHAIN_SECONDS = {
     "view_component::a_component_renders_its_template_natively": 700,
 }
 SPINEL_TOOLCHAIN_DEFAULT_SECONDS = 80
-SPINEL_TOOLCHAIN_SHARDS = 5
+# Not five, as unit: with five the slowest ended 26 to 38 minutes into a run, after everything else (2026-12-24).
+SPINEL_TOOLCHAIN_SHARDS = 7
 SPINEL_TOOLCHAIN_THREADS = 4
+# Not the threads: four at once did 2.7 to 3.3 seconds of CPU a second (eight runs, 2026-12-24), and each ran slower for the others.
+SPINEL_TOOLCHAIN_CORES = 3
 # tiny_api's gate runs alone after the suite on the last shard, so its seconds count once per test thread.
 SPINEL_TOOLCHAIN_TAIL = "tiny_api"
 SPINEL_TOOLCHAIN_TAIL_SECONDS = 111
@@ -1380,7 +1383,7 @@ def spinel_framework_shards(tests, count=SPINEL_FRAMEWORK_SHARDS, timings=None):
 
 
 def spinel_toolchain_shard(tests, shard, count=SPINEL_TOOLCHAIN_SHARDS, timings=None, units=None):
-    """This shard's tests: longest first onto the shard that would end first, and longest first within it."""
+    """This shard's tests: heaviest first onto the lightest shard that does not end the whole later, and longest first within it."""
     return spinel_toolchain_plan(tests, count, timings, units)[0][shard]
 
 
@@ -1389,7 +1392,7 @@ def spinel_toolchain_plan(tests, count=SPINEL_TOOLCHAIN_SHARDS, timings=None, un
 
     A unit (tests one shared Spinel build would take, from spinel_bundle_plan) goes to one
     shard whole: split across shards, each part pays the build again. A shard is placed as
-    ending once its CPU seconds are spread over its threads, and not before its longest item;
+    ending once its CPU seconds are spread over its cores, and not before its longest item;
     its planned end is also no sooner than its threads take its tests in order, each the first
     one free (five 2000 s tests on four threads take 4000 s), and then the tail on the last."""
     loads = [0] * count
@@ -1410,17 +1413,23 @@ def spinel_toolchain_plan(tests, count=SPINEL_TOOLCHAIN_SHARDS, timings=None, un
     # of n cases costs about its heaviest case's, a bit more per case. The lesser of the two.
     def cost(item):
         seconds = [spinel_toolchain_seconds(t, timings) for t in item]
+        if not seconds:
+            return 0
         return min(sum(seconds), max(seconds) * (1 + (len(item) - 1) / 8))
     # Not the wall seconds where every test has its CPU seconds: those of a unit already sum to its one build.
     def cpu(item):
         seconds = [spinel_toolchain_cpu(t, timings) for t in item]
         return sum(seconds) if all(seconds) else cost(item)
     def ends(i, item):
-        return max((loads[i] + cpu(item)) / SPINEL_TOOLCHAIN_THREADS, longest[i], cost(item))
+        load, most = loads[i] + cpu(item), max(longest[i], cost(item))
+        # Not its longest item's own seconds alone: beside three others it runs at three quarters of its speed for as long as they last.
+        return max(load / SPINEL_TOOLCHAIN_CORES, most + max(load - most, 0) / (3 * SPINEL_TOOLCHAIN_CORES))
     shards = [[] for _ in range(count)]
     for item in sorted(items, key=lambda item: (-cpu(item), item[0])):
-        # Not the lowest index on a tie: equal tests end every shard at the longest one, and the index alone left the last shards empty.
-        i = min(range(count), key=lambda i: (ends(i, item), loads[i], i))
+        # Not the shard that would end first: beside one long test on one thread the others idled until every shard ended as late.
+        # The lightest is taken of those that do not end the whole later. Not before each has an item: a shard without tests fails its job.
+        last = max(ends(i, []) for i in range(count))
+        i = min(range(count), key=lambda i: (bool(shards[i]), max(ends(i, item), last), loads[i], i))
         loads[i] += cpu(item)
         longest[i] = max(longest[i], cost(item))
         shards[i].extend(item)

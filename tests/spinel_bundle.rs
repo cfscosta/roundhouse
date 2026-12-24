@@ -38,8 +38,19 @@ fn a_table_declared_twice_differently_does_not_share_a_build() {
     assert_eq!(merged("db/schema.rb", a, b), None);
     let symbol = "ActiveRecord::Schema.define do\n  create_table :widgets, force: :cascade do |t|\n    t.integer \"rank\"\n  end\nend\n";
     assert_eq!(merged("db/schema.rb", a, symbol), None);
-    let versioned = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"members\" do |t|\n  end\nend\n";
-    assert_eq!(merged("db/schema.rb", a, versioned), None);
+}
+
+#[test]
+fn a_schema_shares_a_build_with_one_that_names_a_version_but_not_two_versions() {
+    let schema = |head: &str, table: &str| format!("{head} do\n  create_table \"{table}\" do |t|\n  end\nend\n");
+    let both = "ActiveRecord::Schema[8.1].define(version: 1) do\n  create_table \"a\" do |t|\n  end\n  create_table \"b\" do |t|\n  end\nend\n";
+    let one = schema("ActiveRecord::Schema[8.1].define(version: 1)", "a");
+    for bare in ["ActiveRecord::Schema.define", "ActiveRecord::Schema[8.1].define"] {
+        assert_eq!(merged("db/schema.rb", &one, &schema(bare, "b")).as_deref(), Some(both));
+        assert!(merged("db/schema.rb", &schema(bare, "b"), &one).unwrap().starts_with("ActiveRecord::Schema[8.1].define(version: 1) do\n"));
+    }
+    assert_eq!(merged("db/schema.rb", &one, &schema("ActiveRecord::Schema[8.1].define(version: 2)", "b")), None);
+    assert_eq!(merged("db/schema.rb", &one, &schema("ActiveRecord::Schema[7.0].define", "b")), None);
 }
 
 #[test]
