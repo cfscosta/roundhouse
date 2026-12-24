@@ -20,11 +20,12 @@ use crate::span::Span;
 
 pub(super) fn add(app: &mut App) {
     let named = named_partials(app);
+    let indexed = indexed_partials(app, &named);
     let mut added: Vec<(String, Symbol)> = Vec::new();
     for view in &mut app.views {
         let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
         let mut found = Vec::new();
-        let scope = Scope { own_dir: &own_dir, named: &named };
+        let scope = Scope { own_dir: &own_dir, named: &named, indexed: &indexed };
         scopes(&mut view.body, &scope, &mut found);
         // A partial's own builder is a local: what it forwards is bound from the partial's caller.
         if let Some((_, base)) = view.name.as_str().rsplit_once('/').filter(|(_, b)| b.starts_with('_')) {
@@ -46,7 +47,7 @@ pub(super) fn add(app: &mut App) {
             if let Some(locals) = &mut view.strict_locals
                 && !locals.iter().any(|p| p.name == local)
             {
-                if local.as_str().ends_with("_name") {
+                if !local.as_str().ends_with("_object") {
                     locals.push(crate::dialect::Param::keyword(local.clone(), Some(Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }))));
                 } else {
                     locals.insert(0, crate::dialect::Param::positional(local.clone()));
@@ -60,6 +61,8 @@ struct Scope<'a> {
     own_dir: &'a str,
     /// The partials handed a builder's names, with the local the builder comes in.
     named: &'a [(String, Symbol)],
+    /// Those of them that read its `index`, or hand it on to one that does.
+    indexed: &'a [String],
 }
 
 fn partial_name(path: &str, own_dir: &str) -> String {
@@ -107,10 +110,57 @@ fn own_builder(args: &[Expr]) -> bool {
     })))
 }
 
+fn indexed_partials(app: &App, named: &[(String, Symbol)]) -> Vec<String> {
+    fn asks(e: &Expr, name: &Symbol, on: &dyn Fn(&str) -> bool) -> bool {
+        if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+            && method.as_str() == "index"
+            && reads(recv, name)
+        {
+            return true;
+        }
+        if let Some((path, locals)) = render_call(e)
+            && locals.iter().any(|(_, v)| reads(v, name))
+            && on(path)
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |c| found |= asks(c, name, on));
+        found
+    }
+    let mut out: Vec<String> = Vec::new();
+    loop {
+        let before = out.len();
+        for (name, local) in named.iter().filter(|(name, _)| !out.contains(name)).cloned().collect::<Vec<_>>() {
+            let dir = name.rsplit_once('/').map(|(d, _)| d).unwrap_or_default();
+            if app.views.iter().any(|v| v.name.as_str() == name && asks(&v.body, &local, &|path| out.contains(&partial_name(path, dir)))) {
+                out.push(name);
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
 /// The partials some `fields_for` hands its builder, and those they hand it on to, where the lowering answers all they ask.
 fn named_partials(app: &App) -> Vec<(String, Symbol)> {
     fn nested(e: &Expr, own_dir: &str, chosen: bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<String>) {
-        let chosen = chosen || matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "form_with" | "form_for") && own_builder(args));
+        let mut chosen = chosen;
+        if let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node
+            && matches!(method.as_str(), "form_with" | "form_for")
+            && own_builder(args)
+        {
+            chosen = true;
+            // The partial it hands that builder itself is no other's to share.
+            if let Some(ExprNode::Lambda { params, body, .. }) = block.as_ref().map(|b| &*b.node)
+                && let Some(param) = params.first()
+            {
+                let mut on = Vec::new();
+                handed(body, param, own_dir, &mut on);
+                refused.extend(on.into_iter().map(|(name, _)| name));
+            }
+        }
         if let ExprNode::Send { recv: Some(_), method, block: Some(block), .. } = &*e.node
             && method.as_str() == "fields_for"
             && let ExprNode::Lambda { params, body, .. } = &*block.node
@@ -158,7 +208,7 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
         if let ExprNode::Send { recv: Some(recv), method, args, block, .. } = &*e.node
             && reads(recv, name)
         {
-            let known = matches!(method.as_str(), "object" | "object_name") || crate::lower::classify_form_builder_method(method.as_str()).is_some();
+            let known = matches!(method.as_str(), "object" | "object_name" | "index") || crate::lower::classify_form_builder_method(method.as_str()).is_some();
             return known && args.iter().chain(block).all(|c| followed(c, name, renders_ok));
         }
         e.node.for_each_child(&mut |c| ok &= followed(c, name, renders_ok));
@@ -315,5 +365,8 @@ fn renders(e: &mut Expr, param: &Symbol, model: Option<&str>, scope: &Scope<'_>,
     }
     if with_names {
         hand(format!("__{}_name", form_local.as_str()), "object_name");
+        if path.as_ref().is_some_and(|p| scope.indexed.contains(&partial_name(p, scope.own_dir))) {
+            hand(format!("__{}_index", form_local.as_str()), "index");
+        }
     }
 }

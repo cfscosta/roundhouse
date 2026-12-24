@@ -1,4 +1,4 @@
-<b><%= note %></b>
+<b data-i="<%= fields.index %>"><%= note %></b>
 <%= fields.hidden_field :commenter %>
 <%= fields.select :commenter, [["Ann", "ann"], ["Bo & co", "bo"]] %>
 <%= fields.radio_button :commenter, "ann" %>

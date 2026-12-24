@@ -3114,8 +3114,9 @@ fn emit_fields_for(
 }
 
 /// The index a nested child's names carry while its fields are written (`parent[assoc_attributes][<here>][field]`),
-/// replaced by the child's index once they are: letters only, which `name` and the sanitized `id` both keep.
-const CHILD_INDEX_MARK: &str = "rhnestedchildindexmark";
+/// replaced by the child's index once they are, and what an `id` makes of it: its `+` tells the two apart.
+const CHILD_INDEX_MARK: &str = "rhnestedchild+indexmark";
+const CHILD_INDEX_ID_MARK: &str = "rhnestedchild_indexmark";
 
 /// Rails' `fields_for_with_nested_attributes` for a has_many: each child of the association (or the one record or
 /// collection given) under `parent[assoc_attributes][i]`, `i` the explicit `child_index:` or the builder's count,
@@ -3207,6 +3208,16 @@ fn emit_nested_collection_fields(
         assign(&raw, raw_value),
         assign(&child_index, send(Some(var(&raw)), "to_s", Vec::new(), None, false)),
     ];
+    // Only an index the page gives can hold what an attribute must not: the count is digits.
+    let given_index = opt("child_index").is_some();
+    let (child_attr, child_id) = if given_index {
+        let (attr, id) = (format!("rh_{param}_child_attr"), format!("rh_{param}_child_id"));
+        loop_body.push(assign(&attr, view_helpers_call("html_escape", vec![var(&child_index)])));
+        loop_body.push(assign(&id, view_helpers_call("sanitize_to_id", vec![var(&child_index)])));
+        (var(&attr), var(&id))
+    } else {
+        (var(&child_index), var(&child_index))
+    };
     // Not the counter itself: the child's fields may draw another child of the same association, which counts on.
     // A falsy `index:` falls through to the child index, as Rails' `options[:index] || options[:child_index]`.
     let value = if index_bind.is_some() {
@@ -3239,7 +3250,8 @@ fn emit_nested_collection_fields(
         fields.insert(0, object);
     }
     for f in &mut fields {
-        mark_child_index(f, &var(&child_index));
+        mark_text(f, CHILD_INDEX_MARK, &var(&child_index), &child_attr);
+        mark_text(f, CHILD_INDEX_ID_MARK, &child_id, &child_id);
     }
     loop_body.extend(fields);
     let lambda = Expr::new(
@@ -3301,7 +3313,12 @@ pub(crate) fn hands_names(render: &Expr) -> bool {
     fn named(e: &Expr) -> bool {
         match &*e.node {
             ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| {
-                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str().starts_with("__") && value.as_str().ends_with("_name")) || named(v)
+                // Beside the builder it names, not any local spelled so.
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                    if value.as_str().strip_prefix("__").and_then(|n| n.strip_suffix("_name")).is_some_and(|form| {
+                        entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == form))
+                    }))
+                    || named(v)
             }),
             _ => false,
         }
@@ -3333,14 +3350,15 @@ fn hands_to_render(body: &Expr, param: &str) -> bool {
 pub(super) const BUILDER_NAME_MARK: &str = "rhbuildermark[name]";
 pub(super) const BUILDER_ID_MARK: &str = "rhbuildermark_name";
 
-/// The child's index for [`CHILD_INDEX_MARK`] in every string its fields wrote.
-fn mark_child_index(e: &mut Expr, index: &Expr) {
-    mark_text(e, CHILD_INDEX_MARK, index);
-}
-
-/// `value` for `mark` in every string under `e`.
-pub(super) fn mark_text(e: &mut Expr, mark: &str, index: &Expr) {
-    e.node.for_each_child_mut(&mut |c| mark_text(c, mark, index));
+/// `value` for `mark` in every string under `e`: `escaped` in one that writes markup, where it stands in an attribute.
+pub(super) fn mark_text(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr) {
+    e.node.for_each_child_mut(&mut |c| mark_text(c, mark, value, escaped));
+    let markup = match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => value.contains("=\""),
+        ExprNode::StringInterp { parts } => parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains("=\""))),
+        _ => return,
+    };
+    let index = if markup { escaped } else { value };
     let split = |text: &str| -> Vec<InterpPart> {
         let mut parts = Vec::new();
         for (i, piece) in text.split(mark).enumerate() {

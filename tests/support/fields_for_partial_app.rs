@@ -19,7 +19,7 @@ Comment.create!(article_id: a.id, commenter: "ann", body: "C <1>")
 Comment.create!(article_id: a.id, commenter: "bo", body: "D")
 io = +""
 Views::Articles.form_into(io, Article.find(a.id), nil, nil)
-got = io.split("</form>").first(2).map {{ |form| form[form.index("<label")..-1] }}.join("=====\n")
+got = io.split("</form>").first(3).map {{ |form| form[form.index("<label")..-1] }}.join("=====\n")
 # The options' own lines are written without a break here, in every select.
 got = got.gsub("</option><option", "</option>\n<option")
 got.lines.zip(EXPECTED.lines).each_with_index do |(line, want), i|

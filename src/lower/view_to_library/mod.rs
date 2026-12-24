@@ -1354,7 +1354,10 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         rewritten = self::form_with::rewrite_form_index_reads(
             &rewritten,
             &binding.form_local,
-            &Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil }),
+            &Expr::new(Span::synthetic(), match &binding.index_local {
+                Some(name) => ExprNode::Var { id: VarId(0), name: Symbol::from(name.as_str()) },
+                None => ExprNode::Lit { value: Literal::Nil },
+            }),
         );
         rewritten = fold_defined_form_local(&rewritten, &binding.form_local);
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
@@ -1421,18 +1424,21 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     if let Some((binding, name)) = form_binding.and_then(|b| b.name_local.as_ref().map(|n| (b, n))) {
         let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
         let id = format!("rh_{}_id", binding.form_local);
+        let attr = format!("rh_{}_name", binding.form_local);
         for stmt in &mut body_stmts {
-            form_builder::mark_text(stmt, form_builder::BUILDER_NAME_MARK, &var(name));
-            form_builder::mark_text(stmt, form_builder::BUILDER_ID_MARK, &var(&id));
+            form_builder::mark_text(stmt, form_builder::BUILDER_NAME_MARK, &var(name), &var(&attr));
+            form_builder::mark_text(stmt, form_builder::BUILDER_ID_MARK, &var(&id), &var(&id));
         }
-        let given = send(Some(var(name)), "to_s", Vec::new(), None, false);
-        body_stmts.insert(1, Expr::new(
-            Span::synthetic(),
-            ExprNode::Assign {
-                target: LValue::Var { id: VarId(0), name: Symbol::from(id.as_str()) },
-                value: view_helpers_call("sanitize_to_id", vec![given]),
-            },
-        ));
+        for (local, helper) in [(&attr, "html_escape"), (&id, "sanitize_to_id")] {
+            let given = send(Some(var(name)), "to_s", Vec::new(), None, false);
+            body_stmts.insert(1, Expr::new(
+                Span::synthetic(),
+                ExprNode::Assign {
+                    target: LValue::Var { id: VarId(0), name: Symbol::from(local.as_str()) },
+                    value: view_helpers_call(helper, vec![given]),
+                },
+            ));
+        }
     }
 
     let mut body = seq(body_stmts);
@@ -3132,6 +3138,8 @@ pub(crate) struct PartialFormBinding {
     pub(crate) recordless: bool,
     /// The local the caller hands the builder's names in, where some caller's are known only when it runs.
     pub(crate) name_local: Option<String>,
+    /// The local it hands the builder's `index` in, where the partial reads it.
+    pub(crate) index_local: Option<String>,
 }
 
 pub(crate) fn partial_form_bindings(
@@ -3268,6 +3276,7 @@ fn partial_form_bindings_and_conflicts(
                     let mut form_local: Option<String> = None;
                     let mut record_local: Option<String> = None;
                     let mut name_local: Option<String> = None;
+                    let mut index_local: Option<String> = None;
                     let mut record_class: Option<String> = None;
                     if let Some(le) = locals {
                         for (lk, lv) in le {
@@ -3278,6 +3287,10 @@ fn partial_form_bindings_and_conflicts(
                             };
                             if lname.as_str().starts_with("__") && lname.as_str().ends_with("_name") {
                                 name_local = Some(lname.as_str().to_string());
+                                continue;
+                            }
+                            if lname.as_str().starts_with("__") && lname.as_str().ends_with("_index") {
+                                index_local = Some(lname.as_str().to_string());
                                 continue;
                             }
                             if is_form_object_read(lv, form_param)
@@ -3316,6 +3329,7 @@ fn partial_form_bindings_and_conflicts(
                                     model_name: if name_local.is_some() { form_builder::BUILDER_NAME_MARK.to_string() } else { model_name },
                                     model_class: form.model_class.clone().or(record_class),
                                     name_local,
+                                    index_local,
                                     id_prefix: id_prefix.to_string(),
                                     builder: form.builder.clone(),
                                     // Not a stock builder's options: only an overriding builder is rebuilt from them, and they would split equal bindings.
