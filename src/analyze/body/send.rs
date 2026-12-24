@@ -4688,7 +4688,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
             _ => Ty::Untyped,
         },
         "exclude?" | "intersect?" => Ty::Bool,
-        // `Set` isn't parameterized, so the element type can't be carried.
+        // Only fresh results can retain their element type (see fresh_set).
         "to_set" => Ty::Class { id: ClassId(Symbol::from("Set")), args: vec![].into() },
         // `ids.lazy.filter_map { … }.first` stops at the first hit; the
         // lazy filters are registered on Enumerator::Lazy (stdlib.rs).

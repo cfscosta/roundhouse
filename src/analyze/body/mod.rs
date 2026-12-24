@@ -119,6 +119,7 @@ mod association_relation;
 mod send;
 mod active_storage;
 mod buffered_stdlib;
+mod fresh_set;
 pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
@@ -1248,7 +1249,13 @@ impl<'a> BodyTyper<'a> {
     /// Class.new(Base)` is the same `||=` as one with a statement before it.
     pub fn analyze_method_body(&self, body: &mut Expr, ctx: &Ctx) -> Ty {
         if !matches!(&*body.node, ExprNode::OpAssign { target: LValue::Var { .. }, op: crate::expr::OpAssignOp::OrOr, .. }) {
-            return self.analyze_expr(body, ctx);
+            let ty = self.analyze_expr(body, ctx);
+            // Only a direct constructor result is known not to have escaped.
+            if let Some(set) = self.fresh_set_type(body) {
+                body.ty = Some(set.clone());
+                return set;
+            }
+            return ty;
         }
         let span = body.span;
         let stmt = std::mem::replace(body, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
@@ -4166,6 +4173,11 @@ impl<'a> BodyTyper<'a> {
                     && let Some(answer) = crate::lower::core_ext_calls::array_answer(r, method, args, block.is_some())
                 {
                     dispatched = answer;
+                }
+                if block.is_none() && let Some(receiver) = recv.as_ref() {
+                    if let Some(refined) = self.fresh_set_result(receiver, method.as_str(), args, &dispatched) {
+                        dispatched = refined;
+                    }
                 }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
