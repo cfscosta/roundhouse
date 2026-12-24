@@ -309,6 +309,7 @@ runtime_gems:
   - {any_text: ["Widget::Cache."], gem: "widget-cache"}
 source_gems:
   - {gem: "pundit"}
+  - {gem: "widgets", require: ["widgets/core", "widgets/api"]}
 ```
 
 - `lock_gated_requires`: when the app's `Gemfile.lock` resolves the gem,
@@ -333,6 +334,10 @@ source_gems:
   `bundle install` puts gems under rbenv, asdf or mise), and takes only the
   files `require "<gem>"` loads from its `lib/`: literal `require`,
   `require_relative` and `autoload` calls, followed from `lib/<gem>.rb`.
+  To choose different entrypoints, give the row a nonempty `require` list
+  of paths relative to `lib/`. Roundhouse follows them in order, overriding
+  the Gemfile's `require:` setting for this gem. Omit the list to keep
+  the usual Gemfile or gem-name lookup.
   An autoloaded file is compiled whether or not the app names its
   constant. Generators and
   test helpers the entry file does not load stay out. What the code

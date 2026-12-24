@@ -49,7 +49,11 @@ fn app() -> emit_and_run::Overlay {
 
 #[test]
 fn a_branch_every_ruby_the_trees_run_on_takes_alike_is_read_as_its_arm() {
-    let (dir, errors) = app().emit(BuildTarget::Ruby);
+    assert_report(app());
+}
+
+fn assert_report(overlay: emit_and_run::Overlay) {
+    let (dir, errors) = overlay.emit(BuildTarget::Ruby);
     assert!(errors.is_empty(), "{errors:#?}");
     let out = emit_and_run::ruby()
         .current_dir(&*dir)
@@ -60,4 +64,15 @@ fn a_branch_every_ruby_the_trees_run_on_takes_alike_is_read_as_its_arm() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}\n{stderr}");
     assert_eq!(stdout, "[:shape, :c, false, false]\n", "{stderr}");
+}
+
+#[test]
+fn configured_source_entrypoints_replace_the_bundler_entrypoint() {
+    let overlay = app()
+        .write("Gemfile", "source \"https://rubygems.org\"\ngem \"rubyish\", require: \"rubyish/default\"\n")
+        .write(&format!("{GEM}/lib/rubyish/default.rb"), "raise 'Gemfile entry was loaded'\n")
+        .write("config/roundhouse/gems.yml", "source_gems:\n  - {gem: rubyish, require: [\"rubyish/shape\"]}\n")
+        .write(&format!("{GEM}/lib/rubyish.rb"), "raise 'default entry was loaded'\n")
+        .write(&format!("{GEM}/lib/rubyish/shape.rb"), ENTRY);
+    assert_report(overlay);
 }

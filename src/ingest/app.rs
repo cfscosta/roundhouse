@@ -934,6 +934,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
         if let Ok(gemfile) = vfs.read_to_string(&dir.join("Gemfile")) {
             lock.gemfile_requires = crate::gems::gemfile_requires(&gemfile);
         }
+        lock.gemfile_requires.extend(extensions.source_gem_requires.clone());
         lock
     });
     let mut source_gems = super::source_gems::resolve(vfs, dir, lock.as_ref(), &extensions.source_gems)
@@ -1042,6 +1043,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
             if let Ok(gemfile) = vfs.read_to_string(&dir.join("Gemfile")) {
                 lock.gemfile_requires = crate::gems::gemfile_requires(&gemfile);
             }
+            lock.gemfile_requires.extend(app.extensions.source_gem_requires.clone());
             lock.source = app.extensions.source_gems.clone();
             lock.source.extend(auto_sourced.iter().cloned());
             // A Rails engine the app depends on (a gem that depends on railties, rails-settings-cached): requiring it
