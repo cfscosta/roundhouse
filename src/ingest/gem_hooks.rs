@@ -2134,8 +2134,11 @@ fn faker_tokens(catalog: &crate::i18n::Catalog) -> std::collections::BTreeSet<(O
         }
         for (key, value) in c.values.iter().filter(|(k, _)| k.starts_with("faker.")) {
             if let crate::i18n::Opaque::Array(items) = value {
-                for (_, text) in items {
-                    scan(text);
+                for item in items {
+                    match item {
+                        crate::i18n::OpaqueItem::Str(text) | crate::i18n::OpaqueItem::Sym(text) => scan(text),
+                        crate::i18n::OpaqueItem::Nil => {}
+                    }
                 }
             }
         }
