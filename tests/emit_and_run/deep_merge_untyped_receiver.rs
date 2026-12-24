@@ -135,3 +135,29 @@ fn a_column_with_its_own_writer_is_no_json_write() {
     let (_tree, errors) = app(own).emit(BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("decoded JSON value")), "{errors:#?}");
 }
+
+/// An indifferent receiver holds `"color"` for `:color`: the merge replaces it, rather than keeping the old value.
+#[test]
+fn an_indifferent_receiver_takes_the_symbol_keyed_value() {
+    passes(
+        app("").write("app/controllers/widgets_controller.rb", UPDATE),
+        r##"left = ActiveSupport::HashWithIndifferentAccess.new("color" => "blue", "theme" => { "font" => "x" })
+got = ActiveSupport.deep_merge_for_json(left, { color: "red", theme: { dark: true } })
+raise got.inspect unless JSON.generate(got) == '{"color":"red","theme":{"font":"x","dark":true}}'"##,
+    );
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn a_json_column_merge_runs_on_spinel() {
+    app(PAINT)
+        .run_spinel_with_db(
+            r#"widget = Widget.create!
+widget.paint("red")
+raise widget.settings.inspect unless JSON.generate(Widget.find(widget.id).settings) == '{"theme":{"font":"y","color":"red"}}'
+widget.shade(3)
+raise widget.settings.inspect unless JSON.generate(Widget.find(widget.id).settings) == '{"theme":{"font":"y","color":"red","shade":3}}'
+puts "ALL OK""#,
+        )
+        .assert_passes();
+}

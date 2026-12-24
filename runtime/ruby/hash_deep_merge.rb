@@ -22,8 +22,11 @@ module ActiveSupport
     raise NoMethodError, "undefined method 'deep_merge' for #{left.nil? ? "nil" : "an instance of #{left.class}"}" unless left.is_a?(Hash)
     merged = {}
     left.each do |key, value|
-      if other_hash.key?(key)
-        other_value = other_hash[key]
+      other_key = key
+      # An indifferent receiver answers a Symbol for its String key, so the argument's Symbol is that entry's.
+      other_key = key.to_sym if key.is_a?(String) && !other_hash.key?(key) && left.key?(key.to_sym)
+      if other_hash.key?(other_key)
+        other_value = other_hash[other_key]
         if value.is_a?(Hash) && other_value.is_a?(Hash)
           merged[key.to_s] = ActiveSupport.deep_merge_for_json(value, other_value)
         else

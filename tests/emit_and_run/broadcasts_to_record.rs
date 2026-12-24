@@ -145,3 +145,21 @@ fn a_record_stream_is_refused_where_models_have_no_gid_param() {
         assert!(!refused("broadcasts_to ->(note) { \"notes_#{note.kind}\" }"), "{target:?}");
     }
 }
+
+#[test]
+#[ignore = "requires the Spinel toolchain"]
+fn an_association_names_the_records_stream_on_spinel() {
+    app("broadcasts_to :entry")
+        .run_spinel_with_db(
+            r##"entry = Entry.create!(name: "first")
+Broadcasts.reset_log!
+note = Note.create!(entry: entry, body: "one")
+note.destroy!
+Note.create!(body: "alone")
+got = Broadcasts.log.map { |e| "#{e[:stream]} #{e[:action]} #{e[:target]}" }
+want = ["#{entry.to_gid_param} append notes", "#{entry.to_gid_param} remove note_#{note.id}"]
+raise got.inspect unless got == want
+puts "sent""##,
+        )
+        .assert_passes();
+}

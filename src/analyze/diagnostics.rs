@@ -1180,6 +1180,8 @@ fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
             && !column.as_str().contains('.')
             && !model.attributes.fields.is_empty()
             && !model.attributes.fields.contains_key(&column)
+            // Not an alias's accessor: the lowering reads its column.
+            && !model.methods().any(|m| m.name == column)
         {
             return Some((name, format!("`{column}` is not a column of `{}`", model.name.0)));
         }

@@ -5115,6 +5115,15 @@ fn collect_mentioned_names(e: &Expr, out: &mut crate::det::HashSet<Symbol>) {
     e.node.for_each_child(&mut |c| collect_mentioned_names(c, out));
 }
 
+fn assigns_local(e: &Expr, name: &Symbol) -> bool {
+    if matches!(&*e.node, ExprNode::Assign { target: LValue::Var { name: n, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: n, .. }, .. } if n == name) {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found = found || assigns_local(c, name));
+    found
+}
+
 /// Every partial render in a jbuilder template, with the locals it
 /// binds. Calls with a block are skipped (no partial call has one)
 /// and walked into, so the collection blocks' own partial calls count.
@@ -5184,6 +5193,8 @@ fn collect_partial_sites(
         if let ([param], Some(collection)) = (params.as_slice(), args.first())
             && recv.as_ref().is_some_and(is_json_receiver)
             && let Some(element) = type_of(collection).collection_elem()
+            // Not for a parameter the block assigns: a later read is no longer the element.
+            && !assigns_local(body, param)
         {
             inner.insert(param.clone(), element);
         }

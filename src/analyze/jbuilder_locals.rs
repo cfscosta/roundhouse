@@ -47,7 +47,7 @@ pub(super) fn outside_sites(app: &App, rendered: &Locals) -> OutsideSites {
                 }
             };
             for name in partials.iter().filter(|name| named(name)) {
-                if text.contains(*name) && option(options, "formats").is_none() {
+                if text.contains(*name) && !option(options, "formats").is_some_and(may_name_json) {
                     continue;
                 }
                 let locals = match option(options, "locals") {
@@ -63,7 +63,9 @@ pub(super) fn outside_sites(app: &App, rendered: &Locals) -> OutsideSites {
 }
 
 fn visit_partial_options(e: &Expr, f: &mut impl FnMut(&str, &[(Expr, Expr)])) {
-    if let ExprNode::Send { args, .. } = &*e.node {
+    if let ExprNode::Send { method, args, .. } = &*e.node
+        && (method.as_str().starts_with("render") || method.as_str().starts_with("broadcast_"))
+    {
         for arg in args {
             if let ExprNode::Hash { entries, .. } = &*arg.node
                 && let Some(ExprNode::Lit { value: Literal::Str { value } }) = option(entries, "partial").map(|v| &*v.node)
@@ -73,6 +75,15 @@ fn visit_partial_options(e: &Expr, f: &mut impl FnMut(&str, &[(Expr, Expr)])) {
         }
     }
     e.node.for_each_child(&mut |c| visit_partial_options(c, f));
+}
+
+fn may_name_json(formats: &Expr) -> bool {
+    match &*formats.node {
+        ExprNode::Array { elements, .. } => elements.iter().any(may_name_json),
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str() == "json",
+        ExprNode::Lit { value: Literal::Str { value } } => value == "json",
+        _ => true,
+    }
 }
 
 fn option<'a>(entries: &'a [(Expr, Expr)], key: &str) -> Option<&'a Expr> {
