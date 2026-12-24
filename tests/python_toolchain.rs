@@ -573,3 +573,64 @@ fn join_nil_renders() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && stderr.contains("Ran 1 test"), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
 }
+
+/// An app of one page, with no model.
+fn page_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"page\", to: \"pages#show\"\n  resources :widgets, only: [:index]\n  resources :gadgets, only: [:index]\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n  end\nend\n")
+        .write("app/views/pages/show.html.erb", "<p>hi</p>\n")
+}
+
+fn with_widget_model(app: emit_and_run::Overlay) -> emit_and_run::Overlay {
+    app.write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"widgets\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
+}
+
+fn assert_probe_passes(app: emit_and_run::Overlay, probe: &str) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(emitted.join("probe.py"), format!("{probe}\nprint(\"probe passed\")\n")).expect("write probe");
+    let output = Command::new("python3").arg("probe.py").current_dir(&*emitted).output().expect("run python3");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("probe passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1636: an Array query option renders as Rails 8.1.4 does, one
+/// `key[]=value` pair per element and no query for an empty Array.
+#[test]
+#[ignore]
+fn route_helper_array_query_option_renders() {
+    let app = with_widget_model(page_app())
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n    @link = widgets_path(ids: [params[:a], params[:b]])\n    @paged = gadgets_path(ids: [params[:a]], page: params[:page])\n  end\nend\n")
+        .write("app/views/pages/show.html.erb", "<p><%= @link %></p>\n");
+    assert_probe_passes(app, r#"from app.v2.route_helpers import RouteHelpers
+from app.v2 import dispatch
+
+got = [
+    RouteHelpers.widgets_path(["1", "2"]),
+    RouteHelpers.widgets_path([1, 2]),
+    RouteHelpers.widgets_path(["a b&"]),
+    RouteHelpers.widgets_path([]),
+    RouteHelpers.widgets_path(None),
+    RouteHelpers.gadgets_path(["1"], "2"),
+    RouteHelpers.gadgets_path([], "2"),
+    dispatch.handle("GET", "/page", params={"a": "1", "b": "2"}).body.strip(),
+]
+want = [
+    "/widgets?ids%5B%5D=1&ids%5B%5D=2",
+    "/widgets?ids%5B%5D=1&ids%5B%5D=2",
+    "/widgets?ids%5B%5D=a+b%26",
+    "/widgets",
+    "/widgets",
+    "/gadgets?ids%5B%5D=1&page=2",
+    "/gadgets?page=2",
+    "<p>/widgets?ids%5B%5D=1&amp;ids%5B%5D=2</p>",
+]
+if got != want:
+    raise AssertionError(f"{got!r}")
+"#);
+}
