@@ -8559,10 +8559,17 @@ impl Analyzer {
                     // `StoriesPaginator.new(scope, …)` passed a typed
                     // `Relation[Story]` and the paginator's `@scope`
                     // still answered `Array[untyped]` to every caller.
-                    // Only a CONSTANT receiver: an instance answering
-                    // `new` is some other method entirely.
+                    // A CONSTANT receiver, or the class itself: a bare
+                    // `new(…)` / `self.new(…)` in a class method (a value
+                    // object's own `def self.parse = new(…)` factory) is the
+                    // same `Class#new`. An instance answering `new` is some
+                    // other method entirely, and a module has no constructor.
+                    let class_side_new = class_body
+                        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                        && self_class.is_some_and(|id| self.classes.get(id).is_some_and(|c| !c.is_module));
                     let record_initialize = method.as_str() == "new"
-                        && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }));
+                        && (class_side_new
+                            || recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. })));
                     let sent = match args.first().map(|a| &*a.node) {
                         Some(ExprNode::Lit { value: Literal::Sym { value } })
                             if matches!(method.as_str(), "send" | "__send__" | "public_send") =>
