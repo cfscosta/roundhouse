@@ -95,6 +95,10 @@ check "a destroy", [tree.call, Dir.exist?(root + "/2")], [[], false]
 kept = Doc.keep("k.txt", "k")
 check "through create!", File.binread(kept.file.path), "k"
 check "a temporary file", Doc.new.take_temporary("t"), [true, "t"]
+long = Doc.keep("n" * 251 + ".txt", "l")
+check "a name as long as one may be", File.binread(long.file.path), "l"
+check "with nothing beside it", Dir.children(File.dirname(long.file.path)).length, 1
+long.destroy
 empty = Doc.create!
 taker = Doc.keep("k.txt", "k")
 taker.file = empty.file

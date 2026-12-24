@@ -17204,6 +17204,10 @@ mod paperclip;
 mod aws_s3_app;
 #[path = "emit_and_run/aws_s3.rs"]
 mod aws_s3;
+#[path = "support/paperclip_s3_app.rs"]
+mod paperclip_s3_app;
+#[path = "emit_and_run/paperclip_s3.rs"]
+mod paperclip_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "emit_and_run/paperclip_store.rs"]

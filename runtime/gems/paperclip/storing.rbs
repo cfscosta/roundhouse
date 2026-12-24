@@ -21,10 +21,19 @@ module Paperclip
     def name: () -> String
     def data: () -> String
     def content_type: () -> String
+    def original_filename: () -> String
+    def size: () -> Integer
+    def read: () -> String
+    def rewind: () -> Integer
     def initialize: (String name, String data, String content_type) -> void
     def self.of: (untyped file) -> Paperclip::Source
   end
 
+  class IoAdapters
+    def for: (untyped target, ?untyped _options) -> Paperclip::Source
+  end
+
+  def self.io_adapters: () -> Paperclip::IoAdapters
   def self.kind_of_bytes: (String data) -> String
   def self.detect: (String name, String data) -> String
   def self._run: (Array[String] command, String data) -> String
@@ -34,6 +43,10 @@ module Paperclip
     def assign: (untyped file) -> untyped
     def stage: (untyped file) -> untyped
     def _original_data: () -> String
+    def _put_file: (String to, String data) -> void
+    def _put_object: (String style, String data) -> void
+    def _get_object: (untyped style) -> String
+    def _delete_object: (String key) -> void
     def process: () -> void
     def dirty?: () -> bool
     def clear: () -> void
