@@ -733,6 +733,9 @@ pub(crate) fn collect_definers(app: &App) -> HashMap<Symbol, HashSet<Symbol>> {
         if let Some(table) = app.schema.tables.get(&m.table.0) {
             for column in &table.columns {
                 define(&column.name);
+                if matches!(column.col_type, crate::schema::ColumnType::Boolean) {
+                    define(&Symbol::from(format!("{}?", column.name)));
+                }
             }
         }
         for item in &m.body {

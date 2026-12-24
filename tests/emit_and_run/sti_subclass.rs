@@ -87,3 +87,22 @@ fn an_unmodelled_declaration_on_a_subclass_is_an_error() {
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("`inheritance_column=` in the body of `Gadget`, a subclass of a model")), "{errors:#?}");
 }
+
+#[test]
+fn try_boolean_predicate_reaches_siblings_of_an_override() {
+    app(true, "class Gadget < Widget\n  def completed? = true\nend\n")
+        .edit("db/schema.rb", "    t.string \"title\"", "    t.string \"title\"\n    t.boolean \"completed\", default: false")
+        .write("app/models/ordinary_widget.rb", "class OrdinaryWidget < Widget\nend\n")
+        .write(
+            "app/models/probe.rb",
+            "class Probe\n  def self.check(record)\n    record.try(:completed?)\n  end\nend\n",
+        )
+        .run_ruby(
+            r#"raise unless Probe.check(Gadget.new(completed: false)) == true
+raise unless Probe.check(OrdinaryWidget.new(completed: true)) == true
+raise unless Probe.check(OrdinaryWidget.new(completed: false)) == false
+raise unless Probe.check(nil).nil?
+"#,
+        )
+        .assert_passes();
+}
