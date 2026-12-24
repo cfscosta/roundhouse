@@ -13,10 +13,14 @@ const FILTERS: [&str; 2] = ["ignored_columns", "only_columns"];
 /// What the app's files do to Rails' own answers.
 #[derive(Default)]
 pub(super) struct Exceptions {
-    /// Classes and modules, by their last name, of the files that write one of [`FILTERS`].
+    /// Classes and modules of the files that write one of [`FILTERS`].
     ignoring: crate::det::HashSet<String>,
-    /// A file defines one of the questions itself, for whatever class.
-    overridden: bool,
+    /// Those of the files that define one of the questions themselves (active_hash's `column_names`).
+    answering: crate::det::HashSet<String>,
+    /// What any file extends an object with, by its last name: `ancestry_of` follows no `extend`.
+    extended: crate::det::HashSet<String>,
+    /// A file does either for a class it does not name.
+    unnamed: bool,
 }
 
 fn holds(source: &[u8], text: &str) -> bool {
@@ -31,45 +35,81 @@ impl Exceptions {
                 w == text.as_bytes() && !source.get(at + text.len()).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'?' | b'!' | b'='))
             })
         };
-        self.overridden |= ["column_names", "columns_hash", "table_exists?"]
+        let filters = FILTERS.iter().any(|name| holds(source, name));
+        let answers = ["column_names", "columns_hash", "table_exists?"]
             .iter()
             .any(|name| ["def ", "def self.", "define_method(:"].iter().any(|before| whole(format!("{before}{name}"))));
-        if FILTERS.iter().any(|name| holds(source, name)) {
-            struct Names<'a>(&'a mut crate::det::HashSet<String>);
-            impl<'pr> ruby_prism::Visit<'pr> for Names<'_> {
-                fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
-                    self.0.insert(constant_id_str(&node.name()).to_string());
-                    ruby_prism::visit_class_node(self, node);
-                }
-                fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
-                    self.0.insert(constant_id_str(&node.name()).to_string());
-                    ruby_prism::visit_module_node(self, node);
-                }
-                // `ApplicationRecord.ignored_columns = …`, from an initializer.
-                fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-                    if FILTERS.iter().any(|name| constant_id_str(&node.name()).starts_with(name))
-                        && let Some(receiver) = node.receiver()
-                    {
-                        if let Some(name) = receiver.as_constant_read_node() {
-                            self.0.insert(constant_id_str(&name.name()).to_string());
-                        } else if let Some(name) = receiver.as_constant_path_node().and_then(|path| path.name()) {
-                            self.0.insert(constant_id_str(&name).to_string());
-                        }
-                    }
-                    ruby_prism::visit_call_node(self, node);
-                }
-            }
-            let mut names = crate::det::HashSet::default();
-            ruby_prism::Visit::visit(&mut Names(&mut names), &super::prism::parse_silent(source).node());
-            // Written for a class the file does not name.
-            self.overridden |= names.is_empty();
-            self.ignoring.extend(names);
+        let extends = holds(source, "extend");
+        if !filters && !answers && !extends {
+            return;
+        }
+        let mut names = Names::default();
+        ruby_prism::Visit::visit(&mut names, &super::prism::parse_silent(source).node());
+        self.extended.extend(names.extended);
+        self.unnamed |= (filters || answers) && names.owners.is_empty();
+        if filters {
+            self.ignoring.extend(names.owners.iter().cloned());
+        }
+        if answers {
+            self.answering.extend(names.owners);
         }
     }
 
     fn touch(&self, ancestry: Option<crate::det::HashSet<String>>) -> bool {
         let Some(ancestry) = ancestry else { return true };
-        self.overridden || ancestry.iter().any(|name| self.ignoring.contains(name.rsplit("::").next().unwrap_or(name)))
+        self.unnamed
+            || self.answering.iter().any(|name| self.extended.contains(name.rsplit("::").next().unwrap_or(name)))
+            || ancestry.iter().any(|name| {
+                let name = name.trim_start_matches("::");
+                self.ignoring.contains(name) || self.answering.contains(name)
+            })
+    }
+}
+
+/// The classes and modules a file declares, or makes a [`FILTERS`] write on, by their whole names: `ActiveHash::Base` is not
+/// `ActiveRecord::Base`.
+#[derive(Default)]
+struct Names {
+    nesting: Vec<String>,
+    owners: crate::det::HashSet<String>,
+    extended: crate::det::HashSet<String>,
+}
+
+impl Names {
+    fn open(&mut self, path: &Node<'_>) {
+        let written = super::model::EnumConstants::path(path).unwrap_or_default();
+        let name = match (written.strip_prefix("::"), self.nesting.last()) {
+            (Some(top), _) => top.to_string(),
+            (None, Some(outer)) => format!("{outer}::{written}"),
+            (None, None) => written,
+        };
+        self.owners.insert(name.clone());
+        self.nesting.push(name);
+    }
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for Names {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.open(&node.constant_path());
+        ruby_prism::visit_class_node(self, node);
+        self.nesting.pop();
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.open(&node.constant_path());
+        ruby_prism::visit_module_node(self, node);
+        self.nesting.pop();
+    }
+    // `ApplicationRecord.ignored_columns = …`, from an initializer.
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        let name = constant_id_str(&node.name());
+        if FILTERS.iter().any(|filter| name.starts_with(filter)) {
+            let on = node.receiver().and_then(|r| super::model::EnumConstants::path(&r));
+            self.owners.extend(on.map(|path| path.trim_start_matches("::").to_string()));
+        } else if name == "extend" {
+            let modules = node.arguments().into_iter().flat_map(|a| a.arguments().iter().filter_map(|a| super::model::EnumConstants::path(&a)).collect::<Vec<_>>());
+            self.extended.extend(modules.map(|path| path.rsplit("::").next().unwrap_or_default().to_string()));
+        }
+        ruby_prism::visit_call_node(self, node);
     }
 }
 

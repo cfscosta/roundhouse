@@ -77,3 +77,14 @@ fn a_column_an_initializer_ignores_is_not_the_schemas_to_answer() {
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("validates")), "{errors:#?}");
 }
+
+/// active_hash has a `column_names` of its own; an unrelated class's is not the model's.
+#[test]
+fn another_classs_own_answer_is_not_the_models() {
+    let body = "  validates :title, presence: true if column_names.include?(\"title\")\n";
+    let list = "module Fixed\n  class Base\n    def self.column_names = []\n  end\nend\n";
+    let errors = app(body).write("app/models/fixed.rb", list).check_errors();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let errors = app(&format!("  extend Answers\n{body}")).write("app/models/answers.rb", "module Answers\n  def column_names = []\nend\n").check_errors();
+    assert!(errors.iter().any(|e| e.contains("validates")), "{errors:#?}");
+}

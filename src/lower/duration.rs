@@ -485,7 +485,8 @@ fn rewrite_time_duration_arith(expr: &mut Expr, time_operands: bool) {
             block: None,
             parenthesized: true,
         };
-        expr.ty = ty;
+        // Not left unknown: a check of the lowered tree reads that as a method `Duration` lacks.
+        expr.ty = ty.filter(|t| !matches!(t, Ty::Var { .. })).or(Some(Ty::Untyped));
         return;
     }
 
