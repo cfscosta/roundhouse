@@ -22155,6 +22155,14 @@ mod untyped_calendar;
 mod route_record_to_param;
 #[path = "emit_and_run/module_factory.rs"]
 mod module_factory;
+#[path = "support/rack_escape_html.rs"]
+mod rack_escape_html;
+
+#[test]
+fn rack_escape_html_runs_with_the_rack_gem() {
+    rack_escape_html::app().run_ruby(rack_escape_html::ASSERTIONS).assert_passes();
+}
+
 #[path = "emit_and_run/spinel_unknown_gem.rs"]
 mod spinel_unknown_gem;
 #[path = "emit_and_run/json_column_name.rs"]

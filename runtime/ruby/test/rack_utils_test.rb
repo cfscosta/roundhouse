@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# The `Rack::Utils` port (`unescape_path`, `parse_query`, `build_query`), against rack's own answers.
+# The `Rack::Utils` port (`escape_html`, `unescape_path`, `parse_query`, `build_query`), against rack's own answers.
 #
 # A FRAMEWORK test (`tests/runtime_ruby_unit.rs` runs every file under
 # `runtime/ruby/test/` on each `cargo test`), not one that ships into an
@@ -26,22 +26,19 @@ class RackUtilsTest < Minitest::Test
     assert_equal "&amp;amp;", Rack::Utils.escape_html("&amp;")
     assert_equal "42", Rack::Utils.escape_html(42)
     assert_equal "", Rack::Utils.escape_html(nil)
+    # A regexp over invalid UTF-8 would raise. Rack preserves the byte.
+    assert_equal "\xFF&lt;&amp;&gt;", Rack::Utils.escape_html("\xFF<&>")
   end
 
   def test_html_escaping_ignores_action_view_safety_marks
-    # The Spinel overlay reopens String and ViewHelpers. Isolate it from
-    # the other framework tests, which share this process.
+    # Keep the Spinel overlay's changes to String out of the framework suite.
     probe = <<~'RUBY'
       require "rack_utils"
-      raise unless Rack::Utils.escape_html("<&>") == "&lt;&amp;&gt;"
       require "safe_string_spinel"
       marked = "<&>".html_safe
-      raise unless ActionView::ViewHelpers.html_escape(marked).equal?(marked)
-      [marked, "<&>"].each do |input|
-        escaped = Rack::Utils.escape_html(input)
-        raise escaped.inspect unless escaped == "&lt;&amp;&gt;" && escaped.instance_of?(String)
-      end
-      raise unless Rack::Utils.escape_html("plain".html_safe).instance_of?(String)
+      escaped = Rack::Utils.escape_html(marked)
+      raise escaped.inspect unless escaped == "&lt;&amp;&gt;" && !escaped.html_safe?
+      raise unless Rack::Utils.escape_html("plain".html_safe) == "plain"
     RUBY
     assert system(RbConfig.ruby, "-I", File.expand_path("..", __dir__),
                   "-I", File.expand_path("../../spinel", __dir__), "-e", probe)

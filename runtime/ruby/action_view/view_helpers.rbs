@@ -40,7 +40,6 @@ module ActionView
     # backend compiler (V8, YJIT, ZJIT, Spinel, rustc) can specialize
     # against.
     def self.html_escape: (String s) -> String
-    def self.escape_html_text: (String s) -> String
     def self.builder_text: (String raw) -> String
     def self.builder_attr: (String raw) -> String
     def self.builder_xml_chars: (String s) -> String

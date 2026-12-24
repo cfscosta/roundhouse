@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-require_relative "action_view/view_helpers"
+require "cgi"
 
 # `Rack::Utils.q_values`, `Rack::Utils.select_best_encoding`, `Rack::Utils.unescape_path`,
 # `Rack::Utils.escape_html`, `Rack::Utils.escape`, `Rack::Utils.secure_compare` and
@@ -264,8 +264,10 @@ module Rack
       out.force_encoding("UTF-8")
     end
 
+    # Rack escapes even marked-safe strings. Spinel bundles CGI, so use
+    # the same implementation as Rack's fallback for ERB::Escape.
     def self.escape_html(value)
-      escaped = ActionView::ViewHelpers.escape_html_text(value.to_s)
+      escaped = CGI.escapeHTML(value.to_s)
       escaped
     end
 
