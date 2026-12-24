@@ -71,10 +71,7 @@ pub(crate) fn attachments(app: &App) -> Vec<crate::span::Span> {
         .iter()
         .flat_map(|(_, replaced)| replaced)
         .filter_map(|(declaration, _)| match declaration {
-            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                ExprNode::Send { method, .. } if method.as_str() == "has_attached_file" => Some(expr.span),
-                _ => None,
-            },
+            ModelBodyItem::Unknown { expr, .. } => attachment(expr).map(|_| expr.span),
             _ => None,
         })
         .collect()
@@ -269,6 +266,39 @@ fn with_constants_written_out(mut options: Expr, model: &Model) -> Expr {
     options
 }
 
+/// The attachment a statement of the class body declares, and its options: a `has_attached_file`, or an `if` with one of
+/// the same attachment in each branch (`if Rails.env.test?`), whose options are then that `if` over theirs.
+fn attachment(expr: &Expr) -> Option<(String, Option<Expr>)> {
+    match &*expr.node {
+        ExprNode::Send { recv: None, method, args, block: None, .. } if method.as_str() == "has_attached_file" && args.len() <= 2 => {
+            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*args.first()?.node else { return None };
+            is_ident(name.as_str()).then(|| (name.as_str().to_string(), args.get(1).cloned()))
+        }
+        ExprNode::Seq { exprs } if exprs.len() == 1 => attachment(&exprs[0]),
+        ExprNode::If { cond, then_branch, else_branch } => {
+            let (name, one) = attachment(then_branch)?;
+            let (other_name, other) = attachment(else_branch)?;
+            let hash = |options: Option<Expr>| {
+                let mut options = options.unwrap_or_else(|| Expr::new(expr.span, ExprNode::Hash { entries: Vec::new(), kwargs: false }));
+                if let ExprNode::Hash { kwargs, .. } = &mut *options.node {
+                    *kwargs = false;
+                }
+                options
+            };
+            (name == other_name).then(|| (name, Some(Expr::new(expr.span, ExprNode::If { cond: cond.clone(), then_branch: hash(one), else_branch: hash(other) }))))
+        }
+        _ => None,
+    }
+}
+
+/// Each value the options may have.
+fn branches(options: &Expr) -> Vec<&Expr> {
+    match &*options.node {
+        ExprNode::If { then_branch, else_branch, .. } => [branches(then_branch), branches(else_branch)].concat(),
+        _ => vec![options],
+    }
+}
+
 fn expand_model(model: &mut Model, schema: &crate::schema::Schema, bucket: bool, unstored: &[String], declared: &mut Declared, replaced: &mut Vec<Replaced>) {
     let calls: Vec<(usize, String, Option<Expr>, crate::span::Span)> = model
         .body
@@ -276,12 +306,7 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, bucket: bool,
         .enumerate()
         .filter_map(|(at, item)| {
             let ModelBodyItem::Unknown { expr, .. } = item else { return None };
-            let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { return None };
-            if method.as_str() != "has_attached_file" || args.len() > 2 {
-                return None;
-            }
-            let ExprNode::Lit { value: Literal::Sym { value: name } } = &*args.first()?.node else { return None };
-            is_ident(name.as_str()).then(|| (at, name.as_str().to_string(), args.get(1).cloned(), expr.span))
+            attachment(expr).map(|(name, options)| (at, name, options, expr.span))
         })
         .collect();
     let mut additions: Vec<(usize, Vec<ModelBodyItem>)> = Vec::new();
@@ -294,18 +319,20 @@ fn expand_model(model: &mut Model, schema: &crate::schema::Schema, bucket: bool,
             },
             None => Expr::new(span, ExprNode::Hash { entries: Vec::new(), kwargs: false }),
         };
-        let mut beyond = Vec::new();
         let seen = with_constants_written_out(options.clone(), model);
-        if !written_out(&seen) {
-            beyond.push("options not written out in it".to_string());
-        }
-        options_beyond_storing(&seen, bucket, &mut beyond);
-        // A default the declaration gives again is not in force.
-        beyond.extend(unstored.iter().filter(|name| given(&seen, name.trim_matches('`').trim_end_matches(':')).is_none()).cloned());
-        if given(&seen, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem")) {
-            beyond.retain(|name| !name.starts_with("`s3_") && name != "`bucket:`");
-        }
-        let beyond = beyond.into_iter().next();
+        let beyond = branches(&seen).into_iter().find_map(|options| {
+            let mut beyond = Vec::new();
+            if !written_out(options) {
+                beyond.push("options not written out in it".to_string());
+            }
+            options_beyond_storing(options, bucket, &mut beyond);
+            // A default the declaration gives again is not in force.
+            beyond.extend(unstored.iter().filter(|name| given(options, name.trim_matches('`').trim_end_matches(':')).is_none()).cloned());
+            if given(options, "storage").is_some_and(|value| matches!(&*value.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "filesystem")) {
+                beyond.retain(|name| !name.starts_with("`s3_") && name != "`bucket:`");
+            }
+            beyond.into_iter().next()
+        });
         // The gem's callbacks, where the declaration stands: the files go with the save, and with the commit of a destroy.
         let hooks = format!(
             "  validate :_validate_{name}_file\n  after_save :_save_{name}_file\n  before_destroy :_let_{name}_file_go\n  after_commit :_delete_{name}_file, on: :destroy\n\n",
@@ -703,7 +730,41 @@ fn with_locals_written_out(mut options: Expr, model: &Model, at: usize) -> Optio
         bound.truncate(bound.len() - added);
         whole
     }
-    replace(&mut options, model, at, &mut Vec::new(), 0).then_some(options)
+    /// The locals the options assign themselves, in a lambda of theirs (`a.type&.start_with?` is one too).
+    fn own(expr: &Expr, out: &mut Vec<Symbol>) {
+        if let ExprNode::Lambda { params, .. } = &*expr.node {
+            let mut inside = Vec::new();
+            expr.node.for_each_child(&mut |child| own(child, &mut inside));
+            out.extend(inside.into_iter().filter(|name| !params.contains(name)));
+            return;
+        }
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } = &*expr.node {
+            out.push(name.clone());
+        }
+        expr.node.for_each_child(&mut |child| own(child, out));
+    }
+    /// Whether a statement assigns the class body's own local: one a lambda or a block assigns is that one's.
+    fn assigns(expr: &Expr, name: &Symbol) -> bool {
+        match &*expr.node {
+            ExprNode::Lambda { .. } => return false,
+            ExprNode::Assign { target: LValue::Var { name: to, .. }, .. } | ExprNode::OpAssign { target: LValue::Var { name: to, .. }, .. } if to == name => return true,
+            ExprNode::MultiAssign { targets, .. } if targets.iter().any(|t| matches!(t, LValue::Var { name: to, .. } if to == name)) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        expr.node.for_each_child(&mut |child| found |= assigns(child, name));
+        found
+    }
+    let mut bound = Vec::new();
+    own(&options, &mut bound);
+    // One the class body assigns too would be that body's, which the method cannot write.
+    let elsewhere = |name: &Symbol| {
+        model.body.iter().enumerate().any(|(i, item)| matches!(item, ModelBodyItem::Unknown { expr, .. } if i != at && assigns(expr, name)))
+    };
+    if bound.iter().any(elsewhere) {
+        return None;
+    }
+    replace(&mut options, model, at, &mut bound, 0).then_some(options)
 }
 
 fn config_files<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> Vec<(std::path::PathBuf, Option<String>)> {

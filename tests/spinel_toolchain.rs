@@ -62,6 +62,10 @@ mod array_excluding_native;
 mod haml_class_shortcut_merge;
 #[path = "spinel_toolchain/haml_class_shortcut_merge.rs"]
 mod haml_class_shortcut_merge_native;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "spinel_toolchain/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
 #[path = "support/loaded_framework_branch_app.rs"]
@@ -198,6 +202,10 @@ mod core_ext_calendar;
 mod core_ext_calls_app;
 #[path = "spinel_toolchain/core_ext_calls.rs"]
 mod core_ext_calls;
+#[path = "support/form_choice_fields_app.rs"]
+mod form_choice_fields_app;
+#[path = "spinel_toolchain/form_choice_fields.rs"]
+mod form_choice_fields;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]

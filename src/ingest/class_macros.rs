@@ -225,8 +225,10 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                             items.extend(replay(&statement, &model.name, &mut defaults));
                         } else {
                             // At the call, not the gem's line: the model's body orders its statements by offset.
-                            if !matches!(&*statement.node, ExprNode::Assign { target: LValue::Const { .. }, .. }) {
-                                statement.span = expr.span;
+                            if let ExprNode::Assign { target: LValue::Const { .. }, value } = &mut *statement.node {
+                                place_captured(value, expr.span, index);
+                            } else {
+                                place(&mut statement, expr.span, index);
                             }
                             items.push(ModelBodyItem::Unknown { expr: statement, leading_comments: Vec::new(), leading_blank_line: false });
                         }
@@ -462,9 +464,12 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let slots: Vec<(Symbol, Expr)> = run
                     .out
                     .iter()
-                    .filter_map(|st| match &*st.node {
+                    .enumerate()
+                    .filter_map(|(index, st)| match &*st.node {
                         ExprNode::Assign { target: LValue::Const { path }, value } if path.len() == 1 && path[0].as_str().starts_with(prefix.as_str()) => {
-                            Some((path[0].clone(), value.clone()))
+                            let mut value = value.clone();
+                            place_captured(&mut value, expr.span, index);
+                            Some((path[0].clone(), value))
                         }
                         _ => None,
                     })
@@ -486,7 +491,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 let is_ivar_write = |st: &Expr| matches!(&*st.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
                 let mut ivar_writes: Vec<Expr> = Vec::new();
                 let mut replays: Vec<Expr> = Vec::new();
-                for st in run.out.iter().filter(|st| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || own_attribute_write(st)) {
+                for (index, st) in run.out.iter().enumerate().filter(|(_, st)| st.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || own_attribute_write(st)) {
                     if is_ivar_write(st) {
                         // Nor after a setter the program writes itself: its body may read the variable.
                         let user_setter = |st: &Expr| match &*st.node {
@@ -498,11 +503,9 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                             return Err("it writes the class's instance variable after a call that may read it".to_string());
                         }
                     }
-                    // At the call's end, not its start: the body places a captured value's constant at the value,
-                    // inside the call, and a replayed statement (`self.default_attributes[:tier] = ROUNDHOUSE_…_1`)
-                    // reads it.
-                    let at_end = Expr { span: Span { start: expr.span.end, ..expr.span }, ..st.clone() };
-                    if is_ivar_write(st) { ivar_writes.push(at_end) } else { replays.push(at_end) }
+                    let mut st = st.clone();
+                    place(&mut st, expr.span, index);
+                    if is_ivar_write(&st) { ivar_writes.push(st) } else { replays.push(st) }
                 }
                 let attribute_writes = run.out.iter().filter(|st| own_attribute_write(st)).count();
                 if slots.len() + replays.len() + ivar_writes.len() != run.out.len()
@@ -1478,6 +1481,31 @@ fn assigned_constants(app: &App, ancestors: &[ClassId]) -> HashMap<Symbol, Optio
         }
     }
     out
+}
+
+/// Where what a macro call computes stands in the class's body: after the call's own arguments, which it may read.
+fn call_end(call: Span) -> Span {
+    Span { start: call.end, ..call }
+}
+
+/// Records that `call` ran `statement`, as the `index`th thing it ran: what the class body orders it by.
+fn ran_by(statement: &mut Expr, call: Span, index: usize) {
+    let step = crate::expr::MacroStep { at: call_end(call), index: index as u32 + 1 };
+    crate::expr::ExprCold::update(&mut statement.cold, |cold| cold.macro_step = Some(step));
+}
+
+/// The same for a statement the class body holds as its own, whose span is the call's.
+fn place(statement: &mut Expr, call: Span, index: usize) {
+    statement.span = call_end(call);
+    ran_by(statement, call, index);
+}
+
+/// The same for a captured value, but one that is an argument of the call: that stands where it is written,
+/// evaluated ahead of all the call runs.
+fn place_captured(value: &mut Expr, call: Span, index: usize) {
+    if !call.contains(value.span) {
+        ran_by(value, call, index);
+    }
 }
 
 fn slot_prefix(class: &str) -> String {

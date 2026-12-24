@@ -7193,6 +7193,7 @@ pub(crate) fn apply_helper_lowering(lcs: &mut [LibraryClass], app: &App) {
         // from the controller lowering itself).
         let is_helper_module = helper_modules.contains(&lc.name) && !controller_names.contains(&lc.name);
         CURRENT_HELPER.with(|c| *c.borrow_mut() = is_helper_module.then(|| lc.name.0.as_str().to_string()));
+        VIEW_CONTEXT.with(|v| v.set(is_helper_module || lc.name.0.as_str().starts_with("Views::")));
         // Helper and view module functions have no controller context —
         // a bare `request` read there resolves to the per-dispatch
         // `ActionController::Current.request` (controllers keep their
@@ -8361,6 +8362,8 @@ thread_local! {
     static ELEMENT_HELPERS: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
     /// Each helper module's own methods, and the module whose method body is being rewritten.
     static HELPER_METHODS: std::cell::RefCell<HashMap<String, std::collections::HashSet<String>>> = Default::default();
+    /// Whether the class being lowered is a helper module or a template: Action View's own names are bare in both.
+    static VIEW_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CURRENT_HELPER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Whether a String keeps Rails' html-safe mark at run time (`App::native_object_extend`).
     static MARKS_AT_RUN_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -8721,6 +8724,51 @@ pub(crate) fn is_view_helper_markup(method: &str) -> bool {
             | "turbo_stream_from" | "tag" | "tag_html" | "content_tag_pre" | "time_select_html" | "image_tag_around"
             | "button_to_html" | "render_yield" | "get_yield" | "get_slot" | "html_escape"
     )
+}
+
+/// Action View's helpers an app helper calls bare that `is_framework_view_helper` does not list: the runtime's name
+/// for each, and whether the shared runtime has it (else the CRuby overlay's `action_view_text_helpers_cruby.rb`).
+/// `Runtime::None` is a name the analyzer types that nothing answers yet: reported, where the page used to raise.
+fn text_helper(name: &str) -> Option<(&'static str, Runtime)> {
+    use Runtime::{None as Unanswered, Overlay, Shared};
+    Some(match name {
+        "truncate" => ("truncate", Shared),
+        "word_wrap" => ("word_wrap", Shared),
+        "escape_javascript" | "j" => ("escape_javascript", Shared),
+        // Not `simple_format`: the shared one is the template lowering's, with the wrapper's tag second.
+        "simple_format" => ("simple_format_text", Overlay),
+        "highlight" => ("highlight", Overlay),
+        "excerpt" => ("excerpt", Overlay),
+        "cycle" => ("cycle", Overlay),
+        "current_cycle" => ("current_cycle", Overlay),
+        "reset_cycle" => ("reset_cycle", Overlay),
+        "to_sentence" => ("to_sentence", Overlay),
+        "escape_once" => ("escape_once", Overlay),
+        "cdata_section" => ("cdata_section", Overlay),
+        "strip_links" => ("strip_links", Overlay),
+        "link_to_unless" => ("link_to_unless", Overlay),
+        "favicon_link_tag" => ("favicon_link_tag", Overlay),
+        "audio_tag" => ("audio_tag", Overlay),
+        "video_tag" => ("video_tag", Overlay),
+        "auto_discovery_link_tag" => ("auto_discovery_link_tag", Overlay),
+        "field_set_tag" => ("field_set_tag", Overlay),
+        "option_groups_from_collection_for_select" => ("option_groups_from_collection_for_select", Overlay),
+        "stylesheet_path" => ("stylesheet_href", Shared),
+        "action_cable_meta_tag" => ("", Unanswered),
+        "collection_select" => ("", Unanswered),
+        "link_to_unless_current" => ("", Unanswered),
+        "preload_link_tag" => ("", Unanswered),
+        "sanitize_css" => ("", Unanswered),
+        "time_zone_options_for_select" => ("", Unanswered),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Runtime {
+    Shared,
+    Overlay,
+    None,
 }
 
 /// The framework helpers that answer an element (a safe buffer), not text.
@@ -9624,6 +9672,35 @@ fn rewrite_helper_calls(
                 Some(view_helpers_path())
             } else if route_helpers.contains(method) {
                 Some(vec![Symbol::from("RouteHelpers")])
+            } else if let Some((_, runtime)) = text_helper(method.as_str()).filter(|_| VIEW_CONTEXT.with(|v| v.get())) {
+                let cruby = MARKS_AT_RUN_TIME.with(|m| m.get());
+                // `{ action: "feed" }` in the address's place, or none, is `url_for`'s to resolve from the request.
+                let routed = method.as_str() == "auto_discovery_link_tag"
+                    && args.get(1).is_none_or(|url| matches!(&*url.node, ExprNode::Hash { .. }));
+                let option = |name: &str| args.iter().any(|a| matches!(&*a.node, ExprNode::Hash { entries, .. }
+                    if entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name))));
+                let refused = if routed {
+                    Some("takes a path or URL here, not `url_for` options")
+                } else if method.as_str() == "stylesheet_path" && args.len() != 1 {
+                    Some("takes the source alone here")
+                } else if method.as_str() == "truncate" && !cruby && (option("escape") || block.is_some()) {
+                    Some("with `escape:` or a block has a runtime on CRuby and JRuby only")
+                } else {
+                    None
+                };
+                if refused.is_none() && (runtime == Runtime::Shared || runtime == Runtime::Overlay && cruby) {
+                    Some(view_helpers_path())
+                } else {
+                    let why = if let Some(refused) = refused {
+                        format!("`{method}` {refused}")
+                    } else if runtime == Runtime::None {
+                        format!("`{method}` has no runtime yet")
+                    } else {
+                        format!("`{method}` has a runtime on CRuby and JRuby only")
+                    };
+                    crate::emit::diagnostics::report_unsupported(expr.span, if cruby { "ruby" } else { "spinel" }, method.as_str(), why);
+                    None
+                }
             } else {
                 None
             }
@@ -9633,7 +9710,12 @@ fn rewrite_helper_calls(
     if let Some(path) = path {
         let span = expr.span;
         let node = std::mem::replace(&mut *expr.node, ExprNode::Seq { exprs: vec![] });
-        let ExprNode::Send { method, mut args, block, .. } = node else { unreachable!() };
+        let ExprNode::Send { mut method, mut args, block, .. } = node else { unreachable!() };
+        if path == view_helpers_path()
+            && let Some((runtime, _)) = text_helper(method.as_str())
+        {
+            method = Symbol::from(if runtime == "truncate" && MARKS_AT_RUN_TIME.with(|m| m.get()) { "truncate_text" } else { runtime });
+        }
         if path.len() == 1 && path[0].as_str() == "Inflector"
             && method.as_str() == "pluralize"
             && crate::lower::view::pluralize_call_args_valid(&args)
@@ -14911,47 +14993,61 @@ fn emit_library_class_decl_inner(
         Load(&'a ClassId),
         Method(&'a MethodDef),
     }
-    // A model's body is its own file's. What a Concern's `included` block
-    // runs there (a seed, a replayed call) carries the Concern's file, so
-    // its offset says nothing about where it runs: at the `include`, ahead
-    // of the model's own statements, in the order the splice gave it.
     let model_file = app
         .models
         .iter()
         .find(|m| m.name == lc.name && !m.span.is_synthetic())
         .map(|m| m.span.file);
-    let key = |span: &crate::span::Span| match model_file {
-        Some(file) if span.file != file => 0,
-        _ => span.start,
+    let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
+    let in_block = |span: &crate::span::Span| app.block_position(&lc.name, *span);
+    // The one order of the body. What a Concern's block gave the class keeps
+    // the Concern's spans, and runs at the `include`, ahead of the next
+    // statement, in the block's own order (`App::block_position`). Any other
+    // item of a model written in another file (the seed of a Concern a gem's
+    // macro includes, devise's `devise_modules`) has an offset that says
+    // nothing here: it runs ahead of the model's own statements, in the order
+    // ingest gave it. The rest stand where they are written.
+    let own = crate::app::BodyPosition::own;
+    let position = |span: &crate::span::Span| {
+        let foreign = model_file.is_some_and(|file| span.file != file);
+        in_block(span).unwrap_or(own(if foreign { 0 } else { span.start }))
+    };
+    // A statement a macro's call ran has the call's place, and its own among what that call ran.
+    let statement = |e: &Expr| match e.cold().macro_step {
+        Some(step) => crate::app::BodyPosition { step: step.index, ..position(&step.at) },
+        None => position(&e.span),
     };
     let mut body: Vec<_> = eager.iter().map(|&i| {
-        (lc.constants[i].1.span.start, BodyItem::Constant(i, &lc.constants[i].1))
+        (statement(&lc.constants[i].1), BodyItem::Constant(i, &lc.constants[i].1))
     }).collect();
     body.extend(lc.class_ivar_initializers.iter().filter(|init| {
         // Source-ordered bodies interleave only real `@ivar` and `@@cvar` writes; keep
         // synthetic mattr/cattr `@@` seeds on the partitioned path below.
         !ordered_body || source_ordered_initializer(init)
     }).map(|init| {
-        (key(&init.span), BodyItem::Initializer(init))
+        (statement(init), BodyItem::Initializer(init))
     }));
     // Where the source has them: a method defined before the call is the macro's to override, one after it overrides the macro's.
     if ordered_body {
-        body.extend(replayed_in_place.iter().map(|call| (key(&call.span), BodyItem::Initializer(call))));
+        body.extend(replayed_in_place.iter().map(|call| (statement(call), BodyItem::Initializer(call))));
     }
     body.extend(constant_calls.iter().filter(|call| {
         !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, **call)))
-    }).map(|call| (call.span.start, BodyItem::Call(call))));
+    }).map(|call| (statement(call), BodyItem::Call(call))));
     // Concern-spliced and other foreign-file methods keep foreign
     // `name_span` offsets; interleave only same-file declarations.
     let body_file = model_file.or_else(|| lc.class_ivar_initializers.iter().find_map(|init| {
         (!init.span.is_synthetic()
+            && in_block(&init.span).is_none()
             && matches!(
                 &*init.node,
                 ExprNode::Assign { target: LValue::Ivar { .. }, .. }
                     | ExprNode::OpAssign { target: LValue::Ivar { .. }, .. }
             ))
         .then_some(init.span.file)
-    })).or_else(|| replayed_in_place.first().map(|call| call.span.file))
+    })).or_else(|| replayed_in_place.iter().find(|call| in_block(&call.span).is_none()).map(|call| call.span.file))
+        // Only a Concern's block runs statements here: the file is the `include`'s.
+        .or_else(|| blocks.iter().find(|b| !b.at.is_synthetic()).map(|b| b.at.file))
         .or_else(|| constant_calls.first().map(|call| call.span.file))
         .or_else(|| lc.data_define().map(|(_, span)| span.file));
     let same_file_method = |m: &MethodDef| {
@@ -14992,18 +15088,18 @@ fn emit_library_class_decl_inner(
             lc.methods
                 .iter()
                 .filter(|m| method_in_ordered_body(m))
-                .map(|m| (m.name_span.start, BodyItem::Method(m))),
+                .map(|m| (position(&m.name_span), BodyItem::Method(m))),
         );
     }
     for (slot, start) in &moved_includes {
-        body.push((*start, BodyItem::Include(positioned[*slot].1)));
+        body.push((own(*start), BodyItem::Include(positioned[*slot].1)));
     }
-    body.extend(ordered_includes.iter().map(|(start, inc)| (*start, BodyItem::Include(inc))));
+    body.extend(ordered_includes.iter().map(|(start, inc)| (own(*start), BodyItem::Include(inc))));
     for index in &moved_methods {
         let method = &lc.methods[*index];
-        body.push((method.name_span.start, BodyItem::Method(method)));
+        body.push((position(&method.name_span), BodyItem::Method(method)));
     }
-    body.sort_by_key(|(start, _)| *start);
+    body.sort_by_key(|(at, _)| *at);
     // Every require the file needs at its TOP: the class-body calls and
     // deferred constants (both run at load), and the method bodies.
     let mut body_requires: BTreeSet<String> = BTreeSet::new();
@@ -15173,7 +15269,7 @@ fn emit_library_class_decl_inner(
         }
         let reads_earlier = body.iter().any(|(at, item)| match item {
             BodyItem::Constant(c, value) => {
-                *at < span.start
+                at.offset < span.start
                     && value.span.file == span.file
                     && readers.get(lc.constants[*c].0.as_str()).is_some_and(|r| r.contains(require))
             }
@@ -15220,14 +15316,14 @@ fn emit_library_class_decl_inner(
             if positioned.iter().any(|(_, p)| *p == inc) {
                 // Its hook needs the methods above it: only its file loads here.
                 if late_includes.iter().any(|(late, _)| *late == inc) {
-                    body.push((at, BodyItem::Load(inc)));
+                    body.push((own(at), BodyItem::Load(inc)));
                 }
                 continue;
             }
             moved_to_body.push(inc);
-            body.push((at, BodyItem::Include(inc)));
+            body.push((own(at), BodyItem::Include(inc)));
         }
-        body.sort_by_key(|(start, _)| *start);
+        body.sort_by_key(|(at, _)| *at);
     }
     requires.retain(|r| !late_requires.contains(r));
     let late_require = |inc: &ClassId| -> BTreeSet<String> {
@@ -15924,7 +16020,7 @@ fn emit_library_class_decl_inner(
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
         }
     };
-    let render_body = |s: &mut String, items: &[(u32, BodyItem<'_>)]| {
+    let render_body = |s: &mut String, items: &[(crate::app::BodyPosition, BodyItem<'_>)]| {
         for (_, item) in items {
             match item {
                 BodyItem::Constant(i, _) => render_constants(s, &[*i]),

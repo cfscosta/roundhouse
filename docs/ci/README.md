@@ -293,6 +293,15 @@ process. A command the wrapper does not know the outputs of (a flag outside
 its list, no `-o`) compiles as before. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.
 
+The stores are trimmed every hour (`cache-trim.yml`,
+`scripts/ci-cache-trim.py`): a store of a Spinel revision that is not the
+pin, an hour after it was saved; a save that a newer one of the same
+store replaced; and what a pull request added, once it is closed. The
+repository's caches share 10 GB, and past it GitHub drops whichever was
+used longest ago. Each move of the pin left about 2 GB of stores that no
+run reads, and they pushed out caches every run reads (the Rust builds,
+the suites' recorded seconds).
+
 ### The C compiler in the Spinel lanes
 
 `spinel-toolchain` and `spinel-framework` compile the C that Spinel

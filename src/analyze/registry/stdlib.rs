@@ -212,7 +212,9 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         "seconds", "second", "minutes", "minute", "hours", "hour", "days", "day", "weeks", "week",
         "fortnights", "fortnight", "months", "month", "years", "year",
     ];
-    let class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    let mut class_side: Vec<(&str, Ty)> = units.iter().map(|u| (*u, duration_ty())).collect();
+    // What `lower::duration` writes for `x + 1.day`.
+    class_side.extend([("add", Ty::Untyped), ("sub", Ty::Untyped), ("after_time", time_ty()), ("before_time", time_ty())]);
     let int_or_float = || Ty::Union { variants: vec![Ty::Int, Ty::Float].into() };
     register_stdlib_class(classes, "ActiveSupport::Duration", &class_side, &[
         ("ago", time_ty()), ("until", time_ty()), ("before", time_ty()),

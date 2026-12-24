@@ -1102,6 +1102,19 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         if method.as_str() == "check_box_tag" {
             return emit_check_box_tag(sa, ctx);
         }
+        if matches!(method.as_str(), "number_field_tag" | "range_field_tag")
+            && let Some((last, before)) = sa.split_last()
+            && let ExprNode::Hash { entries, kwargs } = &*last.node
+        {
+            let bounds = super::form_builder::range_bounds(entries);
+            if bounds != *entries {
+                let mut call = inner.clone();
+                let ExprNode::Send { args, .. } = &mut *call.node else { unreachable!() };
+                *args = before.to_vec();
+                args.push(Expr::new(last.span, ExprNode::Hash { entries: bounds, kwargs: *kwargs }));
+                return emit_io_append(&call, ctx);
+            }
+        }
         if method.as_str() == "radio_button_tag" && !ctx.app_helper_names.contains(method.as_str()) {
             return emit_radio_button_tag(sa, ctx);
         }
