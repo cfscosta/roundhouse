@@ -3296,6 +3296,19 @@ fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_nam
     ))
 }
 
+/// Whether a `render` hands a builder's names beside it (`ingest::form_partial_record`).
+pub(crate) fn hands_names(render: &Expr) -> bool {
+    fn named(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str().starts_with("__") && value.as_str().ends_with("_name")) || named(v)
+            }),
+            _ => false,
+        }
+    }
+    matches!(&*render.node, ExprNode::Send { args, .. } if args.iter().any(named))
+}
+
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
 fn hands_to_render(body: &Expr, param: &str) -> bool {
     let mut found = false;
@@ -3304,6 +3317,8 @@ fn hands_to_render(body: &Expr, param: &str) -> bool {
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
             && method.as_str() == "render"
             && args.iter().any(|a| is_param(a) || matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(_, v)| is_param(v))))
+            // One that hands the names is bound without the object.
+            && !hands_names(e)
         {
             *found = true;
         }
@@ -3313,12 +3328,22 @@ fn hands_to_render(body: &Expr, param: &str) -> bool {
     found
 }
 
+/// What stands for the names a partial's caller hands it (`__<form>_name`) while its fields are written, and what that
+/// becomes in an `id`, where a `[` is a `_` and a `]` nothing.
+pub(super) const BUILDER_NAME_MARK: &str = "rhbuildermark[name]";
+pub(super) const BUILDER_ID_MARK: &str = "rhbuildermark_name";
+
 /// The child's index for [`CHILD_INDEX_MARK`] in every string its fields wrote.
 fn mark_child_index(e: &mut Expr, index: &Expr) {
-    e.node.for_each_child_mut(&mut |c| mark_child_index(c, index));
+    mark_text(e, CHILD_INDEX_MARK, index);
+}
+
+/// `value` for `mark` in every string under `e`.
+pub(super) fn mark_text(e: &mut Expr, mark: &str, index: &Expr) {
+    e.node.for_each_child_mut(&mut |c| mark_text(c, mark, index));
     let split = |text: &str| -> Vec<InterpPart> {
         let mut parts = Vec::new();
-        for (i, piece) in text.split(CHILD_INDEX_MARK).enumerate() {
+        for (i, piece) in text.split(mark).enumerate() {
             if i > 0 {
                 parts.push(InterpPart::Expr { expr: index.clone() });
             }
@@ -3329,15 +3354,15 @@ fn mark_child_index(e: &mut Expr, index: &Expr) {
         parts
     };
     match &mut *e.node {
-        ExprNode::Lit { value: Literal::Str { value } } if value.contains(CHILD_INDEX_MARK) => {
+        ExprNode::Lit { value: Literal::Str { value } } if value.contains(mark) => {
             let parts = split(value);
             *e = Expr::new(e.span, ExprNode::StringInterp { parts });
         }
-        ExprNode::StringInterp { parts } if parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains(CHILD_INDEX_MARK))) => {
+        ExprNode::StringInterp { parts } if parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains(mark))) => {
             let old = std::mem::take(parts);
             for p in old {
                 match p {
-                    InterpPart::Text { value } if value.contains(CHILD_INDEX_MARK) => parts.extend(split(&value)),
+                    InterpPart::Text { value } if value.contains(mark) => parts.extend(split(&value)),
                     other => parts.push(other),
                 }
             }

@@ -1,0 +1,32 @@
+//! A `fields_for` builder handed to a partial, against what Rails 8.1.4 renders of the same templates
+//! (`fields_for_partial/oracle.rb`).
+
+use super::emit_and_run::{Overlay, real_blog};
+
+pub fn app() -> Overlay {
+    real_blog()
+        .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", "  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments\n")
+        .write("app/views/articles/_form.html.erb", include_str!("fields_for_partial/_form.html.erb"))
+        .write("app/views/articles/_comment_fields.html.erb", include_str!("fields_for_partial/_comment_fields.html.erb"))
+        .write("app/views/articles/_comment_more.html.erb", include_str!("fields_for_partial/_comment_more.html.erb"))
+}
+
+pub fn script() -> String {
+    format!(
+        r##"EXPECTED = {:?}
+a = Article.create!(title: "T", body: "A body long enough for validation.")
+Comment.create!(article_id: a.id, commenter: "ann", body: "C <1>")
+Comment.create!(article_id: a.id, commenter: "bo", body: "D")
+io = +""
+Views::Articles.form_into(io, Article.find(a.id), nil, nil)
+got = io.split("</form>").first(2).map {{ |form| form[form.index("<label")..-1] }}.join("=====\n")
+got.lines.zip(EXPECTED.lines).each_with_index do |(line, want), i|
+  raise "line #{{i + 1}}:\n#{{line}}want:\n#{{want}}" unless line == want
+end
+raise "length #{{got.length}}, want #{{EXPECTED.length}}" unless got == EXPECTED
+puts "fields_for partial passed"
+"##,
+        include_str!("fields_for_partial/rails.html").replace('#', "\u{1}")
+    )
+    .replace('\u{1}', "\\#")
+}

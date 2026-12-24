@@ -1341,6 +1341,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         let model_name = binding
             .model_class
             .as_ref()
+            .filter(|_| binding.name_local.is_none())
             .and_then(|class| ctx.model_param_keys.get(class))
             .cloned()
             .unwrap_or_else(|| binding.model_name.clone());
@@ -1364,7 +1365,8 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             form_param: binding.form_local.clone(),
             model_name,
             model_class: ctx.record_classes.get(&binding.record_local).cloned()
-                .or_else(|| ctx.i18n.model_class(&binding.model_name).map(str::to_owned)),
+                .or_else(|| ctx.i18n.model_class(&binding.model_name).map(str::to_owned))
+                .or_else(|| binding.name_local.is_some().then(|| binding.model_class.clone()).flatten()),
             record_var: record_var.clone(),
             form_method_var: form_method_var.clone(),
             id_prefix: binding.id_prefix.clone(),
@@ -1416,6 +1418,22 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     stamp_view_string_locals(&mut rewritten, &ctx.locals);
     body_stmts.extend(walk_counting(&rewritten, &ctx));
     body_stmts.push(accumulator_result_ref(&ctx.accumulator));
+    if let Some((binding, name)) = form_binding.and_then(|b| b.name_local.as_ref().map(|n| (b, n))) {
+        let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
+        let id = format!("rh_{}_id", binding.form_local);
+        for stmt in &mut body_stmts {
+            form_builder::mark_text(stmt, form_builder::BUILDER_NAME_MARK, &var(name));
+            form_builder::mark_text(stmt, form_builder::BUILDER_ID_MARK, &var(&id));
+        }
+        let given = send(Some(var(name)), "to_s", Vec::new(), None, false);
+        body_stmts.insert(1, Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from(id.as_str()) },
+                value: view_helpers_call("sanitize_to_id", vec![given]),
+            },
+        ));
+    }
 
     let mut body = seq(body_stmts);
     // File-grain catch-all: whatever synthesis the walk-level stamps
@@ -3069,6 +3087,8 @@ fn fold_defined_form_local(body: &Expr, form_local: &str) -> Expr {
     walk(body, form_local)
 }
 
+pub(crate) use form_builder::hands_names as hands_builder_names;
+
 /// A partial that receives a form builder as a LOCAL (`render partial:
 /// "stories/form", locals: { story: @story, f: f }` from inside
 /// `form_with model: @story do |f|`). No FormBuilder object exists at
@@ -3110,6 +3130,8 @@ pub(crate) struct PartialFormBinding {
     pub(crate) builder_options: Vec<(Symbol, Literal)>,
     /// True when the defining `form_with` had no backing model record (`scope:` / `url:` only, `f.object == nil`).
     pub(crate) recordless: bool,
+    /// The local the caller hands the builder's names in, where some caller's are known only when it runs.
+    pub(crate) name_local: Option<String>,
 }
 
 pub(crate) fn partial_form_bindings(
@@ -3245,6 +3267,8 @@ fn partial_form_bindings_and_conflicts(
                     let mut partial: Option<String> = partial_path;
                     let mut form_local: Option<String> = None;
                     let mut record_local: Option<String> = None;
+                    let mut name_local: Option<String> = None;
+                    let mut record_class: Option<String> = None;
                     if let Some(le) = locals {
                         for (lk, lv) in le {
                             let ExprNode::Lit { value: Literal::Sym { value: lname } } =
@@ -3252,6 +3276,15 @@ fn partial_form_bindings_and_conflicts(
                             else {
                                 continue;
                             };
+                            if lname.as_str().starts_with("__") && lname.as_str().ends_with("_name") {
+                                name_local = Some(lname.as_str().to_string());
+                                continue;
+                            }
+                            if is_form_object_read(lv, form_param)
+                                && let Some(crate::ty::Ty::Class { id, .. }) = lv.ty.as_ref().map(|t| t.peel_nilable())
+                            {
+                                record_class = Some(id.0.as_str().to_string());
+                            }
                             if simple_ref(lv).is_some_and(|n| n == form_param) {
                                 form_local = Some(lname.as_str().to_string());
                             } else if simple_ref(lv)
@@ -3262,7 +3295,8 @@ fn partial_form_bindings_and_conflicts(
                             }
                         }
                     }
-                    if form_local.is_none() {
+                    // A nested builder handed without its names is Rails' object, which the partial calls.
+                    if form_local.is_none() || (form.nested && name_local.is_none()) {
                         partial = None;
                     }
                     if let (Some(p), Some(form_local), Some(record_local)) =
@@ -3278,8 +3312,10 @@ fn partial_form_bindings_and_conflicts(
                                 PartialFormBinding {
                                     form_local,
                                     record_local,
-                                    model_name,
-                                    model_class: form.model_class.clone(),
+                                    // The names are the caller's to give: no two callers' differ in this.
+                                    model_name: if name_local.is_some() { form_builder::BUILDER_NAME_MARK.to_string() } else { model_name },
+                                    model_class: form.model_class.clone().or(record_class),
+                                    name_local,
                                     id_prefix: id_prefix.to_string(),
                                     builder: form.builder.clone(),
                                     // Not a stock builder's options: only an overriding builder is rebuilt from them, and they would split equal bindings.
@@ -3290,6 +3326,26 @@ fn partial_form_bindings_and_conflicts(
                         }
                     }
                 }
+            }
+        }
+        if let ExprNode::Send { recv: Some(_), method, block: Some(block), .. } = &*e.node
+            && method.as_str() == "fields_for"
+            && let ExprNode::Lambda { params, extra_params, body, .. } = &*block.node
+            && extra_params.is_empty()
+            && let Some(param) = params.first()
+        {
+            let nested = FormScope {
+                model_name: Some(form_builder::BUILDER_NAME_MARK.to_string()),
+                model_class: None,
+                scoped: false,
+                recordless: false,
+                builder: None,
+                options: Vec::new(),
+                nested: true,
+            };
+            render_edges(body, own_dir, param.as_str(), &HashSet::default(), id_prefix, &nested, stems, out);
+            if param.as_str() == form_param {
+                return;
             }
         }
         e.node.for_each_child(&mut |c| {
@@ -3306,6 +3362,8 @@ fn partial_form_bindings_and_conflicts(
         recordless: bool,
         builder: Option<String>,
         options: Vec<(Symbol, Literal)>,
+        /// A `fields_for`'s, named when it runs.
+        nested: bool,
     }
 
     /// Find `form_with ... do |f|` scopes and collect their render
@@ -3326,7 +3384,7 @@ fn partial_form_bindings_and_conflicts(
                         let mut record_refs: HashSet<String> = HashSet::default();
                         let mut id_prefix = String::new();
                         let mut has_model = false;
-                        let mut scope = FormScope { model_name: None, model_class: None, scoped: false, recordless: false, builder: None, options: Vec::new() };
+                        let mut scope = FormScope { model_name: None, model_class: None, scoped: false, recordless: false, builder: None, options: Vec::new(), nested: false };
                         for arg in args {
                             if let ExprNode::Hash { entries, .. } = &*arg.node {
                                 for (k, v) in entries {
@@ -3456,7 +3514,7 @@ fn partial_form_bindings_and_conflicts(
                     &binding.form_local,
                     &refs,
                     &binding.id_prefix,
-                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: false, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone() },
+                    &FormScope { model_name: Some(binding.model_name.clone()), model_class: binding.model_class.clone(), scoped: false, recordless: binding.recordless, builder: binding.builder.clone(), options: binding.builder_options.clone(), nested: false },
                     &stems,
                     &mut next,
                 );

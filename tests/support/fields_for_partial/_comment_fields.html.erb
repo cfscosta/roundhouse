@@ -1,0 +1,6 @@
+<%= cf.label :commenter %>
+<%= cf.text_field :commenter, class: "c" %>
+<%= cf.label :body, "Text" %>
+<%= cf.text_area :body, rows: 2 %>
+<%= render "articles/comment_more", fields: cf, note: "n" %>
+<i><%= cf.object_name %> <%= cf.object.commenter %></i>

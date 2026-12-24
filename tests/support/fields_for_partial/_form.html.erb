@@ -1,0 +1,11 @@
+<%= form_with(model: article, url: "/x") do |form| %>
+<%= form.fields_for :comments do |cf| %>
+<%= render "articles/comment_fields", cf: cf %>
+<% end %>
+<%= form.fields_for :comments, article.comments.first, child_index: "NEW" do |cf| %>
+<%= render partial: "articles/comment_fields", locals: { cf: cf } %>
+<% end %>
+<% end %>
+<%= form_with(model: article.comments.first, url: "/y") do |top| %>
+<%= render "articles/comment_fields", cf: top %>
+<% end %>

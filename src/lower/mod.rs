@@ -2104,6 +2104,7 @@ pub use fixtures::{
 pub use persistence::{lower_persistence, BelongsToCheck, DependentChild, LoweredPersistence};
 pub use routes::{flatten_routes, standard_resource_actions, FlatRoute};
 pub use validations::{lower_validations, Check, InclusionValue, LoweredValidation};
+pub(crate) use view_to_library::hands_builder_names;
 pub use view::{
     classify_class_value, classify_errors_field_predicate, classify_form_builder_args,
     classify_form_builder_method, classify_nested_form_child, classify_nested_url_element,

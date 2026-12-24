@@ -570,6 +570,10 @@ mod gem_nested_once;
 mod relation_extremes_app;
 #[path = "spinel_toolchain/relation_extremes.rs"]
 mod relation_extremes;
+#[path = "support/fields_for_partial_app.rs"]
+mod fields_for_partial_app;
+#[path = "spinel_toolchain/fields_for_partial.rs"]
+mod fields_for_partial;
 #[path = "support/param_collections_app.rs"]
 mod param_collections_app;
 #[path = "spinel_toolchain/param_collections.rs"]

@@ -1,0 +1,6 @@
+<b><%= note %></b>
+<%= fields.hidden_field :commenter %>
+<%= fields.select :commenter, [["Ann", "ann"], ["Bo & co", "bo"]] %>
+<%= fields.radio_button :commenter, "ann" %>
+<%= fields.check_box :commenter, {}, "ann", "" %>
+<%= fields.number_field :article_id, min: 1 %>
