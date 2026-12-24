@@ -123,21 +123,124 @@ fn with_subclasses(app: &App, models: &[ClassId]) -> Vec<ClassId> {
 }
 
 /// The names the records of a method's `self` may answer, and those every one of them does.
+#[derive(Default)]
 struct Names {
     any: Vec<String>,
     all: crate::det::HashSet<String>,
+    /// The columns of those records' tables.
+    columns: crate::det::HashSet<String>,
+    /// What each `belongs_to` of theirs reads, where they all read the same class by it.
+    owners: crate::det::HashMap<String, Owner>,
+}
+
+/// The record a `belongs_to` reads: the names it or a subclass answers, and those of its own anyone may call.
+struct Owner {
+    names: crate::det::HashSet<String>,
+    readers: crate::det::HashSet<String>,
+}
+
+/// Object's own methods, Active Support's among them. Rails refuses a column named as a method of ActiveRecord::Base's
+/// (`DangerousAttributeError`), but not one named as one of these.
+const OBJECT_NAMES: &[&str] = &[
+    "__callee__", "__dir__", "__id__", "__method__", "__send__", "abort", "acts_like", "as_json", "at_exit", "autoload", "binding", "caller",
+    "caller_locations", "catch", "class", "clone", "concern", "define_singleton_method", "display", "dup", "enum_for", "eval", "exec", "exit",
+    "extend", "fail", "fork", "format", "freeze", "gem", "gets", "global_variables", "hash", "html_safe", "in", "initialize",
+    "initialize_clone", "initialize_copy", "initialize_dup", "inspect", "instance_eval", "instance_exec", "instance_values", "instance_variable_get", "instance_variable_set", "instance_variables", "instance_variables_to_inspect", "itself",
+    "lambda", "load", "load_dependency", "local_variables", "loop", "method", "method_missing", "methods", "object_id", "open", "p", "pp",
+    "presence", "print", "printf", "private_methods", "proc", "protected_methods", "public_method", "public_methods", "public_send", "putc", "puts", "raise",
+    "rand", "readline", "readlines", "remove_instance_variable", "require", "require_dependency", "require_relative", "select", "send", "set_trace_func", "singleton_class", "singleton_method",
+    "singleton_method_added", "singleton_method_removed", "singleton_method_undefined", "singleton_methods", "sleep", "spawn", "sprintf", "srand", "syscall", "system", "tap", "test",
+    "then", "throw", "to_enum", "to_json", "to_param", "to_query", "to_s", "trace_var", "trap", "try", "untrace_var", "warn",
+    "with", "with_options", "yield_self",
+];
+
+fn columns_of<'a>(app: &'a App, id: &'a ClassId) -> impl Iterator<Item = String> + 'a {
+    let tables = app.models.iter().filter(move |m| m.name == *id).filter_map(|m| app.schema.tables.get(&m.table.0));
+    tables.flat_map(|t| t.columns.iter().map(|c| c.name.as_str().to_string()))
+}
+
+/// The names the app gives a method that is not public: `send` calls it, while a plain call and `respond_to?` do not.
+fn hidden_names(app: &App) -> crate::det::HashSet<String> {
+    let methods = app.models.iter().flat_map(|m| m.methods()).chain(app.library_classes.iter().flat_map(|c| c.methods.iter()));
+    methods.filter(|m| m.visibility != crate::dialect::MethodVisibility::Public).map(|m| m.name.as_str().to_string()).collect()
+}
+
+fn owners_of(app: &App, models: &[ClassId], hidden: &crate::det::HashSet<String>) -> crate::det::HashMap<String, Owner> {
+    let mut targets: crate::det::HashMap<String, Option<ClassId>> = crate::det::HashMap::default();
+    let mut methods: crate::det::HashSet<&str> = crate::det::HashSet::default();
+    for model in app.models.iter().filter(|m| models.contains(&m.name)) {
+        methods.extend(model.methods().map(|m| m.name.as_str()));
+        for assoc in model.associations() {
+            let target = match assoc {
+                crate::dialect::Association::BelongsTo { target, polymorphic: false, .. } => Some(target.clone()),
+                _ => None,
+            };
+            let seen = targets.entry(assoc.name().as_str().to_string()).or_insert_with(|| target.clone());
+            if *seen != target {
+                *seen = None;
+            }
+        }
+    }
+    let mut out = crate::det::HashMap::default();
+    for (name, target) in targets {
+        let Some(target) = target.filter(|t| !methods.contains(name.as_str()) && app.models.iter().any(|m| m.name == *t)) else { continue };
+        let below = with_subclasses(app, std::slice::from_ref(&target));
+        let names: crate::det::HashSet<String> = names_of(app, &below).into_iter().collect();
+        // Not a class whose names are open (`method_missing`).
+        if names.is_empty() {
+            continue;
+        }
+        let readers = names_of(app, std::slice::from_ref(&target)).into_iter().filter(|n| !hidden.contains(n)).collect();
+        out.insert(name, Owner { names, readers });
+    }
+    out
+}
+
+/// `job.send(attribute)` in the arm where `attribute` is known: the call by its name, which is not a dispatch over
+/// every method Job has. A column of `self`'s that Job answers nothing for raises there, as the send does. Where neither is
+/// certain it is the send still, of the one name.
+fn owners_read(value: &Expr, part: &Expr, infix: &str, names: &Names) -> Option<Expr> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*value.node else { return None };
+    if !matches!(method.as_str(), "send" | "public_send" | "__send__") || args.len() != 1 {
+        return None;
+    }
+    let (ExprNode::Var { name: sent, .. }, ExprNode::Var { name: local, .. }) = (&*args[0].node, &*part.node) else { return None };
+    let ExprNode::Send { recv: None, method: reader, args: none, block: None, .. } = &*recv.node else { return None };
+    if sent != local || !none.is_empty() {
+        return None;
+    }
+    let owner = names.owners.get(reader.as_str())?;
+    if owner.readers.contains(infix) {
+        return Some(Expr::new(value.span, ExprNode::Send { recv: Some(recv.clone()), method: Symbol::from(infix), args: Vec::new(), block: None, parenthesized: false }));
+    }
+    if owner.names.contains(infix) || !names.columns.contains(infix) || OBJECT_NAMES.contains(&infix) {
+        let exact = Expr::new(value.span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(infix) } });
+        return Some(Expr::new(value.span, ExprNode::Send { recv: Some(recv.clone()), method: method.clone(), args: vec![exact], block: None, parenthesized: true }));
+    }
+    let message = Expr::new(value.span, ExprNode::Lit { value: Literal::Str { value: format!("undefined method '{infix}' for {}", reader.as_str()) } });
+    Some(no_method_error(value.span, message))
+}
+
+fn no_method_error(span: crate::span::Span, message: Expr) -> Expr {
+    let mut error = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("NoMethodError")] });
+    // Not resolved from the source at the call's span, which never names it.
+    error.decisions |= crate::expr::GENERATED_CONST_REF;
+    Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![error, message], block: None, parenthesized: false })
 }
 
 fn names_below(app: &App, models: &[ClassId]) -> Names {
     let models = with_subclasses(app, models);
     let any = names_of(app, &models);
-    let mut all: crate::det::HashSet<String> = any.iter().cloned().collect();
-    // Not a model with no table: it is abstract, and no record is one.
-    for class in models.iter().filter(|id| !app.models.iter().any(|m| m.name == **id && !app.schema.tables.contains_key(&m.table.0))) {
+    let hidden = hidden_names(app);
+    let mut all: crate::det::HashSet<String> = any.iter().filter(|n| !hidden.contains(*n)).cloned().collect();
+    // Not an abstract model: no record is one.
+    let is_abstract = |id: &ClassId| app.models.iter().any(|m| m.name == *id && crate::lower::model_to_library::markers::is_abstract_class(m));
+    for class in models.iter().filter(|id| !is_abstract(id)) {
         let own: crate::det::HashSet<String> = names_of(app, std::slice::from_ref(class)).into_iter().collect();
         all.retain(|name| own.contains(name));
     }
-    Names { any, all }
+    let columns = models.iter().flat_map(|id| columns_of(app, id)).collect();
+    Names { any, all, columns, owners: owners_of(app, &models, &hidden) }
 }
 
 /// Every instance method name the models answer, their own, their parents' and their modules', and the Dirty
@@ -316,6 +419,16 @@ fn rewrite(e: &mut Expr, names: &Names) {
                 let mut sent = vec![Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } })];
                 sent.extend(rest.iter().cloned());
                 Expr::new(span, ExprNode::Send { recv: Some(Expr::new(span, ExprNode::SelfRef)), method: Symbol::from("public_send"), args: sent, block: None, parenthesized: true })
+            } else if let [value] = rest.as_slice()
+                && let Some(read) = owners_read(value, &part, infix, names)
+            {
+                // Not an assignment of it where it raises: the value comes first.
+                if matches!(&*read.node, ExprNode::Send { recv: None, .. }) {
+                    read
+                } else {
+                    let recv = n.ends_with('=').then(|| Expr::new(span, ExprNode::SelfRef));
+                    Expr::new(span, ExprNode::Send { recv, method: Symbol::from(n.as_str()), args: vec![read], block: None, parenthesized: true })
+                }
             } else {
                 // A writer on `self` explicitly: a bare `email=(v)` is a local's assignment to Ruby.
                 let recv = n.ends_with('=').then(|| Expr::new(span, ExprNode::SelfRef));
@@ -327,15 +440,12 @@ fn rewrite(e: &mut Expr, names: &Names) {
     let otherwise = if asks {
         Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: false } })
     } else {
-        let mut error = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("NoMethodError")] });
-        // Not resolved from the source at the call's span, which never names it.
-        error.decisions |= crate::expr::GENERATED_CONST_REF;
         let message = Expr::new(span, ExprNode::StringInterp { parts: vec![
             InterpPart::Text { value: "undefined method '".into() },
             InterpPart::Expr { expr: call_name },
             InterpPart::Text { value: "'".into() },
         ] });
-        Expr::new(span, ExprNode::Send { recv: None, method: Symbol::from("raise"), args: vec![error, message], block: None, parenthesized: false })
+        no_method_error(span, message)
     };
     arms.push(Arm { pattern: Pattern::Wildcard, guard: None, body: otherwise });
     let scrutinee = Expr::new(span, ExprNode::Send { recv: Some(part), method: Symbol::from("to_s"), args: Vec::new(), block: None, parenthesized: false });
@@ -511,7 +621,7 @@ fn devirtualize_controllers(app: &mut App) {
         }
         let mut any: Vec<String> = any.into_iter().collect();
         any.sort();
-        plans.push((i, Names { any, all: names }));
+        plans.push((i, Names { any, all: names, ..Names::default() }));
     }
     for (i, names) in plans {
         for a in app.controllers[i].actions_mut() {
