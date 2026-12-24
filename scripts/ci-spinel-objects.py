@@ -12,7 +12,8 @@ import time
 from pathlib import Path
 
 # Not every entry ever made: a tree that changed leaves its binary behind for good, at about 13 MB each.
-KEEP = 300
+# Not 300: a lane has about a hundred live binaries, and a change to the runtime retires all of them at once, so 300 held two retired sets and each save was over a gigabyte of the repository's ten.
+KEEP = 160
 # Not a save for every run that only reused: each is a few hundred megabytes of the repository's cache. Past a day, the marks of what is still used are saved, so the store does not drop it as unused.
 REFRESH_SECONDS = 24 * 60 * 60
 

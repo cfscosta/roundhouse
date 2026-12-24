@@ -7,14 +7,13 @@ use super::emit_and_run;
 /// NoMethodError for `rule`. The Spinel emit now reports each use; a
 /// constant a carried gem owns (`Rack::Utils`) is not one.
 fn app() -> emit_and_run::Overlay {
-    emit_and_run::real_blog()
+    super::rack_escape_html::app()
         .edit("Gemfile.lock", "  specs:\n", "  specs:\n    parslet (2.0.0)\n")
         .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  parslet\n")
         .write(
             "app/models/search_parser.rb",
             "require \"parslet\"\n\nclass SearchParser < Parslet::Parser\n  rule(:space) { match('\\s').repeat(1) }\n  root(:space)\nend\n",
         )
-        .write("app/models/escaper.rb", "class Escaper\n  def self.call(text)\n    Rack::Utils.escape_html(text)\n  end\nend\n")
 }
 
 #[test]

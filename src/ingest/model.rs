@@ -1189,6 +1189,7 @@ pub(super) fn ingest_model_body_items(
                             if_cond: None,
                             unless_cond: None,
                             message: None,
+                            message_key: None,
                         })
                         .collect()
                 } else {
@@ -1848,6 +1849,7 @@ pub(super) fn ingest_model_body_item(
                         if_cond: and_guard(on_guard, if_cond),
                         unless_cond,
                         message: None,
+                        message_key: None,
                     },
                     leading_comments,
                     leading_blank_line: false,
@@ -2502,6 +2504,7 @@ pub(super) fn expand_enum_decl(
                         if_cond: None,
                         unless_cond,
                         message: None,
+                        message_key: None,
                     },
                     leading_comments: Vec::new(),
                     leading_blank_line: false,
@@ -6699,6 +6702,7 @@ fn unrolled_validations(expr: &Expr) -> Option<Vec<crate::dialect::Validation>> 
                 if_cond: if_cond.clone(),
                 unless_cond: unless_cond.clone(),
                 message: message.clone(),
+                message_key: None,
             })
             .collect(),
     )

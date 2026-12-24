@@ -69,7 +69,7 @@ module I18n
   def self.translate_any: (untyped key, Hash[Symbol, untyped] options, String lazy_scope, bool in_view, bool raises) -> (String | Array[(String | Symbol)?] | Integer | Float | bool | Hash[Symbol, untyped])
   def self.scope_text: (untyped scope) -> String
   def self.html_safe_key?: (String key) -> bool
-  def self.runtime_lookup: (String loc, String full, untyped count) -> String?
+  def self.runtime_lookup: (String loc, String full, untyped count, ?String fallback) -> String?
   def self.plural_form: (Hash[String, String] leaves, String loc, String node, untyped count) -> String
   def self.plural_rule: (String loc) -> Array[String]?
   def self.plural_category: (Array[String] rule, untyped count) -> String

@@ -783,6 +783,11 @@ pub struct Validation {
     /// the default message for every error the rules record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// A literal Symbol `message:` from the rule's own hash, naming the I18n
+    /// error key used to look up the message while keeping the validator's
+    /// own error type in `errors.details`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key: Option<Symbol>,
 }
 
 /// Inclusive or exclusive numeric range from `inclusion: { in: 1..3 }`.

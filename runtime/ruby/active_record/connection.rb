@@ -1684,6 +1684,12 @@ module ActiveRecord
         row.each { |name, value| one[name.to_s] = value }
         keyed.push(one)
       end
+      cols = keyed[0].keys
+      keyed.each do |row|
+        unless row.keys.sort == cols.sort
+          raise ArgumentError, "All objects being inserted must have the same keys"
+        end
+      end
       keyed
     end
 
@@ -1815,11 +1821,6 @@ module ActiveRecord
       return Result.new([], 0) if rows.length == 0
       keyed = _string_keyed_rows(rows)
       cols = keyed[0].keys
-      keyed.each do |row|
-        unless row.keys.sort == cols.sort
-          raise ArgumentError, "All objects being inserted must have the same keys"
-        end
-      end
 
       now = _database_now_sql
       stamps = _bulk_stamps(cols, record_timestamps)
@@ -2685,14 +2686,14 @@ module ActiveRecord
     # transaction the save joins it. The body is base.rb's `save`,
     # restated here rather than wrapped because `transaction` is a
     # ruby-family method the strict targets' base does not have.
-    def save
+    def save(validate: true, context: nil)
       status = false
       @_save_halted = false
       self.class.transaction do
         begin
           # Ahead of valid?, as base.rb's save explains.
           _autosave_belongs_to
-          ok = valid?
+          ok = validate ? (context.nil? ? valid? : valid?(context)) : true
           status = ok ? save_after_validation : false
         rescue ActiveRecord::RecordInvalid
           # Rails' save answers false for a RecordInvalid raised inside its transaction (an associated record's save
@@ -2715,18 +2716,37 @@ module ActiveRecord
     # can: the validations and after_validation are skipped and the
     # record is invalid with no errors. Rails clears the errors ahead
     # of that hook, so a halt also drops the previous run's.
-    def valid?
-      @errors = []
-      @error_details = []
-      return false if _halted_by_abort { before_validation }
-      validate
-      ok = @errors.empty?
-      after_validation
-      ok
+    def validation_context
+      @validation_context
     end
 
-    def save!
-      return self if save
+    def valid?(context = nil)
+      current_context = @validation_context
+      begin
+        @validation_context = context || (new_record? ? :create : :update)
+        @errors = []
+        @error_details = []
+        return false if _halted_by_abort { before_validation }
+        validate
+        ok = @errors.empty?
+        after_validation
+        ok
+      ensure
+        @validation_context = current_context
+      end
+    end
+
+    def invalid?(context = nil)
+      !(context.nil? ? valid? : valid?(context))
+    end
+
+    def validate!(context = nil)
+      raise RecordInvalid, self unless (context.nil? ? valid? : valid?(context))
+      true
+    end
+
+    def save!(validate: true, context: nil)
+      return self if (validate && context.nil? ? save : save(validate: validate, context: context))
       raise RecordNotSaved.new("Failed to save the record", self) if @_save_halted
       raise RecordInvalid, self
     end

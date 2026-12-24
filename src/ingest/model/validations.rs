@@ -14,6 +14,7 @@ use crate::Symbol;
 use crate::dialect::{Comment, ModelBodyItem};
 use crate::expr::{BoolOpKind, BoolOpSurface, Expr, ExprNode, Literal};
 use crate::span::Span;
+use crate::ty::Ty;
 
 use super::super::IngestError;
 use super::super::util::{string_value, symbol_value};
@@ -90,12 +91,14 @@ struct BuiltRule {
     blank_skip: bool,
     /// A literal String `message:` in the rule's own hash.
     message: Option<String>,
+    /// A literal Symbol `message:` in the rule's own hash (I18n key override).
+    message_key: Option<Symbol>,
     /// The rule's own hash named `allow_nil:` / `allow_blank:`, which
     /// wins over the call-level option (Rails merges the call's options
     /// under each validator's own).
     own_allow_nil: bool,
     own_allow_blank: bool,
-    /// Message options this build does not lower (`too_long:`, a Symbol
+    /// Message options this build does not lower (`too_long:`, a Proc
     /// `message:`). The rule still runs, with its default message: it
     /// accepts and rejects the records Rails does, and only the error
     /// text differs, where dropping it would save records Rails rejects.
@@ -113,6 +116,7 @@ impl BuiltRule {
             nil_skip: false,
             blank_skip: false,
             message: None,
+            message_key: None,
             own_allow_nil: false,
             own_allow_blank: false,
             message_gaps: Vec::new(),
@@ -486,6 +490,7 @@ pub(super) fn parse_validates_call(
                 if_cond: and_guard(on_guard.clone(), call_if_cond.clone()),
                 unless_cond: call_unless_cond.clone(),
                 message: None,
+                message_key: None,
             });
             continue;
         }
@@ -507,13 +512,18 @@ pub(super) fn parse_validates_call(
                 if_cond: if_cond.clone(),
                 unless_cond: unless_cond.clone(),
                 message: draft.message.clone(),
+                message_key: draft.message_key.clone(),
             };
             if draft.prepend {
                 prepended.push((rule_index, std::cmp::Reverse(attr_index), validation));
                 continue;
             }
             if let Some(current) = grouped.as_mut() {
-                if current.if_cond == if_cond && current.unless_cond == unless_cond && current.message == draft.message {
+                if current.if_cond == if_cond
+                    && current.unless_cond == unless_cond
+                    && current.message == draft.message
+                    && current.message_key == draft.message_key
+                {
                     current.rules.push(draft.rule.clone());
                     continue;
                 }
@@ -556,8 +566,14 @@ fn push_message(
     counted: bool,
     class_consts: &super::ClassConsts,
     slot: &mut Option<String>,
+    key_slot: &mut Option<Symbol>,
     gaps: &mut Vec<String>,
 ) {
+    if let Some(sym) = symbol_value(value) {
+        *key_slot = Some(Symbol::from(sym.as_str()));
+        *slot = None;
+        return;
+    }
     let Some(text) = class_consts.string_expr(value) else {
         gaps.push(format!("{kind}: message"));
         return;
@@ -573,6 +589,7 @@ fn push_message(
         return;
     }
     *slot = Some(text);
+    *key_slot = None;
 }
 
 /// `if:` / `unless:` — the same reader a callback uses. A Symbol is the
@@ -605,10 +622,9 @@ fn push_condition(
 
 /// `on:` as a guard on the record. Rails runs a validation in the context
 /// `valid?` / `save` use: `:create` for a new record, `:update` for a
-/// persisted one. So `on: :create` is `!self.persisted?`, `on: :update` is
-/// `self.persisted?`, and an array naming both is no guard at all
-/// (`Some(None)`). A custom context (`on: :publish`, run only by
-/// `valid?(:publish)`) is not modeled (`None`, a gap).
+/// persisted one, and custom contexts when `validation_context` matches.
+/// When `validation_context` is `nil` (default `valid?` / `save`), `:create`
+/// checks `!self.persisted?` and `:update` checks `self.persisted?`.
 ///
 /// `self.persisted?` rather than a bare `new_record?`: `persisted?` is
 /// synthesized per model on every target, while `new_record?` lives on
@@ -663,40 +679,131 @@ pub(super) fn context_guard(value: &Node<'_>) -> Option<Option<Expr>> {
     let mut contexts: Vec<String> = Vec::new();
     if let Some(array) = value.as_array_node() {
         for element in array.elements().iter() {
-            contexts.push(symbol_value(&element)?);
+            let ctx = symbol_value(&element)?;
+            if !contexts.contains(&ctx) {
+                contexts.push(ctx);
+            }
         }
     } else {
         contexts.push(symbol_value(value)?);
     }
-    if contexts.is_empty() || contexts.iter().any(|c| c != "create" && c != "update") {
+    if contexts.is_empty() {
         return None;
     }
-    let create = contexts.iter().any(|c| c == "create");
-    let update = contexts.iter().any(|c| c == "update");
-    let persisted = Expr::new(
-        Span::synthetic(),
-        ExprNode::Send {
-            recv: Some(Expr::new(Span::synthetic(), ExprNode::SelfRef)),
-            method: Symbol::from("persisted?"),
-            args: Vec::new(),
-            block: None,
-            parenthesized: false,
-        },
-    );
-    Some(match (create, update) {
-        (true, true) => None,
-        (false, true) => Some(persisted),
-        _ => Some(Expr::new(
+    let read_ctx = || {
+        let mut read = Expr::new(
             Span::synthetic(),
             ExprNode::Send {
-                recv: Some(persisted),
+                recv: Some(Expr::new(Span::synthetic(), ExprNode::SelfRef)),
+                method: Symbol::from("validation_context"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        // Not left for the analyzer: untyped, Rust compares the getter's `Option` with a bare string, which does not compile.
+        read.ty = Some(Ty::Union { variants: vec![Ty::Sym, Ty::Nil].into() });
+        read
+    };
+    let ctx_nil = || {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(read_ctx()),
+                method: Symbol::from("nil?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    let ctx_eq = |ctx: &str| {
+        let sym = Expr::new(
+            Span::synthetic(),
+            ExprNode::Lit { value: Literal::Sym { value: Symbol::from(ctx) } },
+        );
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(read_ctx()),
+                method: Symbol::from("=="),
+                args: vec![sym],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    let persisted = || {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(Span::synthetic(), ExprNode::SelfRef)),
+                method: Symbol::from("persisted?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    let bool_or = |left: Expr, right: Expr| {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left,
+                right,
+            },
+        )
+    };
+    let bool_and = |left: Expr, right: Expr| {
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::And,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left,
+                right,
+            },
+        )
+    };
+    let has_create = contexts.iter().any(|c| c == "create");
+    let has_update = contexts.iter().any(|c| c == "update");
+    // On strict targets without a runtime validation context, `validation_context` is `nil`,
+    // so `:create`/`:update` fall back to `!self.persisted?` / `self.persisted?`. When an
+    // explicit context is active (Ruby/JRuby `valid?(:custom)` or `save(context: :custom)`),
+    // only contexts matching `validation_context` run, matching Rails.
+    let mut parts: Vec<Expr> = Vec::new();
+    if has_create && has_update {
+        parts.push(bool_or(bool_or(ctx_nil(), ctx_eq("create")), ctx_eq("update")));
+    } else if has_create {
+        let not_persisted = Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(persisted()),
                 method: Symbol::from("!"),
                 args: Vec::new(),
                 block: None,
                 parenthesized: false,
             },
-        )),
-    })
+        );
+        parts.push(bool_or(bool_and(ctx_nil(), not_persisted), ctx_eq("create")));
+    } else if has_update {
+        parts.push(bool_or(bool_and(ctx_nil(), persisted()), ctx_eq("update")));
+    }
+    for ctx in &contexts {
+        if ctx != "create" && ctx != "update" {
+            parts.push(ctx_eq(ctx));
+        }
+    }
+    let mut guard: Option<Expr> = None;
+    for part in parts {
+        guard = Some(match guard {
+            None => part,
+            Some(prev) => bool_or(prev, part),
+        });
+    }
+    Some(guard)
 }
 
 /// Both guards hold (`on:`'s context guard and an `if:` condition), or
@@ -790,7 +897,7 @@ fn parse_uniqueness(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "uniqueness", false, class_consts, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "uniqueness", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
             other => gaps.push(format!("uniqueness: {other}")),
         }
     }
@@ -1185,7 +1292,7 @@ fn parse_validator(key: &str, value: &Node<'_>, file: &str, class_consts: &super
         "exclusion" => parse_set(value, file, true, class_consts),
         "uniqueness" => parse_uniqueness(value, file, class_consts),
         "format" => parse_format(value, file, class_consts),
-        "comparison" => parse_comparison(value, file),
+        "comparison" => parse_comparison(value, file, class_consts),
         other => RuleParse::Gap(vec![other.to_string()]),
     };
     // Scheduling is shared by every validator, independently of its own options.
@@ -1255,7 +1362,7 @@ fn parse_acceptance(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
             },
             "if" => push_condition(&child, file, &mut built.if_cond, "if", &mut gaps),
             "unless" => push_condition(&child, file, &mut built.unless_cond, "unless", &mut gaps),
-            "message" => push_message(&child, "acceptance", false, class_consts, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "acceptance", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
             other => gaps.push(format!("acceptance: {other}")),
         }
     }
@@ -1342,7 +1449,7 @@ fn parse_bool_or_hash(
                 Some(false) => built.own_allow_nil = true,
                 _ => gaps.push("allow_nil".to_string()),
             },
-            "message" => push_message(&child, name, false, class_consts, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, name, false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
             "allow_blank" | "strict" | "except_on" => gaps.push(format!("{name}: {key}")),
             // Not a gap: Rails' presence and absence validators read no other key (lobsters' `presence: { with: true }`)
             _ => {}
@@ -1517,7 +1624,7 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "numericality", false, class_consts, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "numericality", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
             other if NUMERICALITY_OPTIONS.contains(&other) => gaps.push(format!("numericality: {other}")),
             other => ignored_validator_option("numericality", other, NUMERICALITY_OPTIONS, &assoc, file),
         }
@@ -1600,7 +1707,7 @@ fn parse_set(value: &Node<'_>, file: &str, exclusion: bool, class_consts: &super
                 }
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, label, false, class_consts, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, label, false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
             other => gaps.push(format!("{label}: {other}")),
         }
     }
@@ -1618,7 +1725,7 @@ fn parse_set(value: &Node<'_>, file: &str, exclusion: bool, class_consts: &super
 
 /// `comparison:` — Rails' `ComparisonValidator` options, each bound a literal, a Symbol (the record's method) or a
 /// lambda (`-> { min_supported_date }`, its body run on the record), with the guards and flags `inclusion:` takes.
-fn parse_comparison(value: &Node<'_>, file: &str) -> RuleParse {
+fn parse_comparison(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> RuleParse {
     use crate::dialect::ValidationRule;
     let Some(elements) = hash_elements(value) else {
         return RuleParse::Gap(vec!["comparison".to_string()]);
@@ -1677,6 +1784,7 @@ fn parse_comparison(value: &Node<'_>, file: &str) -> RuleParse {
                 }
                 None => gaps.push("allow_blank".to_string()),
             },
+            "message" => push_message(&child, "comparison", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
             other => gaps.push(format!("comparison: {other}")),
         }
     }
@@ -1810,7 +1918,7 @@ fn parse_format(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts)
                 Some(flag) => allow_blank = Some(flag),
                 None => gaps.push("allow_blank".to_string()),
             },
-            "message" => push_message(&child, "format", false, class_consts, &mut built.message, &mut built.message_gaps),
+            "message" => push_message(&child, "format", false, class_consts, &mut built.message, &mut built.message_key, &mut built.message_gaps),
             other => gaps.push(format!("format: {other}")),
         }
     }
@@ -2002,10 +2110,17 @@ fn parse_length_rule(value: &ruby_prism::Node<'_>, file: &str, class_consts: &su
                 Some(flag) => allow_nil = Some(flag),
                 None => gaps.push("length: allow_nil".to_string()),
             },
-            "message" => match class_consts.string_expr(&child) {
-                Some(text) => message = Some(text),
-                None => built.message_gaps.push("length: message".to_string()),
-            },
+            "message" => {
+                if let Some(sym) = symbol_value(&child) {
+                    built.message_key = Some(Symbol::from(sym.as_str()));
+                    message = None;
+                } else if let Some(text) = class_consts.string_expr(&child) {
+                    message = Some(text);
+                    built.message_key = None;
+                } else {
+                    built.message_gaps.push("length: message".to_string());
+                }
+            }
             "too_long" | "too_short" | "wrong_length" => built.message_gaps.push(format!("length: {key}")),
             "on" => match context_guard(&child) {
                 Some(guard) => built.on_guard = Some(guard),

@@ -154,13 +154,18 @@ module ActionView
       multiple ? "#{base}[]" : base
     end
 
-    def self.form_field_id(id_prefix, model_name, field_str)
-      sanitized_obj = model_name.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
-      sanitized_field = field_str.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+    def self.form_field_id(id_prefix, model_name, field_str, *suffixes)
+      sanitized_obj = model_name.to_s.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+      sanitized_field = field_str.to_s.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
       parts = []
-      parts << id_prefix unless id_prefix.empty?
+      parts << id_prefix.to_s unless id_prefix.nil? || id_prefix.to_s.empty?
       parts << sanitized_obj unless sanitized_obj.empty?
       parts << sanitized_field unless sanitized_field.empty?
+      suffixes.each do |suffix|
+        next if suffix.nil?
+        text = suffix.to_s
+        parts << text unless text.empty?
+      end
       parts.join("_")
     end
 
@@ -1091,11 +1096,101 @@ end
 # (`helpers = ApplicationController.helpers; helpers.foo(...)`).
 # `ActionController::Base.helpers` itself returns `ActionView::ViewHelpers`,
 # matching Rails where app helpers are mounted on `ApplicationController`.
+module ActionView
+  module ViewHelpers
+    def self.current_page?(options = nil, check_parameters: false, method: nil)
+      req = defined?(ActionController::Current) ? ActionController::Current.request : nil
+      return false if req.nil?
+      target = if options.is_a?(String)
+        options
+      elsif !options.nil? && !options.is_a?(Hash) && respond_to?(:url_for)
+        url_for(options).to_s
+      elsif options.is_a?(Hash)
+        return false
+      elsif options.respond_to?(:to_s)
+        options.to_s
+      else
+        ""
+      end
+      return false if target.empty?
+      req_method = req.respond_to?(:request_method) ? req.request_method.to_s : "GET"
+      if method
+        return false unless req_method.casecmp?(method.to_s)
+        req_method = "GET"
+      end
+      req_path = req.respond_to?(:path) ? req.path.to_s : "/"
+      req_fullpath = req.respond_to?(:fullpath) ? req.fullpath.to_s : req_path
+      req_origin = if req.respond_to?(:base_url)
+        req.base_url.to_s
+      elsif req.respond_to?(:protocol) && req.respond_to?(:host_with_port)
+        "#{req.protocol}#{req.host_with_port}"
+      else
+        "http://www.example.com"
+      end
+      compared_path = check_parameters ? req_fullpath : req_path
+      current_page_match?(req_method, compared_path, req_fullpath, req_origin, target)
+    end
+
+    def self.t(key, **options)
+      translate(key, **options)
+    end
+
+    def self.translate(key, **options)
+      unless defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
+        i18n_path = File.expand_path("i18n_locale.rb", __dir__)
+        require i18n_path if File.file?(i18n_path)
+      end
+      raises = !!options[:raise]
+      if defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
+        ::I18n.translate_runtime(key, options, "", true, raises)
+      elsif defined?(::I18n) && ::I18n.respond_to?(:t)
+        ::I18n.t(key, **options)
+      else
+        key.to_s
+      end
+    end
+  end
+end
+
 module ActionController
   class HelperProxy
     def initialize(modules, method_owners = {})
       @modules = modules
       @method_owners = method_owners
+    end
+
+    def _find_registered_owner(name)
+      owner = @method_owners[name.to_s]
+      return owner if owner && owner.respond_to?(name)
+      @modules.find { |mod| mod.respond_to?(name) }
+    end
+
+    def t(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:t))
+        return kwargs.empty? ? owner.public_send(:t, *args, &block) : owner.public_send(:t, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.translate(*args, **kwargs)
+    end
+
+    def translate(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:translate))
+        return kwargs.empty? ? owner.public_send(:translate, *args, &block) : owner.public_send(:translate, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.translate(*args, **kwargs)
+    end
+
+    def l(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:l))
+        return kwargs.empty? ? owner.public_send(:l, *args, &block) : owner.public_send(:l, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.localize(*args, **kwargs)
+    end
+
+    def localize(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:localize))
+        return kwargs.empty? ? owner.public_send(:localize, *args, &block) : owner.public_send(:localize, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.localize(*args, **kwargs)
     end
 
     def method_missing(name, *args, **kwargs, &block)

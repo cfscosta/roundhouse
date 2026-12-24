@@ -19,29 +19,33 @@
 //! already ledgers these sites (`unresolved_type` on reads of the
 //! poisoned param), so no new diagnostic is added here.
 
-use crate::det::HashMap;
+use crate::det::{HashMap, HashSet};
 
 use crate::analyze::ClassInfo;
 use crate::app::App;
 use crate::dialect::Param;
 use crate::expr::{Expr, ExprNode, Literal};
-use crate::ident::ClassId;
+use crate::ident::{ClassId, Symbol};
 
 pub fn apply_dead_default_lowering(app: &mut App, registry: &HashMap<ClassId, ClassInfo>) {
+    let route_helpers = crate::lower::route_helper_receiver::answered_names(app);
+    let helper_owners: HashSet<ClassId> = app.helper_method_index.values().cloned().collect();
+    let app_helpers: HashSet<Symbol> = app.helper_method_index.keys().cloned().collect();
     for model in &mut app.models {
         let class = model.name.clone();
         for item in &mut model.body {
             if let crate::dialect::ModelBodyItem::Method { method, .. } = item {
                 let class_side = method.receiver == crate::dialect::MethodReceiver::Class;
-                ground_params(&mut method.params, &class, class_side, registry);
+                ground_params(&mut method.params, &class, class_side, registry, &route_helpers, None);
             }
         }
     }
     for lc in &mut app.library_classes {
         let class = lc.name.clone();
+        let view_helpers = helper_owners.contains(&class).then_some(&app_helpers);
         for method in &mut lc.methods {
             let class_side = method.receiver == crate::dialect::MethodReceiver::Class;
-            ground_params(&mut method.params, &class, class_side, registry);
+            ground_params(&mut method.params, &class, class_side, registry, &route_helpers, view_helpers);
         }
     }
 }
@@ -51,6 +55,8 @@ fn ground_params(
     class: &ClassId,
     class_side: bool,
     registry: &HashMap<ClassId, ClassInfo>,
+    route_helpers: &HashSet<Symbol>,
+    view_helpers: Option<&HashSet<Symbol>>,
 ) {
     if !registry.contains_key(class) {
         return;
@@ -60,7 +66,11 @@ fn ground_params(
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*default.node else {
             continue;
         };
-        if !args.is_empty() || resolves(class, method.as_str(), class_side, registry, 0) {
+        if !args.is_empty()
+            || route_helpers.contains(method)
+            || view_helpers.is_some_and(|helpers| helpers.contains(method))
+            || resolves(class, method.as_str(), class_side, registry, 0)
+        {
             continue;
         }
         let span = default.span;

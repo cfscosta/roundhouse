@@ -232,11 +232,22 @@ module I18n
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
     name = key.to_s
-    name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
+    fallback_full = ""
+    if name.start_with?(".") && !lazy_scope.empty?
+      parts = lazy_scope.split("\u001c", 2)
+      primary_scope = parts[0].to_s
+      fallback_scope = parts[1].to_s
+      fallback_full = normalize_key(scope.empty? ? fallback_scope + name : scope + "." + fallback_scope + name) unless fallback_scope.empty?
+      name = primary_scope + name
+    end
     full = normalize_key(scope.empty? ? name : scope + "." + name)
     count = options[:count]
-    found = runtime_lookup(loc, full, count)
     considered = []
+    unless fallback_full.empty?
+      considered << loc + "." + full
+      considered << loc + "." + fallback_full
+    end
+    found = runtime_lookup(loc, full, count, fallback_full)
     defaults = options[:default]
     if found.nil? && !defaults.nil?
       list = defaults.is_a?(Array) ? defaults : [defaults]
@@ -255,7 +266,7 @@ module I18n
     if found.nil?
       shown = loc + "." + full
       return missing_translation_tag(shown, "", raises) if in_view
-      if defaults.is_a?(Array) && !considered.empty?
+      if (defaults.is_a?(Array) || !fallback_full.empty?) && !considered.empty?
         return missing_translation_among(shown, considered.map { |c| "\n- " + c }.join, raises)
       end
       return missing_translation(shown, raises)
@@ -268,29 +279,47 @@ module I18n
   def self.translate_any(key, options, lazy_scope, in_view, raises)
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
-    name = key.to_s
-    name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
-    full = normalize_key(scope.empty? ? name : scope + "." + name)
+    raw_name = key.to_s
+    name = raw_name
+    fallback_name = ""
+    if raw_name.start_with?(".") && !lazy_scope.empty?
+      parts = lazy_scope.split("\u001c", 2)
+      primary_scope = parts[0].to_s
+      fallback_scope = parts[1].to_s
+      name = primary_scope + raw_name
+      fallback_name = fallback_scope + raw_name unless fallback_scope.empty?
+    end
+    candidates = [normalize_key(scope.empty? ? name : scope + "." + name)]
+    candidates << normalize_key(scope.empty? ? fallback_name : scope + "." + fallback_name) unless fallback_name.empty?
     leaves = runtime_leaves
     opaque = runtime_opaque
     nodes = runtime_nodes
-    # Not each kind over the whole chain: the first locale that has the key answers, whatever it holds there.
-    first = runtime_chain(loc).find { |l| leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full) }
-    unless first.nil?
-      at = first + "." + full
-      kind = opaque.fetch(at, []).first.to_s
-      if kind == "A"
-        fields = opaque.fetch(at, [])
-        return translate_nullable_items(full, options) if fields.any? { |f| f == "n" }
-        return translate_items(full, options)
+    matched_full = ""
+    matched_at = ""
+    runtime_chain(loc).each do |l|
+      next unless matched_at.empty?
+      candidates.each do |full|
+        next unless matched_at.empty?
+        if leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full)
+          matched_full = full
+          matched_at = l + "." + full
+        end
       end
-      return translate_integer(full, options) if kind == "I"
-      return translate_float(full, options) if kind == "F"
-      return translate_boolean(full, options) if kind == "B"
+    end
+    unless matched_at.empty?
+      kind = opaque.fetch(matched_at, []).first.to_s
+      if kind == "A"
+        fields = opaque.fetch(matched_at, [])
+        return translate_nullable_items(matched_full, options) if fields.any? { |f| f == "n" }
+        return translate_items(matched_full, options)
+      end
+      return translate_integer(matched_full, options) if kind == "I"
+      return translate_float(matched_full, options) if kind == "F"
+      return translate_boolean(matched_full, options) if kind == "B"
       # Not `translate_tree` over an Array or number below: it reads Strings only, and would drop them from the Hash.
       # Not without a node there: a value of a kind the catalog does not hold (`[1, 2]`) is no tree, and is refused below.
-      if nodes.key?(at) && !leaves.key?(at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(at + ".") }
-        return translate_tree(full, options)
+      if nodes.key?(matched_at) && !leaves.key?(matched_at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(matched_at + ".") }
+        return translate_tree(matched_full, options)
       end
     end
     translate_runtime(key, options, lazy_scope, in_view, raises)
@@ -423,15 +452,18 @@ module I18n
 
   # The translation `full` names in the first locale of `loc`'s chain that
   # has it: a leaf, or the plural form `count` picks from its children.
-  def self.runtime_lookup(loc, full, count)
+  def self.runtime_lookup(loc, full, count, fallback = "")
     leaves = runtime_leaves
+    keys = fallback.empty? ? [full] : [full, fallback]
     runtime_chain(loc).each do |l|
-      text = leaves.fetch(l + "." + full, nil)
-      return text unless text.nil?
-      raise NotImplementedError, "I18n.t(\"#{full}\") answers a value that is not a String, which is not supported" if runtime_opaque.key?(l + "." + full)
-      next unless runtime_nodes.key?(l + "." + full)
-      return plural_form(leaves, l, l + "." + full, count) unless count.nil?
-      subtree_translation(full)
+      keys.each do |k|
+        text = leaves.fetch(l + "." + k, nil)
+        return text unless text.nil?
+        raise NotImplementedError, "I18n.t(\"#{k}\") answers a value that is not a String, which is not supported" if runtime_opaque.key?(l + "." + k)
+        next unless runtime_nodes.key?(l + "." + k)
+        return plural_form(leaves, l, l + "." + k, count) unless count.nil?
+        subtree_translation(k)
+      end
     end
     nil
   end

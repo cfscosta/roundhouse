@@ -605,6 +605,10 @@ ActionView::ViewDynamicRender.install_on(Views) if defined?(Views)
 # `RouteHelpers` on CRuby.
 if defined?(RouteHelpers)
   rh_helper_routes = Module.new do
+    def current_page?(*args, **kwargs, &block)
+      ActionView::ViewHelpers.current_page?(*args, **kwargs, &block)
+    end
+
     def method_missing(name, *args, **kwargs, &block)
       if (name.end_with?("_path") || name.end_with?("_url")) && RouteHelpers.respond_to?(name)
         RouteHelpers.public_send(name, *args, **kwargs, &block)
@@ -674,10 +678,11 @@ if defined?(ActiveRecord::Encryption) && ActiveRecord::Encryption.respond_to?(:c
   end
 end
 
-# CRuby `I18n.t(key, default: nil)` parity: Rails returns `nil` when an explicit
-# `default: nil` (or a `default:` Array that reaches `nil`) misses, whereas the
-# strict shared `translate_runtime` returns `String` and treats `defaults.nil?`
-# as "no default supplied".
+# CRuby I18n subtree Hash & `default: nil` parity:
+# - When a dynamic key resolves to a translation subtree, return the nested
+#   Symbol-keyed Hash instead of raising `NotImplementedError`, matching Rails.
+# - When an explicit `default: nil` (or a `default:` Array containing `nil`)
+#   misses, return `nil` instead of missing-translation markup.
 begin
   require_relative "runtime/i18n_locale"
 rescue LoadError
@@ -701,8 +706,7 @@ if defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
           end
           full = normalize_key(scope.empty? ? name : scope + "." + name)
           count = options[:count]
-          found = runtime_lookup(loc, full, count)
-          found = runtime_lookup(loc, fallback_full, count) if found.nil? && !fallback_full.empty?
+          found = runtime_lookup(loc, full, count, fallback_full)
           return super unless found.nil?
           return nil if default_opt.nil?
           default_opt.each do |entry|
@@ -723,4 +727,128 @@ if defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
     end
   end
   ::I18n.singleton_class.prepend(RoundhouseCrubyI18nNilDefault) unless ::I18n.singleton_class.ancestors.include?(RoundhouseCrubyI18nNilDefault)
+end
+if defined?(::I18n) && (::I18n.respond_to?(:subtree_translation) || ::I18n.respond_to?(:translate_runtime))
+  module RoundhouseCrubyI18nSubtree
+    def _rh_cruby_i18n_catalog
+      return @__rh_cruby_i18n_catalog if @__rh_cruby_i18n_catalog
+      leaves = {}
+      nodes = {}
+      order = []
+      empties = {}
+      chains = {}
+      opaque = {}
+      sep = "\u001C"
+      path = File.join(Rails.root.to_s, "config", "i18n_translations")
+      text = File.exist?(path) ? File.read(path) : ""
+      text.split("\u001E").each do |line|
+        fields = line.split("\u001F")
+        kind = fields[0].to_s
+        if kind == "L" || kind == "M"
+          if kind == "L"
+            leaves[fields[1]] = fields[2].to_s
+          else
+            empties[fields[1]] = true
+            nodes[fields[1]] = true
+          end
+          order << fields[1].to_s
+          parts = fields[1].split(".")
+          j = parts.length - 1
+          while j > 1
+            nodes[(parts[0, j] || []).join(".")] = true
+            j -= 1
+          end
+        elsif kind == "O"
+          opaque[fields[1]] = true
+          parts = fields[1].split(".")
+          j = parts.length - 1
+          while j > 1
+            nodes[(parts[0, j] || []).join(".")] = true
+            j -= 1
+          end
+        elsif kind == "F"
+          chains["#{fields[1]}#{sep}#{fields[2]}"] = fields[3].to_s.split(",")
+        end
+      end
+      @__rh_cruby_i18n_catalog = { leaves: leaves, nodes: nodes, order: order, empties: empties, chains: chains, opaque: opaque }
+    end
+
+    def _rh_cruby_subtree_hash(full, loc)
+      return nil if full.nil? || full.empty?
+      cat = _rh_cruby_i18n_catalog
+      leaves = cat[:leaves]
+      nodes = cat[:nodes]
+      opaque = cat[:opaque]
+      sep = "\u001C"
+      env = Rails.env.to_s
+      chain = cat[:chains]["#{env}#{sep}#{loc}"] || cat[:chains]["#{sep}#{loc}"] || [loc]
+      first = chain.find { |l| leaves.key?("#{l}.#{full}") || opaque.key?("#{l}.#{full}") || nodes.key?("#{l}.#{full}") }
+      return nil unless first
+      at = "#{first}.#{full}"
+      return nil unless nodes.key?(at) && !leaves.key?(at) && !opaque.key?(at) && !opaque.keys.any? { |k| k.start_with?("#{at}.") }
+      prefix = "#{at}."
+      empties = cat[:empties]
+      tree = {}
+      cat[:order].each do |k|
+        next unless k.start_with?(prefix)
+        parts = k[prefix.length..].split(".")
+        node = tree
+        if empties.key?(k)
+          parts.each do |seg|
+            sym = seg.to_sym
+            node[sym] = {} unless node[sym].is_a?(Hash)
+            node = node[sym]
+          end
+        else
+          parts[0...-1].each do |seg|
+            sym = seg.to_sym
+            node[sym] = {} unless node[sym].is_a?(Hash)
+            node = node[sym]
+          end
+          node[parts[-1].to_sym] = leaves[k].to_s
+        end
+      end
+      tree
+    end
+
+    def subtree_translation(key)
+      loc = if respond_to?(:locale)
+        locale.to_s
+      elsif defined?(::I18nHost) && ::I18nHost.respond_to?(:locale_name) && !::I18nHost.locale_name.empty?
+        ::I18nHost.locale_name
+      elsif respond_to?(:app_default_locale)
+        app_default_locale.to_s
+      else
+        "en"
+      end
+      tree = _rh_cruby_subtree_hash(key.to_s, loc)
+      return tree unless tree.nil?
+      super
+    end
+
+    def translate_runtime(key, options, lazy_scope, in_view, raises)
+      if options[:count].nil?
+        loc = if options.key?(:locale) && respond_to?(:locale_name)
+          locale_name(options[:locale])
+        elsif options.key?(:locale) && !options[:locale].nil?
+          options[:locale].to_s
+        elsif respond_to?(:locale)
+          locale.to_s
+        elsif respond_to?(:app_default_locale)
+          app_default_locale.to_s
+        else
+          "en"
+        end
+        scope = respond_to?(:scope_text) ? scope_text(options[:scope]) : options[:scope].to_s
+        name = key.to_s
+        name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
+        raw = scope.empty? ? name : "#{scope}.#{name}"
+        full = raw.split(".").reject(&:empty?).join(".")
+        tree = _rh_cruby_subtree_hash(full, loc)
+        return tree unless tree.nil?
+      end
+      super
+    end
+  end
+  ::I18n.singleton_class.prepend(RoundhouseCrubyI18nSubtree) unless ::I18n.singleton_class.ancestors.include?(RoundhouseCrubyI18nSubtree)
 end
