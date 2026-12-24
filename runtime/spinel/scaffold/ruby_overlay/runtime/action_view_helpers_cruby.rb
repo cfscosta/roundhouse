@@ -920,7 +920,9 @@ module ActiveSupport
 
       def present_in_zone(t, zone)
         out = _rh_shared_present_in_zone(t, zone)
-        out.instance_variable_set(:@__rh_time_zone_name, zone.name) unless out.frozen?
+        unless out.frozen? || (out.instance_variable_defined?(:@__rh_time_zone_name) && out.instance_variable_get(:@__rh_time_zone_name) == zone.name)
+          out.instance_variable_set(:@__rh_time_zone_name, zone.name)
+        end
         out
       end
     end

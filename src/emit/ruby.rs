@@ -349,7 +349,8 @@ fn lowered_model_lcs_with_param_binds(
     }
     apply_model_lowering(&mut lcs, app);
     if cruby {
-        record_reads::apply(&mut lcs, &app.library_classes);
+        let keeps_defaults = crate::lower::model_to_library::hydration_keeps_defaults(app);
+        record_reads::apply(&mut lcs, &app.library_classes, &keeps_defaults);
     }
     (lcs, params_specs)
 }
