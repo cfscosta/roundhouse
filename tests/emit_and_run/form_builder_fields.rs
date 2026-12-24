@@ -55,7 +55,7 @@ fn number_range_search_and_telephone_fields_render() {
 fn a_builder_method_with_no_lowering_is_refused() {
     for field in [
         "<%= form.date_select :created_at %>",
-        "<%= form.date_field :created_at %>",
+        "<%= form.time_zone_select :title %>",
         "<%= form.tel_field :title %>",
     ] {
         let errors = app(&format!("    {field}\n")).check_errors();
@@ -179,9 +179,11 @@ fn a_datetime_local_field_renders_rails_value() {
 fn a_datetime_local_field_rails_reformats_is_refused() {
     for field in [
         "<%= form.datetime_local_field :created_at, min: \"2026-11-01T00:00:00Z\" %>",
-        "<%= form.datetime_local_field :created_at, max: Time.current %>",
+        "<%= form.date_field :created_at, min: \"1 Nov 2026\" %>",
+        "<%= form.time_field :created_at, max: \"09:00\" %>",
         "<%= form.datetime_local_field :created_at, include_seconds: false %>",
-        "<%= form.datetime_local_field :created_at, value: Time.current %>",
+        "<%= form.time_field :created_at, include_seconds: false %>",
+        "<%= form.month_field :created_at, value: 3 %>",
         "<%= form.datetime_local_field :id %>",
         "<% field = :created_at %><%= form.datetime_field field %>",
         "<%= form.datetime_field :title, \"value\" => \"fixed\" %>",
@@ -202,6 +204,14 @@ fn a_datetime_local_field_rails_reformats_is_refused() {
         )
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("config.time_zone")), "{errors:?}");
+    let errors = app("    <%= form.date_field :title, value: \"\", max: Time.current %>\n")
+        .edit(
+            "config/application.rb",
+            "    # config.time_zone = \"Central Time (US & Canada)\"\n",
+            "    config.time_zone = \"Central Time (US & Canada)\"\n",
+        )
+        .check_errors();
+    assert!(errors.iter().any(|e| e.contains("`max:`")), "{errors:?}");
 }
 
 /// A datetime column's value is formatted from the text the record reads
@@ -219,6 +229,11 @@ fn a_datetime_local_field_on_a_time_column_is_refused_where_unmeasured() {
             errors.iter().any(|e| e.contains("form builder field not supported") && e.contains("datetime_local_field")),
             "{target:?}: {errors:?}"
         );
+    }
+    // The other date and time fields, and a time given to one, are measured on the ruby family and Spinel alone.
+    for field in ["<%= form.date_field :created_at %>", "<%= form.datetime_local_field :created_at, max: Time.current %>"] {
+        let (_, errors) = app(&format!("    {field}\n")).emit(BuildTarget::Go);
+        assert!(errors.iter().any(|e| e.contains("form builder field not supported")), "{field}: {errors:?}");
     }
     // A String field name is the same column.
     let (_, errors) = app("    <%= form.datetime_local_field \"created_at\" %>\n").emit(BuildTarget::Typescript);
