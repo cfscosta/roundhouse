@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +34,51 @@ def check_command(command: list[str], *, env: dict | None = None, capture: bool 
     if result.returncode:
         raise ChildFailure(result.returncode)
     return result.stdout if capture else ""
+
+
+def descendants(root: int) -> list[int]:
+    """`root` and every process under it, parents first."""
+    children: dict[int, list[int]] = {}
+    table = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], text=True, stdout=subprocess.PIPE, check=True).stdout
+    for line in table.splitlines():
+        pid, parent = map(int, line.split())
+        children.setdefault(parent, []).append(pid)
+    found = [root]
+    for pid in found:
+        found.extend(children.get(pid, []))
+    return found
+
+
+def describe_stuck(pids: list[int]) -> None:
+    """Print where each thread of `pids` waits, from /proc."""
+    for pid in pids:
+        for thread in sorted(Path(f"/proc/{pid}/task").glob("*")):
+            print(f"--- pid {pid} thread {thread.name}", file=sys.stderr, flush=True)
+            # Not read as this user: the kernel shows `stack` and `syscall` to root alone, which hosted runners allow.
+            subprocess.run(["sudo", "-n", "sh", "-c", 'cd "$1" && grep -E "^(Name|State)" status; for f in wchan syscall stack; do echo "$f: $(cat $f)"; done',
+                            "sh", str(thread)], stdout=sys.stderr, check=False)
+
+
+def check_bounded(command: list[str], *, env: dict | None = None, limit: float) -> str:
+    """The command's output; one that outlasts `limit` seconds is described, killed and run once more."""
+    for attempt in (1, 2):
+        with subprocess.Popen(command, env=env, cwd=ROOT, text=True, stdout=subprocess.PIPE) as child:
+            try:
+                output, _ = child.communicate(timeout=limit)
+            except subprocess.TimeoutExpired:
+                stuck = descendants(child.pid)
+                print(f"::warning::attempt {attempt} made no answer in {limit:g} s: {' '.join(command[:3])}",
+                      file=sys.stderr, flush=True)
+                describe_stuck(stuck)
+                # Not the child alone: nextest's own children keep the pipe open.
+                for pid in stuck:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                continue
+        if child.returncode:
+            raise ChildFailure(child.returncode)
+        return output
+    raise ContractError(f"no answer in {limit:g} s, twice: {' '.join(command)}")
 
 
 def nextest(*args: str) -> list[str]:
@@ -183,10 +230,14 @@ def target_directory() -> Path:
     return target.resolve()
 
 
+# The archive's extraction and list take half a minute; the list once hung, idle, until the job's 40-minute limit.
+LIST_SECONDS = 240
+
+
 def list_tests(args: list[str], *, env: dict | None = None) -> dict:
-    return json.loads(check_command(nextest("list", *args, "--profile", "ci", "--ignore-default-filter",
+    return json.loads(check_bounded(nextest("list", *args, "--profile", "ci", "--ignore-default-filter",
                                              "--run-ignored", "default", "--message-format=json"),
-                                    env=env, capture=True))
+                                    env=env, limit=LIST_SECONDS))
 
 
 def build(args: argparse.Namespace) -> int:

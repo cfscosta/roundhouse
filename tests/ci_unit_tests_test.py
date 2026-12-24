@@ -138,6 +138,33 @@ class UnitInventoryTests(unittest.TestCase):
         self.assertEqual(failure.exception.status, 7)
         self.assertEqual(unit.ChildFailure(-9).status, 137)
 
+    def test_a_command_that_hangs_once_is_killed_with_its_children_and_run_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mark = Path(directory) / "child"
+            hang_once = ("import pathlib, subprocess, sys\n"
+                         "mark = pathlib.Path(sys.argv[1])\n"
+                         "if mark.exists(): print('listed'); sys.exit()\n"
+                         "child = subprocess.Popen(['sleep', '60'])\n"
+                         "mark.write_text(str(child.pid))\n"
+                         "child.wait()\n")
+            with patch.object(unit, "describe_stuck") as described:
+                output = unit.check_bounded([sys.executable, "-c", hang_once, str(mark)], limit=3)
+            self.assertEqual(output, "listed\n")
+            child = int(mark.read_text())
+            self.assertIn(child, described.call_args.args[0])
+            self.assertNotIn(child, unit.descendants(os.getpid()))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)
+
+    def test_a_command_that_hangs_twice_fails(self):
+        with patch.object(unit, "describe_stuck"), self.assertRaisesRegex(unit.ContractError, "twice"):
+            unit.check_bounded(["sleep", "60"], limit=0.3)
+
+    def test_a_bounded_commands_failure_keeps_its_status(self):
+        with self.assertRaises(unit.ChildFailure) as failure:
+            unit.check_bounded([sys.executable, "-c", "raise SystemExit(7)"], limit=30)
+        self.assertEqual(failure.exception.status, 7)
+
     def test_inherited_git_locations_cannot_change_archive_provenance(self):
         expected = unit.source_sha()
         with tempfile.TemporaryDirectory() as temporary:
