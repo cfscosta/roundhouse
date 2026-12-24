@@ -2797,7 +2797,8 @@ impl<'a> BodyTyper<'a> {
                     return answer.unwrap_or_else(unknown);
                 }
                 // Not the catalog's `untyped`: a Symbol read of a filtered indifferent Hash is lowered to its String key by this type.
-                if id.0.as_str() == "ActiveSupport::ParameterFilter" && method.as_str() == "filter"
+                if instance_receiver && id.0.as_str() == "ActiveSupport::ParameterFilter" && method.as_str() == "filter"
+                    && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
                     && let [given] = call_args
                     && given.ty.as_ref().and_then(crate::analyze::indifferent::value_of).is_some()
                 {
