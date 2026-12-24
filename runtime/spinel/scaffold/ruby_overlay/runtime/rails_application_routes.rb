@@ -202,8 +202,31 @@ module Rails
           _append_extra_query _url_for_path
         ].freeze
 
+        ACTIVE_STORAGE_NAMED_ROUTES = %i[
+          rails_blob
+          rails_direct_uploads
+          rails_storage_proxy
+          rails_storage_redirect
+          rails_representation
+          rails_service_blob
+          rails_service_blob_proxy
+          rails_blob_representation
+          rails_blob_representation_proxy
+          rails_disk_service
+          update_rails_disk_service
+        ].freeze
+
         def discover_app_named_routes
           found = {}
+          if defined?(::RouteTable) && ::RouteTable.const_defined?(:NAMED_ROUTES, false)
+            ::RouteTable::NAMED_ROUTES.each do |name_str, meta|
+              sym = name_str.to_sym
+              verb, spec, ctrl, act = meta
+              defaults = ctrl.to_s.empty? ? {} : { controller: ctrl.to_s, action: act.to_s }
+              found[sym] = RouteDescriptor.new(verb.to_s, RoutePathSpec.new(spec.to_s), defaults, name_str.to_s, false)
+            end
+          end
+          as_table = defined?(ActiveStorage::Routes) && ActiveStorage::Routes.respond_to?(:table) ? ActiveStorage::Routes.table : []
           if defined?(::RouteHelpers)
             ::RouteHelpers.singleton_methods(false).each do |meth|
               next if INTERNAL_HELPERS.include?(meth)
@@ -212,12 +235,10 @@ module Rails
               stem = s[0...-5]
               next if stem.empty? || stem.start_with?("_")
               sym = stem.to_sym
-              found[sym] ||= RouteDescriptor.new("", RoutePathSpec.new(""), {}, sym.to_s, false)
+              next if found.key?(sym)
+              next if as_table.empty? && ACTIVE_STORAGE_NAMED_ROUTES.include?(sym)
+              found[sym] = RouteDescriptor.new("", RoutePathSpec.new(""), {}, sym.to_s, ACTIVE_STORAGE_NAMED_ROUTES.include?(sym))
             end
-          end
-          as_table = defined?(ActiveStorage::Routes) && ActiveStorage::Routes.respond_to?(:table) ? ActiveStorage::Routes.table : []
-          if as_table.empty?
-            found.delete_if { |k, _| k.to_s.start_with?("rails_blob", "rails_service_blob", "rails_representation", "rails_disk_service", "rails_direct_uploads", "rails_storage_proxy", "rails_storage_redirect") }
           end
           found
         end
@@ -645,8 +666,8 @@ module ActionDispatch
       end
 
       def draw(&block)
-        @drawn_routes ||= []
-        @drawn_named_routes ||= {}
+        @drawn_routes = []
+        @drawn_named_routes = {}
         mapper = RouteMapper.new(self, @drawn_routes, @drawn_named_routes)
         mapper.instance_eval(&block) if block
         self
@@ -761,65 +782,95 @@ module ActionDispatch
         end
 
         def resources(*names, **opts, &block)
-          names.each do |raw_name|
-            res = raw_name.to_s
-            seg = opts.key?(:path) ? opts[:path].to_s : res
-            ctrl = opts[:controller] ? opts[:controller].to_s : qualify_controller(res)
-            param = (opts[:param] || :id).to_s
-            actions = filter_actions(RESOURCE_ACTIONS.keys, opts)
-            as_name = opts.key?(:as) ? opts[:as] : res
-            actions.each do |act|
-              verb, suffix, _member = RESOURCE_ACTIONS[act]
-              actual_suffix = suffix.gsub(":id", ":#{param}")
-              full_path = join_paths(current_path, seg, actual_suffix)
-              route_name = resource_route_name(act, as_name, false)
-              record_route(verb, full_path, ctrl, act.to_s, route_name, opts[:defaults])
-              if act == :update
-                record_route("PUT", full_path, ctrl, act.to_s, nil, opts[:defaults])
+          draw_one = -> {
+            names.each do |raw_name|
+              res = raw_name.to_s
+              seg = opts.key?(:path) ? opts[:path].to_s : res
+              ctrl = opts[:controller] ? qualify_controller(opts[:controller]) : qualify_controller(res)
+              param = (opts[:param] || :id).to_s
+              actions = filter_actions(RESOURCE_ACTIONS.keys, opts)
+              as_name = opts.key?(:as) ? opts[:as] : res
+              actions.each do |act|
+                verb, suffix, _member = RESOURCE_ACTIONS[act]
+                actual_suffix = suffix.gsub(":id", ":#{param}")
+                full_path = join_paths(current_path, seg, actual_suffix)
+                route_name = resource_route_name(act, as_name, false)
+                record_route(verb, full_path, ctrl, act.to_s, route_name, opts[:defaults])
+                if act == :update
+                  record_route("PUT", full_path, ctrl, act.to_s, nil, opts[:defaults])
+                end
+              end
+              if block || opts[:concerns]
+                singular = singularize_segment(res)
+                nested_param = ":#{singular}_#{param}"
+                with_scope(
+                  path: join_paths(seg, nested_param),
+                  as: opts.key?(:as) ? singularize_segment(opts[:as].to_s) : singular,
+                  resolved_controller: ctrl,
+                  resource_controller: ctrl,
+                  resource_base: join_paths(current_path, seg),
+                  resource_member: join_paths(current_path, seg, ":#{param}")
+                ) do
+                  concerns(*Array(opts[:concerns])) if opts[:concerns]
+                  instance_eval(&block) if block
+                end
               end
             end
-            if block
-              singular = singularize_segment(res)
-              nested_param = ":#{singular}_#{param}"
-              with_scope(path: join_paths(seg, nested_param), module: opts[:module], as: opts.key?(:as) ? singularize_segment(opts[:as].to_s) : singular, resource_controller: ctrl, resource_base: join_paths(current_path, seg), resource_member: join_paths(current_path, seg, ":#{param}")) do
-                instance_eval(&block)
-              end
-            end
+          }
+          if opts[:module]
+            with_scope(module: opts[:module], &draw_one)
+          else
+            draw_one.call
           end
         end
 
         def resource(*names, **opts, &block)
-          names.each do |raw_name|
-            res = raw_name.to_s
-            seg = opts.key?(:path) ? opts[:path].to_s : res
-            ctrl = opts[:controller] ? opts[:controller].to_s : qualify_controller(pluralize_segment(res))
-            actions = filter_actions(SINGULAR_ACTIONS.keys, opts)
-            as_name = opts.key?(:as) ? opts[:as] : res
-            actions.each do |act|
-              verb, suffix = SINGULAR_ACTIONS[act]
-              full_path = join_paths(current_path, seg, suffix)
-              route_name = resource_route_name(act, as_name, true)
-              record_route(verb, full_path, ctrl, act.to_s, route_name, opts[:defaults])
-              if act == :update
-                record_route("PUT", full_path, ctrl, act.to_s, nil, opts[:defaults])
+          draw_one = -> {
+            names.each do |raw_name|
+              res = raw_name.to_s
+              seg = opts.key?(:path) ? opts[:path].to_s : res
+              ctrl = opts[:controller] ? qualify_controller(opts[:controller]) : qualify_controller(pluralize_segment(res))
+              actions = filter_actions(SINGULAR_ACTIONS.keys, opts)
+              as_name = opts.key?(:as) ? opts[:as] : res
+              actions.each do |act|
+                verb, suffix = SINGULAR_ACTIONS[act]
+                full_path = join_paths(current_path, seg, suffix)
+                route_name = resource_route_name(act, as_name, true)
+                record_route(verb, full_path, ctrl, act.to_s, route_name, opts[:defaults])
+                if act == :update
+                  record_route("PUT", full_path, ctrl, act.to_s, nil, opts[:defaults])
+                end
+              end
+              if block || opts[:concerns]
+                with_scope(
+                  path: seg,
+                  as: as_name,
+                  resolved_controller: ctrl,
+                  resource_controller: ctrl,
+                  resource_base: join_paths(current_path, seg),
+                  resource_member: join_paths(current_path, seg)
+                ) do
+                  concerns(*Array(opts[:concerns])) if opts[:concerns]
+                  instance_eval(&block) if block
+                end
               end
             end
-            if block
-              with_scope(path: seg, module: opts[:module], as: as_name, resource_controller: ctrl, resource_base: join_paths(current_path, seg), resource_member: join_paths(current_path, seg)) do
-                instance_eval(&block)
-              end
-            end
+          }
+          if opts[:module]
+            with_scope(module: opts[:module], &draw_one)
+          else
+            draw_one.call
           end
         end
 
         def member(&block)
           cur = @scopes.last
-          with_scope(absolute_path: cur[:resource_member] || current_path, controller: cur[:resource_controller], &block)
+          with_scope(absolute_path: cur[:resource_member] || current_path, resolved_controller: cur[:resource_controller], &block)
         end
 
         def collection(&block)
           cur = @scopes.last
-          with_scope(absolute_path: cur[:resource_base] || current_path, controller: cur[:resource_controller], &block)
+          with_scope(absolute_path: cur[:resource_base] || current_path, resolved_controller: cur[:resource_controller], &block)
         end
 
         def mount(*_args, **_opts); nil; end
@@ -845,8 +896,7 @@ module ActionDispatch
           return if target == :__rh_redirect
           if target.is_a?(String) && target.include?("#")
             ctrl, act = target.split("#", 2)
-            ctrl = qualify_controller(ctrl) unless ctrl.start_with?("/")
-            ctrl = ctrl.delete_prefix("/")
+            ctrl = qualify_controller(ctrl)
           elsif opts[:controller] || opts[:action]
             ctrl = opts[:controller] ? qualify_controller(opts[:controller].to_s) : current_controller
             act = (opts[:action] || raw_path.split("/").last).to_s
@@ -893,7 +943,7 @@ module ActionDispatch
           list
         end
 
-        def with_scope(path: nil, absolute_path: nil, module: nil, as: nil, controller: nil, defaults: nil, resource_controller: nil, resource_base: nil, resource_member: nil)
+        def with_scope(path: nil, absolute_path: nil, module: nil, as: nil, controller: nil, resolved_controller: nil, defaults: nil, resource_controller: nil, resource_base: nil, resource_member: nil)
           parent = @scopes.last
           new_path = if absolute_path
             absolute_path
@@ -913,11 +963,18 @@ module ActionDispatch
           else
             parent[:as]
           end
+          new_controller = if resolved_controller
+            resolved_controller
+          elsif controller
+            qualify_controller_with(controller, new_mod)
+          else
+            parent[:controller]
+          end
           @scopes.push(
             path: new_path,
             module: new_mod,
             as: new_as,
-            controller: controller || parent[:controller],
+            controller: new_controller,
             defaults: defaults ? parent[:defaults].merge(defaults) : parent[:defaults],
             resource_controller: resource_controller || parent[:resource_controller],
             resource_base: resource_base || parent[:resource_base],
@@ -934,9 +991,14 @@ module ActionDispatch
         def current_controller; @scopes.last[:controller]; end
         def current_defaults; @scopes.last[:defaults]; end
 
+        def qualify_controller_with(ctrl, mod)
+          str = ctrl.to_s
+          return str.delete_prefix("/") if str.start_with?("/")
+          mod ? "#{mod}/#{str}" : str
+        end
+
         def qualify_controller(ctrl)
-          return ctrl if ctrl.start_with?("/")
-          current_module ? "#{current_module}/#{ctrl}" : ctrl
+          qualify_controller_with(ctrl, current_module)
         end
 
         def qualify_as(name)

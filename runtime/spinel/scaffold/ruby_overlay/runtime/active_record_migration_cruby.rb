@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require "securerandom"
 # CRuby-only runtime support for Rails migrations (`ActiveRecord::Migration[version]`),
 # SQLite DDL helpers on `ActiveRecord::Connection`, `ActiveRecord::Base#values_at`,
 # and ad-hoc migration model subclasses (`class MigrationX < ActiveRecord::Base;
@@ -204,9 +205,9 @@ module ActiveRecord
       out = []
       pos = 0
       while pos < ddl.length
-        m = ddl.match(/(?:CONSTRAINT\s+(?:"([^"]+)"|`([^`]+)`|(\w+))\s+)?CHECK\s*\(/i, pos)
+        m = ddl.match(/(?:CONSTRAINT\s+(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|(\w+))\s+)?CHECK\s*\(/i, pos)
         break unless m
-        cname = m[1] || m[2] || m[3]
+        cname = unescape_ddl_identifier(m[1], m[2], m[3], m[4])
         open_paren = m.end(0) - 1
         close_paren = matching_paren_index(ddl, open_paren)
         break if close_paren.nil?
@@ -220,9 +221,9 @@ module ActiveRecord
     def remove_check_constraint_from_ddl(ddl, expression: nil, name: nil)
       pos = 0
       while pos < ddl.length
-        m = ddl.match(/,\s*(?:CONSTRAINT\s+(?:"([^"]+)"|`([^`]+)`|(\w+))\s+)?CHECK\s*\(/i, pos)
+        m = ddl.match(/(,\s*|\s+)(?:CONSTRAINT\s+(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|(\w+))\s+)?CHECK\s*\(/i, pos)
         break unless m
-        cname = m[1] || m[2] || m[3]
+        cname = unescape_ddl_identifier(m[2], m[3], m[4], m[5])
         open_paren = m.end(0) - 1
         close_paren = matching_paren_index(ddl, open_paren)
         break if close_paren.nil?
@@ -240,6 +241,13 @@ module ActiveRecord
         pos = close_paren + 1
       end
       raise ArgumentError, "Table does not have a check constraint matching #{(name || expression).inspect}"
+    end
+
+    def unescape_ddl_identifier(dq, bt, br, bare)
+      return dq.gsub('""', '"') if dq
+      return bt.gsub("``", "`") if bt
+      return br if br
+      bare
     end
 
     def matching_paren_index(text, open_idx)
@@ -269,36 +277,132 @@ module ActiveRecord
       nil
     end
 
-    def rebuild_sqlite_table_for_constraint(table_str)
-      ddl = select_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = #{quote(table_str)}").to_s
-      raise ArgumentError, "Table #{table_str} does not exist" if ddl.empty?
-      new_ddl = yield ddl
-      index_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
-      cols = column_names(table_str)
-      col_list = cols.map { |c| Connection.quote_identifier(c) }.join(", ")
-      tmp_table = "a#{table_str}"
-      tmp_ddl = new_ddl.sub(/\ACREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"[^"]+"|`[^`]+`|\S+)/i, "CREATE TABLE #{Connection.quote_identifier(tmp_table)}")
-
-      fk_was = select_value("PRAGMA foreign_keys").to_i
-      execute_ddl_in_slot("PRAGMA foreign_keys = OFF") if fk_was == 1
-      begin
-        execute_ddl_in_slot("DROP TABLE IF EXISTS #{Connection.quote_identifier(tmp_table)}")
-        execute_ddl_in_slot(tmp_ddl)
-        execute_ddl_in_slot("INSERT INTO #{Connection.quote_identifier(tmp_table)} (#{col_list}) SELECT #{col_list} FROM #{Connection.quote_identifier(table_str)}") unless cols.empty?
-        execute_ddl_in_slot("DROP TABLE #{Connection.quote_identifier(table_str)}")
-        execute_ddl_in_slot("ALTER TABLE #{Connection.quote_identifier(tmp_table)} RENAME TO #{Connection.quote_identifier(table_str)}")
-        index_sqls.each { |idx_sql| execute_ddl_in_slot(idx_sql) }
-      rescue Exception
-        begin
-          execute_ddl_in_slot("DROP TABLE IF EXISTS #{Connection.quote_identifier(tmp_table)}")
-        rescue Exception
-          nil
-        end
-        raise
-      ensure
-        execute_ddl_in_slot("PRAGMA foreign_keys = ON") if fk_was == 1
+    def tables_referencing_table(table_str)
+      target = table_str.downcase
+      refs = []
+      select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").each do |row|
+        other = row[0].to_s
+        next if other.downcase == target
+        fks = select_rows("PRAGMA foreign_key_list(#{quote(other)})")
+        refs << other if fks.any? { |fk| fk[2].to_s.downcase == target }
       end
-      nil
+      refs
+    end
+
+    def with_ddl_slot
+      Db.enter_slot(@slot, @base) if @slot != -1
+      begin
+        yield
+      ensure
+        Db.leave_slot if @slot != -1
+      end
+    end
+
+    def run_atomic_ddl
+      if Db.transaction_open?
+        sp = "rh_ddl_#{SecureRandom.hex(4)}"
+        ActiveRecord.adapter.execute_ddl("SAVEPOINT #{sp}")
+        begin
+          yield
+          ActiveRecord.adapter.execute_ddl("RELEASE SAVEPOINT #{sp}")
+        rescue Exception
+          begin
+            ActiveRecord.adapter.execute_ddl("ROLLBACK TO SAVEPOINT #{sp}")
+            ActiveRecord.adapter.execute_ddl("RELEASE SAVEPOINT #{sp}")
+          rescue Exception
+            nil
+          end
+          raise
+        end
+      else
+        ActiveRecord.adapter.execute_ddl("BEGIN IMMEDIATE")
+        begin
+          yield
+          ActiveRecord.adapter.execute_ddl("COMMIT")
+        rescue Exception
+          begin
+            ActiveRecord.adapter.execute_ddl("ROLLBACK")
+          rescue Exception
+            nil
+          end
+          raise
+        end
+      end
+    end
+
+    def rebuild_sqlite_table_for_constraint(table_str)
+      with_ddl_slot do
+        ddl = select_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = #{quote(table_str)}").to_s
+        raise ArgumentError, "Table #{table_str} does not exist" if ddl.empty?
+        new_ddl = yield ddl
+        index_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        trigger_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        prev_seq = if table_exists?("sqlite_sequence")
+          select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
+        end
+        cols = column_names(table_str)
+        col_list = cols.map { |c| Connection.quote_identifier(c) }.join(", ")
+
+        tmp_table = nil
+        loop do
+          candidate = "__rh_rebuild_#{table_str}_#{SecureRandom.hex(4)}"
+          unless table_exists?(candidate)
+            tmp_table = candidate
+            break
+          end
+        end
+
+        tmp_ddl = new_ddl.sub(
+          /\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i,
+          "CREATE TABLE #{Connection.quote_identifier(tmp_table)}"
+        )
+        raise ArgumentError, "Cannot rewrite CREATE TABLE SQL for #{table_str}" if tmp_ddl == new_ddl
+
+        in_txn = Db.transaction_open?
+        fk_was = select_value("PRAGMA foreign_keys").to_i
+        disabled_fk = false
+        if fk_was == 1 && !in_txn
+          ActiveRecord.adapter.execute_ddl("PRAGMA foreign_keys = OFF")
+          disabled_fk = (select_value("PRAGMA foreign_keys").to_i == 0)
+        end
+
+        if select_value("PRAGMA foreign_keys").to_i == 1
+          referencing = tables_referencing_table(table_str)
+          unless referencing.empty?
+            raise ActiveRecord::StatementInvalid,
+              "Cannot rebuild table #{table_str} while foreign_keys are enforced inside an active transaction " \
+              "(referenced by: #{referencing.join(", ")}); use disable_ddl_transaction! or run outside a transaction"
+          end
+        end
+
+        begin
+          run_atomic_ddl do
+            ActiveRecord.adapter.execute_ddl(tmp_ddl)
+            ActiveRecord.adapter.execute_ddl("INSERT INTO #{Connection.quote_identifier(tmp_table)} (#{col_list}) SELECT #{col_list} FROM #{Connection.quote_identifier(table_str)}") unless cols.empty?
+            ActiveRecord.adapter.execute_ddl("DROP TABLE #{Connection.quote_identifier(table_str)}")
+            ActiveRecord.adapter.execute_ddl("ALTER TABLE #{Connection.quote_identifier(tmp_table)} RENAME TO #{Connection.quote_identifier(table_str)}")
+            index_sqls.each { |idx_sql| ActiveRecord.adapter.execute_ddl(idx_sql) }
+            trigger_sqls.each { |trig_sql| ActiveRecord.adapter.execute_ddl(trig_sql) }
+            if !prev_seq.nil? && table_exists?("sqlite_sequence")
+              cur_seq = select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
+              if cur_seq.nil?
+                ActiveRecord.adapter.execute_ddl("INSERT INTO sqlite_sequence (name, seq) VALUES (#{quote(table_str)}, #{prev_seq.to_i})")
+              elsif cur_seq.to_i < prev_seq.to_i
+                ActiveRecord.adapter.execute_ddl("UPDATE sqlite_sequence SET seq = #{prev_seq.to_i} WHERE name = #{quote(table_str)}")
+              end
+            end
+            if disabled_fk
+              violations = select_rows("PRAGMA foreign_key_check")
+              unless violations.empty?
+                raise ActiveRecord::StatementInvalid, "Foreign key violations after rebuilding #{table_str}: #{violations.inspect}"
+              end
+            end
+          end
+        ensure
+          ActiveRecord.adapter.execute_ddl("PRAGMA foreign_keys = ON") if disabled_fk
+        end
+        nil
+      end
     end
 
     def execute_ddl_in_slot(sql)
@@ -525,9 +629,21 @@ module ActiveRecord
       result
     end
 
+    RECORDABLE_COMMANDS = %i[
+      add_column remove_column rename_column change_column change_column_default change_column_null
+      add_index remove_index rename_index
+      create_table drop_table rename_table change_table create_join_table drop_join_table
+      add_reference remove_reference add_belongs_to remove_belongs_to
+      add_foreign_key remove_foreign_key
+      add_check_constraint remove_check_constraint
+      add_timestamps remove_timestamps
+      enable_extension disable_extension
+      execute exec_query
+    ].freeze
+
     def method_missing(name, *args, **kwargs, &block)
-      if @__command_recorder && connection.respond_to?(name)
-        @__command_recorder.record(name, args, kwargs, block)
+      if @__command_recorder && RECORDABLE_COMMANDS.include?(name.to_sym)
+        @__command_recorder.record(name.to_sym, args, kwargs, block)
         return nil
       end
       if connection.respond_to?(name)
@@ -987,7 +1103,7 @@ module ActiveRecord
       else
         ["db/migrate"]
       end
-      @migrations_paths = Array(migrations_paths || default_paths).map(&:to_s)
+      @migrations_paths = Array(migrations_paths || default_paths).map { |p| File.expand_path(p.to_s) }
       @schema_migration = schema_migration || SchemaMigration.new
     end
 
@@ -1018,7 +1134,7 @@ module ActiveRecord
       @schema_migration.create_table
       done = get_all_versions
       return proxy if dir == :up && done.include?(target)
-      return proxy if dir == :down && !done.empty? && !done.include?(target)
+      return proxy if dir == :down && !done.include?(target)
       run_one(proxy, dir)
     end
 
@@ -1043,7 +1159,9 @@ module ActiveRecord
     end
 
     def migrate(target_version = nil)
-      up(target_version)
+      return up(target_version) if target_version.nil?
+      current = get_all_versions.max || 0
+      target_version.to_i < current ? down(target_version) : up(target_version)
     end
 
     private
@@ -1061,7 +1179,26 @@ module ActiveRecord
       if mig.disable_ddl_transaction || ActiveRecord::Base.connection.transaction_open?
         execute_step.call
       else
-        ActiveRecord::Base.transaction { execute_step.call }
+        conn = ActiveRecord::Base.connection
+        fk_was = conn.select_value("PRAGMA foreign_keys").to_i
+        disabled_fk = false
+        if fk_was == 1 && !Db.transaction_open?
+          conn.send(:execute_ddl_in_slot, "PRAGMA foreign_keys = OFF")
+          disabled_fk = (conn.select_value("PRAGMA foreign_keys").to_i == 0)
+        end
+        begin
+          ActiveRecord::Base.transaction do
+            execute_step.call
+            if disabled_fk
+              violations = conn.select_rows("PRAGMA foreign_key_check")
+              unless violations.empty?
+                raise ActiveRecord::StatementInvalid, "Foreign key violations after migration #{proxy.version}: #{violations.inspect}"
+              end
+            end
+          end
+        ensure
+          conn.send(:execute_ddl_in_slot, "PRAGMA foreign_keys = ON") if disabled_fk
+        end
       end
       proxy
     end

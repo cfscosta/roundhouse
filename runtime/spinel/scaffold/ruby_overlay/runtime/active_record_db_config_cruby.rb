@@ -34,13 +34,17 @@ module ActiveRecord
       end
 
       def configs_for(env_name: nil, name: nil, include_hidden: false)
+        effective_env = env_name.nil? && !name.nil? ? current_env : env_name
         list = @configurations
-        unless env_name.nil?
-          target_env = env_name.to_s
+        unless effective_env.nil?
+          target_env = effective_env.to_s
           list = list.select { |c| c.env_name == target_env }
         end
         unless include_hidden
-          list = list.reject { |c| c.respond_to?(:replica?) && c.replica? }
+          list = list.reject do |c|
+            (c.respond_to?(:replica?) && c.replica?) ||
+              (c.respond_to?(:database_tasks?) && !c.database_tasks?)
+          end
         end
         unless name.nil?
           target_name = name.to_s
@@ -60,23 +64,31 @@ module ActiveRecord
 
       private
 
+      def current_env
+        env = defined?(Rails) && Rails.respond_to?(:env) ? Rails.env.to_s : ""
+        env = ENV["RAILS_ENV"].to_s if env.empty?
+        env = ENV["RACK_ENV"].to_s if env.empty?
+        env.empty? ? "development" : env
+      end
+
       def build_configs(raw)
-        return [] if raw.nil?
         return raw.configurations if raw.is_a?(ConfigCollection)
-        return [] unless raw.is_a?(Hash)
+        raw_hash = raw.is_a?(Hash) ? raw : {}
 
         env_url = ENV["DATABASE_URL"]
         url_hash = nil
         if !env_url.nil? && !env_url.empty? && defined?(ActiveRecord::DatabaseConfigurations::ConnectionUrlResolver)
           url_hash = ActiveRecord::DatabaseConfigurations::ConnectionUrlResolver.new(env_url).to_hash
         end
+        active_env = current_env
 
         out = []
-        raw.each do |env, bucket|
+        raw_hash.each do |env, bucket|
           env_str = env.to_s
+          env_override = env_str == active_env ? url_hash : nil
           if bucket.is_a?(String)
-            cfg = resolve_url_string(bucket)
-            out << HashConfig.new(env_str, "primary", apply_env_url(cfg, url_hash))
+            # Explicit URL string takes precedence over ENV["DATABASE_URL"].
+            out << HashConfig.new(env_str, "primary", resolve_url_string(bucket))
           elsif bucket.is_a?(Hash)
             if two_tier_bucket?(bucket)
               bucket.each do |db_name, sub|
@@ -84,23 +96,30 @@ module ActiveRecord
                 cfg = if sub.is_a?(String)
                   resolve_url_string(sub)
                 elsif sub.is_a?(Hash)
-                  sub.dup
+                  apply_env_url(sub, name_str == "primary" ? env_override : nil)
                 else
                   next
                 end
-                cfg = apply_env_url(cfg, url_hash) if name_str == "primary"
                 out << HashConfig.new(env_str, name_str, cfg)
               end
             else
-              out << HashConfig.new(env_str, "primary", apply_env_url(bucket.dup, url_hash))
+              out << HashConfig.new(env_str, "primary", apply_env_url(bucket, env_override))
             end
           end
+        end
+
+        if url_hash.is_a?(Hash) && !url_hash.empty? && out.none? { |c| c.env_name == active_env }
+          out << HashConfig.new(active_env, "primary", url_hash.dup)
         end
         out
       end
 
+      def url_string?(val)
+        val.is_a?(String) && (val.include?("://") || /\Asqlite3?:/i.match?(val))
+      end
+
       def two_tier_bucket?(bucket)
-        !bucket.empty? && bucket.values.all? { |v| v.is_a?(Hash) || (v.is_a?(String) && v.include?("://")) } &&
+        !bucket.empty? && bucket.values.all? { |v| v.is_a?(Hash) || url_string?(v) } &&
           !bucket.key?("adapter") && !bucket.key?(:adapter) && !bucket.key?("database") && !bucket.key?(:database) &&
           !bucket.key?("url") && !bucket.key?(:url)
       end
@@ -118,10 +137,12 @@ module ActiveRecord
         cfg.each { |k, v| merged[k.is_a?(String) ? k.to_sym : k] = v }
         if merged[:url].is_a?(String) && !merged[:url].empty?
           resolved = resolve_url_string(merged.delete(:url))
-          merged = merged.merge(resolved)
+          merged.merge(resolved)
+        elsif url_hash.is_a?(Hash)
+          merged.merge(url_hash)
+        else
+          merged
         end
-        merged = merged.merge(url_hash) if url_hash.is_a?(Hash)
-        merged
       end
     end
 

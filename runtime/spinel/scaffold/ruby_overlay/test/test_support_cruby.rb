@@ -1407,6 +1407,9 @@ if defined?(RequestDispatch)
             session_after = ActionDispatch::CookieStore.payload(controller.session)
             if session_after != session_before || has_flash
               temp = ActionDispatch::Session.new
+              if temp.respond_to?(:_rh_set_session_id) && controller.session.respond_to?(:id)
+                temp._rh_set_session_id(controller.session.id)
+              end
               controller.session.to_hash.each { |sk, sv| temp[sk] = sv }
               ActionDispatch::CookieStore.commit_flash(temp, controller.flash) if has_flash
               encoded = ActionDispatch::CookieStore.cookie_value(temp, session_key)

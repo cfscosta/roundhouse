@@ -55,12 +55,23 @@ module ActionDispatch
 
     module SessionIdMethods
       def id
-        @_session_id ||= SessionId.new
+        stored = self["session_id"]
+        if stored.is_a?(String) && !stored.empty?
+          @_session_id = SessionId.new(stored) if @_session_id.nil? || @_session_id.public_id != stored
+        elsif @_session_id.nil?
+          @_session_id = SessionId.new
+        end
+        @_session_id
+      end
+
+      def _rh_set_session_id(sid)
+        @_session_id = sid.is_a?(SessionId) ? sid : SessionId.new(sid)
       end
 
       def clear
+        res = super
         @_session_id = SessionId.new
-        super
+        res
       end
 
       def destroy
@@ -115,6 +126,33 @@ module ActionDispatch
       end
       val
     end
+  end
+
+  # Keep `Session#id` and `CookieStore`'s persisted `"session_id"` entry
+  # bound to the same identity across browser requests and `reset_session`.
+  if defined?(ActionDispatch::CookieStore)
+    module CookieStoreSessionIdSync
+      def restore(raw, name)
+        session = super
+        sid = session["session_id"]
+        session._rh_set_session_id(sid) if sid.is_a?(String) && !sid.empty?
+        session
+      end
+
+      def cookie_value(session, name)
+        data = session.to_hash
+        if !data.key?("session_id") || data["session_id"].to_s.empty?
+          sid = session.respond_to?(:id) ? session.id.public_id : ActionDispatch::CookieStore.generate_sid
+          data = { "session_id" => sid }.merge(data)
+        end
+        ActionController::MessageEncryptor.encrypt(
+          Rails.application.secret_key_base,
+          ActiveSupport::JSON.encode(data),
+          "cookie." + name, "null"
+        )
+      end
+    end
+    CookieStore.singleton_class.prepend(CookieStoreSessionIdSync)
   end
 end
 

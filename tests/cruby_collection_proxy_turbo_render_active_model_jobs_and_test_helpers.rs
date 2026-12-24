@@ -39,8 +39,10 @@ end
 const MIGRATION_RB: &str = r#"
 class AddNotesToProjects < ActiveRecord::Migration[8.1]
   def change
-    add_column :projects, :notes, :string
-    add_index :projects, :notes, name: "index_projects_on_notes"
+    if table_exists?(:projects)
+      add_column :projects, :notes, :string
+      add_index :projects, :notes, name: "index_projects_on_notes"
+    end
   end
 end
 "#;
@@ -54,6 +56,23 @@ end
 const ENTRY_RB: &str = r#"
 class Entry < ApplicationRecord
   belongs_to :project
+end
+"#;
+
+const PERSISTED_CONCERN_RB: &str = r#"
+module AlwaysPersisted
+  def persisted?
+    true
+  end
+end
+"#;
+
+const VIRTUAL_RECORD_RB: &str = r#"
+class VirtualRecord
+  include ActiveModel::Model
+  include AlwaysPersisted
+
+  attr_accessor :label
 end
 "#;
 
@@ -236,14 +255,24 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     solo_project = Project.create!(name: "Solo")
     solo = Entry.create!(project: solo_project, minutes: 15, label: "only")
     assert_equal solo.id, solo_project.entries.sole.id
+
+    built_project = Project.create!(name: "Built")
+    assoc_name = [:entries].first
+    built_entries = built_project.public_send(assoc_name)
+    built_entries.build(minutes: 45, label: "unsaved")
+    assert_equal [45], built_entries.pluck(:minutes)
+    assert_equal 45, built_entries.pick(:minutes)
   end
 
-  test "tableless ActiveModel::Model exposes persisted? false" do
+  test "tableless ActiveModel::Model exposes persisted? false unless inherited or included" do
     form = DraftForm.new(title: "Plan")
     assert_equal false, form.persisted?
     assert form.valid?
     form.assign_attributes(title: "")
     refute form.valid?
+
+    rec = VirtualRecord.new(label: "kept")
+    assert_equal true, rec.persisted?
   end
 
   test "carried test helper retains migration require, qualified consts, and superclass" do
@@ -309,18 +338,62 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     refute_equal first_id, rotated_id
     assert_equal rotated_id, session.id.to_s
     assert_equal ["actor"], session.keys
+
+    cookie_session = ActionDispatch::Session.new
+    cookie_session["user"] = "ada"
+    sid_before = cookie_session.id.public_id
+    raw_cookie = ActionDispatch::CookieStore.cookie_value(cookie_session, "_test_session")
+    restored = ActionDispatch::CookieStore.restore(raw_cookie, "_test_session")
+    assert_equal sid_before, restored.id.public_id
+    restored.clear
+    restored["user"] = "bob"
+    refute_equal sid_before, restored.id.public_id
+    raw_after_clear = ActionDispatch::CookieStore.cookie_value(restored, "_test_session")
+    restored_after_clear = ActionDispatch::CookieStore.restore(raw_after_clear, "_test_session")
+    assert_equal restored.id.public_id, restored_after_clear.id.public_id
+    refute_equal sid_before, restored_after_clear.id.public_id
   end
 
   test "named_routes, RouteSet draw_paths/draw, and IntegrationTest#process" do
     assert Rails.application.routes.named_routes.key?(:projects)
     refute Rails.application.routes.named_routes.key?(:nonexistent_route)
+    projects_desc = Rails.application.routes.named_routes[:projects]
+    assert_equal "GET", projects_desc.verb
+    assert_equal "/projects(.:format)", projects_desc.path.spec.to_s
+    assert_equal({ controller: "projects", action: "index" }, projects_desc.defaults)
 
     set = ActionDispatch::Routing::RouteSet.new
     set.draw_paths = Rails.application.routes.draw_paths
-    set.draw { draw :extra }
-    actions = set.routes.map { |r| [r.defaults[:controller], r.defaults[:action]] }
-    assert_includes actions, ["internal/audits", "index"]
-    assert_includes actions, ["internal/audits", "show"]
+    set.draw { get "/old", to: "legacy#index", as: :old }
+    assert set.named_routes.key?(:old)
+    set.draw do
+      draw :extra
+      concern :commentable do
+        resources :comments, only: [:index]
+      end
+      namespace :admin do
+        resources :posts, controller: :articles, only: [:index]
+        resources :legacy, controller: "/legacy_posts", only: [:index]
+        controller :reports do
+          get :summary
+        end
+      end
+      resources :items, module: :catalog, only: [:index]
+      resources :articles, only: [], concerns: :commentable
+      resource :profile, only: [] do
+        get :stats
+      end
+    end
+    refute set.named_routes.key?(:old)
+    actions = set.routes.map { |r| [r.path.spec.to_s, r.defaults[:controller], r.defaults[:action]] }
+    assert_includes actions, ["/internal/audits(.:format)", "internal/audits", "index"]
+    assert_includes actions, ["/internal/audits/:id(.:format)", "internal/audits", "show"]
+    assert_includes actions, ["/admin/posts(.:format)", "admin/articles", "index"]
+    assert_includes actions, ["/admin/legacy(.:format)", "legacy_posts", "index"]
+    assert_includes actions, ["/admin/summary(.:format)", "admin/reports", "summary"]
+    assert_includes actions, ["/items(.:format)", "catalog/items", "index"]
+    assert_includes actions, ["/articles/:article_id/comments(.:format)", "comments", "index"]
+    assert_includes actions, ["/profile/stats(.:format)", "profiles", "stats"]
 
     process :get, projects_path
     assert_response :success
@@ -340,14 +413,42 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     launched = conn.columns(:projects).find { |c| c.name == "launched_at" }
     assert_equal :datetime, launched.type
 
+    # Ensure unrelated table named `aentries`, triggers, and sqlite_sequence survive rebuilds
+    conn.execute("CREATE TABLE aentries (id INTEGER PRIMARY KEY, note TEXT)")
+    conn.execute("INSERT INTO aentries (note) VALUES ('keep-me')")
+    conn.execute("CREATE TABLE trigger_hits (id INTEGER PRIMARY KEY, val INTEGER)")
+    conn.execute("CREATE TRIGGER entries_after_insert AFTER INSERT ON entries BEGIN INSERT INTO trigger_hits (val) VALUES (NEW.minutes); END")
+
+    p = Project.create!(name: "Checked")
+    conn.execute("INSERT INTO entries (id, project_id, minutes, created_at, updated_at) VALUES (100, #{p.id}, 10, '2026-01-01', '2026-01-01')")
+    conn.execute("DELETE FROM entries WHERE id = 100")
+
     conn.add_check_constraint(:entries, "minutes >= 0", name: "chk_entries_non_negative")
     assert_includes conn.check_constraints(:entries).map(&:name), "chk_entries_non_negative"
-    p = Project.create!(name: "Checked")
+    assert_equal [["keep-me"]], conn.select_rows("SELECT note FROM aentries")
     assert_raises(StandardError) do
       conn.execute("INSERT INTO entries (project_id, minutes, created_at, updated_at) VALUES (#{p.id}, -5, '2026-01-01', '2026-01-01')")
     end
+    conn.execute("INSERT INTO entries (project_id, minutes, created_at, updated_at) VALUES (#{p.id}, 25, '2026-01-01', '2026-01-01')")
+    assert_equal 101, conn.select_value("SELECT MAX(id) FROM entries").to_i
+    assert_includes conn.select_rows("SELECT val FROM trigger_hits").map(&:first), 25
+
     conn.remove_check_constraint(:entries, name: "chk_entries_non_negative")
     refute_includes conn.check_constraints(:entries).map(&:name), "chk_entries_non_negative"
+
+    # Column-level CHECK constraint + compact `CREATE TABLE name(...)` syntax
+    conn.execute("CREATE TABLE compact_items(id INTEGER PRIMARY KEY, n INTEGER CONSTRAINT nonnegative CHECK (n >= 0))")
+    assert_includes conn.check_constraints(:compact_items).map(&:name), "nonnegative"
+    conn.remove_check_constraint(:compact_items, name: "nonnegative")
+    assert_equal [], conn.check_constraints(:compact_items)
+
+    # Atomic rollback preserves original table when view blocks rename
+    conn.execute("CREATE VIEW compact_items_view AS SELECT * FROM compact_items")
+    conn.execute("INSERT INTO compact_items (n) VALUES (7)")
+    assert_raises(StandardError) do
+      conn.add_check_constraint(:compact_items, "n > 0", name: "chk_pos")
+    end
+    assert_equal [[7]], conn.select_rows("SELECT n FROM compact_items")
 
     pool = ActiveRecord::Base.connection_pool
     ActiveRecord::Migration.suppress_messages do
@@ -358,28 +459,46 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_includes conn.indexes(:projects).map(&:columns), ["notes"]
 
     ActiveRecord::Migration.suppress_messages do
-      pool.migration_context.run(:down, 20260102000001)
+      pool.migration_context.migrate(0)
     end
     refute_includes conn.column_names(:projects), "notes"
     refute_includes pool.migration_context.get_all_versions, 20260102000001
 
+    # Repeating down when schema_migrations is empty is a no-op
+    ActiveRecord::Migration.suppress_messages do
+      pool.migration_context.run(:down, 20260102000001)
+    end
+
     raw = {
       "development" => {
         "primary" => { "adapter" => "sqlite3", "database" => "storage/dev.sqlite3" },
-        "queue" => { "adapter" => "sqlite3", "database" => "storage/dev_queue.sqlite3" }
+        "queue" => "sqlite3:storage/dev_queue.sqlite3",
+        "hidden_tasks" => { "adapter" => "sqlite3", "database" => "storage/hidden.sqlite3", "database_tasks" => false }
+      },
+      "test" => {
+        "primary" => { "adapter" => "sqlite3", "database" => "storage/test.sqlite3" },
+        "explicit_url" => { "url" => "sqlite3:storage/explicit.sqlite3" }
       }
     }
     prev_url = ENV["DATABASE_URL"]
     begin
       ENV.delete("DATABASE_URL")
       configs = ActiveRecord::DatabaseConfigurations.new(raw)
-      assert_equal "storage/dev.sqlite3", configs.configs_for(env_name: "development", name: "primary").database
+      assert_equal "storage/test.sqlite3", configs.configs_for(name: "primary").database
       assert_equal "storage/dev_queue.sqlite3", configs.configs_for(env_name: "development", name: "queue").database
+      assert_nil configs.configs_for(env_name: "development", name: "hidden_tasks")
+      assert_equal "storage/hidden.sqlite3", configs.configs_for(env_name: "development", name: "hidden_tasks", include_hidden: true).database
 
       ENV["DATABASE_URL"] = "sqlite3:storage/override.sqlite3"
       overridden = ActiveRecord::DatabaseConfigurations.new(raw)
-      assert_equal "storage/override.sqlite3", overridden.configs_for(env_name: "development", name: "primary").database
-      assert_equal "storage/dev_queue.sqlite3", overridden.configs_for(env_name: "development", name: "queue").database
+      assert_equal "storage/override.sqlite3", overridden.configs_for(env_name: "test", name: "primary").database
+      assert_equal "storage/dev.sqlite3", overridden.configs_for(env_name: "development", name: "primary").database
+
+      explicit_primary = ActiveRecord::DatabaseConfigurations.new({ "test" => { "primary" => { "url" => "sqlite3:storage/explicit.sqlite3" } } })
+      assert_equal "storage/explicit.sqlite3", explicit_primary.configs_for(env_name: "test", name: "primary").database
+
+      url_only = ActiveRecord::DatabaseConfigurations.new({})
+      assert_equal "storage/override.sqlite3", url_only.configs_for(name: "primary").database
     ensure
       prev_url.nil? ? ENV.delete("DATABASE_URL") : ENV["DATABASE_URL"] = prev_url
     end
@@ -407,6 +526,8 @@ fn cruby_collection_proxy_turbo_render_active_model_jobs_and_test_helpers() {
             )
             .write("app/models/project.rb", PROJECT_RB)
             .write("app/models/entry.rb", ENTRY_RB)
+            .write("app/models/concerns/always_persisted.rb", PERSISTED_CONCERN_RB)
+            .write("app/models/virtual_record.rb", VIRTUAL_RECORD_RB)
             .write("app/models/draft_form.rb", DRAFT_FORM_RB)
             .write("app/models/unassigned_group.rb", UNASSIGNED_GROUP_RB)
             .write("app/models/group_lookup.rb", GROUP_LOOKUP_RB)

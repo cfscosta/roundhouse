@@ -1729,12 +1729,25 @@ module ActiveRecord
       end
 
       def pick(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
         _relation.pick(*cols)
       end
 
       def pluck(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
         _relation.pluck(*cols)
       end
+
+      def _in_memory_pluck_columns?(cols)
+        !cols.empty? &&
+          cols.all? { |c| c.is_a?(Symbol) || (c.is_a?(String) && /\A[a-zA-Z_]\w*\z/.match?(c)) } &&
+          any? { |r| r.respond_to?(:new_record?) && r.new_record? }
+      end
+      private :_in_memory_pluck_columns?
 
       def excluding(*records)
         _relation.excluding(*records)

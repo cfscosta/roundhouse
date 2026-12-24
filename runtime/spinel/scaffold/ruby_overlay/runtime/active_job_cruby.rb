@@ -464,17 +464,10 @@ module ActiveJob
     end
   end
 
-  class Base
-    attr_accessor :arguments, :executions, :exception_executions
-    singleton_class.prepend(ActiveJob::ClassErrorHandling)
-
-    def initialize(*arguments)
-      @arguments = arguments
-      @executions = 0
-      @exception_executions = {}
-    end
-    ruby2_keywords(:initialize)
-
+  # Prepended onto `ActiveJob::Base` so `concurrency_key` stays active even
+  # when `runtime/solid_queue_runner.rb` later defines a fallback stub on
+  # `ActiveJob::Base`.
+  module ConcurrencyControls
     def concurrency_limit
       self.class.concurrency_limit
     end
@@ -505,13 +498,6 @@ module ActiveJob
       !key.nil? && !key.empty?
     end
 
-    def self.inherited(subclass)
-      super
-      unless subclass.ancestors.take_while { |a| a != subclass }.include?(ActiveJob::ErrorHandling)
-        subclass.prepend(ActiveJob::ErrorHandling)
-      end
-    end
-
     private
 
     def _rh_compute_concurrency_parameter(option)
@@ -521,6 +507,35 @@ module ActiveJob
       when Proc
         args = @arguments || []
         instance_exec(*args, &option)
+      end
+    end
+  end
+
+  class Base
+    attr_accessor :arguments, :exception_executions
+    attr_writer :executions
+    singleton_class.prepend(ActiveJob::ClassErrorHandling)
+    prepend ActiveJob::ConcurrencyControls
+
+    # Leave `@executions` unset (`nil`) until `perform` or an explicit writer
+    # sets it so `ErrorHandling#perform` still restores serialized Solid Queue
+    # retry counters on freshly initialized job instances, while `#executions`
+    # reads `0` beforehand.
+    def initialize(*arguments)
+      @arguments = arguments
+      @executions = nil
+      @exception_executions = {}
+    end
+    ruby2_keywords(:initialize)
+
+    def executions
+      @executions.nil? ? 0 : @executions
+    end
+
+    def self.inherited(subclass)
+      super
+      unless subclass.ancestors.take_while { |a| a != subclass }.include?(ActiveJob::ErrorHandling)
+        subclass.prepend(ActiveJob::ErrorHandling)
       end
     end
   end
