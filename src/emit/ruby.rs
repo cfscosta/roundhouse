@@ -1043,6 +1043,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "time_ago_in_words"
             | "distance_of_time_in_words"
             | "truncate"
+            | "truncate_safe"
             | "simple_format"
             | "dom_id"
             | "dom_class"
@@ -1089,6 +1090,7 @@ fn is_options_hash_view_helper(method: &str) -> bool {
             | "javascript_tag"
             | "simple_format"
             | "truncate"
+            | "truncate_safe"
     )
 }
 

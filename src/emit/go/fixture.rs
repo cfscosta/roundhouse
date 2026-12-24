@@ -72,7 +72,9 @@ pub(crate) fn emit_go_fixtures(app: &App) -> EmittedFile {
                 if let crate::lower::LoweredFixtureValue::Literal { raw, .. } = &field.value
                     && crate::lower::fixture_to_library::is_stored_temporal(&temporal, &field.column, raw)
                 {
-                    writeln!(s, "\t\tr.{} = {raw:?}", go_field_name(&format!("{}_raw", field.column.as_str()))).unwrap();
+                    let nullable = super::opt_converter_for(&nullable_columns, class_name, field.column.as_str()).is_some();
+                    let text = if nullable { format!("OptString({raw:?})") } else { format!("{raw:?}") };
+                    writeln!(s, "\t\tr.{} = {text}", go_field_name(&format!("{}_raw", field.column.as_str()))).unwrap();
                     continue;
                 }
                 let held = super::held_column_field(app, class_name, field.column.as_str());
