@@ -638,6 +638,10 @@ mod concern_class_side;
 mod inclusion_live_list_contract;
 #[path = "spinel_toolchain/inclusion_live_list.rs"]
 mod inclusion_live_list;
+#[path = "support/template_locals_values.rs"]
+mod template_locals_values_contract;
+#[path = "spinel_toolchain/template_locals_values.rs"]
+mod template_locals_values;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "spinel_toolchain/library_concern_included_include.rs"]
