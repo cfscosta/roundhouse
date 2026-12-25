@@ -1789,7 +1789,8 @@ module ActiveModel
     end unless const_defined?(:Value)
 
     class Boolean < Value
-      FALSE_VALUES = [false, 0, "0", :"0", "f", :f, "F", :F, "false", :false, "FALSE", :FALSE, "off", :off, "OFF", :OFF].freeze
+      require "set"
+      FALSE_VALUES = Set[false, 0, "0", :"0", "f", :f, "F", :F, "false", :false, "FALSE", :FALSE, "off", :off, "OFF", :OFF].freeze
 
       def cast(value)
         return nil if value.nil? || value == ""
