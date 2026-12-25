@@ -1638,6 +1638,9 @@ fn is_unknown_mass_attr_call(expr: &Expr, name_param: &Symbol) -> bool {
     )
 }
 
+// Not a table for every model: the chain's string comparisons beat the lookup, `respond_to?` and `public_send` up to about the 20th column.
+const MASS_ATTR_TABLE_MIN: usize = 40;
+
 /// Rewrite large synthesized `_assign_mass_attribute(name, value)` if-chains on
 /// CRuby into an O(1) frozen Hash lookup table (`self._rh_mass_attrs`) backed by
 /// `ActiveRecord::Base._rh_assign_mass_attr`, preserving any non-standard arms
@@ -1711,7 +1714,7 @@ fn compact_mass_attribute_writer(lc: &mut LibraryClass) {
         cur = else_branch;
     };
 
-    if standard.len() < 4 {
+    if standard.len() < MASS_ATTR_TABLE_MIN {
         return;
     }
 

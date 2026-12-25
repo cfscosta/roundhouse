@@ -26,6 +26,50 @@ fn cruby_compact_elsif_mass_assign_update_dedup_and_row_autoload() {
     t.datetime "published_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "spare0"
+    t.string "spare1"
+    t.string "spare2"
+    t.string "spare3"
+    t.string "spare4"
+    t.string "spare5"
+    t.string "spare6"
+    t.string "spare7"
+    t.string "spare8"
+    t.string "spare9"
+    t.string "spare10"
+    t.string "spare11"
+    t.string "spare12"
+    t.string "spare13"
+    t.string "spare14"
+    t.string "spare15"
+    t.string "spare16"
+    t.string "spare17"
+    t.string "spare18"
+    t.string "spare19"
+    t.string "spare20"
+    t.string "spare21"
+    t.string "spare22"
+    t.string "spare23"
+    t.string "spare24"
+    t.string "spare25"
+    t.string "spare26"
+    t.string "spare27"
+    t.string "spare28"
+    t.string "spare29"
+    t.string "spare30"
+    t.string "spare31"
+    t.string "spare32"
+    t.string "spare33"
+    t.string "spare34"
+    t.string "spare35"
+  end
+
+  create_table "notes" do |t|
+    t.string "title"
+    t.string "body"
+    t.integer "stars"
+    t.boolean "pinned"
+    t.string "source"
   end
 
   create_table "groups" do |t|
@@ -43,6 +87,7 @@ end
             "app/models/application_record.rb",
             "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         )
+        .write("app/models/note.rb", "class Note < ApplicationRecord\nend\n")
         .write(
             "app/models/widget.rb",
             r#"class Widget < ApplicationRecord
@@ -105,6 +150,13 @@ assert_eq(true, widget_rb.include?("elsif self.count >= 50"), "expected flat els
 assert_eq(false, widget_rb.include?("else\n    if self.count >= 50"), "expected no nested else-if")
 assert_eq(true, widget_rb.include?("def self._rh_mass_attrs"), "expected table-driven _rh_mass_attrs")
 assert_eq(true, widget_rb.include?("def _rh_apply_update_attrs("), "expected deduplicated _rh_apply_update_attrs")
+assert_eq(false, File.read("app/models/note.rb").include?("_rh_mass_attrs"), "a model of a few columns keeps the comparisons")
+note = Note.new
+note.assign_attributes("title" => "T", "stars" => "3", "pinned" => "1", "source" => nil)
+assert_eq(["T", nil, 3, true, nil], [note.title, note.body, note.stars, note.pinned, note.source])
+wide = Widget.new
+wide.assign_attributes("spare0" => "first", "spare35" => "last", "count" => "4")
+assert_eq(["first", "last", 4], [wide.spare0, wide.spare35, wide.count])
 
 # 3. Runtime parity for elsif, mass assignment (casts + temporal + private + unknown), and update / update!
 w = Widget.new(
