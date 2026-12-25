@@ -6,13 +6,14 @@
 //!
 //! The chain is rewritten on the ruby family:
 //!
-//!   Category.includes(tags: ActiveRecord::EagerFilter.new([{ tags: { active: true } }], [], [{ tags: { tag: :asc } }], nil))
+//!   Category.includes(tags: ActiveRecord::EagerFilter.new(nil))
 //!     .left_outer_joins(:tags).distinct.where(…).order(…)
 //!
 //! The join and `distinct` filter the parents. The EagerFilter rides the
 //! includes spec into the model's preload walker, whose `_eager_dispatch`
-//! loads the association with the same conditions and order and installs
-//! it on each parent.
+//! asks that same query, whole by then, for the association's rows
+//! (`Relation#eager_rows`) and installs them on each parent. No condition
+//! is copied, so text, a scope's and an `or` count as a Hash's do.
 
 use crate::dialect::{Association, Model};
 use crate::expr::{Expr, ExprNode, Literal};
@@ -87,7 +88,7 @@ pub fn lower_for_target(app: &crate::App, target: crate::build_target::BuildTarg
 }
 
 fn needs_rewrite(e: &Expr, models: &[Model], own: Option<&ClassId>) -> bool {
-    if chain_of(e, models, own).is_some_and(|chain| !eager_of(e.span, &chain, models).is_empty()) {
+    if chain_of(e, models, own).is_some_and(|chain| !eager_of(&chain, models).is_empty()) {
         return true;
     }
     let mut found = false;
@@ -112,25 +113,24 @@ fn rewrite(e: &mut Expr, models: &[Model], own: Option<&ClassId>) {
     e.node.for_each_child_mut(&mut |c| rewrite(c, models, own));
 }
 
+#[derive(Default)]
 struct Chain {
-    model: ClassId,
-    /// Association names `includes`/`eager_load` give as plain Symbols.
+    model: Option<ClassId>,
+    /// Association names `eager_load` gives, and `includes`: Rails joins them in this order.
+    eager: Vec<Symbol>,
     included: Vec<Symbol>,
-    /// Table keys of `where` hashes, and the key/value pairs themselves.
-    conditions: Vec<(Symbol, Expr)>,
-    /// The same of `where.not` hashes.
-    negations: Vec<(Symbol, Expr)>,
-    /// Table-keyed `order` hash entries.
-    orders: Vec<(Symbol, Expr)>,
-    /// A `reorder` was seen: the calls before it (later in the walk) no longer order.
-    orders_sealed: bool,
+    /// Tables `references` or a Hash of conditions or orders names (`tags: { active: true }`).
     referenced: Vec<Symbol>,
+    /// What the chain joins itself: `joins(:tags)`, `left_outer_joins(:tags)`, `joins("INNER JOIN tags ON …")`.
+    joins: Vec<Symbol>,
+    left_joins: Vec<Symbol>,
+    joins_sql: Vec<String>,
 }
 
 /// The relation chain `e` tops, rooted at a model constant, or at the
 /// model itself inside its own class-side body (`own`).
 fn chain_of(e: &Expr, models: &[Model], own: Option<&ClassId>) -> Option<Chain> {
-    let mut chain = Chain { model: ClassId(Symbol::from("")), included: Vec::new(), conditions: Vec::new(), negations: Vec::new(), orders: Vec::new(), orders_sealed: false, referenced: Vec::new() };
+    let mut chain = Chain::default();
     let mut node = e;
     let mut any = false;
     loop {
@@ -146,7 +146,7 @@ fn chain_of(e: &Expr, models: &[Model], own: Option<&ClassId>) -> Option<Chain> 
                         if !any {
                             return None;
                         }
-                        chain.model = own.clone();
+                        chain.model = Some(own.clone());
                         return Some(chain);
                     }
                 }
@@ -156,7 +156,7 @@ fn chain_of(e: &Expr, models: &[Model], own: Option<&ClassId>) -> Option<Chain> 
                 if !any || !models.iter().any(|m| m.name.0.as_str() == name) {
                     return None;
                 }
-                chain.model = ClassId(Symbol::from(name));
+                chain.model = Some(ClassId(Symbol::from(name)));
                 return Some(chain);
             }
             _ => return None,
@@ -164,143 +164,112 @@ fn chain_of(e: &Expr, models: &[Model], own: Option<&ClassId>) -> Option<Chain> 
     }
 }
 
-/// Record one relation step; false for a call that is not a query step.
+/// Record one relation step; false for a call that is not a query step. The walk runs from the last call back.
 fn step(method: &str, args: &[Expr], chain: &mut Chain, any: &mut bool) -> bool {
-    let table_keyed = |arg: &Expr, out: &mut Vec<(Symbol, Expr)>| {
-        if let ExprNode::Hash { entries, .. } = &*arg.node {
-            for (k, v) in entries {
-                if let (ExprNode::Lit { value: Literal::Sym { value } }, ExprNode::Hash { .. }) = (&*k.node, &*v.node) {
-                    out.push((value.clone(), v.clone()));
-                }
-            }
-        }
-    };
     match method {
         "includes" | "eager_load" => {
-            let mut names: Vec<Symbol> = Vec::new();
-            for arg in args {
-                match &*arg.node {
-                    ExprNode::Lit { value: Literal::Sym { value } } => names.push(value.clone()),
-                    // `comments: :user`: the association is loaded too, its own preloads riding along.
-                    ExprNode::Hash { entries, .. } => {
-                        for (k, _) in entries {
-                            if let ExprNode::Lit { value: Literal::Sym { value } } = &*k.node {
-                                names.push(value.clone());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for name in names {
-                if method == "eager_load" {
-                    chain.referenced.push(name.clone());
-                }
-                chain.included.push(name);
-            }
+            let list = if method == "eager_load" { &mut chain.eager } else { &mut chain.included };
+            list.splice(0..0, names(args));
             *any = true;
         }
-        "where" => {
-            for arg in args {
-                table_keyed(arg, &mut chain.conditions);
-            }
-        }
-        "order" | "reorder" => {
-            if chain.orders_sealed {
-                return true;
-            }
-            let mut terms: Vec<(Symbol, Expr)> = Vec::new();
+        "references" => chain.referenced.extend(names(args)),
+        "where" | "not" | "order" | "reorder" => {
             for arg in args {
                 match &*arg.node {
-                    ExprNode::Array { elements, .. } => {
-                        for element in elements {
-                            table_keyed(element, &mut terms);
-                        }
-                    }
-                    _ => table_keyed(arg, &mut terms),
-                }
-            }
-            // The walk runs from the last call back: an earlier call's terms come first.
-            chain.orders.splice(0..0, terms);
-            chain.orders_sealed = method == "reorder";
-        }
-        "references" => {
-            for arg in args {
-                if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
-                    chain.referenced.push(value.clone());
+                    ExprNode::Array { elements, .. } => elements.iter().for_each(|e| chain.referenced.extend(tables_keyed(e))),
+                    _ => chain.referenced.extend(tables_keyed(arg)),
                 }
             }
         }
-        "not" => {
-            for arg in args {
-                table_keyed(arg, &mut chain.negations);
-            }
+        "joins" => {
+            chain.joins.extend(names(args));
+            chain.joins_sql.extend(args.iter().filter_map(|arg| match &*arg.node {
+                ExprNode::Lit { value: Literal::Str { value } } => Some(value.replace(['"', '`'], "").to_lowercase()),
+                _ => None,
+            }));
         }
-        // Not `unscope`: it can drop a condition this chain would have carried to the association.
-        "all" | "distinct" | "limit" | "offset" | "joins" | "left_outer_joins" | "left_joins" | "select" => {}
+        "left_outer_joins" | "left_joins" => chain.left_joins.extend(names(args)),
+        "all" | "distinct" | "limit" | "offset" | "select" => {}
         _ => return false,
     }
     true
 }
 
+/// The association names of `:tags` and of `comments: :user`, whose own preloads ride along.
+fn names(args: &[Expr]) -> Vec<Symbol> {
+    let name = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        _ => None,
+    };
+    args.iter()
+        .flat_map(|arg| match &*arg.node {
+            ExprNode::Hash { entries, .. } => entries.iter().filter_map(|(k, _)| name(k)).collect(),
+            _ => name(arg).into_iter().collect::<Vec<_>>(),
+        })
+        .collect()
+}
+
+/// The tables a Hash of conditions or orders keys.
+fn tables_keyed(arg: &Expr) -> Vec<Symbol> {
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return Vec::new() };
+    entries
+        .iter()
+        .filter_map(|(k, v)| match (&*k.node, &*v.node) {
+            (ExprNode::Lit { value: Literal::Sym { value } }, ExprNode::Hash { .. }) => Some(value.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn apply(e: &mut Expr, chain: &Chain, models: &[Model]) {
-    let eager = eager_of(e.span, chain, models);
+    let eager = eager_of(chain, models);
     if eager.is_empty() {
         return;
     }
     rewrite_includes(e, &eager);
 }
 
-/// The `name: EagerFilter` pairs a chain's includes become; empty when none is an eager load.
-fn eager_of(span: crate::span::Span, chain: &Chain, models: &[Model]) -> Vec<(Symbol, Expr)> {
-    let Some(model) = models.iter().find(|m| m.name == chain.model) else { return Vec::new() };
+/// The associations Rails loads in the chain's own query, each with whether the query's conditions read it: the first JOIN of a
+/// table is the one they name, and Rails gives a later one another name, so it holds every row, as a preload does.
+fn eager_of(chain: &Chain, models: &[Model]) -> Vec<(Symbol, bool)> {
+    let Some(model) = models.iter().find(|m| Some(&m.name) == chain.model.as_ref()) else { return Vec::new() };
     let loadable = eager_loadable(model);
-    let mut eager: Vec<(Symbol, Expr)> = Vec::new();
-    for name in &chain.included {
+    let mut eager: Vec<(Symbol, bool)> = Vec::new();
+    for name in chain.eager.iter().chain(&chain.included) {
         if eager.iter().any(|(n, _)| n == name) {
             continue;
         }
         let Some((_, target, _)) = loadable.iter().find(|(n, _, _)| n == name) else { continue };
-        let Some(table) = models.iter().find(|m| &m.name == target).map(|m| m.table.0.clone()) else { continue };
+        let Some(table) = models.iter().find(|m| &m.name == target).map(|m| &m.table.0) else { continue };
         // Rails keys a `where`/`order` on the table; the association's name reads the same table here.
-        let mentions = |key: &Symbol| key == &table || key == name;
-        // One Hash per call, applied in turn: merged into one, a column two calls name would keep only the last.
-        let on_table = |entries: &[(Symbol, Expr)]| -> Vec<Expr> {
-            entries
-                .iter()
-                .filter(|(k, _)| mentions(k))
-                .map(|(_, v)| hash(span, vec![(sym(span, &table), v.clone())]))
-                .collect()
-        };
-        let conditions = on_table(&chain.conditions);
-        let negations = on_table(&chain.negations);
-        let orders = on_table(&chain.orders);
-        let referenced = chain.referenced.iter().any(&mentions);
-        if conditions.is_empty() && negations.is_empty() && orders.is_empty() && !referenced {
+        if !chain.eager.contains(name) && !chain.referenced.iter().any(|key| key == table || key == name) {
             continue;
         }
-        let filter = Expr::new(
-            span,
-            ExprNode::Send {
-                recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("EagerFilter")] })),
-                method: Symbol::from("new"),
-                args: [conditions, negations, orders]
-                    .into_iter()
-                    .map(|elements| Expr::new(span, ExprNode::Array { elements, style: Default::default() }))
-                    .chain(std::iter::once(Expr::new(span, ExprNode::Lit { value: Literal::Nil })))
-                    .collect(),
-                block: None,
-                parenthesized: true,
-            },
-        );
-        eager.push((name.clone(), filter));
+        let reads = |other: &Symbol| tables_joined(model, other, models).contains(&table);
+        let joined = table == &model.table.0
+            || eager.iter().any(|(other, read)| *read && reads(other))
+            || chain.joins.iter().any(|other| other != name && reads(other))
+            || chain.left_joins.iter().any(reads)
+            || chain.joins_sql.iter().any(|sql| sql.contains(&format!(" {} on", table.as_str().to_lowercase())));
+        eager.push((name.clone(), !joined));
     }
     eager
 }
 
+/// The tables an association's JOIN reads: its target's, and those of the association it goes through.
+fn tables_joined<'a>(model: &Model, name: &Symbol, models: &'a [Model]) -> Vec<&'a Symbol> {
+    let Some(assoc) = model.associations().find(|assoc| assoc.name() == name) else { return Vec::new() };
+    let target = models.iter().find(|m| Some(&m.name) == assoc.target()).map(|m| &m.table.0);
+    let through = match assoc {
+        Association::HasMany { through: Some(through), .. } if through != name => tables_joined(model, through, models),
+        _ => Vec::new(),
+    };
+    target.into_iter().chain(through).collect()
+}
+
 /// Swap each eager-loaded Symbol of the chain's `includes` for its
 /// `name: EagerFilter` pair, and join the association there.
-fn rewrite_includes(e: &mut Expr, eager: &[(Symbol, Expr)]) {
+fn rewrite_includes(e: &mut Expr, eager: &[(Symbol, bool)]) {
     let ExprNode::Send { recv, method, args, .. } = &mut *e.node else { return };
     if !matches!(method.as_str(), "includes" | "eager_load") {
         if let Some(recv) = recv {
@@ -309,12 +278,13 @@ fn rewrite_includes(e: &mut Expr, eager: &[(Symbol, Expr)]) {
         return;
     }
     let span = e.span;
+    let filtered = |name: &Symbol| eager.contains(&(name.clone(), true));
     // The preloads a Hash names under an eager-loaded association (`comments: :user`) run on the rows it loads.
     let mut nested: Vec<(Symbol, Expr)> = Vec::new();
     for arg in args.iter_mut() {
         if let ExprNode::Hash { entries, .. } = &mut *arg.node {
             entries.retain(|(k, v)| match &*k.node {
-                ExprNode::Lit { value: Literal::Sym { value } } if eager.iter().any(|(n, _)| n == value) => {
+                ExprNode::Lit { value: Literal::Sym { value } } if filtered(value) => {
                     nested.push((value.clone(), v.clone()));
                     false
                 }
@@ -326,7 +296,7 @@ fn rewrite_includes(e: &mut Expr, eager: &[(Symbol, Expr)]) {
     let mut kept: Vec<Expr> = Vec::new();
     for arg in args.drain(..) {
         let consumed = match &*arg.node {
-            ExprNode::Lit { value: Literal::Sym { value } } if eager.iter().any(|(n, _)| n == value) => {
+            ExprNode::Lit { value: Literal::Sym { value } } if filtered(value) => {
                 present.push(value.clone());
                 true
             }
@@ -339,19 +309,15 @@ fn rewrite_includes(e: &mut Expr, eager: &[(Symbol, Expr)]) {
     }
     let mut pairs: Vec<(Expr, Expr)> = Vec::new();
     let mut joined: Vec<Symbol> = Vec::new();
-    for (name, filter) in eager.iter().filter(|(n, _)| present.contains(n)) {
-        let mut filter = filter.clone();
-        let inner: Vec<Expr> = nested.iter().filter(|(n, _)| n == name).map(|(_, v)| v.clone()).collect();
-        if !inner.is_empty() {
-            if let ExprNode::Send { args, .. } = &mut *filter.node {
-                args[3] = if inner.len() == 1 {
-                    inner.into_iter().next().unwrap()
-                } else {
-                    Expr::new(span, ExprNode::Array { elements: inner, style: Default::default() })
-                };
-            }
-        }
-        pairs.push((sym(span, name), filter));
+    for (name, _) in eager.iter().filter(|(n, _)| present.contains(n)) {
+        let mut inner: Vec<Expr> = nested.iter().filter(|(n, _)| n == name).map(|(_, v)| v.clone()).collect();
+        let nested = match inner.len() {
+            0 => Expr::new(span, ExprNode::Lit { value: Literal::Nil }),
+            1 => inner.remove(0),
+            _ => Expr::new(span, ExprNode::Array { elements: inner, style: Default::default() }),
+        };
+        let filter = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("ActiveRecord"), Symbol::from("EagerFilter")] });
+        pairs.push((sym(span, name), send(span, filter, "new", vec![nested])));
         joined.push(name.clone());
     }
     if !pairs.is_empty() {
@@ -372,8 +338,4 @@ fn send(span: crate::span::Span, recv: Expr, method: &str, args: Vec<Expr>) -> E
 
 fn sym(span: crate::span::Span, name: &Symbol) -> Expr {
     Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: name.clone() } })
-}
-
-fn hash(span: crate::span::Span, entries: Vec<(Expr, Expr)>) -> Expr {
-    Expr::new(span, ExprNode::Hash { entries, kwargs: false })
 }

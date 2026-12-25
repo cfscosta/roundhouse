@@ -2381,6 +2381,8 @@ jobs:
       - name: run tiny_api spinel_gate_ --ignored
         if: ${{ !cancelled() && matrix.shard == 6 }}
         env:
+          # Not left to .cargo/config.toml: the binary runs without cargo, and the compiler overflows the default 2 MiB of a test's thread.
+          RUST_MIN_STACK: "33554432"
           CI_SPINEL_TIMINGS_OUT: ${{ runner.temp }}/spinel-timings/toolchain-${{ matrix.shard }}.jsonl
         run: |
           test -x "$TINY_API_BIN"

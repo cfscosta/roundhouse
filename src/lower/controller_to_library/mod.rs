@@ -34,6 +34,7 @@ mod permit_splat;
 mod typed_update;
 mod respond_with;
 pub mod params_wrapper;
+pub(crate) mod redirect_url_options;
 pub mod rewrites;
 pub mod util;
 

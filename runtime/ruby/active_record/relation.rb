@@ -98,32 +98,18 @@ module ActiveRecord
   # stamping) survive to the render. A chain method answers a relation
   # without the receiver's cache (or, for `order`, a sorted copy of it),
   # and the receiver keeps its own.
-  # What an eager-loaded association keeps: Rails loads `includes(:tags)
-  # .where(tags: …).order(tags: …)` in one JOIN, so each record's `tags`
-  # holds only the matching rows, in that order. The preload arm reads
-  # the same conditions and order against the association's table.
+  # An association the relation's own query reads in a JOIN. Rails loads
+  # `includes(:tags).where(tags: …).order(tags: …)` in one query, so each
+  # record's `tags` holds only the rows it keeps, in its order:
+  # `Relation#eager_rows` asks for them. `nested` is what those rows
+  # preload in turn.
   class EagerFilter
-    def initialize(conditions, negations, orders, nested)
-      @conditions = conditions
-      @negations = negations
-      @orders = orders
+    def initialize(nested)
       @nested = nested
     end
 
     def nested
       @nested
-    end
-
-    def conditions
-      @conditions
-    end
-
-    def negations
-      @negations
-    end
-
-    def orders
-      @orders
     end
   end
 
@@ -1231,6 +1217,10 @@ module ActiveRecord
       @cache_versions = nil
       loaded = @records
       return self if loaded.nil?
+      if eager_rows_loaded?
+        unload_records
+        return self
+      end
       # An explicit copy rather than `dup`: built by pushes, the copy has
       # the records array's own type where a `dup` of a nilable read does
       # not, and it is assigned back into `@records` below. An index loop
@@ -1933,7 +1923,7 @@ module ActiveRecord
     # chain written for a class (`Widget.all`) also reads on a scope or an
     # association reader (`owner.widgets.active.all`).
     def all
-      spawn
+      eager_rows_loaded? ? unloaded_spawn : spawn
     end
 
     # `includes`/`preload`/`eager_load` — eager-load hints. The specs
@@ -1989,7 +1979,7 @@ module ActiveRecord
     # preload specs against `records`, loaded here or anywhere else, the
     # batched `IN` loads `load_records` would have run on its own rows.
     def preload_associations(records)
-      @model.preload_associations(records, @includes) if @includes.length > 0
+      @model.preload_associations(records, @includes, self) if @includes.length > 0
       records
     end
 
@@ -2628,13 +2618,51 @@ module ActiveRecord
         hydrated
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0
-        @model.preload_associations(records, @includes.dup)
+        @model.preload_associations(records, @includes.dup, self)
       end
       records.each { |record| record.readonly! } if @readonly
       owner = @inverse_owner
       name = @inverse_name
       owner._set_inverse_from_queries(name, records) unless owner.nil? || name.nil?
       records
+    end
+
+    # The rows of this relation's model that `query`, an eager load, joins
+    # to the parents of `ids`, in its order. Rails reads both sides in one
+    # query; this is that query again, for these columns: its conditions,
+    # joins and groups, without the window and the `distinct` that chose the
+    # parents. This relation brings the model's default scope.
+    def eager_rows(query, ids)
+      key = "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(@model.primary_key)}"
+      rows = query.except(:limit, :offset, :distinct, :select).where(id: ids)
+      rows.push_where("#{key} IS NOT NULL")
+      @wheres.each { |clause| rows.push_where(clause) }
+      @joins.each { |clause| rows.append_join_clauses!(clause) }
+      # Ties in the order a preload gives them.
+      rows.order_sql!(key)
+      # Not under their aliases: an ORDER BY name is the parents' column, or a `select`'s alias.
+      columns = @model._columns_sql.gsub(/ AS [^,]+/, "")
+      select = query.select_sql_value
+      columns = "#{columns}, #{select}" unless select.nil?
+      seen = {}
+      kept = []
+      @model._hydrate_all(rows.select_sql_with(columns)).each do |row|
+        # A row another join repeats is one.
+        next if seen.key?(row.id)
+        seen[row.id] = true
+        row._eager_row!
+        row.readonly! if @readonly
+        kept << row
+      end
+      @model.preload_associations(kept, @includes, self) if @includes.length > 0
+      kept
+    end
+
+    # Whether the loaded records are the rows an eager load kept, which
+    # may not be the whole association.
+    def eager_rows_loaded?
+      loaded = @records
+      !loaded.nil? && loaded.any? { |row| row._eager_row? }
     end
 
     # Rails' `readonly`: the records it loads raise ReadOnlyRecord on

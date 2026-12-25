@@ -71,6 +71,9 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
         let mut from_queries: Vec<&Inverse> = Vec::new();
         // Each has_many `through:` a join, with the class that declares it.
         let mut joined: Vec<(&Symbol, &ClassId, PlainJoin)> = Vec::new();
+        // Whether a nearer class declares one of them again: the parent's
+        // `_save_in_list` would still join it.
+        let mut replaced = false;
         let mut declared: Vec<&Symbol> = Vec::new();
         let mut at = Some(model);
         while let Some(m) = at {
@@ -79,20 +82,27 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
                     from_queries.push(inv);
                 }
             }
-            let mut nearest: Vec<&Association> = Vec::new();
+            // The last declaration of a name is the one Rails keeps.
+            let mut names: Vec<&Symbol> = Vec::new();
             for assoc in m.associations().collect::<Vec<_>>().into_iter().rev() {
-                if !declared.contains(&assoc.name()) && !nearest.iter().any(|a| a.name() == assoc.name()) {
-                    nearest.push(assoc);
+                if names.contains(&assoc.name()) {
+                    continue;
+                }
+                names.push(assoc.name());
+                let Some(join) = plain_join(&app.models, m, assoc) else { continue };
+                if declared.contains(&assoc.name()) {
+                    replaced = true;
+                } else {
+                    joined.push((assoc.name(), &m.name, join));
                 }
             }
-            joined.extend(nearest.iter().filter_map(|a| Some((a.name(), &m.name, plain_join(&app.models, m, a)?))));
             declared.extend(m.associations().map(|a| a.name()));
             at = m.parent.as_ref().and_then(|p| app.models.iter().find(|pm| &pm.name == p));
         }
         if !from_queries.is_empty() {
             push_parsed(lc, &set_inverse_from_queries_source(&from_queries));
         }
-        if !joined.is_empty() {
+        if !joined.is_empty() || replaced {
             push_parsed(lc, &save_in_list_source(&joined));
         }
         // The seat each inverse this model is the target of calls.
@@ -211,8 +221,12 @@ fn set_inverse_from_queries_source(arms: &[&Inverse]) -> String {
 /// The owner's `_save_in_list`: a record created through a has_many that
 /// runs `through:` a join is saved with the join's row, or neither is. The
 /// row is given the records themselves: read by their keys, one outside its
-/// model's default scope would not be found.
+/// model's default scope would not be found. With no such list, the record
+/// alone, as the runtime's own.
 fn save_in_list_source(joined: &[(&Symbol, &ClassId, PlainJoin)]) -> String {
+    if joined.is_empty() {
+        return "def _save_in_list(name, record, bang)\n  record.save! if bang\n  bang || record.save\nend\n".to_string();
+    }
     // A list already loaded reads its rows again, unless one has changes to keep.
     let reread = |list: &Symbol, added: &str| {
         format!(
