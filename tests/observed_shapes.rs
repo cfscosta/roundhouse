@@ -134,6 +134,23 @@ fn spinel(app: &Path, out: &Path) -> String {
     String::from_utf8_lossy(&run.stderr).into_owned()
 }
 
+/// `ApplicationRecord` counting what is mixed into its models: aasm's
+/// `base.include` reaches Ruby's through it, and is aasm's all the same.
+#[test]
+fn a_gems_include_through_the_apps_own_is_the_gems() {
+    let root = Scratch::new("wrapped");
+    let Some(app) = app(root.path()) else { return };
+    edit(
+        &app.join("app/models/application_record.rb"),
+        "class ApplicationRecord < ActiveRecord::Base\n",
+        "class ApplicationRecord < ActiveRecord::Base\n  def self.include(*mods)\n    @mixed_in = (@mixed_in || 0) + mods.size\n    super\n  end\n\n",
+    );
+    let out = root.path().join("spinel");
+    let log = spinel(&app, &out);
+    let model = std::fs::read_to_string(out.join("app/models/article.rb")).unwrap_or_else(|e| panic!("{e}\n{log}"));
+    assert!(model.contains("include AASM::Persistence::ActiveRecordPersistence"), "{log}\n{model}");
+}
+
 #[test]
 fn a_gem_that_shapes_a_held_model_is_observed_and_written_where_the_model_is() {
     let root = Scratch::new("aasm");
