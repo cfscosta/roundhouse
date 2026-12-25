@@ -44,11 +44,7 @@ module ActiveSupport
           escape = false if options[:escape] == false
         end
         json = encode_without_escape(value)
-        return json unless escape
-        json = json.split("<", -1).join("\\u003c") if json.include?("<")
-        json = json.split(">", -1).join("\\u003e") if json.include?(">")
-        json = json.split("&", -1).join("\\u0026") if json.include?("&")
-        json
+        escape ? JsonBuilder.escape_html_entities(json) : json
       end
 
       # One frozen Hash: a literal `strict: true` was a new Hash for every
@@ -146,3 +142,13 @@ module ActiveSupport
   end
 end
 [String, Symbol, Array, Hash].each { |owner| owner.prepend(ActiveSupport::ToJsonEscapingEntities) }
+
+# Rails' `Enumerable#as_json` and `Struct#as_json`, for the two the json gem writes as their `to_s`. Not on Enumerable
+# itself: a Relation and an app's own collection have their `to_json`.
+class Set
+  def to_json(*args) = to_a.to_json(*args)
+end
+
+class Struct
+  def to_json(*args) = to_h.to_json(*args)
+end

@@ -17422,6 +17422,10 @@ mod helper_escaping_app;
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
+#[path = "support/json_separators_app.rs"]
+mod json_separators_app;
+#[path = "emit_and_run/json_separators.rs"]
+mod json_separators;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "emit_and_run/to_json_escapes.rs"]
