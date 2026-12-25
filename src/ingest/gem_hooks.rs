@@ -2293,14 +2293,22 @@ pub(crate) fn held_types(app: &App, owner: &str) -> Vec<(&'static str, Option<&'
 /// Whether every slot of the app's components that holds an object with a `render_in` holds a component. view_component
 /// takes any such object from a lambda slot, and builds any class a slot names as it runs.
 fn slots_hold_components_alone(app: &App) -> bool {
-    // An app that writes the variable itself; not the gem, nor the file that defines the slot.
+    // An app that writes the variable itself, or reopens the slot.
     let named = |file: &crate::span::SourceFile| {
         let gem = file.path.contains(super::source_gems::MOUNT) && file.path.contains("/view_component-");
         !gem && !file.path.starts_with("(roundhouse)/")
             && file.text.contains("__vc_component_instance")
-            && !file.text.contains("def __vc_component_instance=")
     };
     if app.sources.iter().any(named) {
+        return false;
+    }
+    // Not the class a slot names, where `new` may answer another object: a component's own, or a module's it may extend.
+    let another_new = app.library_classes.iter().any(|class| {
+        class.methods.iter().any(|m| {
+            m.name.as_str() == "new" && (class.is_module || (m.receiver == crate::dialect::MethodReceiver::Class && renders_as_component(app, &class.name)))
+        })
+    });
+    if another_new {
         return false;
     }
     app.library_classes.iter().filter(|c| !c.is_module && renders_as_component(app, &c.name)).all(|class| {

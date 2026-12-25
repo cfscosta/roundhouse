@@ -36,6 +36,8 @@ fn typed(body: &str, more: &[(&str, &str)]) -> bool {
         tree.insert((*path).into(), text.as_bytes().to_vec());
     }
     let mut app = roundhouse::ingest::ingest_app_from_tree(tree.into_iter().collect()).expect("ingest");
+    let gem = app.sources.iter_mut().find(|s| s.path.ends_with("app/models/view_component.rb")).expect("the gem's file");
+    gem.path = ".roundhouse/source_gems/view_component-3.23.2/lib/view_component.rb".into();
     roundhouse::analyze::Analyzer::new(&app).analyze(&mut app);
     let files = roundhouse::emit::ruby::emit_library(&app);
     let rbs = files.iter().find(|f| f.path.extension().is_some_and(|e| e == "rbs") && f.content.contains("class Slot")).expect("the slot's sidecar");
@@ -74,4 +76,21 @@ fn a_slot_this_did_not_read_or_an_app_that_writes_the_variable_leaves_it_untyped
     assert!(!typed("  NAMES = [:a]\n  renders_one NAMES.first, LinkComponent\n", &[]));
     let writes = ("app/models/writer.rb", "class Writer\n  def fill(slot, value)\n    slot.__vc_component_instance = value\n  end\nend\n");
     assert!(!typed("  renders_one :header\n", &[writes]));
+    let spelled = ("app/models/writer.rb", "class Writer\n  # def __vc_component_instance=\n  def fill(slot, value)\n    slot.__vc_component_instance = value\n  end\nend\n");
+    assert!(!typed("  renders_one :header\n", &[spelled]));
+}
+
+#[test]
+fn a_component_whose_new_may_answer_another_object_leaves_the_slot_untyped() {
+    const SLOT: &str = "  def __vc_build_badge(*args, **kwargs)\n    ::BadgeComponent.new(*args, **kwargs)\n  end\n\n  renders_one :badge, BadgeComponent\n";
+    let plain = ("app/models/plain.rb", "class Plain\n  def render_in(view)\n    \"\"\n  end\nend\n");
+    let badge = |body: &str| format!("class BadgeComponent < ViewComponent::Base\n{body}end\n");
+    let file = "app/components/badge_component.rb";
+    assert!(typed(SLOT, &[(file, &badge("  def new\n    1\n  end\n"))]));
+    assert!(!typed(SLOT, &[plain, (file, &badge("  def self.new(*)\n    Plain.new\n  end\n"))]));
+    assert!(!typed(SLOT, &[plain, (file, &badge("  class << self\n    def new(*)\n      Plain.new\n    end\n  end\n"))]));
+    let factory = ("app/models/factory.rb", "module Factory\n  def new(*)\n    Plain.new\n  end\nend\n");
+    assert!(!typed(SLOT, &[plain, factory, (file, &badge("  extend Factory\n"))]));
+    let parent = ("app/components/app_component.rb", "class AppComponent < ViewComponent::Base\n  def self.new(*)\n    Plain.new\n  end\nend\n");
+    assert!(!typed(SLOT, &[plain, parent, (file, "class BadgeComponent < AppComponent\nend\n")]));
 }
