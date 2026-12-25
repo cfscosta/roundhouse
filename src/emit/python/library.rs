@@ -168,6 +168,9 @@ fn emit_class_method(m: &MethodDef) -> String {
 
 /// Emit a lowered `LibraryClass` as a Python class declaration.
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
+    let name = last_segment(class.name.0.as_str());
+    let mut out = String::new();
+
     // Both @classmethod and ordinary def bind a single class attribute.
     let mut attributes = crate::det::HashMap::default();
     for m in &class.methods {
@@ -182,8 +185,6 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
             return Ok(format!("{stub}\n"));
         }
     }
-    let name = last_segment(class.name.0.as_str());
-    let mut out = String::new();
 
     // Parent + `include`d mixins both become Python base classes,
     // flattened to their last segment like the class name itself.
