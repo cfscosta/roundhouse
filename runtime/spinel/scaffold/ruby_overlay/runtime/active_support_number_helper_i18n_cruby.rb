@@ -42,11 +42,52 @@ module ActiveSupport
     I18N_PROFILE_MISS = :__rh_i18n_profile_miss__
     I18N_PROFILE_CACHE_CAP = 128
     EMPTY_OPTIONS = {}.freeze
+    DECIMAL_BODY_RE = /\A[+-]?(?:\d+\.?\d*|\.\d+)\z/.freeze
 
     class << self
       alias_method :_shared_locale_profile, :locale_profile
       alias_method :_shared_register_locale, :register_locale
       alias_method :_shared_number_to_delimited, :number_to_delimited
+    end
+
+    # Single-pass Regexp validation replacing the shared character-by-character
+    # `value[index, 1].to_s` loop. Matches the shared helper on whitespace,
+    # signs, single decimal point, and rejecting e/E/d/D exponents.
+    def self.valid_decimal_string?(text)
+      return false unless text.is_a?(String) && text.valid_encoding?
+      return true if DECIMAL_BODY_RE.match?(text)
+      stripped = text.strip
+      !stripped.empty? && DECIMAL_BODY_RE.match?(stripped)
+    rescue Encoding::CompatibilityError, ArgumentError
+      false
+    end
+
+    # Avoid allocating a new Hash when options is nil, empty, or already
+    # keyed exclusively by Symbols (none of the internal helpers mutate it).
+    def self.symbolize_options(options)
+      return EMPTY_OPTIONS if options.nil? || (options.is_a?(Hash) && options.empty?)
+      if options.is_a?(Hash)
+        all_sym = true
+        options.each_key do |k|
+          unless k.is_a?(Symbol)
+            all_sym = false
+            break
+          end
+        end
+        return options if all_sym
+      end
+      normalized = {}
+      options.each do |key, value|
+        symbol = if key.is_a?(Symbol)
+          key
+        elsif key.is_a?(String)
+          key.to_sym
+        else
+          raise ArgumentError, "number option keys must be Symbols or Strings"
+        end
+        normalized[symbol] = value
+      end
+      normalized
     end
 
     def self.register_locale(locale, *args, **kwargs)
@@ -237,9 +278,10 @@ module ActiveSupport
       out
     end
 
-    # Fast-path integer formatting when options are omitted/empty: skips
-    # option Hash copying, I18n lookup (for -999..999), split("."), and
-    # O(N^2) string prepends.
+    # Fast-path number_to_delimited for Integers, Floats, BigDecimals, and
+    # decimal Strings without a custom `:delimiter_pattern`: skips `split(".")`
+    # and the shared O(N^2) string-prepend loop while keeping locale validation
+    # and edge-case semantics identical to the shared implementation.
     def self.number_to_delimited(number, options = EMPTY_OPTIONS)
       return nil if number.nil?
       if number.instance_of?(Integer) && (options.nil? || (options.is_a?(Hash) && options.empty?))
@@ -247,7 +289,34 @@ module ActiveSupport
         delim = locale_profile(EMPTY_OPTIONS)[:format][:delimiter].to_s
         return _cruby_group_integer_digits(number.to_s, delim)
       end
-      _shared_number_to_delimited(number, options.nil? ? EMPTY_OPTIONS : options)
+      opts = symbolize_options(options.nil? ? EMPTY_OPTIONS : options)
+      return _shared_number_to_delimited(number, opts) if opts[:delimiter_pattern]
+      return number.to_s if number.is_a?(String) && !valid_decimal_string?(number)
+      formats = locale_format(opts)
+      separator = opts.fetch(:separator, formats[:separator]).to_s
+      delimiter = opts.fetch(:delimiter, formats[:delimiter]).to_s
+      value = decimal_input(number).to_s
+      return _shared_number_to_delimited(number, opts) unless value.ascii_only?
+      sign = ""
+      first = value.getbyte(0)
+      if first == 45 || first == 43
+        sign = first == 45 ? "-" : "+"
+        value = value.byteslice(1, value.bytesize - 1)
+      end
+      dot = value.index(".")
+      if dot
+        return _shared_number_to_delimited(number, opts) if value.index(".", dot + 1)
+        integer = _cruby_group_integer_digits(value.byteslice(0, dot), delimiter)
+        if dot + 1 < value.bytesize
+          frac = value.byteslice(dot + 1, value.bytesize - dot - 1)
+          "#{sign}#{integer}#{separator}#{frac}"
+        else
+          sign.empty? ? integer : "#{sign}#{integer}"
+        end
+      else
+        integer = _cruby_group_integer_digits(value, delimiter)
+        sign.empty? ? integer : "#{sign}#{integer}"
+      end
     end
   end
 end

@@ -1745,14 +1745,17 @@ module ActiveRecord
     def has_attribute?(name)
       return true if super
       selected = @__selected_aliases
-      !selected.nil? && selected.key?(name.to_s)
+      return false if selected.nil?
+      selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)
     end
 
     def respond_to?(name, include_all = false)
-      if self.class.respond_to?(:_rh_selected_alias_reader?) &&
-         self.class._rh_selected_alias_reader?(name.to_s)
-        selected = @__selected_aliases
-        return !selected.nil? && selected.key?(name.to_s)
+      if self.class.respond_to?(:_rh_selected_alias_reader?)
+        key = name.is_a?(Symbol) ? name.name : name.to_s
+        if self.class._rh_selected_alias_reader?(key)
+          selected = @__selected_aliases
+          return !selected.nil? && selected.key?(key)
+        end
       end
       super
     end
@@ -1760,14 +1763,17 @@ module ActiveRecord
     def method_missing(name, *args, &block)
       if args.empty? && block.nil?
         selected = @__selected_aliases
-        return selected[name.to_s] if !selected.nil? && selected.key?(name.to_s)
+        unless selected.nil?
+          key = name.is_a?(Symbol) ? name.name : name.to_s
+          return selected[key] if selected.key?(key)
+        end
       end
       super
     end
 
     def respond_to_missing?(name, include_private = false)
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(name.to_s)) || super
+      (!selected.nil? && selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)) || super
     end
   end
   Base.prepend(DynamicSelectedAliases)
