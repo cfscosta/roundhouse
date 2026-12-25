@@ -62,7 +62,7 @@ fn record_conditions_and_validation_failures_match_rails() {
 }
 
 #[test]
-fn method_call_conditions_keep_the_unsupported_boundary() {
+fn a_method_call_condition_is_evaluated_once() {
     let run = app()
         .write(
             "app/models/follow.rb",
@@ -70,20 +70,32 @@ fn method_call_conditions_keep_the_unsupported_boundary() {
 class Follow < ApplicationRecord
   belongs_to :follower, class_name: "User"
   belongs_to :followed, class_name: "User"
+
+  def self.asked
+    @asked ||= []
+  end
+
+  def self.user(name)
+    asked << name
+    User.first
+  end
+
   def self.effectful
-    Follow.find_or_create_by!(follower: User.first, followed: User.first)
+    Follow.find_or_create_by!(follower: Follow.user("follower"), followed: Follow.user("followed"))
   end
 end
 "#,
         )
-        .run_ruby("");
-    assert!(
-        run.errors
-            .iter()
-            .any(|error| error.contains("scoped find-or-create cannot be lowered safely")),
-        "method calls would be evaluated for both lookup and construction: {:?}",
-        run.errors
-    );
+        .run_ruby(
+            r#"
+user = User.create!(name: "Alice")
+follow = Follow.effectful
+raise "asked #{Follow.asked.inspect}" unless Follow.asked == ["follower", "followed"]
+raise follow.inspect unless follow.persisted? && follow.follower_id == user.id && follow.followed_id == user.id
+raise "made another" unless Follow.effectful.id == follow.id && Follow.count == 1
+"#,
+        );
+    run.assert_passes();
 }
 
 fn reviewed_app() -> emit_and_run::Overlay {

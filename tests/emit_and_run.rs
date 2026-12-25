@@ -35,6 +35,10 @@ mod duration_defined_units;
 mod form_field_attribute_order;
 #[path = "emit_and_run/nullable_column_to_s.rs"]
 mod nullable_column_to_s;
+#[path = "support/find_or_create_scopes_app.rs"]
+mod find_or_create_scopes_app;
+#[path = "emit_and_run/find_or_create_scopes.rs"]
+mod find_or_create_scopes;
 #[path = "emit_and_run/find_or_create_block_before_hook.rs"]
 mod find_or_create_block_before_hook;
 #[path = "emit_and_run/eager_load_conditions.rs"]
