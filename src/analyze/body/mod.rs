@@ -3919,10 +3919,9 @@ impl<'a> BodyTyper<'a> {
                         // Walk the parent chain so methods inherited
                         // from a base class (e.g. `save` on
                         // `ActiveRecord::Base` reached via Article →
-                        // ApplicationRecord → Base) resolve. The
-                        // first kind found wins; cycles are
-                        // impossible by construction (Ruby class
-                        // hierarchy is a DAG).
+                        // ApplicationRecord → Base) resolve. Prefer the
+                        // receiver's side throughout the hierarchy. Some
+                        // registries only supply a single method table.
                         let mut current_id: Option<&crate::ident::ClassId> = Some(id);
                         let mut seen = 0usize;
                         let mut resolved: Option<AccessorKind> = None;
@@ -3934,14 +3933,16 @@ impl<'a> BodyTyper<'a> {
                             let Some(cls) = self.classes().get(cid) else {
                                 break;
                             };
-                            if let Some(k) = cls
-                                .instance_method_kinds
-                                .get(method)
-                                .or_else(|| cls.class_method_kinds.get(method))
-                            {
+                            let (primary, fallback) = if class_object_receiver {
+                                (&cls.class_method_kinds, &cls.instance_method_kinds)
+                            } else {
+                                (&cls.instance_method_kinds, &cls.class_method_kinds)
+                            };
+                            if let Some(k) = primary.get(method) {
                                 resolved = Some(*k);
                                 break;
                             }
+                            resolved = resolved.or_else(|| fallback.get(method).copied());
                             current_id = cls.parent.as_ref();
                         }
                         if matches!(resolved, Some(AccessorKind::Method)) {
