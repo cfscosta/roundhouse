@@ -75,10 +75,12 @@ class PerfSquishTimeUtcTest < ActiveSupport::TestCase
       assert_equal expected, s.public_send(:squish)
     end
 
-    # Invalid UTF-8 bytes fall back safely without raising encoding errors or corrupting encoding
+    # Invalid UTF-8 bytes fall back to gsub! (raising ArgumentError) without corrupting encoding
     bad_utf8 = +"  a\xFF\t  b  ".force_encoding(Encoding::UTF_8)
     refute bad_utf8.valid_encoding?
-    assert_raises(Encoding::CompatibilityError) { bad_utf8.dup.gsub!(/[[:space:]]+/, " ") } rescue nil
+    bad_utf8_copy = bad_utf8.dup
+    assert_raises(ArgumentError) { bad_utf8_copy.squish! }
+    assert_equal Encoding::UTF_8, bad_utf8_copy.encoding
 
     # Frozen strings still raise FrozenError even when already squished
     assert_raises(FrozenError) { "clean".freeze.squish! }
@@ -180,15 +182,24 @@ class PerfSquishTimeUtcTest < ActiveSupport::TestCase
       local_t = ActiveSupport.present_db(t_utc)
       assert_equal t_utc.getlocal.utc_offset, local_t.utc_offset
 
-      # Non-canonical UTC alias ("Etc/UTC") tags RH_TIME_ZONES and disables alias-skip
+      # Non-canonical UTC alias ("Etc/UTC") tags RH_TIME_ZONES cleanly
       ActiveSupport.set_default_zone("Etc/UTC")
       etc_t = ActiveSupport.present_db(t_utc)
       assert_equal "Etc/UTC", etc_t.time_zone.name
-      assert_equal true, ActiveSupport.instance_variable_get(:@__rh_utc_alias_zoned)
     ensure
       ActiveSupport::DEFAULT_ZONE.clear
       ActiveSupport::DEFAULT_ZONE << prev_default if prev_default
     end
+
+    # Tagged non-UTC time converted to UTC in place still gets cleaned by present_db/present
+    ny_mut = ActiveSupport.in_time_zone(t_utc, "America/New_York")
+    ny_mut.utc
+    cleaned_db = ActiveSupport.present_db(ny_mut)
+    refute_same ny_mut, cleaned_db
+    assert_equal "UTC", cleaned_db.localtime(-14_400).time_zone.name
+    cleaned_p = ActiveSupport.present(ny_mut)
+    refute_same ny_mut, cleaned_p
+    assert_equal "UTC", cleaned_p.localtime(-14_400).time_zone.name
 
     # After restoring UTC default, an Etc/UTC-tagged Time is still cleaned back to UTC
     etc_tagged = ActiveSupport.in_time_zone(t_utc, "Etc/UTC")

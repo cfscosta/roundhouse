@@ -492,11 +492,7 @@ module RoundhouseTimeZoneLifecycle
   def initialize_copy(orig)
     super
     if ActiveSupport.const_defined?(:RH_TIME_ZONES) && !(zone = ActiveSupport::RH_TIME_ZONES[orig]).nil?
-      if ActiveSupport.respond_to?(:store_time_zone)
-        ActiveSupport.store_time_zone(self, zone)
-      else
-        ActiveSupport::RH_TIME_ZONES[self] = zone
-      end
+      ActiveSupport::RH_TIME_ZONES[self] = zone
     end
   end
 
@@ -521,12 +517,7 @@ module RoundhouseTimeZoneLoad
       base.remove_instance_variable(:@__rh_z)
       t = super(base)
       if ActiveSupport.const_defined?(:RH_TIME_ZONES)
-        retained = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
-        if ActiveSupport.respond_to?(:store_time_zone)
-          ActiveSupport.store_time_zone(t, retained)
-        else
-          ActiveSupport::RH_TIME_ZONES[t] = retained
-        end
+        ActiveSupport::RH_TIME_ZONES[t] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
       end
       t
     else
