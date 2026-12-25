@@ -44,9 +44,17 @@ raise "query changed the verb" unless status == 200
 fn malformed_params_are_rejected_before_route_selection() {
     let script = r#"
 require "stringio"
-env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "QUERY_STRING" => "a=%zz", "roundhouse.actions" => [] }
+env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "QUERY_STRING" => "a=%zz" }
 status, _ = Main.run_rack(env)
 raise "invalid query was delegated" unless status == 400 && !env["roundhouse.declined"]
+
+["/", "/missing"].each do |path|
+  hosted = { "REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => "a=%zz",
+             "roundhouse.actions" => [], "roundhouse.flash" => { "notice" => "pending" } }
+  Main.run_rack(hosted)
+  raise "host lost #{path}" unless hosted["roundhouse.declined"]
+  raise "flash was consumed" if hosted.key?("roundhouse.flash.out")
+end
 
 body = "a=1&a[]=2"
 env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/missing", "CONTENT_LENGTH" => body.bytesize.to_s,

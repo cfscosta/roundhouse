@@ -121,9 +121,10 @@ module Main
 
     # Not parsed again for an endpoint the request reaches: the body has been read, and the endpoint's params are its.
     request = env["roundhouse.parsed_request"] ||= CgiIo.parse_request(env, stdin)
-    # Reject malformed parameters before a route constraint sees partial
-    # input or a route miss delegates the request to the host app.
+    # Never run route constraints on partial parameters. Until we match
+    # an allowed action, Futamura must let host Rails handle the request.
     if request[:bad_request]
+      env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
       return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
     end
 
