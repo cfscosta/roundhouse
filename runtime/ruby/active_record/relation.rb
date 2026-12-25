@@ -2916,10 +2916,41 @@ module ActiveRecord
       rel.order_sql!(term).loaded_records
     end
 
-    # Not split into `of:`-row relations: one batch is the same answer at corpus sizes (as `find_in_batches`), so the block and the enumerator are this relation.
-    def in_batches(of: 1000, order: nil)
-      yield self if block_given?
+    # Without a block this relation stands for Rails' BatchEnumerator, whose bulk writes (`in_batches.delete_all`) answer alike.
+    def in_batches(of: 1000, order: :asc)
+      return self unless block_given?
+      ensure_batch_order!(order)
+      return self if of == 0
+      loaded = !@records.nil?
+      records = loaded ? batch_records(order) : []
+      keys = loaded ? ids_of(records) : batch_keys(order)
+      size = of < 0 ? keys.length : of
+      column = @model.primary_key.to_s.to_sym
+      i = 0
+      while i < keys.length
+        slice = []
+        rows = []
+        j = i
+        while j < keys.length && j < i + size
+          slice << keys[j]
+          rows << records[j] if loaded
+          j += 1
+        end
+        batch = where({ column => slice })
+        # Not read again from the database: a loaded relation's records may hold changes not saved yet.
+        batch.preloaded(rows, true) if loaded
+        yield batch
+        i = j
+      end
       self
+    end
+
+    # Not the keys as read: a join gives a row's key once per joined row, and its batch would come up again.
+    def batch_keys(order)
+      rel = spawn
+      rel.clear_ordering
+      rel.reordered!
+      rel.order_sql!(format_order_hash({ @model.primary_key.to_s.to_sym => (order == :desc ? :desc : :asc) })).ids.uniq
     end
 
     # Via loaded_records (not to_a): no shallow Array copy of the

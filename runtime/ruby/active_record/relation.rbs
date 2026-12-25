@@ -389,7 +389,8 @@ module ActiveRecord
     def ensure_batch_order!: (Symbol) -> void
     def batch_records: (Symbol) -> Array[Base]
     def batch_query: (String) -> Array[Base]
-    def in_batches: (?of: Integer, ?order: Symbol?) ?{ (Relation) -> void } -> Relation
+    def in_batches: (?of: Integer, ?order: Symbol) ?{ (Relation) -> void } -> Relation
+    def batch_keys: (Symbol) -> Array[untyped]
     # `map`/`collect` return `untyped`, NOT `Array[untyped]`: the result's
     # element type is whatever the BLOCK returns, which this RBS has no
     # type variable to say. `Array[untyped]` is a seed spinel TRUSTS, so

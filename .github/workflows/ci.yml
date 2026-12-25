@@ -654,6 +654,8 @@ jobs:
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
           gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn net-ssh ed25519 bcrypt_pbkdf
+          # surfguard: the emitted Ruby loads the gem (tests/emit_and_run/surfguard_policy.rs), at the version runtime/ruby/surfguard.rb ports.
+          gem install --no-document surfguard -v 0.3.0
           # net-smtp: the emitted ActionMailer's `:smtp` delivery (tests/emit_and_run/action_mailer_smtp.rs); a bundled gem the hosted Ruby leaves out.
           gem install --no-document net-smtp
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
@@ -1450,7 +1452,12 @@ jobs:
         # WebPush::PersistentRequest`, a load-time reach into the gem's
         # class, since the initializer's guard is now carried rather
         # than dropped. bed66113 took this job red on it.
-        run: gem install puma nio4r websocket-driver rack sqlite3 bcrypt ruby-vips concurrent-ruby net-http-persistent web-push rails-html-sanitizer --no-document
+        #
+        # surfguard, a fifth: campfire locks it to a Git revision, so
+        # `gem install` would bring in another version than the tree asks for.
+        run: |
+          gem install puma nio4r websocket-driver rack sqlite3 bcrypt ruby-vips concurrent-ruby net-http-persistent web-push rails-html-sanitizer --no-document
+          scripts/install-locked-git-gem /tmp/campfire/Gemfile.lock surfguard
       - name: scripts/campfire-compare
         run: scripts/campfire-compare /tmp/campfire
       # What the MODELS write: once-campfire-rust's model scenario run by
@@ -1837,6 +1844,8 @@ jobs:
           curl -fsSL "https://codeload.github.com/basecamp/once-campfire/tar.gz/${CAMPFIRE_SHA}" -o /tmp/campfire.tar.gz
           mkdir -p /tmp/campfire
           tar -xzf /tmp/campfire.tar.gz -C /tmp/campfire --strip-components=1
+      - name: Install the surfguard revision campfire locks
+        run: scripts/install-locked-git-gem /tmp/campfire/Gemfile.lock surfguard
       # Strict emit, separate from the suite. No `--allow-unsupported`,
       # so an unsupported construct is an error and nothing is written.
       # The suite emits `--target ruby --allow-unsupported`, where the
@@ -2372,6 +2381,8 @@ jobs:
       - name: run tiny_api spinel_gate_ --ignored
         if: ${{ !cancelled() && matrix.shard == 6 }}
         env:
+          # Not left to .cargo/config.toml: the binary runs without cargo, and the compiler overflows the default 2 MiB of a test's thread.
+          RUST_MIN_STACK: "33554432"
           CI_SPINEL_TIMINGS_OUT: ${{ runner.temp }}/spinel-timings/toolchain-${{ matrix.shard }}.jsonl
         run: |
           test -x "$TINY_API_BIN"

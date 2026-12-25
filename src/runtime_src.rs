@@ -593,7 +593,10 @@ pub fn parse_library_with_rbs(
             .get(&class_name)
             .cloned()
             .unwrap_or_default();
-        class_sigs.retain(|name, _| !two_sided.contains_key(&(class_name.clone(), name.clone(), MethodReceiver::Class)));
+        class_sigs.retain(|name, _| {
+            let on = |side| two_sided.contains_key(&(class_name.clone(), name.clone(), side));
+            !on(MethodReceiver::Class) && !on(MethodReceiver::Instance)
+        });
 
         for m in &mut lc.methods {
             if m.params.iter().any(|p| p.forwarding) {
@@ -2125,9 +2128,11 @@ mod tests {
         assert_eq!(returned(MethodReceiver::Instance), Ty::Bool);
         let flat = parse_methods_with_rbs(std::str::from_utf8(ruby).unwrap(), rbs).expect("both signatures match");
         assert_eq!(flat.iter().map(|m| m.params.len()).collect::<Vec<_>>(), [0, 1]);
-        let one_side = "class Policy\n  def self.strict: () -> Policy\nend\n";
-        let err = parse_library_with_rbs(ruby, one_side, "policy.rb").unwrap_err();
-        assert!(err.contains("method `strict` has no matching RBS signature"), "{err}");
+        for one_side in ["def self.strict: () -> Policy", "def strict: (bool on) -> bool"] {
+            let rbs = format!("class Policy\n  {one_side}\nend\n");
+            let err = parse_library_with_rbs(ruby, &rbs, "policy.rb").unwrap_err();
+            assert!(err.contains("method `strict` has no matching RBS signature"), "{err}");
+        }
     }
 
     #[test]

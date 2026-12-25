@@ -101,6 +101,7 @@ module ActiveRecord
     # shared escape_list feeds values straight to the adapter, which only
     # knows scalars — so the record→id cast happens here, on the overlay.
     def escape_list(vals, separator = ", ")
+      return vals.join(separator) if vals.is_a?(Array) && vals.all?(Integer)
       out = []
       vals.each do |v|
         v = v._primary_key_value if v.is_a?(ActiveRecord::Base)
@@ -125,7 +126,7 @@ module ActiveRecord
       unless vals.empty?
         max = limit == 4 ? 2147483647 : 9223372036854775807
         min = -max - 1
-        return "#{qcol} IN (#{escape_list(vals)})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+        return "#{qcol} IN (#{vals.join(", ")})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
       end
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
@@ -556,6 +557,43 @@ module ActiveRecord
         end
         values
       end
+    end
+
+    alias_method :rh_shared_sql_projection_width, :sql_projection_width
+
+    # Byte-scanning CRuby override of `sql_projection_width`: avoids allocating
+    # a 1-character String per byte of multi-KB SQL projection expressions and
+    # short-circuits single non-wildcard projections in O(1) C `include?`.
+    # Restricts byte scanning to UTF-8 / US-ASCII / BINARY so encodings whose
+    # multibyte trail bytes overlap ASCII delimiters (e.g. Shift_JIS) use the
+    # shared character-by-character scanner.
+    def sql_projection_width(sql)
+      enc = sql.encoding
+      return rh_shared_sql_projection_width(sql) unless enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
+      return 1 if !sql.include?(",") && !sql.include?("*")
+      width = 0
+      depth = 0
+      quote = 0
+      start = 0
+      i = 0
+      n = sql.bytesize
+      while i < n
+        b = sql.getbyte(i)
+        if quote != 0
+          quote = 0 if b == quote
+        elsif b == 39 || b == 34 || b == 96 # ' " `
+          quote = b
+        elsif b == 40 || b == 91 # ( [
+          depth += 1
+        elsif b == 41 || b == 93 # ) ]
+          depth -= 1
+        elsif b == 44 && depth == 0 # ,
+          width += sql_item_width(sql.byteslice(start, i - start).strip)
+          start = i + 1
+        end
+        i += 1
+      end
+      width + sql_item_width(sql.byteslice(start, n - start).strip)
     end
 
     def _cruby_build_pluck_decoder(col, row_key, allow_probe: true)
@@ -1043,6 +1081,18 @@ module ActiveRecord
       fast.nil? ? rh_shared_grouped_extreme(column, function) : fast
     end
     private :grouped_extreme
+
+    # Rails' `ActiveRecord::Relation#first_or_create(attributes = nil, &block)`:
+    # a record that is not valid is answered unsaved.
+    def first_or_create(attributes = nil, &block)
+      record = first
+      return record unless record.nil?
+      refuse_unsaved_owner
+      created = @model.new(scope_attributes.merge(attributes || {}))
+      yield created if block_given?
+      save_in_list(created, false)
+      created
+    end
 
     # Rails' `ActiveRecord::Relation#first_or_create!(attributes = nil, &block)`.
     def first_or_create!(attributes = nil, &block)

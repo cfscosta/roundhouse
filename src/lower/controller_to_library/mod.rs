@@ -1553,6 +1553,7 @@ fn build_methods(
         }
         out
     };
+    let json_helpers = self::params::json_helpers_of(controller, all_controllers, params_specs);
     // With route info, a public method is a routable action only if a route
     // reaches it; the rest are helper/filter methods that must keep their
     // return value (no synthesized render) — emitted like privates. Without
@@ -1799,7 +1800,7 @@ fn build_methods(
         crate::det::HashMap::default();
     for a in &publics_inlined {
         methods.push(action_to_method(
-            a, controller, all_controllers, &privs, &params_privs, /*is_public=*/ true,
+            a, controller, all_controllers, &privs, &params_privs, &json_helpers, /*is_public=*/ true,
             params_specs, assocs, json_actions,
             text_format_actions, view_ivars,
             partials, format_breadth, &shadows, route_id_segments, inferred_params,
@@ -1822,7 +1823,7 @@ fn build_methods(
         let mut rescues = collect_rescue_handlers(controller, all_controllers, format_breadth);
         lower_dispatcher_bodies(&mut chain, &mut rescues, |body| {
             lower_action_body(
-                body, controller, "process_action", &privs, &params_privs,
+                body, controller, "process_action", &privs, &params_privs, &json_helpers,
                 /*is_public=*/ false, params_specs, assocs, &[], view_ivars, partials,
                 format_breadth, &shadows, route_id_segments, false, false, false, None, None, &[],
                 /*preserve_named_layout=*/ true, overlaid(controller, all_controllers),
@@ -1878,7 +1879,7 @@ fn build_methods(
     let no_deferred: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for a in &privs_kept {
         methods.push(action_to_method(
-            a, controller, all_controllers, &privs, &params_privs, /*is_public=*/ false,
+            a, controller, all_controllers, &privs, &params_privs, &json_helpers, /*is_public=*/ false,
             params_specs, assocs, json_actions,
             text_format_actions, view_ivars,
             partials, format_breadth, &shadows, route_id_segments, inferred_params,
@@ -1891,7 +1892,7 @@ fn build_methods(
     // the filter-chain work, not here.)
     for a in &helper_publics {
         methods.push(action_to_method(
-            a, controller, all_controllers, &privs, &params_privs, /*is_public=*/ false,
+            a, controller, all_controllers, &privs, &params_privs, &json_helpers, /*is_public=*/ false,
             params_specs, assocs, json_actions,
             text_format_actions, view_ivars,
             partials, format_breadth, &shadows, route_id_segments, inferred_params,
@@ -1909,6 +1910,7 @@ fn build_methods(
             all_controllers,
             &privs,
             &params_privs,
+            &json_helpers,
             params_specs,
             assocs,
             json_actions,
@@ -3362,6 +3364,17 @@ pub(super) fn inherited_params_helpers(
     out
 }
 
+pub(crate) fn inherited_definitions<'a>(controller: &Controller, all: &'a [Controller]) -> Vec<&'a Action> {
+    let mut seen: crate::det::HashSet<Symbol> = controller.actions().map(|a| a.name.clone()).collect();
+    // Not in source order: Ruby keeps the later of two `def`s of one name.
+    ancestor_chain(controller, all)
+        .into_iter()
+        .rev()
+        .flat_map(|c| c.actions().collect::<Vec<_>>().into_iter().rev())
+        .filter(|a| seen.insert(a.name.clone()))
+        .collect()
+}
+
 /// The params spec an OVERRIDING `<x>_params` helper should yield —
 /// the one an ancestor's helper of the same name declares.
 ///
@@ -4317,6 +4330,7 @@ fn action_to_method(
     // `privs` plus every inherited `*_params` helper — the MRO-correct
     // list the params-helper rewrites resolve against.
     params_privs: &[Action],
+    json_helpers: &std::collections::BTreeMap<Symbol, ClassId>,
     is_public: bool,
     params_specs: &ParamsSpecs,
     assocs: &crate::lower::scope_chain::AssocRegistry,
@@ -4428,6 +4442,7 @@ fn action_to_method(
         a.name.as_str(),
         privs,
         params_privs,
+        json_helpers,
         is_public,
         params_specs,
         assocs,
@@ -4487,6 +4502,8 @@ fn action_to_method(
             Ty::Class { id: spec.class_id.clone(), args: vec![].into() }
         } else if crate::lower::params_permit::filtered_permit_helpers(std::slice::from_ref(a)).contains(&a.name) {
             self::params::params_hash_ty()
+        } else if let Some(ty) = crate::lower::params_permit::permitted_helper_ty(a) {
+            ty
         } else {
             // No recognized permit list: the `_params` suffix is a naming
             // convention, not a contract. A guard filter named
@@ -4500,6 +4517,8 @@ fn action_to_method(
     } else if is_public {
         // Routed actions terminate in render/redirect → Nil.
         Ty::Nil
+    } else if let Some(ty) = crate::lower::params_permit::permitted_helper_ty(a) {
+        ty
     } else {
         // Helper/private methods RETURN VALUES — lobsters'
         // get_from_cache yields the (stories, show_more) pair its
@@ -4588,6 +4607,7 @@ fn synthesize_default_render_method(
     all_controllers: &[Controller],
     privs: &[Action],
     params_privs: &[Action],
+    json_helpers: &std::collections::BTreeMap<Symbol, ClassId>,
     params_specs: &ParamsSpecs,
     assocs: &crate::lower::scope_chain::AssocRegistry,
     json_actions: &crate::det::HashSet<Symbol>,
@@ -4626,6 +4646,7 @@ fn synthesize_default_render_method(
             a.name.as_str(),
             privs,
             params_privs,
+            json_helpers,
             /*is_public=*/ true,
             params_specs,
             assocs,
@@ -4787,6 +4808,7 @@ fn lower_action_body(
     action_name: &str,
     privs: &[Action],
     params_privs: &[Action],
+    json_helpers: &std::collections::BTreeMap<Symbol, ClassId>,
     is_public: bool,
     params_specs: &ParamsSpecs,
     assocs: &crate::lower::scope_chain::AssocRegistry,
@@ -4947,19 +4969,8 @@ fn lower_action_body(
     // are `Send` nodes and pass through untouched.
     let with_response_location = rewrite_response_location_kwarg(&with_render, route_id_segments);
     let with_response_location = inertia::encode_inertia_values(&with_response_location);
-    // `as_json` / `to_json` resolve through the helpers this controller
-    // defines and the inherited ones it does not override: an override
-    // `params_privs` replaced with its parent's helper is not that class.
-    // Nor is a helper a subclass overrides: an inherited action runs this
-    // body with the subclass's helper.
-    // Not `privs` alone: a public method no route reaches is a helper too.
-    let json_privs: Vec<Action> = privs.iter()
-        .chain(controller.actions().filter(|a| !privs.iter().any(|p| p.name == a.name)))
-        .chain(params_privs.iter().filter(|a| !controller.actions().any(|own| own.name == a.name)))
-        .filter(|a| !overridden_below.contains(&a.name))
-        .cloned().collect();
     let with_nested_params = self::params::rewrite_nested_lookups(
-        &with_response_location, params_privs, &json_privs, params_specs,
+        &with_response_location, params_privs, json_helpers, params_specs,
     );
     let with_params = rewrite_params(&with_nested_params, format_breadth.json_any);
     // After bare `params.expect(...)` / `params.require(:r).permit(...)`

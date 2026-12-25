@@ -3177,7 +3177,7 @@ fn emit_library_class_with_nested(
         // were resolved inside the child's enclosing segments, which
         // are the parent's followed by the child's own — the position
         // it is spliced into.
-        let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(kid, app), &rb_path);
+        let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::as_declared(kid, app), &rb_path);
         let lines: Vec<&str> = sidecar.content.lines().collect();
         if let Some(block) = child_block(&lines, depth, kid.name.0.as_str()) {
             sidecar_blocks.push(within_namespaces(block, parent.name.0.as_str(), kid.name.0.as_str(), classes));
@@ -3211,7 +3211,7 @@ fn emit_library_class_with_nested(
     // Only once the `.rb` took the body: a sidecar must describe the
     // file beside it, and a child left out of the one stays out of the
     // other.
-    let mut rbs = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(parent, app), &out_path);
+    let mut rbs = super::rbs::emit_library_class_rbs(&super::rbs::as_declared(parent, app), &out_path);
     let (indent, sidecar_blocks) = if compact_form {
         (String::new(), compact(&raw_sidecar))
     } else {
@@ -14465,7 +14465,7 @@ fn emit_library_class_pair_in(
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
     let rb = emit_library_class_decl_in(lc, app, classes, lowered_models, factories, out_path.clone(), &[], &[]);
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, classes, factories);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::as_declared(lc, app), &out_path, classes, factories);
     vec![rb, rbs]
 }
 
@@ -14498,7 +14498,7 @@ pub(super) fn emit_library_class_pair_with_models(
         synthesized_siblings,
         &[],
     );
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, &app.library_classes, &[]);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::as_declared(lc, app), &out_path, &app.library_classes, &[]);
     vec![rb, rbs]
 }
 
@@ -18997,9 +18997,8 @@ fn require_path_for_body_const(
         // the class its initializer prepends the SSRF guard onto.
         "WebPush" => Some("runtime/web_push".to_string()),
         // `Surfguard` — basecamp/surfguard's address policy, ported into
-        // `runtime/ruby/surfguard.rb`. Anchored for every target: the
-        // gem is a GIT dependency, so no `gem install` and no bare
-        // `require` reaches it on the ruby family either. campfire's
+        // `runtime/ruby/surfguard.rb`, swapped for the gem on the
+        // CRuby/JRuby trees (`project::ruby_family_runtime_files`). campfire's
         // `RestrictedHTTP::PrivateNetworkGuard` is a two-line shim over
         // it, and `Push::Subscription` names `Surfguard::Unresolvable`
         // in a rescue clause — a NameError there took the whole suite
@@ -19561,6 +19560,7 @@ pub(crate) fn apply_boolean_lowering(lcs: &mut [LibraryClass], app: &App) {
 pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
     apply_enum_raw_input_lowering(lcs, app);
     apply_string_keyed_attrs_lowering(lcs, app);
+    apply_datetime_text_cast_lowering(lcs, app);
     apply_dynamic_human_attribute_name(lcs, app);
     for model in &app.models {
         let table = app.schema.tables.get(&model.table.0);
@@ -19574,7 +19574,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     .filter(|c| !c.primary_key && !c.array_stored && !model.enums.contains_key(&c.name))
                     .filter_map(|c| {
                         let cast = match c.col_type {
-                            crate::schema::ColumnType::Integer | crate::schema::ColumnType::BigInt => "cast_integer",
+                            crate::schema::ColumnType::Integer => "cast_integer",
+                            crate::schema::ColumnType::BigInt => "cast_bigint",
                             crate::schema::ColumnType::Float => "cast_float",
                             crate::schema::ColumnType::Decimal { .. } => "cast_decimal",
                             crate::schema::ColumnType::Boolean => "cast_boolean",
@@ -19707,6 +19708,63 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                 widen_cast_writer_signature(m);
             }
         }
+    }
+}
+
+/// Not in the shared lowering: a strict target's writer takes no String. Nor for a `t.time` column, whose String Rails reads on 2000-01-01.
+fn apply_datetime_text_cast_lowering(lcs: &mut [LibraryClass], app: &App) {
+    for model in &app.models {
+        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
+        let columns: BTreeSet<Symbol> = table
+            .columns
+            .iter()
+            .filter(|c| matches!(c.col_type, crate::schema::ColumnType::DateTime) && !c.array)
+            .map(|c| c.name.clone())
+            .collect();
+        if columns.is_empty() {
+            continue;
+        }
+        let Some(lc) = lcs.iter_mut().find(|lc| lc.name == model.name) else { continue };
+        for m in &mut lc.methods {
+            let params = m.name_span.is_synthetic() && matches!(m.params.as_slice(), [p] if p.name.as_str() == "p");
+            cast_datetime_text(&mut m.body, &columns, params);
+        }
+    }
+}
+
+fn cast_datetime_text(e: &mut Expr, columns: &BTreeSet<Symbol>, params: bool) {
+    e.node.for_each_child_mut(&mut |c| cast_datetime_text(c, columns, params));
+    let column = |name: &str| name.strip_suffix("_raw").map(Symbol::from).filter(|c| columns.contains(c));
+    let (column, value) = match &mut *e.node {
+        ExprNode::Assign { target: LValue::Attr { name, .. } | LValue::Ivar { name }, value } => (column(name.as_str()), value),
+        ExprNode::Send { recv: Some(_), method, args, .. } if args.len() == 1 => {
+            (method.as_str().strip_suffix('=').and_then(column), &mut args[0])
+        }
+        _ => return,
+    };
+    let Some(column) = column else { return };
+    if let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *value.node
+        && method.as_str() == "format_db_time"
+        && args.len() == 1
+        && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+    {
+        *method = Symbol::from("cast_db_time");
+        return;
+    }
+    let submitted = |v: &Expr| {
+        matches!(&*v.node, ExprNode::Send { recv: Some(r), method, args, .. }
+            if *method == column && args.is_empty() && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == "p"))
+    };
+    // Not the submitted branch alone: the multiparameter one's text is in `Time.zone` too.
+    if params && (submitted(value) || matches!(&*value.node, ExprNode::If { else_branch, .. } if submitted(else_branch))) {
+        let text = std::mem::replace(value, sp_expr(ExprNode::Lit { value: Literal::Nil }));
+        *value = sp_expr(ExprNode::Send {
+            recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] })),
+            method: Symbol::from("cast_db_time"),
+            args: vec![text],
+            block: None,
+            parenthesized: true,
+        });
     }
 }
 

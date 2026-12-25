@@ -4032,6 +4032,8 @@ end
         super::error_site::note(&err, span.start as usize, span.end as usize);
         record_library_ingest_failure(&mut app, &sources[span.file.0 as usize - 1].path, &err);
     }
+    // Not after the names resolve: an `extend` made here names its module as a written one does.
+    super::singleton_mixins::settle(&mut app);
     super::written_names::resolve(&mut app, &sources, &const_resolver.for_sources(&sources));
     // After the names resolve and before the concern splices copy a module's methods onto its includers: a
     // library body's `Const.class_eval { def … }` defines on `Const` (#2519).

@@ -14,7 +14,7 @@
 //! - `ActiveSupport::TimeZone#local`, `Time#time_zone`, `Date#in_time_zone`.
 //! - `ActionController::Base#url_from` and `ActionDispatch::Request#if_none_match_etags`.
 //! - `ActiveRecord::Relation#unscope(*parts, **kwargs)`, grouped `sum`/`sum_integer`,
-//!   `first_or_create!`, and `find_each(batch_size:)`.
+//!   `first_or_create`, `first_or_create!`, and `find_each(batch_size:)`.
 //! - `Arel::Attribute#sum` (and `.as(...)`).
 //! - `ActiveRecord::Connection#{tables, open_transactions, current_transaction,
 //!   update, insert, foreign_keys, alter_table, add_reference}` and
@@ -126,7 +126,7 @@ raise "block link_to failed: #{link_html}" unless link_html == '<a class="pill" 
 quoted_href = ActionView::ViewHelpers.link_to('/x" onmouseover="alert(1)'.html_safe) { "Open" }
 raise "block link_to left a quote in href: #{quoted_href}" unless quoted_href == '<a href="/x&quot; onmouseover=&quot;alert(1)">Open</a>'
 
-# 5. Relation#unscope, grouped sum / sum_integer, first_or_create!, find_each(batch_size:)
+# 5. Relation#unscope, grouped sum / sum_integer, first_or_create, first_or_create!, find_each(batch_size:)
 a1 = Article.create!(title: "grp-a", body: "body one longer")
 a2 = Article.create!(title: "grp-a", body: "body two longer")
 a3 = Article.create!(title: "grp-b", body: "body three longer")
@@ -152,6 +152,23 @@ bounded_enum = Article.find_each(start: a2.id, finish: a3.id).map(&:id)
 raise "find_each enum bounds failed: #{bounded_enum.inspect}" unless bounded_enum == [a2.id, a3.id]
 block_created = Article.where(title: "grp-d").first_or_create! { |a| a.body = "from block before save" }
 raise "first_or_create! block failed: #{block_created.body.inspect}" unless block_created.body == "from block before save" && block_created.persisted?
+soft = Article.where(title: "grp-e").first_or_create(body: "created body here")
+soft_again = Article.where(title: "grp-e").first_or_create(body: "should not overwrite")
+raise "first_or_create failed" unless soft.persisted? && soft.id == soft_again.id && soft_again.body == "created body here"
+refused = Article.where(title: "grp-f").first_or_create { |a| a.body = "short" }
+raise "first_or_create of a record not valid failed: #{refused.body.inspect}" unless refused.new_record? && refused.body == "short"
+from_block = Article.where(title: "grp-g").first_or_create { |a| a.body = "from block before save" }
+raise "first_or_create block failed: #{from_block.body.inspect}" unless from_block.persisted? && from_block.body == "from block before save"
+renamed = Article.where(title: "grp-h").first_or_create(title: "grp-i", body: "attributes win over the scope")
+raise "first_or_create attributes failed: #{renamed.title.inspect}" unless renamed.title == "grp-i"
+comment = soft.comments.where(commenter: "ann").first_or_create(body: "hi")
+raise "first_or_create on a list failed" unless comment.persisted? && comment.article_id == soft.id
+begin
+  Article.new.comments.where(commenter: "ann").first_or_create(body: "hi")
+  raise "first_or_create on the list of an owner not saved created a comment"
+rescue ActiveRecord::RecordNotSaved
+  nil
+end
 
 # 6. Arel::Attribute#sum
 sum_node = Article.arel_table[:id].sum

@@ -339,14 +339,15 @@ end
     assert!(run.stdout.contains("a parent's own blank? answers"), "{}", run.stdout);
 }
 
-/// An `empty?` the app declares above the model is the app answering too,
-/// because the shared predicate's last arm asks the value for one. Rails
-/// does not: a record's `blank?` is ActiveRecord's `false` whatever
-/// `empty?` says, so a record that calls itself empty, and does not call
-/// itself nil, is present and not blank — which is what the record's nil
-/// test answers and what the shared predicate would not.
+/// An `empty?` the app declares above the model is NOT the app answering
+/// the predicate: a record's `blank?` is ActiveRecord's `false` whatever
+/// `empty?` says, because `ActiveRecord::Core` declares it and a record
+/// never reaches `Object#blank?`. So a record that calls itself empty is
+/// still present and not blank, and the shared predicate answers that
+/// itself — its record arm asks whether the value is a record before it
+/// asks for an `empty?`.
 #[test]
-fn an_empty_of_the_apps_own_above_the_model_is_not_answered_over() {
+fn an_empty_of_the_apps_own_above_the_model_is_not_the_records_answer() {
     const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
 shelf = Shelf.new(article.id)
 raise "an empty? of the app's own" if shelf.nothing_blank? || !shelf.nothing_present?
@@ -484,6 +485,92 @@ fn an_assignment_receiver_of_a_null_objects_record_keeps_its_write() {
 #[test]
 fn an_assignment_receiver_keeps_its_write_in_a_plain_app() {
     let run = assigning_blog("  primary_abstract_class\n").run_ruby(ASSIGNING_SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("the assignment survives the predicate"), "{}", run.stdout);
+}
+
+/// The same `empty?` beside a `nil?`, which is the shape that shows what
+/// the two answers are worth: the record is a null object AND calls itself
+/// empty. Rails answers neither question — `blank?` is ActiveRecord's
+/// `false` — so a nil test of the app's own `nil?` answers the opposite,
+/// and an `empty?` the app declares answers the opposite the other way.
+/// Only a route that knows the value is a record answers with Rails.
+#[test]
+fn a_parent_that_answers_nil_and_empty_is_not_read_through_either() {
+    const SCRIPT: &str = r##"article = Article.create!(title: "First", body: "A body long enough.")
+shelf = Shelf.new(article.id)
+raise "a record that calls itself nil is still a record" if shelf.gone_blank?
+raise "ActiveRecord's own present?" unless shelf.gone_present?
+puts "a null object's record is present"
+"##;
+    let run = emit_and_run::real_blog()
+        .edit(
+            "app/models/application_record.rb",
+            "  primary_abstract_class\n",
+            "  primary_abstract_class\n\n  def nil? = @gone == true\n\n  def empty? = false\n\n  def gone! = @gone = true\n",
+        )
+        .write(
+            "app/models/shelf.rb",
+            r##"class Shelf
+  def initialize(id) = @id = id
+
+  def gone_blank?
+    article = Article.find_by(id: @id)
+    article.gone!
+    article.blank?
+  end
+
+  def gone_present?
+    article = Article.find_by(id: @id)
+    article.gone!
+    article.present?
+  end
+end
+"##,
+        )
+        .run_ruby(SCRIPT);
+    run.assert_passes();
+    assert!(run.stdout.contains("a null object's record is present"), "{}", run.stdout);
+}
+
+/// The write is kept by handing the assignment to the shared predicate,
+/// which only works where an assignment is an expression that carries the
+/// value it writes. Rust answers `()` for one, so
+/// `ActiveSupport::present_pred(self.selected = self.found)` would not
+/// compile; there the fold stands, as it did before, and the write it
+/// drops is reported instead. The controller is the position that proves
+/// it: a plain library class is not emitted to this target at all.
+#[test]
+fn an_assignment_receiver_is_not_handed_to_the_predicate_in_rust() {
+    let (emitted, errors) = emit_and_run::real_blog()
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "class ArticlesController < ApplicationController\n",
+            "class ArticlesController < ApplicationController\n  def picked\n    @found = Article.find(params.expect(:id))\n    render plain: (@selected = @found).present?.to_s\n  end\n\n",
+        )
+        .edit(
+            "config/routes.rb",
+            "Rails.application.routes.draw do\n",
+            "Rails.application.routes.draw do\n  get \"picked/:id\", to: \"articles#picked\"\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.is_empty(), "{errors:?}");
+    let controller =
+        std::fs::read_to_string(emitted.join("src/controllers/articles_controller.rs")).unwrap();
+    assert!(
+        !controller.contains("present_pred(self.selected"),
+        "an assignment is not an expression that carries its value here:\n{controller}"
+    );
+    assert!(controller.contains("fn picked"), "{controller}");
+}
+
+/// The assignment receiver again, under an `empty?` of the app's own: the
+/// write is kept by handing the assignment to the shared predicate, so
+/// that predicate has to answer what ActiveRecord answers, or the write
+/// would be bought with a wrong answer.
+#[test]
+fn an_assignment_receiver_under_an_inherited_empty_still_answers_the_record() {
+    let run = assigning_blog("  primary_abstract_class\n\n  def empty? = true\n").run_ruby(ASSIGNING_SCRIPT);
     run.assert_passes();
     assert!(run.stdout.contains("the assignment survives the predicate"), "{}", run.stdout);
 }
