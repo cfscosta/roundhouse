@@ -850,6 +850,10 @@ module ActiveRecord
       nil
     end
 
+    def self._rh_cow_lazy_dirty?
+      false
+    end
+
     def _clear_lazy_dirty
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
@@ -862,7 +866,9 @@ module ActiveRecord
 
     # Lazy Dirty baseline for records hydrated directly from a DB row: zero
     # Hash/RawBaseline allocation on read-only rows, materialized identically
-    # via `_attributes_snapshot` on first Dirty/save/rollback access.
+    # via `_attributes_snapshot` on first Dirty/save/rollback/mutation access.
+    # Copy-on-first-write models set `@__rh_raw_row = true` without retaining
+    # the SQLite row Array and snapshot `self` before the first attribute write.
     def _dirty_baseline
       base = @__last_saved_attributes
       return base unless base.nil?
@@ -871,7 +877,9 @@ module ActiveRecord
       cols = @__rh_raw_cols
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
-      @__last_saved_attributes = if cols
+      @__last_saved_attributes = if raw.equal?(true)
+        respond_to?(:_rh_cow_dirty_baseline) ? _rh_cow_dirty_baseline : _attributes_snapshot
+      elsif cols
         self.class._rh_snapshot_from_selected_row(cols, raw)
       else
         self.class._rh_snapshot_from_row(raw)
@@ -1042,6 +1050,7 @@ module ActiveRecord
         inst_name = :"__rh_sel_hyd_#{id}"
         batch_name = :"__rh_sel_batch_#{id}"
         lazy_dirty = respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+        cow_dirty = lazy_dirty && respond_to?(:_rh_cow_lazy_dirty?) && _rh_cow_lazy_dirty?
         after_init = respond_to?(:_rh_hydrate_after_initialize?) && _rh_hydrate_after_initialize?
 
         lines = +"def #{inst_name}(raw, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
@@ -1093,7 +1102,9 @@ module ActiveRecord
           end
         end
         lines << "  if track_dirty\n"
-        if lazy_dirty
+        if cow_dirty
+          lines << "    @__rh_raw_row = true\n"
+        elsif lazy_dirty
           lines << "    @__rh_raw_row = raw\n"
           lines << "    @__rh_raw_cols = cols\n"
         else
@@ -1190,7 +1201,9 @@ module ActiveRecord
         end
       end
       if track_dirty
-        if respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+        if respond_to?(:_rh_cow_lazy_dirty?) && _rh_cow_lazy_dirty?
+          rec.instance_variable_set(:@__rh_raw_row, true)
+        elsif respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
           rec.instance_variable_set(:@__rh_raw_row, raw)
           rec.instance_variable_set(:@__rh_raw_cols, cols)
         else

@@ -50,14 +50,25 @@ pub(super) fn apply(
     let direct_hydration = models_eligible_for_direct_hydration(lcs, library, keeps_defaults_hard);
     let lazy_dirty = models_eligible_for_lazy_dirty(lcs, library);
     let custom_instantiate = models_with_custom_instantiate(lcs, library);
+    let cow_eligible_ivars = models_eligible_for_cow_lazy_dirty(
+        lcs,
+        library,
+        &direct_hydration,
+        &lazy_dirty,
+        keeps_defaults,
+        &builds_its_table,
+        &custom_instantiate,
+    );
     for lc in lcs.iter_mut() {
         let keeps_the_row = builds_its_table.contains(&lc.name);
         let needs_runtime_guard = keeps_defaults.contains(&lc.name);
+        let cow_ivars = cow_eligible_ivars.get(&lc.name);
         let direct_plan = if direct_hydration.contains(&lc.name) {
             build_direct_hydration_plan(
                 lc,
                 keeps_the_row,
                 lazy_dirty.contains(&lc.name),
+                cow_ivars.is_some(),
                 !custom_instantiate.contains(&lc.name),
                 needs_runtime_guard,
             )
@@ -97,6 +108,9 @@ pub(super) fn apply(
         install_index_ivar_table(lc);
         compact_mass_attribute_writer(lc);
         dedup_update_methods(lc);
+        if let Some(ivars) = cow_ivars {
+            instrument_cow_lazy_dirty_writers(lc, ivars);
+        }
         // Narrow unloaded-column guards and short-circuit nil temporal readers
         // AFTER `install_index_ivar_table` inspects the original `[]` arms.
         for method in &mut lc.methods {
@@ -738,6 +752,7 @@ struct DirectHydrationPlan {
     has_after_initialize: bool,
     keeps_the_row: bool,
     lazy_dirty: bool,
+    cow_lazy_dirty: bool,
     needs_runtime_guard: bool,
     bypassed_writers: Vec<Symbol>,
     specs: Option<Vec<(Symbol, &'static str, String)>>,
@@ -1228,10 +1243,311 @@ fn extract_schema_columns(lc: &LibraryClass) -> Option<Vec<Symbol>> {
     Some(cols)
 }
 
+fn collect_read_ivars(expr: &Expr, out: &mut HashSet<Symbol>) {
+    if let ExprNode::Ivar { name } = &*expr.node {
+        let s = name.as_str();
+        if !s.starts_with("__") {
+            out.insert(name.clone());
+        }
+    }
+    expr.node.for_each_child(&mut |child| collect_read_ivars(child, out));
+}
+
+fn lvalue_writes_any_ivar(target: &LValue, ivars: &HashSet<Symbol>) -> bool {
+    match target {
+        LValue::Ivar { name } => ivars.contains(name),
+        LValue::Attr { recv, .. } => expr_writes_any_ivar(recv, ivars),
+        LValue::Index { recv, index } => expr_writes_any_ivar(recv, ivars) || expr_writes_any_ivar(index, ivars),
+        LValue::Var { .. } | LValue::Const { .. } => false,
+    }
+}
+
+fn expr_writes_any_ivar(expr: &Expr, ivars: &HashSet<Symbol>) -> bool {
+    let mut writes = match &*expr.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+            lvalue_writes_any_ivar(target, ivars)
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            targets.iter().any(|t| lvalue_writes_any_ivar(t, ivars))
+        }
+        _ => false,
+    };
+    if writes {
+        return true;
+    }
+    expr.node.for_each_child(&mut |child| {
+        if !writes {
+            writes = expr_writes_any_ivar(child, ivars);
+        }
+    });
+    writes
+}
+
+fn expr_calls_dynamic_ivar_write(expr: &Expr) -> bool {
+    let mut found = matches!(
+        &*expr.node,
+        ExprNode::Send { method, .. }
+            if matches!(method.as_str(), "instance_variable_set" | "remove_instance_variable")
+    );
+    if found {
+        return true;
+    }
+    expr.node.for_each_child(&mut |child| {
+        if !found {
+            found = expr_calls_dynamic_ivar_write(child);
+        }
+    });
+    found
+}
+
+fn is_ancestor_of(
+    by_name: &HashMap<ClassId, Vec<&LibraryClass>>,
+    candidate_ancestor: &ClassId,
+    class_id: &ClassId,
+) -> bool {
+    let mut cur = parent_of_in(by_name, class_id);
+    for _ in 0..32 {
+        let Some(id) = cur else { break };
+        if &id == candidate_ancestor {
+            return true;
+        }
+        cur = parent_of_in(by_name, &id);
+    }
+    false
+}
+
+/// Models eligible for copy-on-first-write lazy Dirty (`@__rh_raw_row = true`),
+/// avoiding retaining the hydrated SQLite row Array on read-only records.
+/// A model qualifies when:
+/// - it is eligible for direct hydration and lazy Dirty,
+/// - all hydrated columns are `DirectIvar` writes (no `ArrayRaw` mutable Array slots
+///   or custom `SetterCall`s), and
+/// - no non-synthetic method (nor any ancestor, reachable module, or subclass method)
+///   directly writes any baseline column ivar or invokes `instance_variable_set`.
+fn models_eligible_for_cow_lazy_dirty(
+    lcs: &[LibraryClass],
+    library: &[LibraryClass],
+    direct_hydration: &HashSet<ClassId>,
+    lazy_dirty: &HashSet<ClassId>,
+    keeps_defaults: &HashSet<ClassId>,
+    builds_its_table: &HashSet<ClassId>,
+    custom_instantiate: &HashSet<ClassId>,
+) -> HashMap<ClassId, HashSet<Symbol>> {
+    let by_name = build_class_index(lcs, library);
+    let mut eligible: HashMap<ClassId, HashSet<Symbol>> = HashMap::default();
+    for lc in lcs {
+        if lc.is_module || !direct_hydration.contains(&lc.name) || !lazy_dirty.contains(&lc.name) {
+            continue;
+        }
+        let Some(plan) = build_direct_hydration_plan(
+            lc,
+            builds_its_table.contains(&lc.name),
+            true,
+            false,
+            !custom_instantiate.contains(&lc.name),
+            keeps_defaults.contains(&lc.name),
+        ) else {
+            continue;
+        };
+        if !plan.columns.iter().all(|c| matches!(c.write, ColumnWrite::DirectIvar(_))) {
+            continue;
+        }
+        let mut baseline_ivars: HashSet<Symbol> = HashSet::default();
+        for col in &plan.columns {
+            if let ColumnWrite::DirectIvar(iv) = &col.write {
+                baseline_ivars.insert(iv.clone());
+            }
+        }
+        for m in &lc.methods {
+            if m.receiver == MethodReceiver::Instance
+                && m.name_span.is_synthetic()
+                && matches!(m.name.as_str(), "_attributes_snapshot" | "attributes")
+            {
+                collect_read_ivars(&m.body, &mut baseline_ivars);
+            }
+        }
+        if baseline_ivars.is_empty() {
+            continue;
+        }
+        let Some(mods) = collect_reachable_modules(&lc.name, &by_name) else {
+            continue;
+        };
+        let mut related: Vec<&LibraryClass> = Vec::new();
+        related.push(lc);
+        let mut above = parent_of_in(&by_name, &lc.name);
+        for _ in 0..32 {
+            let Some(id) = above else { break };
+            if let Some(defs) = by_name.get(&id) {
+                related.extend(defs.iter().copied());
+            }
+            above = parent_of_in(&by_name, &id);
+        }
+        related.extend(mods);
+        for other in lcs.iter().chain(library) {
+            if !other.is_module && other.name != lc.name && is_ancestor_of(&by_name, &lc.name, &other.name) {
+                related.push(other);
+            }
+        }
+        let mut blocked = false;
+        for rel in related {
+            if rel.unknown_calls.iter().any(|u| {
+                unknown_call_mentions(u, "instance_variable_set")
+                    || unknown_call_mentions(u, "remove_instance_variable")
+            }) {
+                blocked = true;
+                break;
+            }
+            for m in &rel.methods {
+                let own_synthetic_inst = rel.name == lc.name
+                    && m.receiver == MethodReceiver::Instance
+                    && m.name_span.is_synthetic();
+                if own_synthetic_inst {
+                    continue;
+                }
+                if expr_writes_any_ivar(&m.body, &baseline_ivars) || expr_calls_dynamic_ivar_write(&m.body) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked {
+                break;
+            }
+        }
+        if !blocked {
+            eligible.insert(lc.name.clone(), baseline_ivars);
+        }
+    }
+    eligible
+}
+
+fn is_cow_lifecycle_method(name: &str) -> bool {
+    matches!(
+        name,
+        "initialize"
+            | "_hydrate_from_row_cols"
+            | "_hydrate_from_row"
+            | "_note_hydrated"
+            | "_note_hydrated_as_built"
+            | "_note_reloaded"
+            | "_clear_lazy_dirty"
+            | "reload"
+            | "initialize_dup"
+            | "_clear_for_dup"
+            | "_clear_key_for_dup"
+            | "_detach_for_dup"
+            | "_restore_attribute_and_unloaded"
+    )
+}
+
+fn expr_calls_method(expr: &Expr, target_name: &str) -> bool {
+    let mut found = matches!(
+        &*expr.node,
+        ExprNode::Send { method, .. } if method.as_str() == target_name
+    );
+    if found {
+        return true;
+    }
+    expr.node.for_each_child(&mut |child| {
+        if !found {
+            found = expr_calls_method(child, target_name);
+        }
+    });
+    found
+}
+
+fn strip_settle_held_columns(expr: &Expr) -> Expr {
+    match &*expr.node {
+        ExprNode::Seq { exprs } => {
+            let filtered: Vec<Expr> = exprs
+                .iter()
+                .filter(|e| {
+                    !matches!(
+                        &*e.node,
+                        ExprNode::Send { method, args, block: None, .. }
+                            if method.as_str() == "_settle_held_columns" && args.is_empty()
+                    )
+                })
+                .map(strip_settle_held_columns)
+                .collect();
+            if filtered.len() == 1 {
+                filtered.into_iter().next().unwrap()
+            } else {
+                Expr::new(expr.span, ExprNode::Seq { exprs: filtered })
+            }
+        }
+        ExprNode::If { cond, then_branch, else_branch } => Expr::new(
+            expr.span,
+            ExprNode::If {
+                cond: cond.clone(),
+                then_branch: strip_settle_held_columns(then_branch),
+                else_branch: strip_settle_held_columns(else_branch),
+            },
+        ),
+        ExprNode::Super { .. } => Expr::new(
+            expr.span,
+            ExprNode::Send {
+                recv: None,
+                method: Symbol::from("_attributes_snapshot"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        ),
+        _ => expr.clone(),
+    }
+}
+
+/// Prepend `_dirty_baseline if @__rh_raw_row.equal?(true)` to every synthetic
+/// instance method on `lc` that writes a baseline column ivar (setters, `[]=`,
+/// `belongs_to` writers, `_settle_held_columns`, etc.) or calls `_note_loaded`,
+/// so `@__rh_raw_row = true` snapshots original hydrated values before the first
+/// mutation. When `_attributes_snapshot` (or `attributes`) settles held JSON
+/// columns, also synthesize `_rh_cow_dirty_baseline` without `_settle_held_columns`
+/// so in-place JSON mutations are not prematurely folded into the baseline.
+fn instrument_cow_lazy_dirty_writers(lc: &mut LibraryClass, baseline_ivars: &HashSet<Symbol>) {
+    let guard_src = "def _g\n  _dirty_baseline if @__rh_raw_row.equal?(true)\nend\n";
+    let guard = crate::runtime_src::parse_methods(guard_src)
+        .expect("record_reads: cow dirty guard parses")
+        .remove(0)
+        .body;
+    for m in &mut lc.methods {
+        if m.receiver != MethodReceiver::Instance
+            || !m.name_span.is_synthetic()
+            || is_cow_lifecycle_method(m.name.as_str())
+        {
+            continue;
+        }
+        if expr_writes_any_ivar(&m.body, baseline_ivars) || expr_calls_method(&m.body, "_note_loaded") {
+            let span = m.body.span;
+            let orig = std::mem::replace(&mut m.body, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
+            m.body = Expr::new(span, ExprNode::Seq { exprs: vec![guard.clone(), orig] });
+        }
+    }
+    let snap_src = lc
+        .methods
+        .iter()
+        .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_attributes_snapshot" && m.name_span.is_synthetic())
+        .or_else(|| {
+            lc.methods
+                .iter()
+                .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes" && m.name_span.is_synthetic())
+        });
+    if let Some(snap_m) = snap_src
+        && expr_calls_method(&snap_m.body, "_settle_held_columns")
+    {
+        let mut baseline_m = snap_m.clone();
+        baseline_m.name = Symbol::from("_rh_cow_dirty_baseline");
+        baseline_m.name_span = Span::synthetic();
+        baseline_m.body = strip_settle_held_columns(&snap_m.body);
+        lc.methods.push(baseline_m);
+    }
+}
+
 fn build_direct_hydration_plan(
     lc: &LibraryClass,
     keeps_the_row: bool,
     lazy_dirty: bool,
+    cow_lazy_dirty: bool,
     allow_specs: bool,
     needs_runtime_guard: bool,
 ) -> Option<DirectHydrationPlan> {
@@ -1373,6 +1689,7 @@ fn build_direct_hydration_plan(
         has_after_initialize,
         keeps_the_row,
         lazy_dirty,
+        cow_lazy_dirty: lazy_dirty && cow_lazy_dirty,
         needs_runtime_guard,
         bypassed_writers,
         specs,
@@ -1404,7 +1721,9 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
 
     // 2. Instance method: `_hydrate_from_row(row)`
     let mut row_src = String::from("def _hydrate_from_row(row)\n  _hydrate_from_row_cols(row)\n");
-    if plan.lazy_dirty {
+    if plan.cow_lazy_dirty {
+        row_src.push_str("  @__rh_raw_row = true\n");
+    } else if plan.lazy_dirty {
         row_src.push_str("  @__rh_raw_row = row\n");
     } else if plan.keeps_the_row {
         row_src.push_str("  _note_hydrated_as_built()\n");
@@ -1454,6 +1773,11 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
         cls_src.push_str(&format!(
             "def self._rh_hydrate_after_initialize?\n  {}\nend\n",
             if plan.has_after_initialize { "true" } else { "false" }
+        ));
+    }
+    if plan.cow_lazy_dirty {
+        cls_src.push_str(&format!(
+            "def self._rh_cow_lazy_dirty?\n  equal?({owner_path})\nend\n"
         ));
     }
     if plan.needs_runtime_guard {
