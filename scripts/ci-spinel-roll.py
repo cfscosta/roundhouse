@@ -131,9 +131,13 @@ def said_by(log, kind, name, revision=None):
     return ""
 
 
+COMPARED = 200
+
+
 def plain(line):
     # Not every word with a slash in it: `GET /users/1/edit` and `GET /users/2/edit` are two failures, and only a file's directory is the run's own.
-    return re.sub(r"\S*/(?=[\w.+-]+:\d+)", "", line)
+    # Not to the end either: a quote is cut at 300 characters with its directory still in it, so two runs keep different lengths of one long sentence.
+    return re.sub(r"\S*/(?=[\w.+-]+:\d+)", "", line)[:COMPARED]
 
 
 def both_said(candidate, baseline):
@@ -372,11 +376,14 @@ def next_starts(state, result):
                 unknown[key] = state["unknown"].get(key, state["whole"])
     if gap:
         # Not dropped: a shard without a result names none of its tests, and theirs would start again from a wider range.
+        # Not one this roll named either: a test it found recovered, or failing on both revisions, was decided.
+        named = {item["key"] for item in items}
         for key, kept in state["starts"].items():
-            starts.setdefault(key, kept)
+            if key not in named:
+                starts[key] = kept
         for key, good in state["unknown"].items():
-            if key not in starts:
-                unknown.setdefault(key, good)
+            if key not in named:
+                unknown[key] = good
     return {"pin": state["pin"], "whole": state["whole"] if gap else candidate, "unknown": unknown, "starts": starts}
 
 

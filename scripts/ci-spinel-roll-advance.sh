@@ -11,15 +11,25 @@ mkdir -p "$(dirname "$report")"
 [ -s "$report" ] || printf '## Spinel roll: blocked\n\nCandidate `%s`, pinned `%s`. The run ended before its Spinel lanes were compared.\n' "$CANDIDATE" "$BASELINE" > "$report"
 
 # Not the first one alone: one opened by hand, or by two rolls that each found none, would stay open after the pin moved.
-issues=$(gh issue list --state open --search "\"$title\" in:title" --limit 100 --json number,title \
-  --jq ".[] | select(.title == \"$title\") | .number" | sort -n)
+if ! issues=$(gh issue list --state open --search "\"$title\" in:title" --limit 100 --json number,title \
+  --jq ".[] | select(.title == \"$title\") | .number" | sort -n); then
+  # Not fatal in a dry run: it writes nothing, and only the roll that writes needs the issue.
+  [ "${WRITE:-false}" != true ] || exit 1
+  echo "::warning::the open issues were not listed: where each failure starts is counted from the pin"
+  issues=
+fi
 issue=$(printf '%s\n' "$issues" | head -n 1)
 
 if [ "${ADVANCE:-}" != true ]; then
   # Not from the pin each time: the range grows with every roll that holds, and the issue's last body knows the roll that first saw each failure.
   previous=spinel-roll-verdict/previous.md
   : > "$previous"
-  [ -z "$issue" ] || gh issue view "$issue" --json body --jq .body > "$previous" || : > "$previous"
+  if [ -n "$issue" ] && ! gh issue view "$issue" --json body --jq .body > "$previous"; then
+    # Not read as an issue with nothing kept: the ranges would start over from the pin, and the edit below would write that over what the issue holds.
+    echo "::error::issue #$issue was not read: it is left as it is, with the ranges it keeps"
+    [ "${WRITE:-false}" != true ] || exit 1
+    : > "$previous"
+  fi
   python3 "$here/ci-spinel-roll.py" starts --verdict spinel-roll-verdict/verdict.json --previous "$previous" --baseline "$BASELINE" >> "$report" \
     || echo "::warning::where each failure starts was not written"
 fi

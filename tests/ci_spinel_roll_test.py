@@ -500,7 +500,8 @@ class Advance(unittest.TestCase):
             # Not the real client: what it reads is answered from files as `--jq` would print it, and every other call is only recorded.
             executable(
                 directory / "bin/gh",
-                f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *) cat "{directory}/issues" ;; esac\n'
+                f'#!/bin/sh\nif [ "$1 $2" = "$GH_FAILS" ]; then exit 1; fi\n'
+                f'if [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *) cat "{directory}/issues" ;; esac\n'
                 f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
                 f'elif [ "$1" = api ]; then cat "{directory}/commits"\n'
                 f'else echo "$@" >> "{directory}/gh.log"; fi\n',
@@ -627,6 +628,22 @@ class Advance(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertNotIn("Where each failure starts", (Path(directory) / "work/spinel-roll-verdict/report.md").read_text())
 
+    def test_an_issue_that_cannot_be_read_is_not_written_over(self):
+        items = [{"key": "toolchain:x", "heading": "regressions", "line": ""}]
+        with tempfile.TemporaryDirectory() as directory:
+            # The ranges the issue keeps would start over from the pin, so the roll stops before its edit.
+            done, calls, _, _ = self.roll(directory, issues=[3133], items=items, GH_FAILS="issue view")
+            self.assertEqual((done.returncode, calls), (1, []), done.stderr)
+            self.assertIn("::error::issue #3133 was not read", done.stdout)
+            done, calls, _, _ = self.roll(directory, issues=[3133], items=items, GH_FAILS="issue list")
+            self.assertEqual((done.returncode, calls), (1, []), done.stderr)
+            # A dry run writes nothing, so it still says what it found.
+            for fails in ("issue view", "issue list"):
+                done, calls, _, _ = self.roll(directory, issues=[3133], items=items, GH_FAILS=fails, WRITE="false")
+                self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+                self.assertIn("dry run", done.stdout)
+                self.assertIn("### Where each failure starts", (Path(directory) / "work/spinel-roll-verdict/report.md").read_text())
+
     def test_a_pin_moved_during_the_roll_is_left_with_its_issues(self):
         with tempfile.TemporaryDirectory() as directory:
             done, calls, pin, log = self.roll(directory, issues=[3006], pinned="c" * 40, ADVANCE="true")
@@ -684,6 +701,13 @@ class Starts(unittest.TestCase):
         self.assertEqual((gap["starts"], gap["whole"]), (state["starts"], self.B))
         late = self.after(gap, "d" * 40, ("toolchain:x", "regressions", ""), ("toolchain:z", "regressions", ""))
         self.assertEqual(late["starts"]["toolchain:z"][0]["good"], self.B)
+        # What the roll with a shard missing did decide is not kept: the test passed when run again, or fails on the pin too.
+        for heading in ("recovered", "shared"):
+            named = roll.next_starts(
+                state,
+                {"candidate": self.C, "items": [{"key": "shard:toolchain-2", "heading": "undetermined", "gap": True}, {"key": "toolchain:x", "heading": heading, "line": ""}]},
+            )
+            self.assertEqual(named["starts"], {})
 
     def test_the_starts_of_another_pin_are_not_read(self):
         state = self.after(self.fresh(), self.A, ("campfire", "regressions", "spinel: h.rb:32: --rbs seed --> contradicted"))
@@ -768,6 +792,10 @@ class Campfire(unittest.TestCase):
             # A path that is the program's own word, not a file's directory, still tells two failures apart.
             self.assertEqual(roll.both_said("FAIL S#c: GET /users/1/edit returned 500", "FAIL S#c: GET /users/2/edit returned 500")[1], True)
             self.assertEqual(roll.both_said("/tmp/a/set.rb:637: error: x", "/home/b/set.rb:637: error: x")[1], False)
+            # One long sentence under two directories is cut at two places, and is still one sentence.
+            long = "set.rb:637: error: " + "a general Array is passed " * 20
+            self.assertEqual(roll.both_said(("spinel-dist/" + long)[:300], ("spinel-dist-baseline/" + long)[:300])[1], False)
+            self.assertEqual(roll.both_said(("spinel-dist/" + long)[:300], ("spinel-dist-baseline/" + long.replace("Array", "Hash"))[:300])[1], True)
             write_work(Path(directory))
             self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=self.REFUSAL)
             result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
