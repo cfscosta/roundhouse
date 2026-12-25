@@ -696,9 +696,27 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
 
     bad_ref_proxy = ActiveRecord::MigrationProxy.new("AddInvalidOwnerReferenceMigration", 20260103000003, nil)
     bad_ref_proxy.define_singleton_method(:migration) { AddInvalidOwnerReferenceMigration.new }
-    assert_raises(StandardError) { pool.migration_context.send(:run_one, bad_ref_proxy, :up) }
-    refute_includes conn.column_names(:ref_items), "broken_owner_id"
-    refute_includes pool.migration_context.get_all_versions, 20260103000003
+    pool.migration_context.send(:run_one, bad_ref_proxy, :up)
+    assert_equal [[1, 999]], conn.select_rows("SELECT id, broken_owner_id FROM ref_items")
+    assert_includes pool.migration_context.get_all_versions, 20260103000003
+    assert_raises(StandardError) { conn.execute("INSERT INTO ref_items (id, owner_id) VALUES (2, 12345)") }
+
+    # Rows that already point at no owner, in a transaction and out of one.
+    [true, false].each do |in_transaction|
+      conn.execute("DROP TABLE IF EXISTS old_refs")
+      conn.execute("CREATE TABLE old_refs (id INTEGER PRIMARY KEY, first_owner_id INTEGER REFERENCES owners(id))")
+      conn.execute("PRAGMA foreign_keys = OFF")
+      conn.execute("INSERT INTO old_refs (id, first_owner_id) VALUES (1, 404)")
+      conn.execute("PRAGMA foreign_keys = ON")
+      if in_transaction
+        ActiveRecord::Base.transaction { conn.add_reference(:old_refs, :owner, foreign_key: true, default: 7) }
+      else
+        conn.add_reference(:old_refs, :owner, foreign_key: true, default: 7)
+      end
+      assert_equal [[1, 404, 7]], conn.select_rows("SELECT id, first_owner_id, owner_id FROM old_refs")
+      assert_equal [[1, 0]], conn.select_rows("SELECT (SELECT foreign_keys FROM pragma_foreign_keys), (SELECT defer_foreign_keys FROM pragma_defer_foreign_keys)")
+      assert_raises(StandardError) { conn.execute("INSERT INTO old_refs (id, owner_id) VALUES (2, 12345)") }
+    end
 
     conn.execute("UPDATE ref_items SET backup_owner_id = NULL")
     conn.execute("DELETE FROM owners WHERE id = 7")
