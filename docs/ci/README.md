@@ -246,7 +246,13 @@ closes it, and its commit message records the compile work on both revisions.
 
 The roll does not judge the Campfire Spinel lanes, `spinel-smoke` or
 `sidekiq-live`, so a roll can turn those red. It does not search the range
-for the commit either: the issue names the range and the tests.
+for the commit either, but it keeps the range short. From the pin to the
+candidate grows with every roll that holds, so under "Where each failure
+starts" the issue names, for each failure, the candidate of the roll that
+first saw it and of the roll before, with the Spinel commits between the
+two. A sentence that changes later gets a range of its own. The issue's
+body carries this from one roll to the next (its last line, a comment), so
+closing the issue by hand starts the ranges again from the pin.
 
 A PR that needs a newer Spinel edits `.github/spinel-revision` itself and
 takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that

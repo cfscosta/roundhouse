@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -141,12 +142,12 @@ def both_said(candidate, baseline):
 
 
 def shard_verdict(directory, kind, shard, logs=None):
-    found = {key: [] for key in HEADINGS}
-    found["changed"] = []
+    found = {key: [] for key in (*HEADINGS, "changed", "items")}
     label = f"{kind} shard {shard}"
     summary_path = Path(directory) / f"{kind}-{shard}.json"
     if not summary_path.is_file():
         found["undetermined"].append(f"{label}: no result (the shard did not reach its second run)")
+        found["items"].append({"key": f"shard:{kind}-{shard}", "heading": "undetermined", "gap": True})
         return found
     summary = json.loads(summary_path.read_text())
     candidate, baseline = (
@@ -156,8 +157,10 @@ def shard_verdict(directory, kind, shard, logs=None):
         key, note = judge(name in summary["failed"], candidate.get(name), baseline.get(name))
         # Not the name alone: what the compiler refused is what says whether the change is Spinel's to make or this repository's.
         log = Path(logs) / f"{kind}-{shard}.log" if logs else None
+        line = ""
         if key == "regressions" and note == "failed" and log and (quoted := said_by(log, kind, name, "candidate")):
-            note = quoted
+            note = line = quoted
+        found["items"].append({"key": f"{kind}:{name}", "heading": key, "line": line})
         if key == "shared" and log:
             note, changed = both_said(said_by(log, kind, name, "candidate"), said_by(log, kind, name, "baseline"))
             if changed:
@@ -165,6 +168,7 @@ def shard_verdict(directory, kind, shard, logs=None):
         found[key].append(f"`{name}` ({label})" + (f": {note}" if note else ""))
     for name in summary["unchecked"]:
         found["undetermined"].append(f"`{name}` ({label}): not run again, more than {MAX_SUSPECTS} failed in this shard")
+        found["items"].append({"key": f"{kind}:{name}", "heading": "undetermined", "line": ""})
     return found
 
 
@@ -281,21 +285,25 @@ def campfire_judged(directory):
 
 
 def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=None):
-    found = {key: [] for key in (*HEADINGS, "changed")}
+    found = {key: [] for key in (*HEADINGS, "changed", "items")}
     key, note, work_line = work_verdict(directory)
     if key:
         found[key].append(note)
+        found["items"].append({"key": "work", "heading": key, "line": ""})
     # Not in every verdict: a roll before this job existed, and the tests of the rest, have no Campfire build to read.
     if campfire:
         key, note, changed = campfire_judged(directory)
         if key:
             found[key].append(note)
+            stopped = "stopped at the build's limit" in note
+            found["items"].append({"key": "campfire", "heading": key, "line": "" if key != "regressions" or stopped else note.removeprefix("Campfire's build: ")})
         if changed:
             found["changed"].append(note)
     for lane, result in lanes:
         if result != "success":
             # Not a regression: these lanes have no run on the pinned revision to be compared with.
             found["undetermined"].append(f"{lane}: {result or 'no result'}")
+            found["items"].append({"key": f"lane:{lane}", "heading": "undetermined", "gap": True})
     for kind, shard in shards:
         for key, items in shard_verdict(directory, kind, shard, logs).items():
             found[key].extend(items)
@@ -311,6 +319,96 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
         if found[key]:
             lines += ["", f"### {heading}", "", *(f"- {item}" for item in found[key])]
     return {"advance": advance, "candidate": candidate, "baseline": baseline, "work": work_line, **found}, "\n".join(lines) + "\n"
+
+
+STARTS = re.compile(r"<!-- spinel-roll-starts: (.*?) -->", re.S)
+KEPT_STARTS = 3
+# Not every commit of every range: an issue's body ends at 65,536 characters, and the state the next roll reads is its last line.
+SHOWN_COMMITS = 150
+LISTED_RANGES = 3
+
+
+def read_starts(body, baseline):
+    found = STARTS.search(body or "")
+    try:
+        state = json.loads(found[1]) if found else {}
+    except ValueError:
+        state = {}
+    # Not the starts kept under another pin: each range in them lies between two of that pin's rolls.
+    if not isinstance(state, dict) or state.get("pin") != baseline:
+        state = {}
+    return {"pin": baseline, "whole": state.get("whole") or baseline, "unknown": state.get("unknown") or {}, "starts": state.get("starts") or {}}
+
+
+def next_starts(state, result):
+    candidate, items = result["candidate"], result.get("items", [])
+    gap = any(item.get("gap") for item in items)
+    starts, unknown = {}, {}
+    for item in items:
+        key = item["key"]
+        if item.get("gap"):
+            continue
+        if item["heading"] == "regressions":
+            kept, line = [dict(entry) for entry in state["starts"].get(key, [])], item.get("line", "")
+            if not kept:
+                # Not from the pin: the roll before this one ran the test on its candidate and did not hold it.
+                kept = [{"good": state["unknown"].get(key, state["whole"]), "bad": candidate, "line": line, "seen": candidate}]
+            elif line and kept[-1]["line"] and re.sub(r"\S*/", "", line) != re.sub(r"\S*/", "", kept[-1]["line"]):
+                # Not the first range again: a new sentence is a second stop, and it began after the roll that last quoted the old one.
+                kept.append({"good": kept[-1]["seen"], "bad": candidate, "line": line, "seen": candidate})
+                kept = kept[:1] + kept[1:][1 - KEPT_STARTS :]
+            elif line or not kept[-1]["line"]:
+                kept[-1].update(line=kept[-1]["line"] or line, seen=candidate)
+            starts[key] = kept
+        elif item["heading"] == "undetermined":
+            if key in state["starts"]:
+                starts[key] = state["starts"][key]
+            else:
+                unknown[key] = state["unknown"].get(key, state["whole"])
+    if gap:
+        # Not dropped: a shard without a result names none of its tests, and theirs would start again from a wider range.
+        for key, kept in state["starts"].items():
+            starts.setdefault(key, kept)
+        for key, good in state["unknown"].items():
+            if key not in starts:
+                unknown.setdefault(key, good)
+    return {"pin": state["pin"], "whole": state["whole"] if gap else candidate, "unknown": unknown, "starts": starts}
+
+
+def spinel_commits(good, bad):
+    # Not the merges: "Merge branch 'x'" names a branch, and the commits under it say what changed.
+    query = '.commits[] | select((.parents | length) == 1) | "\\(.sha[0:10]) \\(.commit.message | split("\\n")[0])"'
+    try:
+        done = subprocess.run(
+            ["gh", "api", f"repos/matz/spinel/compare/{good}...{bad}?per_page=100", "--paginate", "--jq", query],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [line for line in done.stdout.splitlines() if line.strip()] if done.returncode == 0 else None
+
+
+def starts_report(state, commits=spinel_commits):
+    groups = {}
+    for key, kept in state["starts"].items():
+        kind, _, name = key.partition(":")
+        label = {"campfire": "Campfire's build", "work": "compile work on real-blog"}.get(key) or f"`{name}` ({kind})"
+        for entry in kept:
+            groups.setdefault((entry["good"], entry["bad"]), []).append(label + (f": {entry['line']}" if entry["line"] else ""))
+    lines = []
+    if groups:
+        lines += ["", "### Where each failure starts", "", "The roll that first saw it, and the roll before: the commit is among those between the two."]
+    for nth, ((good, bad), labels) in enumerate(groups.items()):
+        lines += ["", f"#### `{good[:10]}...{bad[:10]}` ([compare](https://github.com/matz/spinel/compare/{good}...{bad}))", ""]
+        lines += [f"- {label}" for label in labels]
+        listed = commits(good, bad) if nth < LISTED_RANGES else None
+        if listed:
+            more = [f"- and {len(listed) - SHOWN_COMMITS} more"] if len(listed) > SHOWN_COMMITS else []
+            shown = [f"- `{sha}` {subject}" for sha, _, subject in (line.partition(" ") for line in listed[:SHOWN_COMMITS])]
+            lines += ["", f"<details><summary>{len(listed)} commits</summary>", "", *shown, *more, "", "</details>"]
+    # Not a file of the run: the next roll is another run, and the issue is what it can read.
+    kept = json.dumps(state, separators=(",", ":")).replace("-->", "--\\u003e")
+    return "\n".join([*lines, "", f"<!-- spinel-roll-starts: {kept} -->", ""])
 
 
 def changed_report(result, run):
@@ -354,6 +452,10 @@ def main():
     wor.add_argument("--out", required=True)
     cam = sub.add_parser("campfire")
     cam.add_argument("--dir", required=True)
+    sta = sub.add_parser("starts")
+    sta.add_argument("--verdict", required=True)
+    sta.add_argument("--previous", required=True)
+    sta.add_argument("--baseline", required=True)
     cha = sub.add_parser("changed")
     cha.add_argument("--verdict", required=True)
     cha.add_argument("--run", required=True)
@@ -387,6 +489,12 @@ def main():
         Path(args.out).write_text(json.dumps(counted))
         for revision in REVISIONS:
             print(f"{revision}: {counted[revision]['units']} units")
+        return 0
+    if args.command == "starts":
+        previous, path = Path(args.previous), Path(args.verdict)
+        state = read_starts(previous.read_text() if previous.is_file() else "", args.baseline)
+        # Not started over: a run that ended before its lanes were compared has nothing to add, and the next roll still needs what was kept.
+        sys.stdout.write(starts_report(next_starts(state, json.loads(path.read_text())) if path.is_file() else state))
         return 0
     if args.command == "changed":
         path = Path(args.verdict)

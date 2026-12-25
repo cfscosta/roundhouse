@@ -9,6 +9,20 @@ report=spinel-roll-verdict/report.md
 mkdir -p "$(dirname "$report")"
 # shellcheck disable=SC2016
 [ -s "$report" ] || printf '## Spinel roll: blocked\n\nCandidate `%s`, pinned `%s`. The run ended before its Spinel lanes were compared.\n' "$CANDIDATE" "$BASELINE" > "$report"
+
+# Not the first one alone: one opened by hand, or by two rolls that each found none, would stay open after the pin moved.
+issues=$(gh issue list --state open --search "\"$title\" in:title" --limit 100 --json number,title \
+  --jq ".[] | select(.title == \"$title\") | .number" | sort -n)
+issue=$(printf '%s\n' "$issues" | head -n 1)
+
+if [ "${ADVANCE:-}" != true ]; then
+  # Not from the pin each time: the range grows with every roll that holds, and the issue's last body knows the roll that first saw each failure.
+  previous=spinel-roll-verdict/previous.md
+  : > "$previous"
+  [ -z "$issue" ] || gh issue view "$issue" --json body --jq .body > "$previous" || : > "$previous"
+  python3 "$here/ci-spinel-roll.py" starts --verdict spinel-roll-verdict/verdict.json --previous "$previous" --baseline "$BASELINE" >> "$report" \
+    || echo "::warning::where each failure starts was not written"
+fi
 printf '\n[The run](%s)\n' "$RUN_URL" >> "$report"
 cat "$report" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
@@ -17,11 +31,6 @@ if [ "${WRITE:-false}" != true ]; then
   echo "dry run: the pin and the issue are left as they are"
   exit 0
 fi
-
-# Not the first one alone: one opened by hand, or by two rolls that each found none, would stay open after the pin moved.
-issues=$(gh issue list --state open --search "\"$title\" in:title" --limit 100 --json number,title \
-  --jq ".[] | select(.title == \"$title\") | .number" | sort -n)
-issue=$(printf '%s\n' "$issues" | head -n 1)
 
 if [ "${ADVANCE:-}" != true ]; then
   # Not a comment each time: a roll every three hours would bury the latest answer.
