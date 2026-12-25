@@ -18,7 +18,7 @@ ActiveRecord.default_timezone = :utc
 ActiveRecord::Schema.verbose = false
 ActiveRecord::Schema.define do
   create_table(:articles) { |t| t.string :title; t.text :body; t.timestamps }
-  create_table(:comments) { |t| t.integer :article_id; t.string :commenter; t.text :body; t.time :starts_at; t.timestamps }
+  create_table(:comments) { |t| t.integer :article_id; t.string :commenter; t.text :body; t.time :starts_at; t.date :due_on; t.timestamps }
 end
 class Article < ActiveRecord::Base
   has_many :comments
@@ -28,7 +28,7 @@ class Comment < ActiveRecord::Base
   belongs_to :article
 end
 article = Article.create!(title: "T", body: "B")
-article.comments.create!(commenter: "ann", body: "C <1>", starts_at: "2000-01-01 09:15:00")
+article.comments.create!(commenter: "ann", body: "C <1>", starts_at: "2000-01-01 09:15:00", due_on: "2020-02-03")
 article.comments.create!(commenter: "bo", body: "D", starts_at: "2000-01-01 21:05:00")
 Dir.mktmpdir do |root|
   Dir.mkdir(File.join(root, "articles"))

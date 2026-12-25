@@ -3377,23 +3377,31 @@ fn hands_to_render(body: &Expr, param: &str) -> bool {
 pub(super) const BUILDER_NAME_MARK: &str = "rhbuildermark[name]";
 pub(super) const BUILDER_ID_MARK: &str = "rhbuildermark_name";
 
-/// `value` for `mark` in every string under `e`: `escaped` in one that writes markup, where it stands in an attribute.
+/// `value` for `mark` in every string under `e`: `escaped` in one that writes markup, or is written into one.
 pub(super) fn mark_text(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr) {
-    e.node.for_each_child_mut(&mut |c| mark_text(c, mark, value, escaped));
+    mark_text_in(e, mark, value, escaped, false);
+}
+
+fn mark_text_in(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr, inside: bool) {
+    let markup = match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => inside || value.contains("=\""),
+        ExprNode::StringInterp { parts } => {
+            inside || parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains("=\"")))
+        }
+        // The value of one of these is the value of what is in it; a call takes its arguments as they are.
+        ExprNode::If { .. } | ExprNode::BoolOp { .. } | ExprNode::Seq { .. } => inside,
+        _ => false,
+    };
+    e.node.for_each_child_mut(&mut |c| mark_text_in(c, mark, value, escaped, markup));
     // A rich text editor's `dom_id` suffix, which is a Symbol.
     if let ExprNode::Lit { value: Literal::Sym { value: name } } = &*e.node
         && name.as_str().contains(mark)
     {
         let mut text = Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: name.as_str().to_string() } });
-        mark_text(&mut text, mark, value, escaped);
+        mark_text_in(&mut text, mark, value, escaped, false);
         *e = send(Some(text), "to_sym", Vec::new(), None, false);
         return;
     }
-    let markup = match &*e.node {
-        ExprNode::Lit { value: Literal::Str { value } } => value.contains("=\""),
-        ExprNode::StringInterp { parts } => parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains("=\""))),
-        _ => return,
-    };
     let index = if markup { escaped } else { value };
     let split = |text: &str| -> Vec<InterpPart> {
         let mut parts = Vec::new();

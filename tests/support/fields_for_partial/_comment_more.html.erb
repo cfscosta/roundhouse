@@ -6,3 +6,9 @@
 <%= fields.number_field :article_id, min: 1 %>
 <%= fields.time_select :starts_at %>
 <%= fields.select :commenter, [["Ann", "ann"]], {}, multiple: true %>
+<%= fields.email_field :commenter %><%= fields.url_field :commenter %><%= fields.password_field :commenter %>
+<%= fields.search_field :commenter %><%= fields.telephone_field :commenter %><%= fields.range_field :article_id, max: 9 %>
+<%= fields.file_field :body, multiple: true %><%= fields.file_field :body %>
+<%= fields.date_field :due_on %>
+<%= fields.collection_select :commenter, [fields.object], :commenter, :commenter %>
+<%= fields.label :body do %><em>x</em><% end %>

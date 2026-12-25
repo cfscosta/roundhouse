@@ -5,7 +5,7 @@ use super::emit_and_run::{Overlay, real_blog};
 
 pub fn app() -> Overlay {
     real_blog()
-        .edit("db/schema.rb", "    t.string \"commenter\"\n", "    t.string \"commenter\"\n    t.time \"starts_at\"\n")
+        .edit("db/schema.rb", "    t.string \"commenter\"\n", "    t.string \"commenter\"\n    t.time \"starts_at\"\n    t.date \"due_on\"\n")
         .edit("app/models/article.rb", "  has_many :comments, dependent: :destroy\n", "  has_many :comments, dependent: :destroy\n  accepts_nested_attributes_for :comments\n")
         .write("app/views/articles/_form.html.erb", include_str!("fields_for_partial/_form.html.erb"))
         .write("app/views/articles/_comment_fields.html.erb", include_str!("fields_for_partial/_comment_fields.html.erb"))
@@ -17,7 +17,7 @@ pub fn script() -> String {
     format!(
         r##"EXPECTED = {:?}
 a = Article.create!(title: "T", body: "A body long enough for validation.")
-Comment.create!(article_id: a.id, commenter: "ann", body: "C <1>", starts_at: "2000-01-01 09:15:00")
+Comment.create!(article_id: a.id, commenter: "ann", body: "C <1>", starts_at: "2000-01-01 09:15:00", due_on: "2020-02-03")
 Comment.create!(article_id: a.id, commenter: "bo", body: "D", starts_at: "2000-01-01 21:05:00")
 io = +""
 Views::Articles.form_into(io, Article.find(a.id), nil, nil)
@@ -26,9 +26,8 @@ got = io.split("</form>").first(3).map {{ |form| form[form.index("<label")..-1] 
 got = got.gsub("</option><option", "</option>\n<option")
 # `multiple` stands last in a select here, and first in Rails'.
 got = got.gsub(/<select ([^>]*) multiple="multiple">/, "<select multiple=\"multiple\" \\1>")
-got.lines.zip(EXPECTED.lines).each_with_index do |(line, want), i|
-  raise "line #{{i + 1}}:\n#{{line}}want:\n#{{want}}" unless line == want
-end
+apart = got.lines.zip(EXPECTED.lines).each_with_index.reject {{ |(line, want), _| line == want }}
+raise apart.first(12).map {{ |(line, want), i| "line #{{i + 1}}:\n#{{line}}want:\n#{{want}}" }}.join unless apart.empty?
 raise "length #{{got.length}}, want #{{EXPECTED.length}}" unless got == EXPECTED
 puts "fields_for partial passed"
 "##,
