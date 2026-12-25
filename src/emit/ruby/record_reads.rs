@@ -775,7 +775,7 @@ fn models_eligible_for_direct_hydration(
     eligible
 }
 
-fn models_with_custom_instantiate(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
+pub(super) fn models_with_custom_instantiate(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
     let by_name = build_class_index(lcs, library);
     let mut custom = HashSet::default();
     let has_custom = |c: &LibraryClass| {

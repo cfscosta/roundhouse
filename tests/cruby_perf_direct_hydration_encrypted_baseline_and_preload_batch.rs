@@ -269,6 +269,21 @@ class DirectHydrationPreloadBatchTest < ActiveSupport::TestCase
       assert_same held_node, l_fresh[0].from_node
       assert_equal "N2", l_fresh[0].to_node.title
       assert_equal "ParentB", l_fresh[0].to_node.parent.name
+
+      # Branch-scoped nested specs: only from_node's parent loads :items, while
+      # to_node's distinct parent does NOT load unrequested :items (and Parent
+      # query is still merged into 1 query across both branches).
+      links_split = Link.where(id: links[0].id).includes(
+        from_node: { parent: :items },
+        to_node: :parent
+      ).to_a
+      assert links_split[0].from_node.parent.items_loaded?, "from_node parent should have items loaded"
+      refute links_split[0].to_node.parent.items_loaded?, "to_node parent must not preload unrequested items"
+
+      # Failed decryption in RawBaseline(:decrypt_json) returns raw ciphertext directly without JSON parsing
+      raw_env = '{"p":"invalid","h":{"iv":"AAAA","at":"BBBB"}}'
+      bad_json_baseline = RoundhouseJsonColumn.raw_encrypted_json_baseline(raw_env, false, false, :load)
+      assert_equal raw_env, bad_json_baseline.decode
     ensure
       ActiveSupport::Notifications.unsubscribe(sub)
       ActiveRecord::Encryption.define_singleton_method(:decrypt_column, orig_decrypt)

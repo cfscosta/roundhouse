@@ -1426,26 +1426,57 @@ module ActiveRecord
       until frontier.empty?
         by_model = {}
         frontier.each do |entry|
-          (by_model[entry[0]] ||= []) << entry
+          recs = entry[1]
+          next if recs.nil? || recs.empty?
+          root_cls = entry[0]
+          homogeneous = true
+          i = 0
+          n = recs.length
+          while i < n
+            unless recs[i].instance_of?(root_cls)
+              homogeneous = false
+              break
+            end
+            i += 1
+          end
+          if homogeneous
+            (by_model[root_cls] ||= []) << entry
+          else
+            recs.group_by(&:class).each do |cls, grp|
+              (by_model[cls] ||= []) << [cls, grp, entry[2]]
+            end
+          end
         end
         next_frontier = []
         by_model.each do |model, entries|
-          targets = model.respond_to?(:_rh_preload_targets) ? model._rh_preload_targets : nil
+          targets = if model.respond_to?(:_rh_preload_targets) &&
+                       model.method(:_rh_preload_targets).owner == model.singleton_class
+            model._rh_preload_targets
+          end
           if targets.nil?
             entries.each do |entry|
               model.preload_associations(entry[1], entry[2]) if model.respond_to?(:preload_associations)
             end
             next
           end
-          bt_groups = model.respond_to?(:_rh_preload_bt_groups) ? model._rh_preload_bt_groups : nil
+          bt_groups = if model.respond_to?(:_rh_preload_bt_groups) &&
+                         model.method(:_rh_preload_bt_groups).owner == model.singleton_class
+            model._rh_preload_bt_groups
+          end
           assoc_owners = {}
           assoc_seen = {}
-          assoc_nested = {}
+          assoc_nested_branches = {}
           eager_calls = []
           entries.each do |entry|
             recs = entry[1]
             next if recs.nil? || recs.empty?
-            collect_specs(recs, entry[2], assoc_owners, assoc_seen, assoc_nested, eager_calls)
+            collect_specs(recs, entry[2], assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+          end
+
+          # Apply eager filters before ordinary batches so filtered caches are
+          # retained and reused when collecting nested targets below.
+          eager_calls.each do |call|
+            model._eager_dispatch(call[2], call[0], call[1]) if model.respond_to?(:_eager_dispatch)
           end
 
           # Execute multi-association belongs_to groups sharing identical owners in one SQL query.
@@ -1477,12 +1508,9 @@ module ActiveRecord
                 model.public_send(group_method, owners, group_syms)
                 group_syms.each do |sym|
                   consumed[sym] = true
-                  nested = assoc_nested[sym]
-                  next if nested.nil? || nested.empty?
-                  target_cls = targets[sym]
-                  next if target_cls.nil?
-                  loaded_targets = collect_loaded_belongs_to(owners, sym)
-                  next_frontier << [target_cls, loaded_targets, nested] unless loaded_targets.empty?
+                  branches = assoc_nested_branches[sym]
+                  next if branches.nil? || branches.empty?
+                  enqueue_nested_branches(next_frontier, targets[sym], sym, owners, nil, branches)
                 end
               end
             end
@@ -1490,26 +1518,21 @@ module ActiveRecord
 
           assoc_owners.each do |sym, owners|
             next if consumed[sym]
-            nested = assoc_nested[sym]
+            branches = assoc_nested_branches[sym]
             batch_method = :"_preload_batch_#{sym}"
             if targets.key?(sym) && model.respond_to?(batch_method)
               loaded = model.public_send(batch_method, owners)
-              next if nested.nil? || nested.empty? || loaded.nil? || loaded.empty?
-              target_cls = targets[sym]
-              if target_cls
-                next_frontier << [target_cls, loaded, nested]
+              next if branches.nil? || branches.empty?
+              enqueue_nested_branches(next_frontier, targets[sym], sym, owners, loaded, branches)
+            elsif model.respond_to?(:_preload_dispatch)
+              if branches.nil? || branches.empty?
+                model._preload_dispatch(owners, sym, nil)
               else
-                loaded.group_by(&:class).each do |cls, grp|
-                  next_frontier << [cls, grp, nested] if cls.respond_to?(:preload_associations)
+                branches.each do |branch|
+                  model._preload_dispatch(branch[0], sym, branch[1])
                 end
               end
-            elsif model.respond_to?(:_preload_dispatch)
-              model._preload_dispatch(owners, sym, nested.nil? || nested.empty? ? nil : nested)
             end
-          end
-
-          eager_calls.each do |call|
-            model._eager_dispatch(call[2], call[0], call[1]) if model.respond_to?(:_eager_dispatch)
           end
         end
         frontier = next_frontier
@@ -1517,7 +1540,39 @@ module ActiveRecord
       nil
     end
 
-    def self.collect_specs(recs, specs, assoc_owners, assoc_seen, assoc_nested, eager_calls)
+    def self.enqueue_nested_branches(next_frontier, target_cls, sym, all_owners, batch_loaded, branches)
+      if branches.length == 1 && !batch_loaded.nil? && same_owner_list?(branches[0][0], all_owners)
+        return if batch_loaded.empty?
+        push_frontier_targets(next_frontier, target_cls, batch_loaded, branches[0][1])
+        return
+      end
+      branches.each do |branch|
+        branch_owners = branch[0]
+        branch_nested = branch[1]
+        next if branch_nested.nil? || branch_nested.empty?
+        branch_targets = if !batch_loaded.nil? && same_owner_list?(branch_owners, all_owners)
+          batch_loaded
+        else
+          collect_loaded_targets(branch_owners, sym)
+        end
+        next if branch_targets.empty?
+        push_frontier_targets(next_frontier, target_cls, branch_targets, branch_nested)
+      end
+    end
+    private_class_method :enqueue_nested_branches
+
+    def self.push_frontier_targets(next_frontier, target_cls, targets_list, nested_specs)
+      if target_cls
+        next_frontier << [target_cls, targets_list, nested_specs]
+      else
+        targets_list.group_by(&:class).each do |cls, grp|
+          next_frontier << [cls, grp, nested_specs] if cls.respond_to?(:preload_associations)
+        end
+      end
+    end
+    private_class_method :push_frontier_targets
+
+    def self.collect_specs(recs, specs, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
       specs.each do |spec|
         if spec.is_a?(Hash)
           spec.each do |name, nested|
@@ -1525,20 +1580,20 @@ module ActiveRecord
             if nested.is_a?(ActiveRecord::EagerFilter)
               eager_calls << [sym, nested, recs]
             else
-              add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested)
+              add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
             end
           end
         elsif spec.is_a?(Array)
-          collect_specs(recs, spec, assoc_owners, assoc_seen, assoc_nested, eager_calls)
+          collect_specs(recs, spec, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
         elsif !spec.nil?
           sym = spec.is_a?(Symbol) ? spec : spec.to_sym
-          add_assoc_branch(sym, recs, nil, assoc_owners, assoc_seen, assoc_nested)
+          add_assoc_branch(sym, recs, nil, assoc_owners, assoc_seen, assoc_nested_branches)
         end
       end
     end
     private_class_method :collect_specs
 
-    def self.add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested)
+    def self.add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
       owners = assoc_owners[sym]
       if owners.nil?
         seen = {}
@@ -1563,11 +1618,13 @@ module ActiveRecord
         end
       end
       unless nested.nil?
-        list = (assoc_nested[sym] ||= [])
-        if nested.is_a?(Array)
-          list.concat(nested)
+        branches = (assoc_nested_branches[sym] ||= [])
+        nested_list = nested.is_a?(Array) ? nested : [nested]
+        existing = branches.find { |b| same_owner_list?(b[0], recs) }
+        if existing
+          existing[1].concat(nested_list)
         else
-          list << nested
+          branches << [recs, nested_list.dup]
         end
       end
     end
@@ -1586,7 +1643,7 @@ module ActiveRecord
     end
     private_class_method :same_owner_list?
 
-    def self.collect_loaded_belongs_to(owners, sym)
+    def self.collect_loaded_targets(owners, sym)
       cache_ivar = :"@#{sym}_cache"
       loaded_m = :"#{sym}_loaded?"
       seen = {}
@@ -1598,15 +1655,33 @@ module ActiveRecord
           r.public_send(sym)
         end
         next if t.nil?
-        oid = t.object_id
-        unless seen.key?(oid)
-          seen[oid] = true
-          out << t
+        items = if t.is_a?(Array)
+          t
+        elsif defined?(ActiveRecord::Relation) && t.is_a?(ActiveRecord::Relation)
+          t.loaded? ? t.records : t.to_a
+        else
+          nil
+        end
+        if items
+          items.each do |item|
+            next if item.nil?
+            oid = item.object_id
+            unless seen.key?(oid)
+              seen[oid] = true
+              out << item
+            end
+          end
+        else
+          oid = t.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            out << t
+          end
         end
       end
       out
     end
-    private_class_method :collect_loaded_belongs_to
+    private_class_method :collect_loaded_targets
   end
 
   module Associations

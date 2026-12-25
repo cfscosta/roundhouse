@@ -2474,7 +2474,8 @@ module ActiveRecord
           return true unless instance_method(:mark_persisted!).owner == ActiveRecord::Base
           return true unless instance_method(:_note_hydrated).owner == ActiveRecord::Base
           @__rh_dh_synth_writers.each do |pair|
-            return true unless instance_method(pair[0]) == pair[1]
+            m = instance_method(pair[0])
+            return true unless m == pair[1] && m.owner.equal?(self)
           end
         end
         false
@@ -2902,7 +2903,7 @@ module RoundhouseJsonColumn
         plain = begin
           ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
         rescue ActiveRecord::Encryption::Errors::Base
-          @raw
+          return @raw
         end
         case @json_mode
         when :load
