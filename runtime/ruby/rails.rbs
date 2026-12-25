@@ -100,6 +100,7 @@ module Rails
   class Application
     def session_cookie_key: () -> String
     def eager_load: () -> bool
+    def null_cache_store?: () -> bool
     def propshaft_asset_path: (String source) -> String
     def forgery_protection_verification_strategy: () -> String
     def public_file_server_headers: () -> Hash[String, String]

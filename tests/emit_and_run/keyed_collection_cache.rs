@@ -14,6 +14,7 @@ use super::emit_and_run;
 
 fn overlay() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",

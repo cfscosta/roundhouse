@@ -18,6 +18,12 @@ fn nested_multi_write_destructures_each_group_natively() {
 
 #[test]
 #[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn null_store_disables_typed_cache_reads_natively() {
+    contract::disabled_cache_store().run_spinel(contract::DISABLED_CACHE).assert_passes();
+}
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
 fn data_define_block_methods_belong_to_the_data_class_natively() {
     let source = contract::DATA_BLOCK_METHODS
         .source

@@ -117,6 +117,7 @@ Rails.secret_key_base = LocalSecret.resolve(ENV["SECRET_KEY_BASE"])
 # stub reopen when the source app has none); loads right after the
 # runtime shim it reopens.
 require_relative "config/application"
+Rails.configure_cache_store
 # The app's config.time_zone becomes the runtime's default zone before
 # anything renders. Rails presents every AR temporal value in that zone
 # REGARDLESS of the host's — `parse_db_time` hydrates the stored UTC

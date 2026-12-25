@@ -81,11 +81,22 @@ fn eager_load(value: &Node<'_>, src: &str) -> Result<String, String> {
 /// it is set). Rails' own default, left unset, is false.
 const EAGER_LOAD: Setting = Setting { section: "", key: "eager_load", method: "eager_load", default: "false", read: eager_load };
 
+fn null_cache_store(value: &Node<'_>, _src: &str) -> Result<String, String> {
+    let disabled = value.as_symbol_node().is_some_and(|symbol| symbol.unescaped() == b"null_store");
+    Ok(disabled.to_string())
+}
+
+/// Honor an explicit disabled store. Other configurations retain the
+/// adapter the emitted target already selected.
+const NULL_CACHE_STORE: Setting = Setting {
+    section: "", key: "cache_store", method: "null_cache_store?", default: "false", read: null_cache_store,
+};
+
 /// Ruby source for the reopen's overrides, one method per setting the app
 /// assigns anywhere; None when it assigns neither.
 pub(super) fn synthesize<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> IngestResult<Option<String>> {
     let mut src = String::new();
-    for setting in [&PERFORM_CACHING, &PAGE_CACHE_DIRECTORY, &EAGER_LOAD] {
+    for setting in [&PERFORM_CACHING, &PAGE_CACHE_DIRECTORY, &EAGER_LOAD, &NULL_CACHE_STORE] {
         if let Some(method) = synthesize_setting(vfs, dir, setting)? {
             src.push_str(&method);
         }

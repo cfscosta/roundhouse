@@ -216,6 +216,7 @@ puts "cruby_wave8_ok"
 #[test]
 fn cruby_concern_super_form_with_blank_object_and_runtime_parity() {
     let run = emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .write("app/controllers/concerns/trace_super.rb", CONCERN_TRACE)
         .edit(
             "app/controllers/application_controller.rb",

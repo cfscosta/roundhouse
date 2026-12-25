@@ -1672,6 +1672,7 @@ raise "cache hit" unless Article.cached_label("second") == "first"
 puts "nullable sites passed"
 "#;
     let run = guarded_column_app()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit(
             "app/models/article.rb",
             "  def self.confident\n",
@@ -11107,6 +11108,7 @@ puts "ok"
 /// Overlay for the `cached: true` collection-cache gate probes.
 fn cached_collection_probe() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",
@@ -19216,6 +19218,7 @@ raise "the change outlived the save: #{doc.attachment_changes.inspect}" unless d
 #[test]
 fn rails_test_environment_tokens_cache_events_and_clock() {
     emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit("app/views/articles/_article.html.erb", "<div id=\"<%= dom_id(article) %>\"", "<% cache article do %>\n<div id=\"<%= dom_id(article) %>\"")
         .edit("app/views/articles/_article.html.erb", "  </div>\n</div>\n", "  </div>\n</div>\n<% end %>\n")
         .write(

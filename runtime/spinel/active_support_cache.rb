@@ -381,6 +381,16 @@ module ActiveSupport
     # the block, and they do not write it. A subclass of `Rails::Cache`,
     # so it can stand in for `Rails.cache`.
     class NullStore < Rails::Cache
+      # The sharded implementations on Rails::Cache bypass read and
+      # write. Each typed operation here starts from an empty store.
+      def write_if_absent_str(key, value, ttl)
+        true
+      end
+
+      def increment_str(key, amount, ttl)
+        amount
+      end
+
       def delete_matched(matcher, options = nil)
         nil
       end
@@ -398,7 +408,16 @@ module ActiveSupport
       end
 
       def fetch(name, options = nil)
-        yield
+        if block_given?
+          yield(name)
+        else
+          fetch_without_block(options)
+        end
+      end
+
+      def fetch_without_block(options)
+        raise ArgumentError, "fetch with force: true requires a block" if options && options[:force]
+        nil
       end
 
       def delete(name, options = nil)
@@ -425,5 +444,13 @@ module ActiveSupport
         yield
       end
     end
+  end
+end
+
+# Both Ruby-family boot paths call this once application configuration
+# is available. Leave each target's normal store lazy unless disabled.
+module Rails
+  def self.configure_cache_store
+    @cache_store = ActiveSupport::Cache::NullStore.new if application.null_cache_store?
   end
 end

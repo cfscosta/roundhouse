@@ -612,6 +612,10 @@ module Rails
       false
     end
 
+    def null_cache_store?
+      false
+    end
+
     def propshaft_asset_path(source)
       "/assets/#{source}"
     end

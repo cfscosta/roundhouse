@@ -41,10 +41,9 @@ pub fn apply_rails_cache_lowering(app: &mut App) {
 /// Is `Rails.cache` the app's own store? Then `fetch_str` (a method of
 /// the runtime's store only) would be undefined on it: the pass stands
 /// down and `fetch` runs as written. Only an emitted `Rails.cache =`
-/// assignment rebinds it (a test swapping in a double): no target
-/// installs `config.cache_store`, so whatever an app configures there,
-/// `Rails.cache` stays the runtime's store, and standing down for it
-/// would only turn its caching off. The assignment is the app's own
+/// assignment can install a non-runtime store (a test swapping in a
+/// double). The Ruby-family `config.cache_store = :null_store` also
+/// implements the typed protocol. The assignment is the app's own
 /// store when it names an `ActiveSupport::Cache::*` class the app
 /// defines, or any value other than a Rails store class
 /// (`Rails.cache = MyStore.new`).
