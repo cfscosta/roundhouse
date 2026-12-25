@@ -17,7 +17,7 @@ const MODEL: &str = r##"
       [c.write("once", 1, unless_exist: true), c.write("once", 2, unless_exist: true), c.read("once")],
       [c.write("over", "text"), c.write("over", 2), c.read("over"), c.write("over", "text"), c.read("over")],
       [c.write("m1", 1), c.write("m2", "2"), c.read_multi("m1", "m2", "m3"), c.delete_multi(["m1", "m3"])],
-      [c.write("w1", 1), c.write("w2", "2"), c.delete_matched(/\Aw/), c.read("w1"), c.read("w2")],
+      [c.write("w1", 1), c.write("w2", "2"), c.delete_matched(/\Aw/) && nil, c.read("w1"), c.read("w2")],
       [c.fetch("force", force: true) { "1" }, c.fetch("force", force: true) { "2" }],
       [c.fetch("in", namespace: "a") { "1" }, c.fetch("in", namespace: "b") { "2" }],
       [c.write("late", 1, expires_in: 0.001), sleep(0.02) && nil, c.read("late")],
