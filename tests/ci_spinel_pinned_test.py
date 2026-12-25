@@ -1,0 +1,205 @@
+"""What Full validation's Spinel lanes fail on the pinned Spinel, and the issue that says so, without GitHub or a compiler."""
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).parents[1]
+spec = importlib.util.spec_from_file_location("ci_spinel_pinned", ROOT / "scripts/ci-spinel-pinned.py")
+pinned = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pinned)
+
+PIN, A, B, C = "9" * 40, "a" * 40, "b" * 40, "c" * 40
+AASM = "aasm::fires_natively"
+LOG = f"""thread '{AASM}' (7) panicked at tests/spinel_toolchain/aasm.rs:25:5:
+spinel: runtime/tep/app.rb:122: warning: uninitialized constant Main
+spinel: runtime/i18n_locale.rb:417: a general Array is passed to `decode_opaque_map`'s parameter `cursor`
+test {AASM} ... FAILED
+"""
+
+
+def shard(directory, kind, number, records):
+    path = Path(directory) / f"spinel-timings-{kind}-{number}"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / f"{kind}-{number}.jsonl").write_text(
+        "".join(json.dumps({"kind": kind, "name": name, "seconds": 1, "ok": ok, **more}) + "\n" for name, ok, more in records)
+    )
+
+
+def executable(path, text):
+    path = Path(path)
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+class State(unittest.TestCase):
+    def ran(self, *records, kind="toolchain", number=0):
+        with tempfile.TemporaryDirectory() as directory:
+            shard(directory, kind, number, [(name, ok, more) for name, ok, *rest in records for more in [rest[0] if rest else {}]])
+            return pinned.read_run(directory)
+
+    def fresh(self):
+        return pinned.read_state("")
+
+    def test_a_failure_starts_after_the_run_before_this_one(self):
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False), ("other", True)), B, PIN, before=A)
+        self.assertEqual(state["since"], {f"toolchain:{AASM}": {"good": A, "bad": B, "line": ""}})
+        self.assertEqual((state["head"], state["pin"]), (B, PIN))
+        # The range does not grow with the runs that follow, and a second failure starts after the run the issue remembers.
+        state = pinned.next_state(state, self.ran((AASM, False), ("other", False)), C, PIN, before="unused")
+        self.assertEqual((state["since"][f"toolchain:{AASM}"]["good"], state["since"][f"toolchain:{AASM}"]["bad"]), (A, B))
+        self.assertEqual(state["since"]["toolchain:other"], {"good": B, "bad": C, "line": ""})
+        # What passes again is forgotten.
+        state = pinned.next_state(state, self.ran((AASM, True), ("other", False)), "d" * 40, PIN)
+        self.assertEqual(list(state["since"]), ["toolchain:other"])
+
+    def test_a_test_the_run_did_not_decide_is_kept(self):
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False), ("slow", False)), B, PIN, before=A)
+        # Stopped at the limit, or in a shard that left no record: neither has passed.
+        later = pinned.next_state(state, self.ran((AASM, False, {"timed_out": True}), ("other", True)), C, PIN)
+        self.assertEqual(later["since"], state["since"])
+        # A test only the limit ever stopped is not a failure.
+        self.assertEqual(pinned.next_state(self.fresh(), self.ran(("slow", False, {"timed_out": True})), B, PIN)["since"], {})
+        # A run with no record at all leaves everything as it was.
+        self.assertEqual(pinned.next_state(state, {}, C, PIN), state)
+
+    def test_a_pin_that_moved_in_the_range_is_said(self):
+        state = pinned.next_state(self.fresh(), self.ran(("other", True)), A, "8" * 40)
+        state = pinned.next_state(state, self.ran((AASM, False)), B, PIN)
+        self.assertEqual(state["since"][f"toolchain:{AASM}"]["pin_moved"], ["8" * 40, PIN])
+        text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: None)
+        self.assertIn(f"The pin moved in this range, from `{'8' * 12}` to `{PIN[:12]}`", text)
+        # A failure that came with the pin unmoved says nothing of it, also after the pin moves later.
+        state = pinned.next_state(pinned.next_state(self.fresh(), self.ran((AASM, False)), A, PIN), self.ran((AASM, False)), B, "7" * 40)
+        self.assertNotIn("pin_moved", state["since"][f"toolchain:{AASM}"])
+
+    def test_the_log_gives_what_the_compiler_said_and_the_issue_carries_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "toolchain-0.log").write_text(LOG)
+            state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=A, logs=directory)
+            line = "spinel: runtime/i18n_locale.rb:417: a general Array is passed to `decode_opaque_map`'s parameter `cursor`"
+            self.assertEqual(state["since"][f"toolchain:{AASM}"]["line"], line)
+            text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: ["a7c855e0a7 Merge pull request #3169 from x/y: Support Turbo"])
+            self.assertIn(f"### Since `{A[:10]}...{B[:10]}`", text)
+            self.assertIn(f"- `{AASM}` (toolchain): {line}", text)
+            self.assertIn("<details><summary>1 merged pull requests</summary>", text)
+            self.assertIn("- `a7c855e0a7` Merge pull request #3169 from x/y: Support Turbo", text)
+            self.assertEqual(pinned.read_state(text), state)
+            # A later run without the log keeps the sentence the issue had.
+            later = pinned.next_state(pinned.read_state(text), self.ran((AASM, False)), C, PIN)
+            self.assertEqual(later["since"][f"toolchain:{AASM}"]["line"], line)
+
+    def test_a_failure_with_no_run_before_it_names_the_run_that_saw_it(self):
+        state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN)
+        text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: self.fail("no range to list"))
+        self.assertIn(f"### First seen at `{B[:10]}`", text)
+        self.assertEqual(pinned.read_state("<!-- spinel-pinned: {not json -->"), self.fresh())
+
+    def test_a_test_that_passed_in_another_shard_passed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shard(directory, "toolchain", 0, [(AASM, False, {}), ("early", True, {})])
+            shard(directory, "toolchain", 1, [(AASM, True, {}), ("early", False, {})])
+            shard(directory, "framework", 0, [("suite", False, {})])
+            (Path(directory) / "unit-build-timings-1").mkdir()
+            ran = pinned.read_run(directory)
+            self.assertEqual(
+                {key: test["outcome"] for key, test in ran.items()},
+                {f"toolchain:{AASM}": "pass", "toolchain:early": "pass", "framework:suite": "fail"},
+            )
+            self.assertEqual(ran["framework:suite"]["shard"], "0")
+
+
+class Issue(unittest.TestCase):
+    def run_job(self, directory, records, issues=(), body="", **env):
+        directory = Path(directory)
+        work = directory / "work"
+        if not work.exists():
+            (work / ".github").mkdir(parents=True)
+            (work / ".github/spinel-revision").write_text(PIN + "\n")
+            (directory / "bin").mkdir()
+            # Not the real clients: what they read is answered from files as `--jq` would print it, and every other call is only recorded.
+            executable(
+                directory / "bin/gh",
+                f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then cat "{directory}/issues"\n'
+                f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
+                f'elif [ "$1" = api ]; then case "$*" in *workflows/full-ci.yml*) echo "{A}" ;; */jobs*) echo "101 toolchain-0" ;; *) cat "{directory}/merges" ;; esac\n'
+                f'else echo "$@" >> "{directory}/gh.log"; fi\n',
+            )
+            executable(directory / "bin/curl", f'#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\ncp "{directory}/shard.log" "$2"\n')
+            (directory / "shard.log").write_text(LOG)
+            (directory / "merges").write_text("a7c855e0a7 Merge pull request #3169 from x/y: Support Turbo\n")
+        timings = work / "spinel-timings"
+        if timings.exists():
+            subprocess.run(["rm", "-rf", str(timings)], check=True)
+        if records is not None:
+            shard(timings, "toolchain", 0, [(name, ok, {}) for name, ok in records])
+        (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
+        (directory / "body").write_text(body)
+        (directory / "gh.log").write_text("")
+        done = subprocess.run(
+            ["bash", str(ROOT / "scripts/ci-spinel-pinned.sh")],
+            cwd=work,
+            env={
+                **os.environ,
+                "PATH": f"{directory / 'bin'}:{os.environ['PATH']}",
+                "GH_TOKEN": "t",
+                "GITHUB_REPOSITORY": "roundhouse-rb/roundhouse",
+                "GITHUB_RUN_ID": "1",
+                "HEAD": B,
+                "RUN_URL": "https://example.com/run",
+                "WRITE": "true",
+                **env,
+            },
+            capture_output=True,
+            text=True,
+        )
+        calls = (directory / "gh.log").read_text().splitlines()
+        report = work / "spinel-pinned/report.md"
+        return done, calls, report.read_text() if report.is_file() else ""
+
+    def test_a_failure_opens_the_issue_with_its_range_its_sentence_and_the_merges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, report = self.run_job(directory, [(AASM, False), ("other", True)])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertIn("--title Spinel lanes fail on the pinned revision", calls[0])
+            self.assertIn(f"### Since `{A[:10]}...{B[:10]}`", report)
+            self.assertIn("decode_opaque_map", report)
+            self.assertIn("- `a7c855e0a7` Merge pull request #3169", report)
+            # The next run rewrites the one issue, closes a second one, and keeps the range the first run found.
+            done, calls, again = self.run_job(directory, [(AASM, False)], issues=[3200, 3201], body=report, HEAD=C)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3200"], ["issue", "close", "3201"]])
+            self.assertIn(f"### Since `{A[:10]}...{B[:10]}`", again)
+            self.assertEqual(pinned.read_state(again)["head"], C)
+
+    def test_a_run_where_everything_passes_closes_the_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, report = self.run_job(directory, [(AASM, True)], issues=[3200], body="<!-- spinel-pinned: {} -->")
+            self.assertEqual((done.returncode, report), (0, ""), done.stderr)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "close", "3200"]])
+            done, calls, _ = self.run_job(directory, [(AASM, True)])
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+
+    def test_a_run_without_a_record_leaves_the_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, _ = self.run_job(directory, None, issues=[3200], body="kept")
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+            self.assertIn("no Spinel lane left a record", done.stdout)
+
+    def test_a_dry_run_prints_the_report_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, report = self.run_job(directory, [(AASM, False)], issues=[3200], WRITE="false")
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+            self.assertIn("## Spinel lanes fail on the pinned revision", done.stdout)
+            self.assertIn("dry run", done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
