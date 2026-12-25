@@ -253,7 +253,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         on_regexp: None,
     },
     // Zero-arg `String#parameterize` → `Inflector.parameterize(recv)`.
-    // Separator kwargs and untyped receivers stay verbatim.
+    // Untyped receivers stay verbatim.
     StringCoreExt {
         name: "parameterize",
         receiver: ReceiverShape::String,
@@ -329,6 +329,34 @@ pub(crate) fn rewrite_fused_node(expr: &mut Expr) -> bool {
 /// aliases on String for calls that retain the original method name.
 pub(crate) const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
 
+fn only_reads(e: &Expr) -> bool {
+    let mut children = true;
+    e.node.for_each_child(&mut |child| children &= only_reads(child));
+    children
+        && matches!(
+            &*e.node,
+            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef
+                | ExprNode::Hash { .. } | ExprNode::Array { .. }
+        )
+}
+
+/// `given.with_defaults(b: 2)` as `{ b: 2 }.merge(given)`, which is what Rails does and Spinel has.
+fn rewrite_with_defaults(expr: &mut Expr) -> bool {
+    let ExprNode::Send { recv: Some(receiver), method, args, block: None, .. } = &mut *expr.node else { return false };
+    let [defaults] = args.as_mut_slice() else { return false };
+    let is_hash = |e: &Expr| matches!(e.ty, Some(Ty::Hash { .. }));
+    // Not where either runs code: the defaults now come first.
+    if method.as_str() != "with_defaults" || !is_hash(receiver) || !is_hash(defaults) || !only_reads(receiver) || !only_reads(defaults) {
+        return false;
+    }
+    *method = Symbol::from("merge");
+    std::mem::swap(receiver, defaults);
+    if let ExprNode::Hash { kwargs, .. } = &mut *receiver.node {
+        *kwargs = false;
+    }
+    true
+}
+
 fn rewrite_alias(expr: &mut Expr) -> bool {
     let ExprNode::Send { recv: Some(receiver), method, block: None, .. } = &mut *expr.node else {
         return false;
@@ -340,6 +368,58 @@ fn rewrite_alias(expr: &mut Expr) -> bool {
         return false;
     }
     *method = Symbol::from(*core);
+    true
+}
+
+/// `parameterize(separator: "_")`, `humanize(capitalize: false)`, `titleize(keep_id_suffix: true)`: the options in the
+/// runtime's order, Rails' defaults for the ones not given.
+fn rewrite_with_keywords(expr: &mut Expr) -> bool {
+    let span = expr.span;
+    let ExprNode::Send { recv: Some(receiver), method, args, block: None, .. } = &*expr.node else { return false };
+    let (target, options): (&str, &[(&str, Literal)]) = match method.as_str() {
+        "parameterize" => ("parameterize_with", &[("separator", Literal::Str { value: "-".to_string() }), ("preserve_case", Literal::Bool { value: false })]),
+        "humanize" => ("humanize_with", &[("capitalize", Literal::Bool { value: true }), ("keep_id_suffix", Literal::Bool { value: false })]),
+        "titleize" | "titlecase" => ("titleize_with", &[("keep_id_suffix", Literal::Bool { value: false })]),
+        _ => return false,
+    };
+    let [given] = args.as_slice() else { return false };
+    // Not a Hash in braces, which these methods refuse.
+    let ExprNode::Hash { entries, kwargs: true } = &*given.node else { return false };
+    // Two that are not literals: given in another order, they would be read in the runtime's.
+    let reordered = entries.len() > 1 && !entries.iter().all(|(_, v)| matches!(&*v.node, ExprNode::Lit { .. }));
+    if !ReceiverShape::String.matches(receiver.ty.as_ref()) || entries.is_empty() || reordered {
+        return false;
+    }
+    let mut values: Vec<Expr> = Vec::new();
+    for (name, default) in options {
+        // The last of two, as Ruby reads them.
+        let written = entries.iter().rev().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *name));
+        let value = match written {
+            Some((_, value)) => value.clone(),
+            None => Expr::new(span, ExprNode::Lit { value: default.clone() }),
+        };
+        let wanted = match default {
+            Literal::Bool { .. } => matches!(&*value.node, ExprNode::Lit { value: Literal::Bool { .. } }) || value.ty == Some(Ty::Bool),
+            _ => matches!(&*value.node, ExprNode::Lit { value: Literal::Str { .. } }) || value.ty == Some(Ty::Str),
+        };
+        if !wanted {
+            return false;
+        }
+        values.push(value);
+    }
+    // `locale:`, or a key that is no option's.
+    if entries.iter().any(|(k, _)| !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if options.iter().any(|(name, _)| *name == value.as_str()))) {
+        return false;
+    }
+    let args = std::iter::once(receiver.clone()).chain(values).collect();
+    *expr.node = ExprNode::Send {
+        recv: Some(Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Inflector")] })),
+        method: Symbol::from(target),
+        args,
+        block: None,
+        parenthesized: true,
+    };
+    expr.ty = Some(Ty::Str);
     true
 }
 
@@ -393,7 +473,7 @@ fn rewrite_with_options(expr: &mut Expr) -> bool {
 }
 
 fn rewrite_node(expr: &mut Expr, site: Site) -> bool {
-    if site == Site::Fused && (rewrite_alias(expr) || rewrite_with_options(expr)) {
+    if rewrite_with_keywords(expr) || site == Site::Fused && (rewrite_alias(expr) || rewrite_with_options(expr) || rewrite_with_defaults(expr)) {
         return true;
     }
     let Some(matched) = match_rule(expr, site) else {
@@ -461,7 +541,8 @@ fn match_rule(expr: &Expr, site: Site) -> Option<Matched> {
     let name = method.as_str();
     let rule = STRING_CORE_EXT
         .iter()
-        .find(|rule| rule.name == name && rule.site == site)?;
+        // A row of the models' walk holds in a view and a controller too; theirs waits there for its receiver's type.
+        .find(|rule| rule.name == name && (rule.site == site || rule.site == Site::ModelBodies))?;
     if args.len() != rule.arity || !rule.receiver.matches(receiver.ty.as_ref()) {
         return None;
     }
@@ -668,10 +749,7 @@ mod tests {
 
         let mut parameterize = call(Some(Ty::Str), "parameterize", 0);
         let original_ty = parameterize.ty.clone();
-        assert!(
-            !rewrite_node(&mut parameterize, Site::Fused),
-            "the fused walk skips parameterize"
-        );
+        assert!(rewrite_node(&mut parameterize.clone(), Site::Fused), "a view's grounds too");
         assert!(rewrite_node(&mut parameterize, Site::ModelBodies));
         assert_eq!(
             const_path(&parameterize).as_deref(),
@@ -690,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn views_keep_parameterize_and_still_ground_humanize() {
+    fn views_ground_parameterize_and_humanize() {
         use std::path::PathBuf;
 
         let files: crate::vfs::FileTree = [
@@ -733,17 +811,13 @@ mod tests {
             "model method grounds parameterize:\n{model}"
         );
         assert!(
-            model.contains("\"Hello World\".parameterize"),
-            "a scope is outside the model-body walk:\n{model}"
+            !model.contains("\"Hello World\".parameterize"),
+            "a scope grounds parameterize:\n{model}"
         );
         let view = file("app/views/stories/show.rb");
         assert!(
-            view.contains("\"Hello World\".parameterize"),
-            "views keep String#parameterize:\n{view}"
-        );
-        assert!(
-            !view.contains("Inflector.parameterize"),
-            "views do not gain Inflector.parameterize:\n{view}"
+            view.contains("Inflector.parameterize(\"Hello World\")"),
+            "views ground parameterize:\n{view}"
         );
         assert!(
             view.contains("ActiveSupport.humanize(\"Hello World\")"),
