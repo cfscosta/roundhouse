@@ -339,18 +339,7 @@ pub(super) fn parse_validates_call(
         }
     } else if matches!(kind, ValidatesKind::Numericality) && gaps.is_empty() && !attrs.is_empty() {
         // `validates_numericality_of :price` is `numericality: true`.
-        drafts.push(BuiltRule::bare(ValidationRule::Numericality {
-            only_integer: false,
-            gt: None,
-            lt: None,
-            gte: None,
-            lte: None,
-            eq: None,
-            other_than: None,
-            allow_nil: None,
-            allow_blank: None,
-            in_range: None,
-        }));
+        drafts.push(BuiltRule::bare(NumericBounds::default().rule(false, None, None, None)));
     } else if !matches!(kind, ValidatesKind::Map) && !attrs.is_empty() {
         gaps.push(match kind {
             ValidatesKind::Inclusion => "inclusion".to_string(),
@@ -1097,12 +1086,7 @@ fn parse_of_options<'a>(
 ) {
     use crate::dialect::ValidationRule;
     let mut only_integer = false;
-    let mut gt: Option<f64> = None;
-    let mut lt: Option<f64> = None;
-    let mut gte: Option<f64> = None;
-    let mut lte: Option<f64> = None;
-    let mut eq: Option<f64> = None;
-    let mut other_than: Option<f64> = None;
+    let mut bounds = NumericBounds::default();
     let mut inclusion: Option<InclusionSpec> = None;
     let mut with_pattern: Option<(String, String)> = None;
     let mut without_pattern: Option<(String, String)> = None;
@@ -1146,46 +1130,10 @@ fn parse_of_options<'a>(
                     None => gaps.push("numericality: only_integer".to_string()),
                 }
             }
-            "greater_than" if matches!(kind, ValidatesKind::Numericality) => {
+            option if matches!(kind, ValidatesKind::Numericality) && NUMERIC_BOUNDS.contains(&option) => {
                 saw_rule_key = true;
-                match bound_value(&value, class_consts) {
-                    Some(n) => gt = Some(n),
-                    None => gaps.push("numericality: greater_than".to_string()),
-                }
-            }
-            "less_than" if matches!(kind, ValidatesKind::Numericality) => {
-                saw_rule_key = true;
-                match bound_value(&value, class_consts) {
-                    Some(n) => lt = Some(n),
-                    None => gaps.push("numericality: less_than".to_string()),
-                }
-            }
-            "greater_than_or_equal_to" if matches!(kind, ValidatesKind::Numericality) => {
-                saw_rule_key = true;
-                match bound_value(&value, class_consts) {
-                    Some(n) => gte = Some(n),
-                    None => gaps.push("numericality: greater_than_or_equal_to".to_string()),
-                }
-            }
-            "less_than_or_equal_to" if matches!(kind, ValidatesKind::Numericality) => {
-                saw_rule_key = true;
-                match bound_value(&value, class_consts) {
-                    Some(n) => lte = Some(n),
-                    None => gaps.push("numericality: less_than_or_equal_to".to_string()),
-                }
-            }
-            "equal_to" if matches!(kind, ValidatesKind::Numericality) => {
-                saw_rule_key = true;
-                match bound_value(&value, class_consts) {
-                    Some(n) => eq = Some(n),
-                    None => gaps.push("numericality: equal_to".to_string()),
-                }
-            }
-            "other_than" if matches!(kind, ValidatesKind::Numericality) => {
-                saw_rule_key = true;
-                match bound_value(&value, class_consts) {
-                    Some(n) => other_than = Some(n),
-                    None => gaps.push("numericality: other_than".to_string()),
+                if !bounds.read(option, &value, file, class_consts) {
+                    gaps.push(format!("numericality: {option}"));
                 }
             }
             "in" | "within" if matches!(kind, ValidatesKind::Inclusion | ValidatesKind::Exclusion) => {
@@ -1225,18 +1173,7 @@ fn parse_of_options<'a>(
         return;
     }
     let rule = match kind {
-        ValidatesKind::Numericality => ValidationRule::Numericality {
-            only_integer,
-            gt,
-            lt,
-            gte,
-            lte,
-            eq,
-            other_than,
-            allow_nil: None,
-            allow_blank: None,
-            in_range: None,
-        },
+        ValidatesKind::Numericality => bounds.rule(only_integer, None, None, None),
         ValidatesKind::Inclusion | ValidatesKind::Exclusion => match inclusion {
             Some(spec) => set_rule(spec, matches!(kind, ValidatesKind::Exclusion)),
             None if !saw_rule_key => {
@@ -1519,21 +1456,94 @@ fn ignored_validator_option(validator: &str, option: &str, known: &[&str], assoc
     });
 }
 
+/// Rails' `COMPARE_CHECKS`, in the order both validators run them.
+pub(crate) const NUMERIC_BOUNDS: [&str; 6] =
+    ["greater_than", "greater_than_or_equal_to", "equal_to", "less_than", "less_than_or_equal_to", "other_than"];
+
+/// A bound Rails' `resolve_value` asks for as it validates: a Symbol's method or a lambda's body.
+fn read_bound(node: &Node<'_>, file: &str) -> Option<Expr> {
+    if let Some(body) = class_side_lambda_body(node, file) {
+        return Some(body);
+    }
+    match inclusion_call(node, file, None) {
+        Some(InclusionSpec::Call(bound)) => Some(bound),
+        _ => None,
+    }
+}
+
+/// A numericality rule's bounds as they are read, the last of a repeated option winning, as a Ruby Hash keeps it.
+#[derive(Default)]
+struct NumericBounds {
+    fixed: [Option<f64>; 6],
+    read: Vec<(Symbol, Expr)>,
+}
+
+impl NumericBounds {
+    /// Whether `option`'s value is a bound this build lowers.
+    fn read(&mut self, option: &str, node: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> bool {
+        let Some(slot) = NUMERIC_BOUNDS.iter().position(|o| *o == option) else { return false };
+        // Not `bound_value`: the message prints a whole Float or a BigDecimal with its `.0`, and an `f64` slot prints the Integer.
+        let float = printed_float(node).map(|value| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value } }));
+        let fixed = if float.is_some() { None } else { bound_value(node, class_consts) };
+        let read = if fixed.is_some() { None } else { float.or_else(|| read_bound(node, file)) };
+        let (fixed, read) = match read.as_ref().map(|bound| &*bound.node) {
+            Some(ExprNode::Lit { value: Literal::Int { value } }) if (*value as f64) as i128 == i128::from(*value) => (Some(*value as f64), None),
+            _ => (fixed, read),
+        };
+        self.read.retain(|(o, _)| o.as_str() != option);
+        self.fixed[slot] = fixed;
+        let known = fixed.is_some() || read.is_some();
+        self.read.extend(read.map(|bound| (Symbol::from(option), bound)));
+        known
+    }
+
+    fn rule(
+        self,
+        only_integer: bool,
+        allow_nil: Option<bool>,
+        allow_blank: Option<bool>,
+        in_range: Option<crate::dialect::InclusionRange>,
+    ) -> crate::dialect::ValidationRule {
+        let [gt, gte, eq, lt, lte, other_than] = self.fixed;
+        crate::dialect::ValidationRule::Numericality {
+            only_integer,
+            gt,
+            lt,
+            gte,
+            lte,
+            eq,
+            other_than,
+            allow_nil,
+            allow_blank,
+            in_range,
+            read_bounds: self.read,
+        }
+    }
+}
+
+/// `5.0`, or a `BigDecimal("1.5")` an `f64` holds: the Float a target compares and prints.
+fn printed_float(node: &Node<'_>) -> Option<f64> {
+    if let Some(float) = node.as_float_node() {
+        return Some(float.value()).filter(|n| *n == n.trunc());
+    }
+    let call = node.as_call_node()?;
+    if call.receiver().is_some() || call.name().as_slice() != b"BigDecimal" {
+        return None;
+    }
+    let args = call.arguments()?;
+    let mut args = args.arguments().iter();
+    let text = string_value(&args.next()?)?;
+    // Not past 15 significant digits: the Float would be another number.
+    let digits = text.chars().filter(char::is_ascii_digit).count();
+    if args.next().is_some() || digits == 0 || digits > 15 || !text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassConsts) -> RuleParse {
-    use crate::dialect::ValidationRule;
     if super::super::util::bool_value(value) == Some(true) {
-        return RuleParse::Rule(BuiltRule::bare(ValidationRule::Numericality {
-            only_integer: false,
-            gt: None,
-            lt: None,
-            gte: None,
-            lte: None,
-            eq: None,
-            other_than: None,
-            allow_nil: None,
-            allow_blank: None,
-            in_range: None,
-        }));
+        return RuleParse::Rule(BuiltRule::bare(NumericBounds::default().rule(false, None, None, None)));
     }
     if super::super::util::bool_value(value) == Some(false) {
         return RuleParse::Skip;
@@ -1542,27 +1552,11 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
         return RuleParse::Gap(vec!["numericality".to_string()]);
     };
     let mut only_integer = false;
-    let mut gt = None;
-    let mut lt = None;
-    let mut gte = None;
-    let mut lte = None;
-    let mut eq = None;
-    let mut other_than = None;
+    let mut bounds = NumericBounds::default();
     let mut allow_nil = None;
     let mut allow_blank = None;
     let mut in_range = None;
-    let mut built = BuiltRule::bare(ValidationRule::Numericality {
-        only_integer: false,
-        gt: None,
-        lt: None,
-        gte: None,
-        lte: None,
-        eq: None,
-        other_than: None,
-        allow_nil: None,
-        allow_blank: None,
-        in_range: None,
-    });
+    let mut built = BuiltRule::bare(NumericBounds::default().rule(false, None, None, None));
     let mut gaps = Vec::new();
     for el in elements.iter() {
         let Some(assoc) = el.as_assoc_node() else {
@@ -1580,33 +1574,14 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
                 Some(flag) => only_integer = flag,
                 None => gaps.push("numericality: only_integer".to_string()),
             },
-            "greater_than" => match bound_value(&child, class_consts) {
-                Some(n) => gt = Some(n),
-                None => gaps.push("numericality: greater_than".to_string()),
-            },
-            "less_than" => match bound_value(&child, class_consts) {
-                Some(n) => lt = Some(n),
-                None => gaps.push("numericality: less_than".to_string()),
-            },
-            "greater_than_or_equal_to" => match bound_value(&child, class_consts) {
-                Some(n) => gte = Some(n),
-                None => gaps.push("numericality: greater_than_or_equal_to".to_string()),
-            },
-            "less_than_or_equal_to" => match bound_value(&child, class_consts) {
-                Some(n) => lte = Some(n),
-                None => gaps.push("numericality: less_than_or_equal_to".to_string()),
-            },
+            option if NUMERIC_BOUNDS.contains(&option) => {
+                if !bounds.read(option, &child, file, class_consts) {
+                    gaps.push(format!("numericality: {option}"));
+                }
+            }
             "in" => match bound_range(&child, class_consts) {
                 Some(range) => in_range = Some(range),
                 None => gaps.push("numericality: in".to_string()),
-            },
-            "equal_to" => match bound_value(&child, class_consts) {
-                Some(n) => eq = Some(n),
-                None => gaps.push("numericality: equal_to".to_string()),
-            },
-            "other_than" => match bound_value(&child, class_consts) {
-                Some(n) => other_than = Some(n),
-                None => gaps.push("numericality: other_than".to_string()),
             },
             "on" => match context_guard(&child) {
                 Some(guard) => built.on_guard = Some(guard),
@@ -1632,18 +1607,7 @@ fn parse_numericality(value: &Node<'_>, file: &str, class_consts: &super::ClassC
     if !gaps.is_empty() {
         return built.gap(gaps);
     }
-    built.rule = ValidationRule::Numericality {
-        only_integer,
-        gt,
-        lt,
-        gte,
-        lte,
-        eq,
-        other_than,
-        allow_nil,
-        allow_blank,
-        in_range,
-    };
+    built.rule = bounds.rule(only_integer, allow_nil, allow_blank, in_range);
     RuleParse::Rule(built)
 }
 
@@ -1744,16 +1708,10 @@ fn parse_comparison(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
         };
         let child = assoc.value();
         match key.as_str() {
-            "greater_than" | "greater_than_or_equal_to" | "equal_to" | "less_than" | "less_than_or_equal_to" | "other_than" => {
-                let bound = match class_side_lambda_body(&child, file) {
-                    Some(body) => Some(body),
-                    None => match inclusion_call(&child, file, None) {
-                        Some(InclusionSpec::Call(bound)) => Some(bound),
-                        _ => super::super::expr::ingest_expr(&child, file)
-                            .ok()
-                            .filter(|e| matches!(&*e.node, crate::expr::ExprNode::Lit { .. })),
-                    },
-                };
+            option if NUMERIC_BOUNDS.contains(&option) => {
+                let bound = read_bound(&child, file).or_else(|| {
+                    super::super::expr::ingest_expr(&child, file).ok().filter(|e| matches!(&*e.node, crate::expr::ExprNode::Lit { .. }))
+                });
                 // A repeated option is the last one written, as a Ruby Hash keeps it.
                 match bound {
                     Some(bound) => {
@@ -1795,8 +1753,7 @@ fn parse_comparison(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
         return built.gap(gaps);
     }
     // Rails checks in its own order (`options.slice(*COMPARE_CHECKS.keys)`), not the order written.
-    const ORDER: [&str; 6] = ["greater_than", "greater_than_or_equal_to", "equal_to", "less_than", "less_than_or_equal_to", "other_than"];
-    checks.sort_by_key(|(option, _)| ORDER.iter().position(|o| *o == option.as_str()));
+    checks.sort_by_key(|(option, _)| NUMERIC_BOUNDS.iter().position(|o| *o == option.as_str()));
     built.rule = ValidationRule::Comparison { checks };
     RuleParse::Rule(built)
 }

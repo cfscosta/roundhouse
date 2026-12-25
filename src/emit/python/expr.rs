@@ -324,7 +324,7 @@ fn is_stmt_shaped(e: &Expr) -> bool {
 fn emit_if_value_body(cond: &Expr, then_branch: &Expr, else_branch: &Expr, ret_ty: &Ty) -> String {
     let mut out = format!(
         "if {}:\n{}",
-        emit_expr(cond),
+        emit_cond(cond),
         super::shared::indent_py(&emit_body(then_branch, ret_ty)),
     );
     match &*else_branch.node {
@@ -482,7 +482,7 @@ pub(super) fn emit_stmt(e: &Expr, is_last: bool, void_return: bool) -> String {
                 && matches!(&*then_branch.node, ExprNode::Return { .. }) =>
         {
             let ExprNode::Return { value } = &*then_branch.node else { unreachable!() };
-            format!("if {}: return {}", emit_expr(cond), emit_expr(value))
+            format!("if {}: return {}", emit_cond(cond), emit_expr(value))
         }
         // Inverse guard: `return X unless cond` → `if not (cond): return
         // X` (the Return sits in the else branch, then is empty).
@@ -491,7 +491,7 @@ pub(super) fn emit_stmt(e: &Expr, is_last: bool, void_return: bool) -> String {
                 && matches!(&*else_branch.node, ExprNode::Return { .. }) =>
         {
             let ExprNode::Return { value } = &*else_branch.node else { unreachable!() };
-            format!("if not ({}): return {}", emit_expr(cond), emit_expr(value))
+            format!("if not ({}): return {}", emit_cond(cond), emit_expr(value))
         }
         // Postfix-`if` with no else, off the value-returning tail: emit a
         // native guard rather than a ternary, which would drop an
@@ -502,7 +502,7 @@ pub(super) fn emit_stmt(e: &Expr, is_last: bool, void_return: bool) -> String {
             match &*then_branch.node {
                 ExprNode::Seq { .. } => {
                     // A body the lowering emptied (`<% x = x %>` dropped) still needs a statement.
-                    format!("if {}:\n{}", emit_expr(cond), block_or_pass(then_branch, void_return))
+                    format!("if {}:\n{}", emit_cond(cond), block_or_pass(then_branch, void_return))
                 }
                 _ => {
                     let body = emit_stmt(then_branch, false, true);
@@ -512,9 +512,9 @@ pub(super) fn emit_stmt(e: &Expr, is_last: bool, void_return: bool) -> String {
                     let compound = body.contains('\n')
                         || ["if ", "for ", "while ", "with ", "try:", "def ", "class "].iter().any(|k| body.starts_with(k));
                     if compound {
-                        format!("if {}:\n{}", emit_expr(cond), super::shared::indent_py(&body))
+                        format!("if {}:\n{}", emit_cond(cond), super::shared::indent_py(&body))
                     } else {
-                        format!("if {}: {}", emit_expr(cond), body)
+                        format!("if {}: {}", emit_cond(cond), body)
                     }
                 }
             }
@@ -594,7 +594,7 @@ pub(super) fn emit_stmt(e: &Expr, is_last: bool, void_return: bool) -> String {
         // `while/until cond; body; end` → native loop. `until` negates
         // the condition (Python has no `until`).
         ExprNode::While { cond, body, until_form } => {
-            let c = emit_expr(cond);
+            let c = emit_cond(cond);
             let c = if *until_form { format!("not ({c})") } else { c };
             format!("while {c}:\n{}", block_or_pass(body, true))
         }
@@ -736,13 +736,150 @@ fn is_nil_or_empty(e: &Expr) -> bool {
     }
 }
 
+/// The condition of an `if`, a ternary or a loop.
+fn emit_cond(e: &Expr) -> String {
+    fn holds_assign(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Assign { .. } => true,
+            ExprNode::BoolOp { left, right, .. } => holds_assign(left) || holds_assign(right),
+            ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "!" && args.is_empty() => holds_assign(r),
+            _ => false,
+        }
+    }
+    // Every object but nil and false is true in Ruby, where Python's `0`, `""` and `[]` are not.
+    fn only_nil_is_false(ty: Option<&Ty>) -> bool {
+        match ty {
+            Some(Ty::Union { variants }) => variants.iter().all(|v| matches!(v, Ty::Nil) || only_nil_is_false(Some(v))),
+            Some(Ty::Int | Ty::Float | Ty::Str | Ty::Sym | Ty::Array { .. } | Ty::Hash { .. }) => true,
+            Some(Ty::Class { id, .. }) => !matches!(id.0.as_str(), "Object" | "BasicObject" | "Kernel" | "Comparable"),
+            _ => false,
+        }
+    }
+    if !holds_assign(e) {
+        return emit_expr(e);
+    }
+    match &*e.node {
+        ExprNode::Assign { value, .. } if only_nil_is_false(e.ty.as_ref().or(value.ty.as_ref())) => {
+            format!("{} is not None", emit_expr(e))
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, value }
+            if !matches!(e.ty.as_ref().or(value.ty.as_ref()).map(Ty::peel_nilable), Some(Ty::Bool)) =>
+        {
+            format!("{} is not None and {} is not False", emit_expr(e), super::shared::py_ident(name.as_str()))
+        }
+        ExprNode::BoolOp { op, left, right, .. } => {
+            let op_s = if matches!(op, crate::expr::BoolOpKind::Or) { "or" } else { "and" };
+            format!("({}) {op_s} ({})", emit_cond(left), emit_cond(right))
+        }
+        ExprNode::Send { recv: Some(r), .. } => format!("not ({})", emit_cond(r)),
+        _ => emit_expr(e),
+    }
+}
+
+// Not a name an app may give a local of its own.
+const ASSIGNED: &str = "_rh_assigned_value";
+
+/// Into the blocks too: Python refuses a `:=` in a lambda or a comprehension there as well.
+fn holds_assignment(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Assign { .. });
+    e.node.for_each_child(&mut |c| found |= holds_assignment(c));
+    found
+}
+
+/// Python takes no `:=` in a comprehension's iterable, nor one over its loop variable.
+fn walrus_breaks_comprehension(recv: &Expr, params: &[crate::ident::Symbol], body: &Expr) -> bool {
+    if holds_assignment(recv) {
+        return true;
+    }
+    let mut names = Vec::new();
+    fn assigned(e: &Expr, out: &mut Vec<String>) {
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
+            out.push(super::shared::py_ident(name.as_str()));
+        }
+        e.node.for_each_child(&mut |c| assigned(c, out));
+    }
+    assigned(body, &mut names);
+    // (a block of no parameter is written `for _ in`)
+    if params.is_empty() { names.iter().any(|n| n == "_") } else { params.iter().any(|p| names.iter().any(|n| n == p.as_str())) }
+}
+
+thread_local! {
+    // The locals of the method and of each block around the one being emitted: a block's own is a new one per run.
+    static SCOPE_LOCALS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn scope_locals(e: &Expr, out: &mut Vec<String>) {
+    if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
+        out.push(name.as_str().to_string());
+    }
+    if !matches!(&*e.node, ExprNode::Lambda { .. }) {
+        e.node.for_each_child(&mut |c| scope_locals(c, out));
+    }
+}
+
+/// `body` emitted by `f`, led by `x = None` for each of its locals assigned in a condition Ruby may never reach: Ruby
+/// reads it as nil there, Python raises `UnboundLocalError`.
+fn in_scope(body: &Expr, params: &[String], f: impl FnOnce() -> String) -> String {
+    fn walk(e: &Expr, statement: bool, maybe: bool, out: &mut Vec<String>) {
+        match &*e.node {
+            ExprNode::Assign { target, value } => {
+                if let (false, true, LValue::Var { name, .. }) = (statement, maybe, target) {
+                    out.push(name.as_str().to_string());
+                }
+                walk(value, false, maybe, out);
+            }
+            ExprNode::Seq { exprs } => exprs.iter().for_each(|x| walk(x, statement, maybe, out)),
+            ExprNode::If { cond, then_branch, else_branch } => {
+                walk(cond, false, maybe, out);
+                walk(then_branch, statement, true, out);
+                walk(else_branch, statement, true, out);
+            }
+            ExprNode::BoolOp { left, right, .. } => {
+                walk(left, false, maybe, out);
+                walk(right, false, true, out);
+            }
+            ExprNode::While { cond, body, .. } => {
+                walk(cond, false, maybe, out);
+                walk(body, true, true, out);
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                walk(scrutinee, false, maybe, out);
+                arms.iter().for_each(|a| walk(&a.body, statement, true, out));
+            }
+            ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. } => {
+                walk(body, statement, true, out);
+                rescues.iter().for_each(|r| walk(&r.body, statement, true, out));
+                else_branch.iter().chain(ensure.iter()).for_each(|x| walk(x, statement, true, out));
+            }
+            ExprNode::Lambda { .. } => {}
+            node => node.for_each_child(&mut |c| walk(c, false, maybe, out)),
+        }
+    }
+    let mut names = Vec::new();
+    walk(body, true, false, &mut names);
+    names.sort();
+    names.dedup();
+    names.retain(|n| !params.contains(n) && !SCOPE_LOCALS.with(|c| c.borrow().iter().any(|scope| scope.contains(n))));
+    let mut own = params.to_vec();
+    scope_locals(body, &mut own);
+    SCOPE_LOCALS.with(|c| c.borrow_mut().push(own));
+    let mut out: String = names.iter().map(|n| format!("{} = None\n", super::shared::py_ident(n))).collect();
+    out.push_str(&f());
+    SCOPE_LOCALS.with(|c| c.borrow_mut().pop());
+    out
+}
+
+pub(super) fn emit_method_body(body: &Expr, return_ty: &Ty, params: &[String]) -> String {
+    in_scope(body, params, || emit_body(body, return_ty))
+}
+
 /// Emit a general `if / elif / else` chain as native Python statements.
 /// The `else` branch is rendered as `elif` when it's itself an `If` (an
 /// `elsif` chain lowers to a nested `If` in the else slot) and as `else:`
 /// otherwise; an empty else is omitted. Recurses for the `elif` case by
 /// rewriting the child's leading `if ` to `elif `.
 fn emit_if_stmt(cond: &Expr, then_branch: &Expr, else_branch: &Expr, void: bool) -> String {
-    let mut out = format!("if {}:\n{}", emit_expr(cond), block_or_pass(then_branch, void));
+    let mut out = format!("if {}:\n{}", emit_cond(cond), block_or_pass(then_branch, void));
     match &*else_branch.node {
         // Empty else (`x if c` / explicit nil tail) — nothing to emit.
         _ if is_nil_or_empty(else_branch) => {}
@@ -780,7 +917,10 @@ fn emit_for_each(recv: &Expr, params: &[String], body: &Expr) -> Option<String> 
         (0, Some(Ty::Array { .. })) => ("_".to_string(), recv_s),
         _ => return None,
     };
-    Some(format!("for {vars} in {iter}:\n{}", block_or_pass(body, true)))
+    // Not `block_or_pass`: a local the block may not reach starts each run as nil.
+    let lines = in_scope(body, params, || block_lines(body, true));
+    let block = if lines.trim().is_empty() { "    pass".to_string() } else { super::shared::indent_py(&lines) };
+    Some(format!("for {vars} in {iter}:\n{block}"))
 }
 
 /// Emit a `case scrutinee; when LIT then …; else …; end` as a native
@@ -863,15 +1003,18 @@ fn emit_block_body_returning(e: &Expr) -> String {
 }
 
 fn emit_block_body(e: &Expr, void: bool) -> String {
-    let inner = match &*e.node {
+    super::shared::indent_py(&block_lines(e, void))
+}
+
+fn block_lines(e: &Expr, void: bool) -> String {
+    match &*e.node {
         ExprNode::Seq { exprs } => exprs
             .iter()
             .map(|s| emit_stmt(s, false, void))
             .collect::<Vec<_>>()
             .join("\n"),
         _ => emit_stmt(e, false, void),
-    };
-    super::shared::indent_py(&inner)
+    }
 }
 
 /// Render a Python expression, retaining diagnostics and complete-call primitive handling.
@@ -923,6 +1066,9 @@ pub(super) fn emit_expr(e: &Expr) -> String {
                 && matches!(&*block.node, ExprNode::Lambda { .. }) =>
         {
             let ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } = &*block.node else { unreachable!() };
+            if walrus_breaks_comprehension(recv, params, body) {
+                return crate::emit::diagnostics::report_unsupported(e.span, "python", "map-block", "a comprehension cannot hold this assignment");
+            }
             let other_params = rest_param.is_some() || !extra_params.is_empty() || block_param.is_some();
             // An empty block maps each element to nil; it emits no expression.
             let value = if matches!(&*body.node, ExprNode::Seq { exprs } if exprs.is_empty()) { "None".to_string() } else { emit_expr(body) };
@@ -950,6 +1096,9 @@ pub(super) fn emit_expr(e: &Expr) -> String {
             if matches!(&*body.node, ExprNode::Seq { exprs } if exprs.len() > 1) {
                 return crate::emit::diagnostics::report_unsupported(e.span, "python", format!("{method}-block"), "a block of several statements has no comprehension form");
             }
+            if walrus_breaks_comprehension(recv, params, body) {
+                return crate::emit::diagnostics::report_unsupported(e.span, "python", format!("{method}-block"), "a comprehension cannot hold this assignment");
+            }
             // Parenthesized: a ternary body after a comprehension's `if` is a syntax error bare
             let (p, b, r) = (&params[0], format!("({})", emit_expr(body)), emit_expr(recv));
             match method.as_str() {
@@ -973,7 +1122,23 @@ pub(super) fn emit_expr(e: &Expr) -> String {
             }
             emit_send(recv.as_ref(), method.as_str(), args, *parenthesized)
         }
-        ExprNode::Assign { target: _, value } => emit_expr(value),
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            format!("({} := {})", super::shared::py_ident(name.as_str()), emit_expr(value))
+        }
+        // Not a double-quoted name: Python 3.11 ends an f-string around it there.
+        // Not a walrus: Python's binds a bare name only. `setattr` answers None, so the `or` answers the value.
+        ExprNode::Assign { target: LValue::Ivar { name }, value } => {
+            format!("(setattr({}, '{}', ({ASSIGNED} := {})) or {ASSIGNED})", SELF_REF.with(|c| c.get()), name.as_str(), emit_expr(value))
+        }
+        ExprNode::Assign { target: LValue::Attr { recv, name }, value } => {
+            format!("(setattr({}, '{}', ({ASSIGNED} := {})) or {ASSIGNED})", emit_expr(recv), name.as_str(), emit_expr(value))
+        }
+        ExprNode::Assign { target: LValue::Index { recv, index }, value } => {
+            format!("({}.__setitem__({}, ({ASSIGNED} := {})), {ASSIGNED})[1]", emit_expr(recv), emit_expr(index), emit_expr(value))
+        }
+        ExprNode::Assign { target: LValue::Const { .. }, .. } => {
+            crate::emit::diagnostics::report_unsupported(e.span, "python", "Assign", "a constant assigned where its value is read")
+        }
         ExprNode::Seq { exprs } => {
             exprs.iter().map(emit_expr).collect::<Vec<_>>().join("; ")
         }
@@ -998,7 +1163,7 @@ pub(super) fn emit_expr(e: &Expr) -> String {
                     s
                 }
             };
-            let cond_s = wrap(cond);
+            let cond_s = if matches!(&*cond.node, ExprNode::If { .. }) { wrap(cond) } else { emit_cond(cond) };
             let then_s = wrap(then_branch);
             let else_s = emit_expr(else_branch);
             format!("{then_s} if {cond_s} else {else_s}")

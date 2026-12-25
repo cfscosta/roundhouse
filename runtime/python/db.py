@@ -27,7 +27,7 @@ def setup_test_db(schema_sql: str) -> None:
     global _conn
     if _conn is not None:
         _conn.close()
-    _conn = sqlite3.connect(":memory:")
+    _conn = sqlite3.connect(":memory:", isolation_level=None)
     _conn.row_factory = sqlite3.Row
     _conn.executescript(schema_sql)
 
@@ -43,8 +43,12 @@ def open_production_db(path: str, schema_sql: str) -> None:
     if _conn is not None:
         _conn.close()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    _conn = sqlite3.connect(path, check_same_thread=False)
+    # Not the default isolation level: it opens a transaction at the first write and leaves the commit to the caller.
+    _conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
     _conn.row_factory = sqlite3.Row
+    # Rails' own settings: each write is now a commit, and the default rollback journal at FULL fsyncs twice for one.
+    _conn.execute("PRAGMA journal_mode=WAL")
+    _conn.execute("PRAGMA synchronous=NORMAL")
     cur = _conn.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
     )

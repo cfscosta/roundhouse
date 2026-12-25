@@ -11710,6 +11710,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "cast_float"),
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),
+    ("ActiveSupport", "numericality_bound"),
     ("ActiveSupport", "cast_boolean"),
     ("ActiveSupport", "cast_date"),
     ("ActiveSupport", "cast_datetime"),
@@ -12821,7 +12822,7 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                     }
                     visit(set);
                 }
-                if let crate::dialect::ValidationRule::Comparison { checks } = rule {
+                if let crate::dialect::ValidationRule::Comparison { checks } | crate::dialect::ValidationRule::Numericality { read_bounds: checks, .. } = rule {
                     for (_, bound) in checks {
                         visit(bound);
                     }

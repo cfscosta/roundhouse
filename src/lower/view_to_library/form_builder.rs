@@ -25,7 +25,7 @@ use super::{
 /// Re-export of `simplify_class_array` for form_with.rs to reuse on
 /// the form-tag's `class:` opts entry. Keeps per-form-tag and
 /// per-input-attr class composition in sync.
-pub(super) fn simplify_class_array_pub(v: &Expr) -> Expr {
+pub(crate) fn simplify_class_array_pub(v: &Expr) -> Expr {
     simplify_class_array(v)
 }
 

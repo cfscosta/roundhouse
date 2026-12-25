@@ -1108,20 +1108,39 @@ pub(super) fn emit_tag_builder_void_or_content(
     }
 
     let tag_name = element.replace('_', "-");
-    let mut out: Vec<Expr> = vec![emit_open_builder_tag(&tag_name, &opts, ctx)];
+    let site = content.as_ref().map_or(0, |c| c.span.start);
+    let time = match &content {
+        Some(c) if !is_void_element(&tag_name) => {
+            crate::lower::tag_builder::content_ahead(c, &mut opts, &|e| ctx.reads_local(e), &format!("__tag_{site}_time"))
+        }
+        _ => None,
+    };
+    let content_first = time.is_some();
+    let mut ahead: Vec<Expr> = time.flatten().map(|t| rewrite_helpers_in_expr(&t, ctx)).into_iter().collect();
+    let open = emit_open_builder_tag(&tag_name, &opts, ctx);
     if is_void_element(&tag_name) {
-        return out;
+        return vec![open];
     }
+    let mut out: Vec<Expr> = Vec::new();
     if let Some(c) = content {
         // Content Rails holds as an html-safe buffer (`truncate(x)`,
         // `truncate(x) + "!"`) is written as it is; anything else escaped.
         let rewritten = rewrite_helpers_in_expr(&c, ctx);
-        let written = match super::walker::safe_buffer_value(&rewritten, ctx) {
-            Some(safe) => send(Some(safe), "to_s", Vec::new(), None, false),
-            None => view_helpers_call("html_escape", vec![send(Some(rewritten), "to_s", Vec::new(), None, false)]),
-        };
+        let safe = super::walker::safe_buffer_value(&rewritten, ctx);
+        let is_safe = safe.is_some();
+        let mut value = safe.unwrap_or(rewritten);
+        if content_first {
+            let name = Symbol::from(format!("__tag_{site}"));
+            let target = LValue::Var { id: crate::ident::VarId(0), name: name.clone() };
+            ahead.push(Expr::new(Span::synthetic(), ExprNode::Assign { target, value }));
+            value = super::var_ref(name);
+        }
+        let text = send(Some(value), "to_s", Vec::new(), None, false);
+        let written = if is_safe { text } else { view_helpers_call("html_escape", vec![text]) };
         out.push(accumulator_append_call(written, ctx));
     }
+    out.insert(0, open);
+    out.splice(0..0, ahead);
     out.push(accumulator_append_call(lit_str(format!("</{tag_name}>")), ctx));
     out
 }
@@ -1156,6 +1175,14 @@ pub(super) fn emit_tag_builder_void_or_content_expr(
             _ => {}
         }
     }
+    let element = &*element.replace('_', "-");
+    let ahead = match &content {
+        Some(c) if !is_void_element(element) => {
+            let name = format!("__tag_{}_time", c.span.start);
+            crate::lower::tag_builder::content_ahead(c, &mut opts, &|e| ctx.reads_local(e), &name)
+        }
+        _ => None,
+    };
     let mut parts: Vec<InterpPart> = Vec::new();
     parts.push(InterpPart::Text { value: format!("<{element}") });
     let rewritten: Vec<(Expr, Expr)> = opts
@@ -1168,7 +1195,9 @@ pub(super) fn emit_tag_builder_void_or_content_expr(
             }
         })
         .collect();
-    super::attr_parts::append_attr_parts(&mut parts, &rewritten);
+    if ahead.is_none() {
+        super::attr_parts::append_attr_parts(&mut parts, &rewritten);
+    }
     parts.push(InterpPart::Text { value: ">".to_string() });
     if !is_void_element(element) {
         if let Some(c) = content {
@@ -1177,6 +1206,11 @@ pub(super) fn emit_tag_builder_void_or_content_expr(
                 Some(safe) => send(Some(safe), "to_s", Vec::new(), None, false),
                 None => view_helpers_call("html_escape", vec![send(Some(rewritten_c), "to_s", Vec::new(), None, false)]),
             };
+            if let Some(time) = ahead {
+                let time = time.map(|t| rewrite_helpers_in_expr(&t, ctx));
+                let call = crate::lower::tag_builder::content_first_call(element, time, written, rewritten, Span::synthetic());
+                return view_helpers_call("raw", vec![call]);
+            }
             parts.push(InterpPart::Expr { expr: written });
         }
         parts.push(InterpPart::Text { value: format!("</{element}>") });

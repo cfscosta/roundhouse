@@ -177,7 +177,7 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
         }
         for item in &mut controller.body {
             if let ControllerBodyItem::Unknown { expr, .. } = item {
-                names.rewrite_mixin_call(expr, &["include"]);
+                names.rewrite_mixin_call(expr, &["include", "prepend"]);
             }
         }
     }

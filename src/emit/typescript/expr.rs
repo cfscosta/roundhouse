@@ -921,7 +921,7 @@ fn js_body_in_scope(body: &Expr, return_ty: &Ty) -> Vec<JsStmt> {
     // order.
     let mut counts: HashMap<Symbol, usize> = HashMap::default();
     count_var_assignments(body, &mut counts);
-    let reassigned: HashSet<Symbol> =
+    let mut reassigned: HashSet<Symbol> =
         counts.into_iter().filter(|(_, n)| *n > 1).map(|(s, _)| s).collect();
     let mut declared: HashSet<Symbol> = HashSet::default();
     // Names whose first assignment lives inside a nested block (an
@@ -953,19 +953,70 @@ fn js_body_in_scope(body: &Expr, return_ty: &Ty) -> Vec<JsStmt> {
         })
         .cloned()
         .collect();
+    for name in value_assigned_locals(body) {
+        reassigned.insert(name.clone());
+        if !hoisted.contains(&name) {
+            hoisted.push(name);
+        }
+    }
     hoisted.sort();
     let mut stmts: Vec<JsStmt> = Vec::new();
     for name in &hoisted {
-        stmts.push(JsStmt::synth(JsStmtNode::VarDecl {
-            kind: VarKind::Let,
-            name: escape_reserved_word(name.as_str()),
-            ty: Some(TsType("any".into())),
-            init: None,
-        }));
+        stmts.push(let_any(name));
         declared.insert(name.clone());
     }
     stmts.extend(js_body_with_state(body, return_ty, &reassigned, &mut declared));
     stmts
+}
+
+/// Locals of this body assigned where a value is read (`if (x = v)`), which no statement declares.
+fn value_assigned_locals(body: &Expr) -> Vec<Symbol> {
+    fn walk(e: &Expr, statement: bool, out: &mut Vec<Symbol>) {
+        match &*e.node {
+            ExprNode::Assign { target, value } => {
+                if let (false, LValue::Var { name, .. }) = (statement, target)
+                    && !out.contains(name)
+                {
+                    out.push(name.clone());
+                }
+                walk(value, false, out);
+            }
+            ExprNode::Seq { exprs } => exprs.iter().for_each(|x| walk(x, statement, out)),
+            ExprNode::If { cond, then_branch, else_branch } => {
+                walk(cond, false, out);
+                walk(then_branch, statement, out);
+                walk(else_branch, statement, out);
+            }
+            ExprNode::While { cond, body, .. } => {
+                walk(cond, false, out);
+                walk(body, true, out);
+            }
+            ExprNode::Case { scrutinee, arms } => {
+                walk(scrutinee, false, out);
+                for arm in arms {
+                    arm.guard.iter().for_each(|g| walk(g, false, out));
+                    walk(&arm.body, statement, out);
+                }
+            }
+            // Each opens a scope of its own.
+            ExprNode::Lambda { .. } | ExprNode::BeginRescue { .. } => {}
+            _ => e.node.for_each_child(&mut |c| walk(c, false, out)),
+        }
+    }
+    let mut out = Vec::new();
+    walk(body, true, &mut out);
+    out.retain(|name| !is_outer_local(name) && !is_enclosing_param_name(name.as_str()));
+    out.sort();
+    out
+}
+
+fn let_any(name: &Symbol) -> JsStmt {
+    JsStmt::synth(JsStmtNode::VarDecl {
+        kind: VarKind::Let,
+        name: escape_reserved_word(name.as_str()),
+        ty: Some(TsType("any".into())),
+        init: None,
+    })
 }
 
 /// Count Var-assignment occurrences only at the top level of a
@@ -1954,28 +2005,40 @@ pub(super) fn js_expr(e: &Expr) -> Js {
                 }
                 hit
             });
-            let arrow_body = in_scope(body, || match &*body.node {
-                ExprNode::Seq { exprs } if exprs.len() > 1 => {
-                    let reassigned = collect_reassigned(body);
-                    let mut declared: HashSet<Symbol> = HashSet::default();
-                    let mut stmts = Vec::new();
-                    for (i, x) in exprs.iter().enumerate() {
-                        stmts.extend(js_stmts_with_state(
-                            x,
-                            i == exprs.len() - 1,
-                            void,
-                            &reassigned,
-                            &mut declared,
-                        ));
+            let arrow_body = in_scope(body, || {
+                let own: Vec<Symbol> = value_assigned_locals(body).into_iter().filter(|n| !params.contains(n)).collect();
+                match &*body.node {
+                    ExprNode::Seq { exprs } if exprs.len() > 1 => {
+                        let mut reassigned = collect_reassigned(body);
+                        reassigned.extend(own.iter().cloned());
+                        let mut declared: HashSet<Symbol> = own.iter().cloned().collect();
+                        let mut stmts: Vec<JsStmt> = own.iter().map(let_any).collect();
+                        for (i, x) in exprs.iter().enumerate() {
+                            stmts.extend(js_stmts_with_state(
+                                x,
+                                i == exprs.len() - 1,
+                                void,
+                                &reassigned,
+                                &mut declared,
+                            ));
+                        }
+                        ArrowBody::Block(stmts)
                     }
-                    ArrowBody::Block(stmts)
+                    ExprNode::If { .. } | ExprNode::Case { .. } if void => {
+                        let mut reassigned = collect_reassigned(body);
+                        reassigned.extend(own.iter().cloned());
+                        let mut declared: HashSet<Symbol> = own.iter().cloned().collect();
+                        let mut stmts: Vec<JsStmt> = own.iter().map(let_any).collect();
+                        stmts.extend(js_stmts_with_state(body, true, true, &reassigned, &mut declared));
+                        ArrowBody::Block(stmts)
+                    }
+                    _ if !own.is_empty() => {
+                        let mut stmts: Vec<JsStmt> = own.iter().map(let_any).collect();
+                        stmts.push(return_stmt(Some(js_expr(body))));
+                        ArrowBody::Block(stmts)
+                    }
+                    _ => ArrowBody::Expr(js_expr(body)),
                 }
-                ExprNode::If { .. } | ExprNode::Case { .. } if void => {
-                    let reassigned = collect_reassigned(body);
-                    let mut declared: HashSet<Symbol> = HashSet::default();
-                    ArrowBody::Block(js_stmts_with_state(body, true, true, &reassigned, &mut declared))
-                }
-                _ => ArrowBody::Expr(js_expr(body)),
             });
             Js::new(
                 e.span,

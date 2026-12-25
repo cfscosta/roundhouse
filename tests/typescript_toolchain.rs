@@ -53,6 +53,15 @@ mod ivar_named_local;
 #[path = "support/record_if_condition.rs"]
 #[allow(dead_code)]
 mod record_if_condition;
+#[path = "support/condition_assign.rs"]
+#[allow(dead_code)]
+mod condition_assign;
+#[path = "support/format_constraint.rs"]
+#[allow(dead_code)]
+mod format_constraint;
+#[path = "support/class_lists.rs"]
+#[allow(dead_code)]
+mod class_lists;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -1158,4 +1167,57 @@ fn join_nil_renders() {
         .expect("run tsx --test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("pass 1"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn assert_page_test_passes(name: &str, app: emit_and_run::Overlay) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes(name, &emitted);
+    let output = Command::new("./node_modules/.bin/tsx").args(["--test", "test/probes_controller.test.ts"]).current_dir(&*emitted).output().expect("run tsx --test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("pass 1"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1935: a local assigned in a condition is kept, tested as Ruby does and read after the `if` (`condition_assign`).
+#[test]
+#[ignore]
+fn condition_assignments_render() {
+    assert_page_test_passes("condition assignments", condition_assign::dynamic_app());
+}
+
+/// #1792: a `class:` Array with pieces known only at render time renders as Rails 8.1.4 does (`class_lists`).
+#[test]
+#[ignore]
+fn class_lists_render() {
+    assert_page_test_passes("class lists", class_lists::app());
+}
+
+/// #1702: the server hands the router the whole path, over HTTP (`format_constraint::ANSWERS`).
+#[test]
+#[ignore]
+fn a_format_constraint_refuses_json() {
+    let (emitted, errors) = format_constraint::app().emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let paths: Vec<&str> = format_constraint::ANSWERS.iter().map(|(path, _, _)| *path).collect();
+    let out = run_under_tsx(
+        &emitted,
+        &format!(
+            r#"process.env.PORT = "{port}";
+await import("./main.js");
+const out: string[] = [];
+for (const path of {paths:?}) {{
+  const res = await fetch("http://127.0.0.1:{port}" + path);
+  out.push(res.status + " " + (await res.text()).replace(/\s+/g, " "));
+}}
+console.log(out.join("\n"));
+process.exit(0);
+"#
+        ),
+    );
+    let lines: Vec<&str> = out.lines().skip_while(|l| !l.starts_with("200 ") && !l.starts_with("404 ")).collect();
+    for ((path, status, body), line) in format_constraint::ANSWERS.iter().zip(&lines) {
+        assert!(line.starts_with(&status.to_string()) && line.contains(body), "{path}: {line}");
+    }
+    assert_eq!(lines.len(), format_constraint::ANSWERS.len(), "{out}");
 }

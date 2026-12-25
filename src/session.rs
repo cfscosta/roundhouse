@@ -118,6 +118,14 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         column.nil_until_saved = ruby_family && column.primary_key;
     }
     if ruby_family {
+        for model in &app.models {
+            let Some(table) = app.schema.tables.get_mut(&model.table.0) else { continue };
+            for column in table.columns.iter_mut().filter(|c| model.enums.contains_key(&c.name)) {
+                column.nil_until_saved = true;
+            }
+        }
+    }
+    if ruby_family {
         app.native_library_keywords = true;
         app.partial_rows = true;
         app.native_data_super_keywords = matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby);
@@ -159,6 +167,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         }
     }
     if !ruby_family {
+        crate::ingest::inherited_accessors::copy_down(app);
         crate::lower::for_each_emit_body(app, &mut leave_rows_whole);
     }
     // CRuby keeps `Ractor.make_shareable` and `&Ractor.shareable_proc` as written; no other target has `Ractor` (JRuby never shipped it, Spinel's is unchecked).
@@ -200,11 +209,13 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         found
     };
     if !target.parses_numericality_input() {
+        refused.extend(crate::ingest::app::refuse_read_numericality_bounds(app, target.as_str()));
         refused.extend(crate::ingest::app::refuse_numericality_allow_on_untyped(app, target.as_str()));
     }
     if !target.has_runtime_relation() {
         refused.extend(crate::lower::untyped_subclass_diagnostics(app));
         refused.extend(crate::lower::model_to_library::schema::temporal_attribute_default_diagnostics(app, target.as_str()));
+        refused.extend(crate::lower::model_to_library::schema::enum_label_spells_value_diagnostics(app, target.as_str()));
     }
     refused.extend(analyze_and_lower_with_target(app, target));
     refused

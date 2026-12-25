@@ -102,6 +102,8 @@ pub(crate) mod sitemap_config;
 mod render_layout_choice;
 mod container_specialize;
 mod controller_class_methods;
+mod controller_aliases;
+pub(crate) mod helper_method_scope;
 mod controller_delegates;
 mod active_model_super;
 mod queue_adapter_reader;
@@ -168,6 +170,7 @@ mod external_include;
 mod included_hook_includes;
 mod hook_class_attribute;
 mod load_hooks;
+pub(crate) mod inherited_accessors;
 pub(crate) mod inherited_alias;
 mod class_macros;
 mod configured_superclass;
@@ -241,7 +244,7 @@ pub use library_class::{
     ingest_nested_library_classes, ClassKind,
 };
 pub use model::ingest_model;
-pub(crate) use model::scope_tail_to_relation;
+pub(crate) use model::{scope_tail_to_relation, NUMERIC_BOUNDS};
 pub use roda_app::{ingest_roda_app_with_vfs, is_roda_app};
 pub use routes::ingest_routes;
 pub use schema::{

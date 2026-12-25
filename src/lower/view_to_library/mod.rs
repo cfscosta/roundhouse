@@ -31,6 +31,7 @@ pub(crate) mod helpers;
 mod partial;
 mod form_with;
 pub(crate) mod form_builder;
+pub(crate) use form_builder::simplify_class_array_pub as simplify_class_array;
 pub(crate) mod turbo_drive;
 pub(crate) mod turbo_frames;
 pub(crate) mod attr_parts;

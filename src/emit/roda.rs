@@ -472,7 +472,7 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                                 ));
                             }
                         }
-                        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range } => {
+                        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range, read_bounds } => {
                             let helper =
                                 if *only_integer { "validates_integer" } else { "validates_numeric" };
                             // Sequel's helpers skip nil under `allow_nil:` and
@@ -493,10 +493,21 @@ fn model_for(model: &Model, schema: &Schema) -> String {
                             ));
                             // `validates_numeric` ignores `:greater_than`.
                             // `validates_operator` is the comparison Sequel runs.
-                            for (operator, bound) in
-                                [(">", gt), ("<", lt), (">=", gte), ("<=", lte), ("==", eq), ("!=", other_than)]
+                            for (operator, bound, key) in [
+                                (">", gt, "greater_than"),
+                                ("<", lt, "less_than"),
+                                (">=", gte, "greater_than_or_equal_to"),
+                                ("<=", lte, "less_than_or_equal_to"),
+                                ("==", eq, "equal_to"),
+                                ("!=", other_than, "other_than"),
+                            ]
                             {
-                                if let Some(n) = bound {
+                                // A bound read on the record is refused before (`refuse_read_numericality_bounds`).
+                                let printed = read_bounds.iter().find_map(|(option, bound)| match &*bound.node {
+                                    crate::expr::ExprNode::Lit { value: crate::expr::Literal::Float { value } } if option.as_str() == key => Some(value),
+                                    _ => None,
+                                });
+                                if let Some(n) = bound.as_ref().or(printed) {
                                     validate_lines.push(format!(
                                         "    validates_operator :{operator}, {n}, :{}{opts}{custom}",
                                         validation.attribute

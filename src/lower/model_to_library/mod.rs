@@ -1430,7 +1430,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         methods,
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
         nullable_columns: table.map_or_else(Vec::new, |t| {
-            t.columns.iter().filter(|c| c.nullable && !c.primary_key).map(schema::col_storage_name).collect()
+            t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
         unopened_name_segments: Vec::new(),
         origin: None,
@@ -2579,11 +2579,14 @@ fn build_methods_with_finder_inputs(
 fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &HashSet<crate::ident::Symbol>) {
     use crate::dialect::{AccessorKind, ModelBodyItem};
     use crate::expr::{ExprNode, LValue};
+    let attributes: HashSet<crate::ident::Symbol> = markers::attribute_api_decls(&model.body).into_iter().map(|(name, _)| name).collect();
     let mut selected_source_methods = HashSet::default();
     // The body's own synthesized methods (a class-body macro's, in place).
     let mut macro_methods: HashSet<(crate::ident::Symbol, crate::dialect::MethodReceiver)> = HashSet::default();
     for item in &model.body {
         let ModelBodyItem::Method { method, .. } = item else { continue };
+        let through_enum_cast = calls_enum_cast(method, model);
+        let method = through_enum_cast.as_ref().unwrap_or(method);
         if let Some(idx) = methods
             .iter()
             .position(|m| m.name == method.name && m.receiver == method.receiver)
@@ -2626,19 +2629,28 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
                     && existing.name_span.file == method.name_span.file
                     && method.name_span.start > existing.name_span.start;
             // A table column's accessor yields to the model's own, as Rails' generated attribute methods do; not a signed virtual one (`has_secure_password`'s `confirmation=`).
-            let existing_is_column = existing.signature.is_some()
-                && matches!(existing.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter)
-                && columns.contains(&crate::ident::Symbol::from(existing.name.as_str().trim_end_matches('=')));
-            if incoming_is_real && existing_is_column && !method.name_span.is_synthetic() {
+            let accessor = crate::ident::Symbol::from(existing.name.as_str().trim_end_matches('='));
+            let is_accessor = matches!(existing.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter);
+            let existing_is_column = is_accessor && existing.signature.is_some() && columns.contains(&accessor);
+            // An `attribute`'s generated accessor as well, kept only for the `super` that calls it: no row is hydrated through it.
+            let existing_is_attribute = is_accessor && !columns.contains(&accessor) && attributes.contains(&accessor);
+            if incoming_is_real && (existing_is_column || existing_is_attribute) && !method.name_span.is_synthetic() {
                 // The synthesized accessor stays, under the name the override's `super` (`ingest::column_accessors`) and hydration (`schema::hydration_setter`) reach it by.
                 let raw = {
                     let mut raw = existing.clone();
                     let column = existing.name.as_str().trim_end_matches('=');
                     raw.name = crate::ident::Symbol::from(match existing.kind {
+                        AccessorKind::AttributeWriter if model.enums.contains_key(&accessor) => enum_cast_writer(column),
                         AccessorKind::AttributeWriter => format!("_write_{column}_raw"),
                         _ => format!("_read_{column}_raw"),
                     });
-                    Some(raw)
+                    // A declared default is applied by the attribute's stored read, not by the plain one a model's own reader replaces.
+                    if existing.kind == AccessorKind::AttributeReader && existing_is_attribute && markers::reads_through_stored_reader(model, &accessor) {
+                        let stored = markers::stored_reader_name(model, &accessor);
+                        raw.body = Expr::new(Span::synthetic(), ExprNode::Send { recv: None, method: stored, args: vec![], block: None, parenthesized: false });
+                        raw.mutates_self = true;
+                    }
+                    (existing_is_column || calls_bare(&method.body, &raw.name)).then_some(raw)
                 };
                 selected_source_methods.remove(&existing.name_span);
                 if let Some(raw) = raw
@@ -2677,6 +2689,39 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
         methods.push(method.clone());
         selected_source_methods.insert(method.name_span);
     }
+}
+
+/// The writer Rails generates for an enum, which casts, where the model writes one of its own.
+fn enum_cast_writer(column: &str) -> String {
+    format!("_write_{column}_enum")
+}
+
+/// `method` with each `super` of an enum's writer (`_write_status_raw(value)`, `ingest::column_accessors`) reaching
+/// the casting writer: on an enum that name is hydration's, which stores what the row holds (`schema::enum_storage_writer`).
+fn calls_enum_cast(method: &MethodDef, model: &Model) -> Option<MethodDef> {
+    fn rename(e: &mut Expr, from: &Symbol, to: &str) {
+        e.node.for_each_child_mut(&mut |c| rename(c, from, to));
+        if let ExprNode::Send { recv: None, method, .. } = &mut *e.node
+            && method == from
+        {
+            *method = Symbol::from(to);
+        }
+    }
+    let mut out = None;
+    for column in model.enums.keys() {
+        let raw = Symbol::from(format!("_write_{column}_raw"));
+        let writer = Symbol::from(format!("{column}="));
+        if model_defines_instance_method(model, &writer) && calls_bare(&method.body, &raw) {
+            rename(&mut out.get_or_insert_with(|| method.clone()).body, &raw, &enum_cast_writer(column.as_str()));
+        }
+    }
+    out
+}
+
+fn calls_bare(e: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*e.node, crate::expr::ExprNode::Send { recv: None, method, .. } if method == name);
+    e.node.for_each_child(&mut |c| found = found || calls_bare(c, name));
+    found
 }
 
 /// Resolve this model's `alias new old` body items (`ModelBodyItem::Alias`)
@@ -4723,7 +4768,7 @@ pub(crate) fn nullable_column_names(table: Option<&Table>) -> Vec<Symbol> {
     let Some(t) = table else { return Vec::new() };
     t.columns
         .iter()
-        .filter(|c| c.nullable && !c.primary_key)
+        .filter(|c| c.holds_nil())
         .map(|c| if c.unset_until_assigned { schema::col_storage_name(c) } else { c.name.clone() })
         .collect()
 }

@@ -1631,7 +1631,9 @@ fn every_runtime_method_body_concretely_typed() {
     // active_record/relation.rb): the mark a row carries is connection.rb's, whose signatures relation.rb is typed without here.
     // MEASURED 1414 with `lookup_conditions`, `common_seeds` and the one-element condition (+9, relation.rb): a condition's
     // value is of any class, as `merge_seedable_scope` beside them reads it.
-    const CEILING: usize = 1414;
+    // MEASURED 1419 with `_direct_write_value` (+5, active_record/connection.rb): `update_column` writes a column named at
+    // run time, so its value is of any class, as `update_columns`' beside it is.
+    const CEILING: usize = 1419;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
