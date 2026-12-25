@@ -42,6 +42,9 @@ type ModelColumns = crate::det::HashMap<ClassId, CreationModel>;
 struct CreationModel {
     fields: Option<crate::det::HashMap<Symbol, Ty>>,
     foreign_keys: crate::det::HashMap<Symbol, Symbol>,
+    primary_key: Symbol,
+    /// The has_many associations, whose reader answers as a relation for these calls.
+    lists: Vec<Symbol>,
     initialization_hook: bool,
     /// The hook is only this model's own callbacks, which its synthesized
     /// `initialize` lets a caller defer (`DEFER_INITIALIZE_CALLBACKS`).
@@ -91,7 +94,11 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
                 || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
         (model.name.clone(), CreationModel {
-            fields: (!unsupported_initializer).then_some(fields), foreign_keys, initialization_hook,
+            fields: (!unsupported_initializer).then_some(fields), foreign_keys, primary_key, initialization_hook,
+            lists: model.associations().filter_map(|assoc| match assoc {
+                crate::dialect::Association::HasMany { name, .. } => Some(name.clone()),
+                _ => None,
+            }).collect(),
             deferred_hook: own_hook && !other_hook,
         })
     }).collect();
@@ -598,6 +605,87 @@ fn scoped_statement_model(
     }
 }
 
+/// Whether the call left as written is the runtime's `Relation#find_or_create_by(!)`, answering as Rails does: the
+/// conditions evaluated once, an association key looked up by its column (`scope_chain::keyed_find_or`), the block handed
+/// the record before it is saved.
+fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
+    let ExprNode::Send { recv: Some(recv), method: _, args, block, .. } = &*e.node else { return false };
+    let id = match (recv.ty.as_ref(), &*recv.node) {
+        (_, ExprNode::Const { path }) => ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::"))),
+        (Some(Ty::Relation { of }), _) => of.clone(),
+        // Not any Array of records: one that is no association's reader has no such method.
+        (Some(Ty::Array { elem }), ExprNode::Send { recv: Some(owner), method, args, block: None, .. }) if args.is_empty() => {
+            let (Ty::Class { id, .. }, Some(Ty::Class { id: owner, .. })) = (&**elem, owner.ty.as_ref()) else { return false };
+            if !models.get(owner).is_some_and(|m| m.lists.contains(method)) {
+                return false;
+            }
+            id.clone()
+        }
+        _ => return false,
+    };
+    // `create_with` is the CRuby overlay's alone.
+    if chain_calls(recv, "create_with") {
+        return false;
+    }
+    let Some(model) = models.get(&id) else { return false };
+    let Some(columns) = model.fields.as_ref() else { return false };
+    let [arg] = args.as_slice() else { return false };
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return false };
+    let mut seen = crate::det::HashSet::default();
+    let keys_fit = entries.iter().all(|(key, _)| {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return false };
+        let column = model.foreign_keys.get(key).unwrap_or(key);
+        (columns.contains_key(key) || *key == model.primary_key) && seen.insert(column.clone())
+    });
+    keys_fit
+        && match block.as_ref().map(|block| &*block.node) {
+            None => true,
+            // Rails yields before the initialization callbacks; the runtime's `new` has run them by then.
+            Some(ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. }) =>
+                params.len() <= 1 && extra_params.is_empty() && !model.initialization_hook && !leaves_block(body)
+                    && !params.first().is_some_and(|param| rebinds(body, param)),
+            _ => false,
+        }
+}
+
+/// Of the calls `runtime_answers` leaves, those no strict target has been shown to compile.
+pub(crate) fn needs_ruby_runtime(e: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, block, .. } = &*e.node else { return false };
+    fn on_model_chain(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if matches!(&*recv.node, ExprNode::Const { .. }) || on_model_chain(recv))
+    }
+    matches!(method.as_str(), "find_or_create_by" | "find_or_create_by!")
+        && (block.is_some() || method.as_str() == "find_or_create_by!" || on_model_chain(recv))
+        && (matches!(&*recv.node, ExprNode::Const { .. }) || matches!(recv.ty.as_ref(), Some(Ty::Relation { .. } | Ty::Array { .. })))
+}
+
+fn chain_calls(e: &Expr, name: &str) -> bool {
+    match &*e.node {
+        ExprNode::Send { recv: Some(recv), method, .. } => method.as_str() == name || chain_calls(recv, name),
+        ExprNode::Send { recv: None, method, .. } => method.as_str() == name,
+        _ => false,
+    }
+}
+
+/// Whether the block's own name for the record comes to name something else, which has no type of its own in the block.
+fn rebinds(e: &Expr, param: &Symbol) -> bool {
+    let names = |target: &LValue| matches!(target, LValue::Var { name, .. } if name == param);
+    let mut found = match &*e.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => names(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(names),
+        ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|clause| clause.binding.as_ref() == Some(param)),
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found |= rebinds(c, param));
+    found
+}
+
+fn leaves_block(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Break { .. } | ExprNode::Next { .. } | ExprNode::Return { .. } | ExprNode::Redo | ExprNode::Retry);
+    e.node.for_each_child(&mut |c| found |= leaves_block(c));
+    found
+}
+
 fn ledger_scoped_creations(e: &Expr, models: &ModelColumns, diagnostics: &mut Vec<crate::diagnostic::Diagnostic>) {
     if let ExprNode::Send { recv: Some(recv), method, block, .. } = &*e.node {
         if matches!(method.as_str(), "find_or_create_by" | "find_or_create_by!")
@@ -605,6 +693,7 @@ fn ledger_scoped_creations(e: &Expr, models: &ModelColumns, diagnostics: &mut Ve
             && (has_model_root(recv, models)
                 || matches!(recv.ty.as_ref(), Some(Ty::Relation { of }) if models.contains_key(of))
                 || matches!(recv.ty.as_ref(), Some(Ty::Array { elem }) if matches!(&**elem, Ty::Class { id, .. } if models.contains_key(id))))
+            && !runtime_answers(e, models)
         {
             // Name the cause: the ledger entry is the unsupported list,
             // and the three gaps close in different places.

@@ -149,39 +149,19 @@ end
 }
 
 #[test]
-fn dynamic_relations_and_non_scalar_creation_conditions_remain_errors() {
+fn calls_the_runtime_does_not_answer_as_rails_remain_errors() {
     for (label, expression) in [
-        (
-            "primary key",
-            "Comment.find_or_create_by!(id: 99, commenter: \"Key\")",
-        ),
-        (
-            "incompatible literal",
-            "Comment.where(article_id: \"41\").find_or_create_by!(commenter: \"Cast\")",
-        ),
-        (
-            "OR scope",
-            "Comment.where(article_id: 41).or(Comment.where(article_id: 42)).find_or_create_by!(commenter: \"OR\")",
-        ),
-        (
-            "array predicate",
-            "Comment.where(article_id: [41, 42]).find_or_create_by!(commenter: \"Array\")",
-        ),
-        (
-            "range predicate",
-            "Comment.where(article_id: (41..42)).find_or_create_by!(commenter: \"Range\")",
-        ),
-        (
-            "association",
-            "Article.new.comments.find_or_create_by!(commenter: \"Assoc\")",
-        ),
         (
             "rest parameter",
             "Comment.where(article_id: 41).find_or_create_by!(commenter: \"Rest\") { |record, *rest| record.body = \"body\" }",
         ),
         (
-            "qualified column",
-            "Comment.where(\"comments.article_id\" => 41).find_or_create_by!(commenter: \"Qualified\")",
+            "own create attributes",
+            "Comment.create_with(body: \"body\").find_or_create_by!(commenter: \"With\")",
+        ),
+        (
+            "no such column",
+            "Comment.where(article_id: 41).find_or_create_by!(nickname: \"Nick\")",
         ),
     ] {
         let model = format!(
@@ -208,23 +188,23 @@ end
 }
 
 #[test]
-fn effectful_assignment_targets_remain_errors() {
+fn an_assignment_target_that_runs_code_runs_before_the_call() {
     let run = emit_and_run::real_blog().write("app/models/comment.rb", r#"
 class Comment < ApplicationRecord
   belongs_to :article
-  def self.unsupported
+  def self.assigned
     rows = []
     rows[Comment.count] = Comment.where(article_id: 41).find_or_create_by!(commenter: "Target", body: "valid")
+    rows
   end
 end
-"#).run_ruby("");
-    assert!(
-        run.errors
-            .iter()
-            .any(|error| error.contains("scoped find-or-create cannot be lowered safely")),
-        "effectful assignment receiver/index was reordered: {:?}",
-        run.errors
-    );
+"#).run_ruby(
+            r#"Db.exec("INSERT INTO articles (id, title, body, created_at, updated_at) VALUES (41, 'Owner', 'A sufficiently long body', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+rows = Comment.assigned
+raise rows.inspect unless rows.length == 1 && rows[0].commenter == "Target" && rows[0].persisted?
+"#,
+        );
+    run.assert_passes();
 }
 
 #[test]
@@ -251,7 +231,7 @@ puts "PASS constructor receives defaults and explicit attributes before callback
 }
 
 #[test]
-fn block_local_assignment_cannot_capture_a_later_implicit_method_call() {
+fn a_block_local_does_not_capture_a_later_implicit_method_call() {
     let run = emit_and_run::real_blog()
         .write(
             "app/models/comment.rb",
@@ -261,7 +241,7 @@ class Comment < ApplicationRecord
   def self.scratch
     "helper"
   end
-  def self.unsupported
+  def self.assigned
     Comment.where(article_id: 41).find_or_create_by!(commenter: "Local") do |record|
       scratch = "block local"
       record.body = scratch
@@ -271,14 +251,13 @@ class Comment < ApplicationRecord
 end
 "#,
         )
-        .run_ruby("");
-    assert!(
-        run.errors
-            .iter()
-            .any(|error| error.contains("scoped find-or-create cannot be lowered safely")),
-        "block local changed later implicit method dispatch: {:?}",
-        run.errors
-    );
+        .run_ruby(
+            r#"Db.exec("INSERT INTO articles (id, title, body, created_at, updated_at) VALUES (41, 'Owner', 'A sufficiently long body', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+raise "the block's local was read" unless Comment.assigned == "helper"
+raise "not initialized" unless Comment.find_by(commenter: "Local").body == "block local"
+"#,
+        );
+    run.assert_passes();
 }
 
 /// A symbol `after_initialize` is lowered now, like the block form, so a
@@ -318,8 +297,8 @@ puts "PASS"
 }
 
 #[test]
-fn rescue_exception_bindings_remain_errors() {
-    for binding in ["record", "scratch"] {
+fn a_rescue_that_binds_the_records_name_remains_an_error() {
+    for binding in ["record"] {
         let model = format!(
             r#"
 class Comment < ApplicationRecord
@@ -447,14 +426,14 @@ fn forwarded_initialization_blocks_fail_before_signature_loss() {
 }
 
 #[test]
-fn nested_initialization_blocks_remain_errors() {
+fn a_block_in_the_initialization_block_binds_its_own_names() {
     for signature in ["record", "index; record"] {
         let model = format!(
             r#"
 class Comment < ApplicationRecord
   belongs_to :article
-  def self.unsupported
-    Comment.where(article_id: 47).find_or_create_by!(commenter: "Nested") do |record|
+  def self.nested
+    Comment.where(article_id: 41).find_or_create_by!(commenter: "Nested") do |record|
       [1].each do |{signature}|
         @seen = record.to_s
       end
@@ -466,14 +445,12 @@ end
         );
         let run = emit_and_run::real_blog()
             .write("app/models/comment.rb", &model)
-            .run_ruby("");
-        assert!(
-            run.errors
-                .iter()
-                .any(|error| error.contains("scoped find-or-create cannot be lowered safely")),
-            "nested signature {signature} could lose binder metadata: {:?}",
-            run.errors
-        );
+            .run_ruby(
+                r#"Db.exec("INSERT INTO articles (id, title, body, created_at, updated_at) VALUES (41, 'Owner', 'A sufficiently long body', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+raise "not initialized" unless Comment.nested.body == "outer record"
+"#,
+            );
+        run.assert_passes();
     }
 }
 

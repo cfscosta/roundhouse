@@ -1532,6 +1532,11 @@ module ActiveRecord
     end
     private :_create_through_assoc
 
+    # Not `<<`: a `CollectionProxy`'s saves the record as its owner's, and its owner reads the rows again.
+    def hold_in_list(_record)
+      @list_target.__send__(:_reset_owner_cache!) if @list_target.is_a?(ActiveRecord::Associations::CollectionProxy)
+    end
+
     def create(conditions = {}, &block)
       _create_through_assoc(conditions, false, &block)
     end

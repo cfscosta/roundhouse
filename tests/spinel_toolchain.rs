@@ -161,6 +161,10 @@ mod format_variant_to_param;
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/find_or_create_scopes_app.rs"]
+mod find_or_create_scopes_app;
+#[path = "spinel_toolchain/find_or_create_scopes.rs"]
+mod find_or_create_scopes;
 #[path = "support/faker_shape_gem.rs"]
 mod faker_shape_gem;
 #[path = "spinel_toolchain/faker_shape_gem.rs"]

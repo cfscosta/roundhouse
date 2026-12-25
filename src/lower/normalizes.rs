@@ -321,19 +321,29 @@ pub fn apply_normalizes_finder_lowering(app: &mut App, target: crate::build_targ
     } else {
         HashMap::default()
     };
-    super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &normalized, &enums, owner));
+    let mut lists: HashMap<Symbol, Option<ClassId>> = HashMap::default();
+    for assoc in app.models.iter().flat_map(|m| m.associations()) {
+        if let crate::dialect::Association::HasMany { name, target, .. } = assoc {
+            lists
+                .entry(name.clone())
+                .and_modify(|held| *held = held.take().filter(|held| held == target))
+                .or_insert_with(|| Some(target.clone()));
+        }
+    }
+    super::for_each_owned_hook_body(app, &mut |owner, body| rewrite(body, &normalized, &enums, &lists, owner));
 }
 
 const FINDERS: &[&str] =
-    &["find_by", "find_by!", "where", "exists?", "find_or_create_by", "find_or_initialize_by", "create_or_find_by", "create_or_find_by!"];
+    &["find_by", "find_by!", "where", "exists?", "find_or_create_by", "find_or_create_by!", "find_or_initialize_by", "create_or_find_by", "create_or_find_by!"];
 
 fn rewrite(
     e: &mut Expr,
     normalized: &HashMap<ClassId, Vec<Symbol>>,
     enums: &HashMap<ClassId, Vec<Symbol>>,
+    lists: &HashMap<Symbol, Option<ClassId>>,
     owner: Option<&ClassId>,
 ) {
-    e.node.for_each_child_mut(&mut |c| rewrite(c, normalized, enums, owner));
+    e.node.for_each_child_mut(&mut |c| rewrite(c, normalized, enums, lists, owner));
     if let Some(call) = normalize_value_for(e, normalized, owner) {
         *e = call;
         return;
@@ -345,9 +355,20 @@ fn rewrite(
     let class = match r.ty.as_ref() {
         Some(Ty::Class { id, .. }) => id.clone(),
         Some(Ty::Relation { of }) => of.clone(),
+        Some(Ty::Array { elem }) if matches!(&**elem, Ty::Class { .. }) => {
+            let Ty::Class { id, .. } = &**elem else { return };
+            id.clone()
+        }
         _ => match &*r.node {
             ExprNode::Const { path } => {
                 ClassId(Symbol::from(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::")))
+            }
+            // An owner of no known type: every model that has a list of the name has the one kind of record in it.
+            ExprNode::Send { recv: Some(_), method, args, block: None, .. }
+                if args.is_empty() && matches!(r.ty, None | Some(Ty::Var { .. } | Ty::Untyped)) =>
+            {
+                let Some(Some(target)) = lists.get(method) else { return };
+                target.clone()
             }
             _ => return,
         },

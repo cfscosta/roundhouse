@@ -3894,6 +3894,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "minimum"
                             // Array answers neither: acts_as_follower's `follows.find_or_create_by(…)`
                             | "find_or_create_by"
+                            | "find_or_create_by!"
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
@@ -3932,9 +3933,21 @@ fn asks_assoc_cardinality(e: &Expr, assocs: &AssocRegistry) -> bool {
         && owner.as_ref().is_none_or(|owner| owner_repeats_safely(owner) || owner_reads_once(owner))
 }
 
-/// True when `expr` asks a has_many for its `size`, `empty?` or `any?` ([`rewrite_assoc_cardinality`]).
+/// `Model.find_or_create_by!(owner: o)`, or the same on the class itself: a key that names a `belongs_to`
+/// (`keyed_find_or`).
+fn asks_keyed_find_or(e: &Expr, assocs: &AssocRegistry) -> bool {
+    let ExprNode::Send { recv, method, args, .. } = &*e.node else { return false };
+    matches!(method.as_str(), "find_or_initialize_by" | "find_or_create_by" | "find_or_create_by!")
+        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::Const { .. } | ExprNode::SelfRef))
+        && matches!(args.as_slice(), [arg] if matches!(&*arg.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(k, _)| {
+            matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if assocs.belongs_to_fk.keys().any(|(_, name)| name == value))
+        })))
+}
+
+/// True when `expr` asks a has_many for its `size`, `empty?` or `any?`, or a model to find or create by an association
+/// ([`rewrite_assoc_cardinality`]).
 pub fn mentions_assoc_cardinality(expr: &Expr, assocs: &AssocRegistry) -> bool {
-    let mut found = asks_assoc_cardinality(expr, assocs);
+    let mut found = asks_assoc_cardinality(expr, assocs) || asks_keyed_find_or(expr, assocs);
     expr.node.for_each_child(&mut |c| found = found || mentions_assoc_cardinality(c, assocs));
     found
 }
@@ -3948,7 +3961,7 @@ pub fn rewrite_assoc_cardinality(
     class_self: Option<&ClassId>,
     instance_self: Option<&ClassId>,
 ) {
-    if asks_assoc_cardinality(expr, regs.assocs) {
+    if asks_assoc_cardinality(expr, regs.assocs) || asks_keyed_find_or(expr, regs.assocs) {
         rewrite_call_site(expr, regs, class_self, instance_self);
     } else {
         expr.node.for_each_child_mut(&mut |c| rewrite_assoc_cardinality(c, regs, class_self, instance_self));
@@ -4583,6 +4596,7 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
                 // `merge_scope_attributes`', because the query half needs
                 // the same conditions anyway.
                 | "find_or_create_by"
+                | "find_or_create_by!"
                 // The same lookup, building rather than saving on a miss:
                 // `Relation#find_or_initialize_by` gives the new record the
                 // scope's attributes, as Rails' does through an
@@ -5690,6 +5704,68 @@ fn lower_condition_finder(
     Some(out)
 }
 
+/// `lower_condition_finder`, and for a find-or call it leaves (a value or a receiver that runs code, a block) the runtime's
+/// own method, told which column each association key is looked up by. Nothing is written twice.
+#[allow(clippy::too_many_arguments)]
+fn lower_finder(
+    span: crate::span::Span,
+    rel: &Expr,
+    repeats_safely: bool,
+    model: &ClassId,
+    method: &Symbol,
+    args: &[Expr],
+    block: Option<&Expr>,
+    parenthesized: bool,
+    ctx: &Ctx,
+) -> Option<Expr> {
+    lower_condition_finder(span, rel, repeats_safely, model, method, args, block, parenthesized, ctx)
+        .or_else(|| keyed_find_or(span, rel, model, method, args, block, ctx))
+}
+
+fn keyed_find_or(
+    span: crate::span::Span,
+    rel: &Expr,
+    model: &ClassId,
+    method: &Symbol,
+    args: &[Expr],
+    block: Option<&Expr>,
+    ctx: &Ctx,
+) -> Option<Expr> {
+    if !matches!(method.as_str(), "find_or_initialize_by" | "find_or_create_by" | "find_or_create_by!") {
+        return None;
+    }
+    let [arg] = args else { return None };
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+    let mut lowered = args.to_vec();
+    if !lower_relation_args(model, &Symbol::from("where"), &mut lowered, ctx).is_empty() || lowered_keys_collide(&lowered) {
+        return None;
+    }
+    let [condition] = lowered.as_slice() else { return None };
+    let ExprNode::Hash { entries: columns, .. } = &*condition.node else { return None };
+    // A polymorphic key is two columns, which no renaming of one key says.
+    if columns.len() != entries.len() {
+        return None;
+    }
+    let renamed: Vec<(Expr, Expr)> = entries
+        .iter()
+        .zip(columns)
+        .filter(|((written, _), (column, _))| written.node != column.node)
+        .map(|((written, _), (column, _))| (written.clone(), column.clone()))
+        .collect();
+    if renamed.is_empty() {
+        return None;
+    }
+    let mut keys = syn(span, ExprNode::Hash { entries: renamed, kwargs: false });
+    keys.ty = Some(crate::ty::Ty::Hash { key: std::sync::Arc::new(crate::ty::Ty::Sym), value: std::sync::Arc::new(crate::ty::Ty::Sym) });
+    let mut attributes = arg.clone();
+    if let ExprNode::Hash { kwargs, .. } = &mut *attributes.node {
+        *kwargs = false;
+    }
+    let mut out = syn(span, ExprNode::Send { recv: Some(rel.clone()), method: method.clone(), args: vec![attributes, keys], block: block.cloned(), parenthesized: true });
+    out.ty = Some(crate::ty::Ty::Class { id: model.clone(), args: vec![].into() });
+    Some(out)
+}
+
 fn lower_relation_args(
     model: &ClassId,
     method: &Symbol,
@@ -6704,7 +6780,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                 // what an unscoped `Model.count` means.
                 if is_relation_terminal(method.as_str(), &args, block.as_ref()) {
                     // The condition hash keys off the model's associations here too: `find_by(act: act)` in a scope is `act_id` (#2733).
-                    if let Some(lowered) = lower_condition_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {
+                    if let Some(lowered) = lower_finder(span, &var_expr(span, rel), true, self_model, &method, &args, block.as_ref(), parenthesized, ctx) {
                         *expr = lowered;
                         return None;
                     }
@@ -6733,6 +6809,12 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     let seed = relation_new(span, &self_model);
                     *expr = put(span, Some(seed), method, args, block, parenthesized);
                     return Some(self_model);
+                }
+                if ctx.user_returns.class_method_owner(&self_model, &method).is_none()
+                    && let Some(keyed) = keyed_find_or(span, &relation_new(span, &self_model), &self_model, &method, &args, block.as_ref(), ctx)
+                {
+                    *expr = keyed;
+                    return None;
                 }
                 // A bare `first(n)` / `last(n)` there: the same counted
                 // terminal as `Model.first(n)` below.
@@ -6885,6 +6967,10 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         *expr = put(span, Some(seed), method, args, block, parenthesized);
                     }
                     return Some(m);
+                }
+                if let Some(keyed) = keyed_find_or(span, &relation_new(span, &m), &m, &method, &args, block.as_ref(), ctx) {
+                    *expr = keyed;
+                    return None;
                 }
                 // `Developer.first(2)` / `.last(2)`: the counted forms are
                 // Relation terminals (`first_n` / `last_n`). The runtime's
@@ -7072,6 +7158,14 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                         // model scenario (scripts/campfire-db-differential).
                         _ if matches!(method.as_str(), "build" | "create" | "create!") => {
                             assoc_owner_seed_for(ctx, aname, ir, span, true)
+                        }
+                        // Nor may these stay on the reader's Array, which has none of them; the seed reads the owner once
+                        // (`owner_read_once`).
+                        ExprNode::Send { .. }
+                            if ctx.owner_objects
+                                && matches!(method.as_str(), "find_or_create_by" | "find_or_create_by!" | "find_or_initialize_by") =>
+                        {
+                            assoc_owner_seed_for(ctx, aname, ir, span, false)
                         }
                         // The same for `<<` onto a has_many the owner holds,
                         // and for its `update(attrs)`: each keeps the owner as
@@ -7656,7 +7750,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                             // `act_id`, the build the association (#2733).
                             if matches!(method.as_str(), "find_or_initialize_by" | "find_or_create_by" | "find_or_create_by!")
                                 && let Some(lowered) =
-                                    lower_condition_finder(span, &seed, owner_repeats_safely(ir), &target, &method, &args, block.as_ref(), parenthesized, ctx)
+                                    lower_finder(span, &seed, owner_repeats_safely(ir), &target, &method, &args, block.as_ref(), parenthesized, ctx)
                             {
                                 *expr = lowered;
                                 return None;
@@ -7822,7 +7916,7 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                     return Some(mr);
                 }
                 // Not passed through as written, nor lowered in place: the condition keys off the target's associations (`comments.user` was read), and a lowered range or record list needs `where`'s binds, which a one-argument terminal does not take.
-                if let Some(lowered) = lower_condition_finder(span, &r, relation_repeats_safely(&r), &mr, &method, &args, block.as_ref(), parenthesized, ctx) {
+                if let Some(lowered) = lower_finder(span, &r, relation_repeats_safely(&r), &mr, &method, &args, block.as_ref(), parenthesized, ctx) {
                     *expr = lowered;
                     return None;
                 }

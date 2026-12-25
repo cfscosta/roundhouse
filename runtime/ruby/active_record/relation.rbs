@@ -132,6 +132,7 @@ module ActiveRecord
     @friendly: bool
     @inverse_owner: Base?
     @inverse_name: Symbol?
+    @list_target: Array[Base]?
     @reordering: bool
     # Rails NullRelation — `none` / empty IN. Kept across spawn/chain.
     @null: bool
@@ -167,6 +168,7 @@ module ActiveRecord
     def where_scope: (Hash[Symbol, untyped] condition) -> Relation
     def where_scope!: (Hash[Symbol, untyped] condition) -> Relation
     def scope_attributes: () -> Hash[Symbol, untyped]
+    def common_seeds: (Hash[Symbol, untyped] theirs) -> Hash[Symbol, untyped]
     def merge_seedable_scope: (Hash[String | Symbol, untyped] hash) -> void
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation
     def excluding: (*untyped records) -> Relation
@@ -334,6 +336,7 @@ module ActiveRecord
     def list_owner: () -> Base?
     def list_name: () -> Symbol?
     def save_in_list: (Base record, bool bang) -> bool
+    def hold_in_list: (Base record) -> void
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def klass: () -> Class
     def model: () -> Class
@@ -524,11 +527,12 @@ module ActiveRecord
     def sole: () -> Base
     def find_sole_by: (Hash[Symbol, untyped] | String | nil conditions) -> Base
     def first_or_initialize: () -> Base
-    def find_or_create_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
+    def find_or_create_by: (Hash[Symbol, untyped] conditions, ?Hash[Symbol, Symbol] lookup_keys) ?{ (Base) -> void } -> Base
     def create: (?Hash[Symbol, untyped] conditions) -> Base
     def create!: (?Hash[Symbol, untyped] conditions) -> Base
-    def find_or_create_by!: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
-    def find_or_initialize_by: (Hash[Symbol, untyped] conditions) ?{ (Base) -> void } -> Base
+    def find_or_create_by!: (Hash[Symbol, untyped] conditions, ?Hash[Symbol, Symbol] lookup_keys) ?{ (Base) -> void } -> Base
+    def find_or_initialize_by: (Hash[Symbol, untyped] conditions, ?Hash[Symbol, Symbol] lookup_keys) ?{ (Base) -> void } -> Base
+    def lookup_conditions: (Hash[Symbol, untyped] conditions, Hash[Symbol, Symbol] lookup_keys) -> Hash[Symbol, untyped]
     def build: (Hash[Symbol, untyped] conditions) -> Base
 
     def to_sql: () -> String
