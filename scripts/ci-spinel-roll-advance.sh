@@ -3,6 +3,8 @@
 set -euo pipefail
 pin=.github/spinel-revision
 title="Spinel roll is blocked"
+changed_title="A failure the Spinel pin shares changed what it says"
+here=$(cd "$(dirname "$0")" && pwd)
 report=spinel-roll-verdict/report.md
 mkdir -p "$(dirname "$report")"
 # shellcheck disable=SC2016
@@ -40,6 +42,20 @@ close_issue() {
   done
 }
 
+note_changed() {
+  local body=spinel-roll-verdict/changed.md open
+  python3 "$here/ci-spinel-roll.py" changed --verdict spinel-roll-verdict/verdict.json --run "$RUN_URL" > "$body"
+  [ -s "$body" ] || return 0
+  # Not one issue per roll: a sentence that differs every time, such as one with an address in it, would open eight a day.
+  open=$(gh issue list --state open --search "\"$changed_title\" in:title" --limit 100 --json number,title \
+    --jq ".[] | select(.title == \"$changed_title\") | .number" | sort -n | head -n 1)
+  if [ -n "$open" ]; then
+    gh issue edit "$open" --body-file "$body"
+  else
+    gh issue create --title "$changed_title" --body-file "$body"
+  fi
+}
+
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 for _ in 1 2 3; do
@@ -64,6 +80,8 @@ for _ in 1 2 3; do
     ${work:+-m "$work"} "$pin"
   if git push -q origin HEAD:main; then
     close_issue
+    # Not left in the run's summary: once the pin moves no issue holds the report, and a new stop behind a shared failure would go unread.
+    note_changed || echo "::warning::the note on what changed in a shared failure was not written"
     exit 0
   fi
 done

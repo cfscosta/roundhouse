@@ -480,7 +480,7 @@ class FrameworkSecondRun(unittest.TestCase):
 class Advance(unittest.TestCase):
     PINNED, CANDIDATE = "a" * 40, "b" * 40
 
-    def roll(self, directory, issues=(), pinned=None, **env):
+    def roll(self, directory, issues=(), pinned=None, notes=(), changed=None, **env):
         directory = Path(directory)
         quiet = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false"}
 
@@ -500,9 +500,16 @@ class Advance(unittest.TestCase):
             # Not the real client: `issue list` answers what `--jq` would print, and every other call is only recorded.
             executable(
                 directory / "bin/gh",
-                f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then cat "{directory}/issues"; else echo "$@" >> "{directory}/gh.log"; fi\n',
+                f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *) cat "{directory}/issues" ;; esac\n'
+                f'else echo "$@" >> "{directory}/gh.log"; fi\n',
             )
         (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
+        (directory / "notes").write_text("".join(f"{number}\n" for number in notes))
+        if changed is not None:
+            (work / "spinel-roll-verdict").mkdir(exist_ok=True)
+            (work / "spinel-roll-verdict/verdict.json").write_text(
+                json.dumps({"candidate": self.CANDIDATE, "baseline": self.PINNED, "work": "", "changed": changed})
+            )
         (directory / "gh.log").write_text("")
         done = subprocess.run(
             ["bash", str(ROOT / "scripts/ci-spinel-roll-advance.sh")],
@@ -548,6 +555,30 @@ class Advance(unittest.TestCase):
             self.assertEqual([call.split()[:3] for call in calls], [["issue", "close", "3006"]])
             self.assertEqual(again, log)
 
+    def test_a_roll_that_advances_over_a_shared_failure_that_changed_leaves_a_note(self):
+        changed = ["Campfire's build: on the candidate, a; on the pinned revision, b"]
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, _ = self.roll(directory, issues=[3006], changed=changed, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(pin, self.CANDIDATE)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "close"], ["issue", "create"]])
+            self.assertIn("--title A failure the Spinel pin shares changed what it says", calls[1])
+            body = (Path(directory) / "work/spinel-roll-verdict/changed.md").read_text()
+            self.assertIn("- Campfire's build: on the candidate, a; on the pinned revision, b", body)
+            self.assertIn("https://example.com/run", body)
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, _, _ = self.roll(directory, notes=[3200], changed=changed, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3200"]])
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, _, _ = self.roll(directory, changed=[], ADVANCE="true")
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, _ = self.roll(directory, changed=changed)
+            self.assertEqual((done.returncode, pin), (1, self.PINNED))
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertIn("--title Spinel roll is blocked", calls[0])
+
     def test_a_pin_moved_during_the_roll_is_left_with_its_issues(self):
         with tempfile.TemporaryDirectory() as directory:
             done, calls, pin, log = self.roll(directory, issues=[3006], pinned="c" * 40, ADVANCE="true")
@@ -566,7 +597,7 @@ class Advance(unittest.TestCase):
 class Campfire(unittest.TestCase):
     REFUSAL = "spinel: app/controllers/messages_controller.rb:29: a typed Hash is passed to `create_with_attachment!`"
 
-    def built(self, directory, emit=0, candidate=None, baseline=None, said=REFUSAL):
+    def built(self, directory, emit=0, candidate=None, baseline=None, said=REFUSAL, pinned_said=None):
         directory = Path(directory)
         (directory / "emit.status").write_text(f"{emit}\n")
         (directory / "emit.log").write_text("roundhouse: error: no such app\n")
@@ -576,7 +607,8 @@ class Campfire(unittest.TestCase):
                 (directory / f"{name}.log").write_text(
                     "spin build\n"
                     "spinel: warning: --rbs ivar pin @id dropped on Account: ancestor ApplicationRecord holds it as poly\n"
-                    f"{said}\nspinel: 1 refusal, nothing written\nspinel: the generated C is kept at /tmp/x.c\nmake: *** [build] Error 1\n"
+                    f"{pinned_said if name == 'baseline' and pinned_said else said}\n"
+                    "spinel: 1 refusal, nothing written\nspinel: the generated C is kept at /tmp/x.c\nmake: *** [build] Error 1\n"
                 )
         (directory / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
         return roll.campfire_verdict(directory)
@@ -592,6 +624,28 @@ class Campfire(unittest.TestCase):
     def test_a_build_both_revisions_fail_is_not_the_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.built(directory, candidate=2, baseline=2)[0], "shared")
+
+    def test_a_build_both_fail_for_another_reason_says_both_and_is_marked(self):
+        seed = "spinel: /tmp/a/runtime/action_dispatch/headers.rb:32: --rbs seed contradicted: Headers#[] is declared to return String"
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(roll.campfire_judged(Path(directory)), ("undetermined", "Campfire's build: no result", False))
+            self.built(directory, candidate=2, baseline=2)
+            self.assertEqual(roll.campfire_judged(directory), ("shared", f"Campfire's build: {self.REFUSAL}", False))
+            self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=self.REFUSAL)
+            self.assertEqual(
+                roll.campfire_judged(directory),
+                ("shared", f"Campfire's build: on the candidate, {seed}; on the pinned revision, {self.REFUSAL}", True),
+            )
+            # The same sentence under another build directory is the same reason.
+            self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=seed.replace("/tmp/a/", "/tmp/b/"))
+            self.assertEqual(roll.campfire_judged(directory), ("shared", f"Campfire's build: {seed}", False))
+            write_work(Path(directory))
+            self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=self.REFUSAL)
+            result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertTrue(result["advance"])
+            self.assertEqual(len(result["changed"]), 1)
+            self.assertIn("- Campfire's build: on the candidate, ", roll.changed_report(result, "https://example.com/run"))
+            self.assertEqual(roll.changed_report({**result, "changed": []}, "https://example.com/run"), "")
 
     def test_an_emit_that_fails_is_not_the_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -703,11 +757,59 @@ class Said(unittest.TestCase):
 2026-12-24T08:01:04.1234567Z ##[error]untyped_key_conversion failed
 """
 
-    def quoted(self, text, kind, name):
+    RUN_TIME = """thread 'real_blog_spinel_tests_pass' (3230) panicked at tests/spinel_toolchain.rs:955:9:
+build/test/all_spinel_tests failed
+test real_blog_spinel_tests_pass ... FAILED
+=== stdout ===
+ArticleTest: 4 tests passed
+FAIL ArticlesControllerTest#test_should_get_index: wrong argument type Hash (expected Hash)
+FAIL ArticlesControllerTest#test_should_get_new: wrong argument type Hash (expected Hash)
+test another::runs_natively ... ok
+FAIL OtherTest#test_of_another_program: not this test's
+##[group]toolchain on the baseline (bbbb), 3000s: real_blog_spinel_tests_pass
+thread 'real_blog_spinel_tests_pass' (38426) panicked at tests/spinel_toolchain.rs:955:9:
+spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`
+##[endgroup]
+"""
+
+    def quoted(self, text, kind, name, revision=None):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "shard.log"
             log.write_text(text)
-            return roll.said_by(log, kind, name)
+            return roll.said_by(log, kind, name, revision)
+
+    def test_a_program_that_was_built_and_failed_is_quoted_from_its_first_failure(self):
+        first = "FAIL ArticlesControllerTest#test_should_get_index: wrong argument type Hash (expected Hash)"
+        self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass", "candidate"), first)
+        self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass"), first)
+
+    def test_each_revision_is_quoted_from_its_own_run(self):
+        self.assertEqual(
+            self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass", "baseline"),
+            "spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`",
+        )
+        self.assertEqual(self.quoted(self.TOOLCHAIN, "toolchain", "aasm::aasm_fires_events_and_persists_the_state_natively", "baseline"), "")
+
+    def test_a_failure_both_share_says_what_each_revision_said(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            name = "real_blog_spinel_tests_pass"
+            write_work(directory)
+            (directory / "toolchain-0.json").write_text(json.dumps({"failed": [name], "unsettled": [], "unchecked": []}))
+            write_records(directory / "toolchain-0-baseline.jsonl", [record(name, False)])
+            (directory / "logs").mkdir()
+            (directory / "logs/toolchain-0.log").write_text(self.RUN_TIME)
+            result, report = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40, logs=directory / "logs")
+            line = (
+                f"`{name}` (toolchain shard 0): on the candidate, FAIL ArticlesControllerTest#test_should_get_index: wrong argument type Hash (expected Hash); "
+                "on the pinned revision, spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`"
+            )
+            self.assertIn(f"### Fail on both revisions\n\n- {line}", report)
+            self.assertEqual((result["advance"], result["changed"]), (True, [line]))
+            # Without the log the name stands alone, and nothing is said to have changed.
+            result, report = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40)
+            self.assertIn(f"- `{name}` (toolchain shard 0)\n", report)
+            self.assertEqual(result["changed"], [])
 
     def test_a_test_is_quoted_from_its_own_lines_and_not_a_warning(self):
         self.assertEqual(

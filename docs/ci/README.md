@@ -231,7 +231,15 @@ both hold:
   two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is
-Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run
+Roundhouse's, or one Spinel already had. The report quotes what each
+revision said where the shard's log has it: the compiler's refusal, or the
+first `FAIL` line of a program that was built and failed its tests. Where
+the two sentences differ, the candidate may stop somewhere new before the
+failure both share. That does not hold the pin either, but a roll that
+moves it then writes the pair to the issue "A failure the Spinel pin shares
+changed what it says", which stays open until someone closes it.
+
+Otherwise the pin stays, the run
 is red, and the issue "Spinel roll is blocked" is rewritten with the tests
 and a link to the Spinel commits in between. The roll that moves the pin
 closes it, and its commit message records the compile work on both revisions.
