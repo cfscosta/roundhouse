@@ -17,7 +17,7 @@
 #
 #   - One route is one operation: a complete request with a checkable
 #     response. Prove the responses match first with roundhouse-compare on
-#     the same paths and the same seeded rows; this script only times.
+#     the same paths and the same seeded rows. API mode verifies JSON itself.
 #   - Each sample is one keep-alive connection issuing requests back to
 #     back (`wrk -t1 -c1`) for --sample-sec seconds, reported as the mean
 #     time per request. One connection measures per-request cost, not
@@ -53,6 +53,9 @@
 #   --path PATH         Route to time (repeatable). Default: the real-blog
 #                       paths scripts/compare checks for the ruby target
 #   --pairs N           Measured pairs per route (default 30)
+#   --api-cases FILE   Compare local JSON requests before timing verified GETs.
+#                      See docs/development/benchmarking.md for the format.
+#   --verify-only      Compare API cases once, including explicit writes.
 #   --warmup-pairs N    Discarded pairs per route (default 5)
 #   --sample-sec N      Seconds per sample; wrk takes whole seconds
 #                       (default 1)
@@ -84,6 +87,7 @@ require 'open3'
 require 'optparse'
 require 'time'
 require 'uri'
+require_relative 'bench_api'
 
 module PairedBench
   VERSION = 1
@@ -284,10 +288,14 @@ module PairedBench
                    "target answered #{statuses['target']}; both must agree and be 2xx/3xx"
     end
 
+    measure_pairs(path, statuses, opts, log) { |side| sampler.sample(urls[side]) }
+  end
+
+  def measure_pairs(path, statuses, opts, log)
     take = lambda do |count|
       Array.new(count) do |i|
         order = i.even? ? %w[reference target] : %w[target reference]
-        times = order.to_h { |side| [side, sampler.sample(urls[side])] }
+        times = order.to_h { |side| [side, yield(side)] }
         { 'order' => "#{order.first}-first",
           'reference_us' => times['reference'], 'target_us' => times['target'] }
       end
@@ -317,7 +325,12 @@ module PairedBench
   def measure(opts, log)
     sampler = Sampler.new(wrk: opts[:wrk], sample_sec: opts[:sample_sec])
     started = Time.now.utc.iso8601
-    routes = opts[:paths].map { |path| measure_route(path, opts, sampler, log) }
+    routes = if opts[:api_cases]
+               ApiCases.new(opts).run(log)
+             else
+               opts[:paths].map { |path| measure_route(path, opts, sampler, log) }
+             end
+    return if opts[:verify_only]
     {
       'tool' => 'bench-paired',
       'version' => VERSION,
@@ -328,6 +341,7 @@ module PairedBench
         'pairs' => opts[:pairs], 'warmup_pairs' => opts[:warmup_pairs],
         'sample_sec' => opts[:sample_sec], 'retries' => opts[:retries],
         'max_cv' => opts[:max_cv], 'tolerance' => opts[:tolerance], 'seed' => opts[:seed],
+        'sampler' => opts[:api_cases] ? 'verified-json-http' : 'wrk',
         'labels' => opts[:labels]
       },
       'machine' => machine,
@@ -343,6 +357,8 @@ module PairedBench
     parser = OptionParser.new do |o|
       o.on('--reference URL') { |v| opts[:reference] = v }
       o.on('--target URL') { |v| opts[:target] = v }
+      o.on('--api-cases FILE') { |v| opts[:api_cases] = v }
+      o.on('--verify-only') { opts[:verify_only] = true }
       o.on('--path PATH') { |v| opts[:paths] << v }
       o.on('--pairs N', Integer) { |v| opts[:pairs] = v }
       o.on('--warmup-pairs N', Integer) { |v| opts[:warmup_pairs] = v }
@@ -368,6 +384,10 @@ module PairedBench
     raise Error, '--pairs must be at least 2' if opts[:pairs] < 2
     raise Error, '--sample-sec must be at least 1' if opts[:sample_sec] < 1
     raise Error, '--warmup-pairs and --retries must not be negative' if opts[:warmup_pairs].negative? || opts[:retries].negative?
+    if opts[:api_cases] && (!opts[:paths].empty? || opts[:analyze])
+      raise Error, '--api-cases cannot be combined with --path or --analyze'
+    end
+    raise Error, '--verify-only requires --api-cases' if opts[:verify_only] && !opts[:api_cases]
     unless opts[:analyze]
       raise Error, '--reference and --target are required (or --analyze FILE)' unless opts[:reference] && opts[:target]
     end
@@ -386,6 +406,7 @@ module PairedBench
       TUNABLE_DEFAULTS.each { |k, v| opts[k] ||= v }
       opts[:labels] = [opts.dig(:labels, 0) || 'reference', opts.dig(:labels, 1) || 'target']
       doc = measure(opts, $stderr)
+      return 0 if opts[:verify_only]
       config = doc['config']
     end
     tunables = TUNABLE_DEFAULTS.to_h { |k, v| [k, opts[k] || config[k.to_s] || v] }

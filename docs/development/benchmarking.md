@@ -23,7 +23,7 @@ varied widely between operations of the same project, for example
 
 - **One route is one operation.** A route is a complete request whose
   response can be checked. Check it with `roundhouse-compare` on the same
-  paths and seeded rows before timing it; `bench-paired` only times.
+  paths and seeded rows before timing it. API mode checks JSON directly.
 - **A sample is per-request cost.** One keep-alive connection sends
   requests back to back (`wrk -t1 -c1`) for `--sample-sec` seconds. The
   sample is the mean time per request.
@@ -57,6 +57,53 @@ trust a verdict.
 Client and loopback costs are added equally to both sides, which pulls
 every ratio toward 1. That understates a large speedup or slowdown, but
 never reverses the direction.
+
+## Checking a JSON API
+
+Use `--api-cases` to compare local HTTP servers. Start each server with
+its own copy of the same disposable database. Use equivalent identities,
+time zones and cache states. For a route that requires authentication,
+put the whole header value in an environment variable such as
+`TEST_AUTHORIZATION`. The two servers must accept the same test credential.
+
+Save the requests in a JSON array, for example in `reads.json`.
+
+```json
+[
+  {"path": "/api/items", "keys": ["items", "count"]},
+  {"name": "selected", "path": "/api/items", "query": {"ids[]": [1, 2]},
+   "headers_env": {"Authorization": "TEST_AUTHORIZATION"}}
+]
+```
+
+```sh
+scripts/bench-paired --reference http://127.0.0.1:4000 \
+  --target http://127.0.0.1:3000 --api-cases reads.json --out results.json
+```
+
+Each case requires HTTP 200 by default. Set `status` for another successful
+response. Except for 204, both servers must return JSON with the same keys,
+values, array order and JSON types. Object member order may differ.
+Decimals are compared without converting them to binary floating point.
+For example, `1.20` matches `1.2e0`, while `1` and `1.0` remain distinct. The
+optional `keys` array requires top-level fields on both sides. For HTTP 204,
+omit `keys` or leave it empty because the response has no body. A difference
+during preflight or sampling fails the run. Use unique names for cases
+that share a path.
+
+API mode measures one Ruby HTTP connection per server with a monotonic
+clock. It excludes JSON parsing and checks every response against the
+initial reference. Use stable fixtures and freeze variable timestamps.
+Compare results within the same sampler. The default HTML mode uses
+`wrk`, which has different client overhead.
+
+With `--verify-only`, the tool sends each request once per server and
+skips timing. Only this mode accepts `POST`, `PUT`, `PATCH` or `DELETE`
+in the `method` field. Supply a `json` value for JSON requests, or
+`fields` and `uploads` objects for multipart forms. Each upload maps a
+field name to a fixture path relative to the case file. Writes run on
+both servers. Compare persisted rows and queued jobs separately and
+restore the databases before repeating.
 
 ## Real-blog: Rails against the emitted Ruby app
 
