@@ -45,6 +45,10 @@ class UniqueValues
   def as_text(value) = value.presence_in(Set.new([1]).to_a.flat_map { |n| n.to_s })
   def mapped_words = Set.new([1]).to_a.map { |n| n.to_s }
   def mapped_member(value) = value.presence_in(mapped_words)
+  def direct_text(value) = include_item(value, Set.new([1]).to_a.map { |n| n.to_s })
+  def include_item(value, items) = value.presence_in(items)
+  def self.direct_text(value) = include_item(value, Set.new([1]).to_a.map { |n| n.to_s })
+  def self.include_item(value, items) = value.presence_in(items)
   def stored_text(value)
     items = Set.new([1]).to_a.map { |n| n.to_s }
     value.presence_in(items)
@@ -157,6 +161,8 @@ raise unless values.difference("a") == "a" && values.difference("b").nil?
 raise unless values.intersection("a") == "a" && values.intersection("b").nil?
 raise unless values.as_text("1") == "1" && values.as_text("2").nil?
 raise unless values.mapped_member("1") == "1" && values.mapped_member("2").nil?
+raise unless values.direct_text("1") == "1" && values.direct_text("2").nil?
+raise unless UniqueValues.direct_text("1") == "1" && UniqueValues.direct_text("2").nil?
 raise unless values.stored_text("1") == "1" && values.stored_text("2").nil?
 raise unless values.enumerated("a") == "a" && values.enumerated("b").nil?
 raise unless values.as_symbols(:one) == :one && values.as_symbols(:two).nil?
@@ -247,6 +253,36 @@ end
             elem: Ty::Untyped.into()
         }
     );
+}
+
+#[test]
+fn descendant_mixins_can_override_inherited_factories() {
+    for (receiver, mixin) in [
+        ("", "include Replacement"),
+        ("self.", "extend Replacement"),
+        ("self.", "include Installer"),
+    ] {
+        let source = format!(r#"
+module Replacement
+  def numbers = Set.new(["other"])
+end
+module Installer
+  def self.included(base) = base.extend(Replacement)
+end
+class Values
+  def {receiver}numbers = Set.new([1])
+  def {receiver}list = numbers.to_a
+end
+class Child < Values
+  {mixin}
+end
+"#);
+        assert_eq!(
+            inferred(&source, "list"),
+            Ty::Array { elem: Ty::Untyped.into() },
+            "{mixin}"
+        );
+    }
 }
 
 #[test]
@@ -437,6 +473,37 @@ end
 "#
         ));
     }
+}
+
+#[test]
+fn a_direct_map_does_not_hide_other_arguments_to_a_read_only_helper() {
+    assert_presence_in_unsupported(r#"
+class Values
+  def member(value) = include_item(value, Set.new([1]).to_a.map { |n| n.to_s })
+  def other(value) = include_item(value, Set.new([7]).to_a)
+  def include_item(value, items) = value.presence_in(items)
+end
+"#);
+}
+
+#[test]
+fn a_read_only_helper_cannot_prove_another_owners_or_sides_parameter() {
+    assert_presence_in_unsupported(r#"
+class Other
+  def member(value) = include_item(value, ["a"])
+  def include_item(value, items) = value.presence_in(items)
+end
+class Values
+  def self.member(value) = include_item(value, ["a"])
+  def self.include_item(value, items) = value.presence_in(items)
+  def member(value) = include_item(value, Set.new([1]).to_a.map { |n| n.to_s })
+  def include_item(value, items)
+    @items = items
+    @items << 7
+    value.presence_in(items)
+  end
+end
+"#);
 }
 
 #[test]

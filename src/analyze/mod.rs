@@ -1504,7 +1504,7 @@ impl Analyzer {
             .chain(app.library_classes.iter()
                 .flat_map(|class| class.methods.iter().map(move |method| (&class.name, method))))
         {
-            classes.entry(id.clone()).or_default().record_set_factory(method);
+            classes.entry(id.clone()).or_default().record_set_method(method);
             if method.receiver == crate::dialect::MethodReceiver::Class {
                 classes.entry(id.clone()).or_default().source_class_methods.insert(method.name.clone());
                 // A source finder delegate owns even an unresolved return.
@@ -8508,7 +8508,9 @@ impl Analyzer {
                             let t = a.ty.clone().unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
                             // The callee can alias a parameter. Widen only its evidence,
                             // preserving the expression type for immediate reads.
-                            let t = body::fresh_set::stored_set_array(&self.classes, a, &t, false).unwrap_or(t);
+                            let t = body::fresh_set::stored_set_array(&self.classes, a, &t, false)
+                                .filter(|_| !self.reads_mapped_argument(expr, self_class, class_body, at))
+                                .unwrap_or(t);
                             let t = at_caller(class_object_arg_ty(a, t));
                             // Template call sites are evidence of what
                             // callers pass; an `Untyped` arg there

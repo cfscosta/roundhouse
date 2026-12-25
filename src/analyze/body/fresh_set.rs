@@ -46,8 +46,35 @@ fn constructs_set(expr: &Expr) -> bool {
     literal_source(expr).is_some()
 }
 
+fn mapped_set_operation(value: &Expr) -> Option<&Symbol> {
+    let (array, operation) = independent_map(value)?;
+    matches!(&*array.node, ExprNode::Send { recv: Some(set), method, args, block: None, .. }
+        if method.as_str() == "to_a" && args.is_empty() && constructs_set(set))
+        .then_some(operation)
+}
+
+// A whole-body membership check on two distinct positional parameters
+// neither stores the list nor hands it to any other caller.
+fn membership_parameter(def: &MethodDef) -> Option<usize> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*def.body.node else {
+        return None;
+    };
+    let [list] = args.as_slice() else { return None };
+    let (ExprNode::Var { name: value, .. }, ExprNode::Var { name: items, .. }) = (&*recv.node, &*list.node) else {
+        return None;
+    };
+    if method.as_str() != "presence_in" || value == items || def.params.len() != 2
+        || def.signature.is_some() || def.unsupported_formals.is_some()
+        || !def.params.iter().all(|p| p.ty_kind() == crate::ty::ParamKind::Required)
+        || !def.params.iter().any(|p| &p.name == value)
+    {
+        return None;
+    }
+    def.params.iter().position(|p| &p.name == items)
+}
+
 impl ClassInfo {
-    pub(crate) fn record_set_factory(&mut self, method: &MethodDef) {
+    pub(crate) fn record_set_method(&mut self, method: &MethodDef) {
         let key = (method.receiver, method.name.clone());
         // The registry visits models and library reopenings in groups,
         // not load order. Never choose between competing definitions.
@@ -55,11 +82,12 @@ impl ClassInfo {
             MethodReceiver::Class => self.source_class_methods.contains(&method.name),
             MethodReceiver::Instance => self.source_instance_methods.contains(&method.name),
         };
-        let mapped = independent_map(&method.body).is_some_and(|(array, _)| {
-            matches!(&*array.node, ExprNode::Send { recv: Some(set), method, args, block: None, .. }
-                if method.as_str() == "to_a" && args.is_empty() && constructs_set(set))
-        });
-        if !seen && (constructs_set(&method.body) || mapped) {
+        if !seen && let Some(slot) = membership_parameter(method) {
+            self.membership_parameters.insert(key.clone(), slot);
+        } else {
+            self.membership_parameters.remove(&key);
+        }
+        if !seen && (constructs_set(&method.body) || mapped_set_operation(&method.body).is_some()) {
             self.fresh_set_factories.insert(key, None);
         } else {
             self.fresh_set_factories.remove(&key);
@@ -68,6 +96,30 @@ impl ClassInfo {
 }
 
 impl super::super::Analyzer {
+    // Only the direct map at this call site supplies evidence. Other
+    // arguments still widen and join through normal parameter inference.
+    pub(in crate::analyze) fn reads_mapped_argument(
+        &self, call: &Expr, owner: Option<&ClassId>, class_side: bool, slot: usize,
+    ) -> bool {
+        let Some(id) = owner else { return false };
+        let ExprNode::Send { recv, method, args, block: None, .. } = &*call.node else { return false };
+        if args.len() != 2 || recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)) {
+            return false;
+        }
+        let side = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
+        let Some(info) = self.classes.get(id) else { return false };
+        if info.is_module || info.membership_parameters.get(&(side, method.clone())) != Some(&slot)
+            || self.declared_signatures.contains(&(id.clone(), method.clone()))
+        {
+            return false;
+        }
+        let Some(operation) = mapped_set_operation(&args[slot]) else { return false };
+        let typer = BodyTyper::new(&self.classes);
+        typer.reads_membership()
+            && !typer.chain_defines(&ClassId("Array".into()), operation)
+            && !typer.overridden_below(id, side, method)
+    }
+
     // Keep fresh results separate from the ordinary (escapable) return.
     pub(in crate::analyze) fn harvest_set_factory(&mut self, id: &ClassId, method: &MethodDef) {
         let Some(info) = self.classes.get(id) else { return };
@@ -346,6 +398,33 @@ impl BodyTyper<'_> {
         })
     }
 
+    // Before the concern fold, the descendant's own tables need not
+    // contain the methods its mixins and their hooks install.
+    fn overridden_below(&self, id: &ClassId, side: MethodReceiver, method: &Symbol) -> bool {
+        let supplies = |module: &ClassId| {
+            self.classes.get(module).is_none_or(|m| m.unresolved_include)
+                || self.declares_instance_method(module, method)
+                || self.lookup_in_module(module, method).is_some()
+        };
+        self.strict_descendants(id).iter().any(|child| {
+            self.classes.get(child).is_none_or(|info| match side {
+                MethodReceiver::Class => {
+                    info.source_class_methods.contains(method)
+                        || info.class_methods.contains_key(method)
+                        || info.unknown_class_side_hook
+                        || info.class_side_hook_methods.contains(method)
+                        || info.class_method_extensions.iter().chain(&info.hook_extensions).any(supplies)
+                }
+                MethodReceiver::Instance => {
+                    info.source_instance_methods.contains(method)
+                        || info.instance_methods.contains_key(method)
+                        || info.unresolved_include
+                        || info.includes.iter().any(supplies)
+                }
+            })
+        })
+    }
+
     // A sibling call is fresh only if no competing implementation can
     // replace the body that supplied the evidence.
     fn sibling_factory(&self, expr: &Expr, ctx: &Ctx) -> Option<Ty> {
@@ -377,18 +456,7 @@ impl BodyTyper<'_> {
             .get(id)?
             .fresh_set_factories
             .get(&(side, method.clone()))?;
-        if self.strict_descendants(id).iter().any(|child| {
-            self.classes.get(child).is_some_and(|info| match side {
-                MethodReceiver::Class => {
-                    info.source_class_methods.contains(method)
-                        || info.class_methods.contains_key(method)
-                }
-                MethodReceiver::Instance => {
-                    info.source_instance_methods.contains(method)
-                        || info.instance_methods.contains_key(method)
-                }
-            })
-        }) {
+        if self.overridden_below(id, side, method) {
             return None;
         }
         match &expr.ty {

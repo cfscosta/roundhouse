@@ -339,6 +339,8 @@ pub struct ClassInfo {
     pub source_instance_methods: crate::det::HashSet<Symbol>,
     /// Fresh Set factories and their direct, independently mapped arrays.
     pub fresh_set_factories: HashMap<(crate::dialect::MethodReceiver, Symbol), Option<Ty>>,
+    /// Required positional list slot of a direct membership-only helper.
+    pub membership_parameters: HashMap<(crate::dialect::MethodReceiver, Symbol), usize>,
     /// The `private` / `protected` ones among `source_instance_methods`:
     /// what `respond_to?` (public only, by default) answers `false` for
     /// although the class defines it (`lower::respond_to`).
