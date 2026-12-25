@@ -404,8 +404,34 @@ class String
     dup.squish!
   end
 
+  # Lead bytes of every non-ASCII UTF-8 Unicode `[[:space:]]` code point
+  # (U+0085/U+00A0 => 0xC2, U+1680 => 0xE1, U+2000..U+205F => 0xE2, U+3000 => 0xE3).
+  RH_NON_ASCII_SPACE_LEAD_RE = /[\xC2\xE1\xE2\xE3]/n.freeze
+
   # Rails' destructive form returns the receiver even when unchanged.
+  # Pure-C `tr!`/`squeeze!`/`strip!` fast path for ASCII strings and valid UTF-8
+  # strings containing no non-ASCII whitespace lead bytes (UTF-8 multi-byte
+  # sequences are strictly >= 0x80 and cannot collide with ASCII whitespace).
   def squish!
+    if ascii_only?
+      tr!("\t\n\r\f\v", " ")
+      squeeze!(" ")
+      strip!
+      return self
+    end
+    if encoding == Encoding::UTF_8 && valid_encoding?
+      force_encoding(Encoding::ASCII_8BIT)
+      begin
+        unless RH_NON_ASCII_SPACE_LEAD_RE.match?(self)
+          tr!("\t\n\r\f\v", " ")
+          squeeze!(" ")
+          strip!
+          return self
+        end
+      ensure
+        force_encoding(Encoding::UTF_8)
+      end
+    end
     gsub!(/[[:space:]]+/, " ")
     strip!
     self
