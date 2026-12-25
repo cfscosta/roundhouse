@@ -24156,6 +24156,8 @@ mod validation_reads_singleton_reader;
 mod has_one_autosave_validates;
 #[path = "emit_and_run/nested_built_child_errors.rs"]
 mod nested_built_child_errors;
+#[path = "emit_and_run/nested_save_leaves_list.rs"]
+mod nested_save_leaves_list;
 #[path = "emit_and_run/nested_validate_new_children.rs"]
 mod nested_validate_new_children;
 
