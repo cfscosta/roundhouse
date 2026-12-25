@@ -106,7 +106,7 @@ pub(super) fn emit_library_class_rbs_with_factories(
 /// `lc` as its sidecar declares it.
 pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::borrow::Cow<'a, LibraryClass> {
     let lc = with_module_self_params_untyped(lc, app);
-    let held = crate::ingest::aasm_held_types(app, lc.name.0.as_str());
+    let held = crate::ingest::held_types(app, lc.name.0.as_str());
     if held.is_empty() {
         return lc;
     }

@@ -2280,6 +2280,113 @@ fn aasm_record_class(app: &App) -> Option<String> {
     lineage(first).into_iter().find(|class| parents.contains_key(class.as_str()) && rest.iter().all(|line| line.contains(class)))
 }
 
+/// What a gem's `owner` holds that no call site types, as [`aasm_held_types`] gives it, each only where the app's own
+/// code says so: Spinel trusts a declared type without a check.
+pub(crate) fn held_types(app: &App, owner: &str) -> Vec<(&'static str, Option<&'static str>, crate::ty::Ty)> {
+    if owner == "ViewComponent::Slot" {
+        let component = crate::ty::Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from("ViewComponent::Base")), args: vec![].into() };
+        return if slots_hold_components_alone(app) { vec![("__vc_component_instance=", Some("value"), component)] } else { Vec::new() };
+    }
+    aasm_held_types(app, owner)
+}
+
+/// Whether every slot of the app's components that holds an object with a `render_in` holds a component. view_component
+/// takes any such object from a lambda slot, and builds any class a slot names as it runs.
+fn slots_hold_components_alone(app: &App) -> bool {
+    // An app that writes the variable itself, or reopens the slot.
+    let named = |file: &crate::span::SourceFile| {
+        let gem = file.path.contains(super::source_gems::MOUNT) && file.path.contains("/view_component-");
+        !gem && !file.path.starts_with("(roundhouse)/")
+            && file.text.contains("__vc_component_instance")
+    };
+    if app.sources.iter().any(named) {
+        return false;
+    }
+    // Not the class a slot names, where `new` may answer another object: a component's own, or a module's it may extend.
+    let another_new = app.library_classes.iter().any(|class| {
+        class.methods.iter().any(|m| {
+            m.name.as_str() == "new" && (class.is_module || (m.receiver == crate::dialect::MethodReceiver::Class && renders_as_component(app, &class.name)))
+        })
+    });
+    if another_new {
+        return false;
+    }
+    app.library_classes.iter().filter(|c| !c.is_module && renders_as_component(app, &c.name)).all(|class| {
+        let written = |name: &str| class.methods.iter().any(|m| m.name.as_str() == name);
+        // Not a slot whose methods `view_component_slots` did not write: what it holds is not read here.
+        let read = class.unknown_calls.iter().all(|call| match &*call.node {
+            ExprNode::Send { method, args, .. } if matches!(method.as_str(), "renders_one" | "renders_many") => match args.as_slice() {
+                [name] => matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } }),
+                [name, _] => match &*name.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                        written(&format!("_call_{}", value.as_str())) || written(&format!("__vc_build_{}", value.as_str()))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            ExprNode::Send { method, .. } => !matches!(method.as_str(), "register_slot" | "register_polymorphic_slot"),
+            _ => true,
+        });
+        read && class.methods.iter().all(|m| {
+            if m.name.as_str().starts_with("__vc_build_") {
+                builds_component(app, &m.body)
+            } else if m.name.as_str().starts_with("_call_") {
+                !returns_early(&m.body) && answers_text_or_component(app, &m.body)
+            } else {
+                true
+            }
+        })
+    })
+}
+
+/// `::Ui::Link.new(…)`, of a component.
+fn builds_component(app: &App, e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Seq { exprs } if exprs.len() == 1 => builds_component(app, &exprs[0]),
+        ExprNode::Send { recv: Some(recv), method, .. } if method.as_str() == "new" => match &*recv.node {
+            ExprNode::Const { path } => {
+                let name = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                renders_as_component(app, &crate::ident::ClassId(crate::ident::Symbol::from(name.as_str())))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn returns_early(e: &Expr) -> bool {
+    let mut found = false;
+    visit(e, &mut |e| found |= matches!(&*e.node, ExprNode::Return { .. }));
+    found
+}
+
+/// Whether `e` is known to answer a String, nil or a component, none of which is another object with a `render_in`.
+fn answers_text_or_component(app: &App, e: &Expr) -> bool {
+    let text = |ty: &crate::ty::Ty| match ty {
+        crate::ty::Ty::Str | crate::ty::Ty::Nil | crate::ty::Ty::Int | crate::ty::Ty::Bool | crate::ty::Ty::Sym => true,
+        crate::ty::Ty::Class { id, .. } => id.0.as_str() == "ActiveSupport::SafeBuffer" || renders_as_component(app, id),
+        _ => false,
+    };
+    let typed = match &e.ty {
+        Some(crate::ty::Ty::Union { variants }) => variants.iter().all(text),
+        Some(ty) => text(ty),
+        None => false,
+    };
+    typed
+        || match &*e.node {
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|last| answers_text_or_component(app, last)),
+            ExprNode::If { then_branch, else_branch, .. } => answers_text_or_component(app, then_branch) && answers_text_or_component(app, else_branch),
+            ExprNode::StringInterp { .. } => true,
+            ExprNode::Lit { value } => matches!(value, Literal::Str { .. } | Literal::Nil),
+            // `content_tag(…)` as the view lowering writes it, with no type of its own.
+            ExprNode::Send { recv: Some(recv), method, args, .. } if method.as_str() == "html_safe" && args.is_empty() => {
+                matches!(&*recv.node, ExprNode::StringInterp { .. } | ExprNode::Lit { value: Literal::Str { .. } })
+            }
+            _ => builds_component(app, e),
+        }
+}
+
 /// What aasm's `owner` holds that no call site types, as (method, parameter, type), the parameter `None` for what a
 /// reader answers. aasm hands the record its machine belongs to from method to method (`event.fire(self)`, `Invoker.new(code, record, args)`) and sends it,
 /// and its configuration, names only the run knows: with the receiver unknown too, each such send may reach any class.
