@@ -4501,6 +4501,8 @@ fn action_to_method(
             Ty::Class { id: spec.class_id.clone(), args: vec![].into() }
         } else if crate::lower::params_permit::filtered_permit_helpers(std::slice::from_ref(a)).contains(&a.name) {
             self::params::params_hash_ty()
+        } else if let Some(ty) = crate::lower::params_permit::permitted_helper_ty(a) {
+            ty
         } else {
             // No recognized permit list: the `_params` suffix is a naming
             // convention, not a contract. A guard filter named
@@ -4514,6 +4516,8 @@ fn action_to_method(
     } else if is_public {
         // Routed actions terminate in render/redirect → Nil.
         Ty::Nil
+    } else if let Some(ty) = crate::lower::params_permit::permitted_helper_ty(a) {
+        ty
     } else {
         // Helper/private methods RETURN VALUES — lobsters'
         // get_from_cache yields the (stories, show_more) pair its

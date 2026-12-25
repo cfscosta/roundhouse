@@ -335,6 +335,10 @@ mod boot_with_options;
 mod params_inherited_json_app;
 #[path = "emit_and_run/params_inherited_json.rs"]
 mod params_inherited_json;
+#[path = "support/params_splat_lists_app.rs"]
+mod params_splat_lists_app;
+#[path = "emit_and_run/params_splat_lists.rs"]
+mod params_splat_lists;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "emit_and_run/class_param_or_assign.rs"]

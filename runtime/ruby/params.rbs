@@ -25,6 +25,9 @@ module Params
   def self.plain_text: (String) -> bool
   def self.plain_integer: (String) -> bool
   def self.permitted: (Hash[Symbol, String], Hash[String, Roundhouse::ParamValue], String, Symbol) -> Hash[Symbol, String]
+  def self.fetch_listed: (Hash[Symbol, String] hash, Array[String] list) -> String
+  def self.first_key: (Array[String] list) -> Symbol
+  def self.only_key: (Array[String] list) -> Symbol
   def self.require_key: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue
   def self.expect_present: (Hash[String, Roundhouse::ParamValue], String, Array[String], Array[String], Array[String], Array[String]) -> Hash[String, Roundhouse::ParamValue]
   def self.scalars_only: (Array[Roundhouse::ParamValue]) -> bool

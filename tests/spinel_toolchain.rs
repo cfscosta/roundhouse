@@ -103,6 +103,10 @@ mod addressable_gem;
 mod params_inherited_json_app;
 #[path = "spinel_toolchain/params_inherited_json.rs"]
 mod params_inherited_json;
+#[path = "support/params_splat_lists_app.rs"]
+mod params_splat_lists_app;
+#[path = "spinel_toolchain/params_splat_lists.rs"]
+mod params_splat_lists;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "spinel_toolchain/class_param_or_assign.rs"]
