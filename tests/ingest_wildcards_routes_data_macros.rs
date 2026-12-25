@@ -14,6 +14,7 @@ mod emit_and_run;
 #[test]
 fn wildcards_data_const_set_hash_routes_and_concern_macros_run_on_ruby() {
     let run = emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit(
             "config/routes.rb",
             "  root \"articles#index\"\n",

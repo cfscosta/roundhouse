@@ -19214,6 +19214,7 @@ raise "the change outlived the save: #{doc.attachment_changes.inspect}" unless d
 #[test]
 fn rails_test_environment_tokens_cache_events_and_clock() {
     emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit("app/views/articles/_article.html.erb", "<div id=\"<%= dom_id(article) %>\"", "<% cache article do %>\n<div id=\"<%= dom_id(article) %>\"")
         .edit("app/views/articles/_article.html.erb", "  </div>\n</div>\n", "  </div>\n</div>\n<% end %>\n")
         .write(

@@ -24,6 +24,17 @@ impl Contract {
 
 pub fn disabled_cache_store() -> Overlay {
     real_blog()
+        .write("config/initializers/fragments.rb", r#"
+module Fragments
+  def read_fragment(key)
+    @context.controller.cache_store.read(key)
+  end
+
+  def write_fragment(key, value)
+    @context.controller.cache_store.write(key, value)
+  end
+end
+"#)
         .write("config/environments/test.rb", "Rails.application.configure do\n  config.cache_store = :null_store\nend\n")
         .write("config/environments/production.rb", "Rails.application.configure do\n  config.cache_store = :memory_store\nend\n")
 }

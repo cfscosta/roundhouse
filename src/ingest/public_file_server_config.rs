@@ -449,7 +449,9 @@ fn read_file<V: Vfs + ?Sized>(vfs: &V, path: &Path, setting: &Setting, rails: Op
         .unwrap_or_default();
     let found = steps(stmts, &src, setting, false, &file, rails);
     let path_text = setting.path();
-    let mentioned: usize = if json_setting(setting) {
+    // Controllers also expose cache_store. Calls such as controller.cache_store.read(key)
+    // in an initializer are reads, so count setters structurally as for the JSON flags.
+    let mentioned: usize = if json_setting(setting) || (setting.section.is_empty() && setting.key == "cache_store") {
         // Count actual syntax independently of recognized replay steps. A
         // load_defaults step must never hide an unread setter, alias or key.
         struct Mentions<'a> { key: &'a str, count: usize }
