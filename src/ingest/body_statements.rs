@@ -156,7 +156,9 @@ pub(super) fn mark(app: &mut App) {
             .map(|m| (m.name.as_str().to_string(), m.receiver == MethodReceiver::Class))
             .collect();
         for expr in &mut lc.unknown_calls {
-            if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || expr.span.is_synthetic() {
+            if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
+                || expr.span.is_synthetic()
+            {
                 continue;
             }
             if expr.decisions & crate::expr::SINGLETON_BODY != 0 && !singleton_ok {

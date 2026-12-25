@@ -139,6 +139,7 @@ require_relative "runtime/action_view_form_builder_extras"
 require_relative "runtime/action_view_form_builder"
 require_relative "runtime/action_view_tags"
 require_relative "runtime/active_record"
+require_relative "runtime/active_record_attribute_keys"
 require_relative "runtime/active_record_bang"
 require_relative "runtime/active_record_runtime_macros"
 # `ActiveRecord::Base.connection_db_config`, `connection_pool` and
@@ -405,7 +406,6 @@ require_relative "runtime/action_controller_render_cruby"
 require_relative "runtime/action_controller_turbo_stream_cruby"
 # Rails' FlashHash keeps any key; the shared Flash keeps notice/alert, which every target can type.
 require_relative "runtime/flash_any_key"
-require_relative "runtime/active_record_attribute_keys"
 require_relative "runtime/active_record_migration_cruby"
 require_relative "runtime/route_helpers_routes"
 # Rails 8.1.4 `send_data(filename:)`: the Content-Disposition escaping

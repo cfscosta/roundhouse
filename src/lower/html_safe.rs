@@ -91,6 +91,9 @@ pub fn apply_html_safe_lowering(app: &mut App) {
                 if returns_html_safe(&method.body, own) {
                     safe.push((model.name.0.as_str().to_string(), method.name.clone(), singleton(method)));
                 }
+                if wholly_html_safe(&method.body) {
+                    whole.push((model.name.0.as_str().to_string(), method.name.clone(), singleton(method)));
+                }
             }
         }
     }

@@ -190,13 +190,13 @@ fn markup_built_by_app_code_is_an_error() {
 
 #[test]
 fn a_builder_option_the_markup_writer_lacks_is_an_error() {
-    // `method: :morph` adds an attribute to the element; the runtime's
-    // fragment composer would silently omit it.
+    // An unmodeled custom attribute option on `turbo_stream.replace` is still
+    // refused rather than silently omitted from the `<turbo-stream>` element.
     let errors = refused(
-        "class ProbesController < ApplicationController\n  def probe\n    respond_to do |format|\n      format.turbo_stream { render turbo_stream: turbo_stream.replace(\"x\", partial: \"probes/flash\", method: :morph) }\n    end\n  end\nend\n",
+        "class ProbesController < ApplicationController\n  def probe\n    respond_to do |format|\n      format.turbo_stream { render turbo_stream: turbo_stream.replace(\"x\", partial: \"probes/flash\", data: { track: true }) }\n    end\n  end\nend\n",
         Some(("app/views/probes/_flash.html.erb", FLASH_PARTIAL)),
     );
-    assert!(errors.iter().any(|e| e.contains("only `partial:` and `locals:`")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("only `partial:`, `locals:`, and `method:`")), "{errors:?}");
 }
 
 #[test]

@@ -164,7 +164,8 @@ fn native_keyword_value_is_rewritten_inside_emitted_controller() {
         std::fs::read_to_string(run.emitted.join("app/controllers/articles_controller.rb"))
             .unwrap();
     assert!(controller.contains("Forwarder.accept(**"), "{controller}");
-    assert!(!controller.contains("params.expect"), "{controller}");
+    // Read off the controller's own `@params`; the value stays the request's String, as in Rails.
+    assert!(controller.contains("id: @params.expect(:id)"), "{controller}");
 }
 
 #[test]

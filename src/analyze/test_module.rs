@@ -115,6 +115,17 @@ impl Analyzer {
     }
 
     fn type_test_module(&self, module: &mut crate::dialect::TestModule, constants: &ConstScope) {
+        let migration_consts: Vec<String> = module
+            .file_requires
+            .iter()
+            .filter_map(|req| {
+                let file = req.strip_prefix("db/migrate/")?.trim_end_matches(".rb");
+                let (digits, slug) = file.split_once('_')?;
+                (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && !slug.is_empty())
+                    .then(|| crate::naming::camelize_path(slug))
+            })
+            .collect();
+        let typer = self.body_typer().with_dynamically_loaded_constants(migration_consts);
         let mut ctx = Ctx {
             self_ty: Some(Ty::Class {
                 id: module.name.clone(),
@@ -125,12 +136,12 @@ impl Analyzer {
         };
         let mut own_constants = HashMap::default();
         for (name, value) in &mut module.constants {
-            let ty = self.body_typer().analyze_expr(value, &ctx);
+            let ty = typer.analyze_expr(value, &ctx);
             own_constants.insert(name.clone(), ty);
             ctx.constants = constants.with_own(own_constants.clone());
         }
         if let Some(setup) = &mut module.setup {
-            self.body_typer().analyze_expr(setup, &ctx);
+            typer.analyze_expr(setup, &ctx);
             extract_ivar_assignments(setup, &mut ctx.ivar_bindings);
             ctx.ivar_bindings.retain(|_, ty| !ty.is_unknown());
         }
@@ -139,7 +150,7 @@ impl Analyzer {
             for index in 0..method.params.len() {
                 let param = &mut method.params[index];
                 if let Some(default) = &mut param.default {
-                    self.body_typer().analyze_expr(default, &default_ctx);
+                    typer.analyze_expr(default, &default_ctx);
                 }
                 // Defaults see preceding parameter bindings, not later
                 // parameters or locals from another Ruby method scope.
@@ -152,13 +163,12 @@ impl Analyzer {
                 }
             }
             let method_ctx = self.seed_method_params(&ctx, &module.name, method, false);
-            self.body_typer()
-                .analyze_method_body(&mut method.body, &method_ctx);
+            typer.analyze_method_body(&mut method.body, &method_ctx);
         }
         for test in &mut module.tests {
             // Setup's ivars survive, its locals do not. Keep bare source
             // calls bare for the existing keyword-forwarding lowerer.
-            self.body_typer().analyze_expr(&mut test.body, &ctx);
+            typer.analyze_expr(&mut test.body, &ctx);
         }
     }
 }

@@ -88,6 +88,8 @@ module ActionView
     # passes `article.body` (typed String per the model RBS) so the
     # contraction lands without source churn.
     def self.truncate: (String s, ?length: Integer, ?omission: String, ?separator: String?) -> String
+    def self.truncate_safe: (String s, ?length: Integer, ?omission: String, ?separator: String?) -> String
+    def self.truncate_cut: (String s, Integer length, String omission, String? separator) -> String
     def self.rindex_at_or_before: (String s, String sub, Integer pos) -> Integer
     def self.word_wrap: (
       String text,
@@ -205,10 +207,11 @@ module ActionView
     def self.stylesheet_link_tag: (String name, ?Hash[Symbol, untyped] opts) -> String
     def self.favicon_link_tag: (?String source, ?Hash[Symbol, untyped] opts) -> String
     def self.stylesheet_href: (String source) -> String
+    def self.asset_href: (String source, String ext) -> String
     def self.asset_url?: (String source) -> bool
     def self.scheme_letter_count: (String s) -> Integer
     def self.blank_source?: (String s) -> bool
-    def self.css_extname?: (String path) -> bool
+    def self.asset_extname?: (String path, String ext) -> bool
     def self.first_char_index: (String s, String ch) -> Integer
     def self.javascript_include_tag: (String | Symbol source, ?Hash[Symbol, untyped] opts) -> String
     def self.javascript_tag: (String content, ?Hash[Symbol, untyped] opts) -> String

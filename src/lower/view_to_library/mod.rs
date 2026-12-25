@@ -504,6 +504,13 @@ fn plain_text(view: &View, mut lc: LibraryClass) -> LibraryClass {
         e.node.for_each_child_mut(&mut |c| unescape(c));
         let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
         let helpers = matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"]));
+        if helpers && method.as_str() == "truncate_safe" {
+            let mut cut = view_helpers_call("truncate", args.clone());
+            cut.span = e.span;
+            cut.ty = Some(crate::ty::Ty::Str);
+            *e = cut;
+            return;
+        }
         if !helpers || method.as_str() != "html_escape" || args.len() != 1 {
             return;
         }
@@ -1237,7 +1244,10 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_params = closure;
     }
 
-    let reserved_io = collect_view_local_bindings(&rewritten);
+    let mut reserved_io = collect_view_local_bindings(&rewritten);
+    if let Some(binding) = form_binding {
+        reserved_io.insert(binding.form_local.clone());
+    }
     let mut accumulator = "io".to_string();
     while locals.iter().any(|l| l == &accumulator) || reserved_io.contains(&accumulator) {
         accumulator = format!("_{accumulator}");
@@ -1335,6 +1345,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // it).
     let mut rewritten = rewritten;
     let mut prelude: Vec<Expr> = Vec::new();
+    let mut bound_form_info: Option<(String, String, Symbol, bool, String)> = None;
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
@@ -1344,6 +1355,15 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             .and_then(|class| ctx.model_param_keys.get(class))
             .cloned()
             .unwrap_or_else(|| binding.model_name.clone());
+        if binding.builder.is_none() {
+            bound_form_info = Some((
+                binding.form_local.clone(),
+                model_name.clone(),
+                record_var.clone(),
+                binding.recordless,
+                binding.id_prefix.clone(),
+            ));
+        }
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
@@ -1447,7 +1467,63 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     }
     body_stmts.extend(prelude);
     stamp_view_string_locals(&mut rewritten, &ctx.locals);
-    body_stmts.extend(walk_counting(&rewritten, &ctx));
+    let walked_stmts = walk_counting(&rewritten, &ctx);
+    // If a stock bound form partial still forwards its builder local (`f`) to
+    // an unbound child partial or helper, materialize a matching FormBuilder
+    // instance so the local resolves instead of raising NameError. Custom
+    // builders already receive the caller's builder parameter and are left intact.
+    if let Some((form_local, model_name, record_var, recordless, id_prefix)) = bound_form_info
+        && walked_stmts.iter().any(|s| self::form_with::expr_references_form_param(s, &form_local))
+    {
+        let builder_const = Expr::new(
+            Span::synthetic(),
+            ExprNode::Const {
+                path: vec![
+                    Symbol::from("ActionView"),
+                    Symbol::from("Helpers"),
+                    Symbol::from("FormBuilder"),
+                ],
+            },
+        );
+        let record_arg = if recordless {
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+        } else {
+            var_ref(record_var)
+        };
+        let template_arg = send(
+            Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] },
+            )),
+            "new",
+            Vec::new(),
+            None,
+            true,
+        );
+        let mut opt_entries: Vec<(Expr, Expr)> = Vec::new();
+        if !id_prefix.is_empty() {
+            opt_entries.push((lit_sym(Symbol::from("namespace")), lit_str(id_prefix)));
+        }
+        opt_entries.push((
+            lit_sym(Symbol::from("allow_method_names_outside_object")),
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+        ));
+        let options_arg = Expr::new(Span::synthetic(), ExprNode::Hash { entries: opt_entries, kwargs: false });
+        body_stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from(form_local.as_str()) },
+                value: send(
+                    Some(builder_const),
+                    "new",
+                    vec![lit_str(model_name), record_arg, template_arg, options_arg],
+                    None,
+                    true,
+                ),
+            },
+        ));
+    }
+    body_stmts.extend(walked_stmts);
     body_stmts.push(accumulator_result_ref(&ctx.accumulator));
 
     let mut body = seq(body_stmts);
@@ -2282,6 +2358,7 @@ pub(crate) fn insert_framework_stubs(
         "builder_text",
         "builder_attr",
         "truncate",
+        "truncate_safe",
         "word_wrap",
         "dom_id",
         "dom_class",
@@ -2688,6 +2765,18 @@ pub(crate) fn insert_framework_stubs(
                 (Symbol::from("action"), Ty::Str),
                 (Symbol::from("target"), Ty::Str),
                 (Symbol::from("html"), Ty::Str),
+            ],
+            Ty::Str,
+        ),
+    );
+    bc.class_methods.insert(
+        Symbol::from("turbo_stream_fragment_with"),
+        crate::lower::typing::fn_sig(
+            vec![
+                (Symbol::from("action"), Ty::Str),
+                (Symbol::from("target"), Ty::Str),
+                (Symbol::from("html"), Ty::Str),
+                (Symbol::from("attributes"), Ty::Str),
             ],
             Ty::Str,
         ),
@@ -3303,8 +3392,9 @@ fn partial_form_bindings_and_conflicts(
                     if let (Some(p), Some(form_local), Some(record_local)) =
                         (partial, form_local, record_local)
                     {
-                        // `ingest::form_partial_record`'s local is no model's name: the form's record names it.
-                        let model_name = if record_local.starts_with("__") { form.model_name.clone() } else { Some(record_local.clone()) };
+                        // `ingest::form_partial_record`'s local is no model's name, and an explicit
+                        // `scope:` on `form_with` governs the parameter prefix over the record local's name.
+                        let model_name = if record_local.starts_with("__") || form.scoped { form.model_name.clone() } else { Some(record_local.clone()) };
                         if let Some(key) = partial_name_to_key_from(&p, own_dir, stems)
                             && let Some(model_name) = model_name
                         {
@@ -7877,6 +7967,7 @@ pub(super) struct ViewCtx {
 pub(super) struct HtmlSafeMarks {
     classes: crate::det::HashMap<String, MarkClass>,
     marked: crate::det::HashSet<(String, String, bool)>,
+    whole: crate::det::HashSet<(String, String, bool)>,
 }
 
 #[derive(Default)]
@@ -8208,7 +8299,11 @@ impl HtmlSafeMarks {
                 }
             }
         }
-        HtmlSafeMarks { classes, marked: app.html_safe_method_defs.iter().cloned().collect() }
+        HtmlSafeMarks {
+            classes,
+            marked: app.html_safe_method_defs.iter().cloned().collect(),
+            whole: app.html_safe_whole_defs.iter().cloned().collect(),
+        }
     }
 
     /// Whether any definition of `method` is marked: the cheap test
@@ -8230,6 +8325,14 @@ impl HtmlSafeMarks {
     /// or extended module this app doesn't have could define. An
     /// extended module's own method isn't trusted either.
     pub(super) fn resolves_marked(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.resolves_in(&self.marked, class, method, singleton)
+    }
+
+    pub(super) fn resolves_whole(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.resolves_in(&self.whole, class, method, singleton)
+    }
+
+    fn resolves_in(&self, defs: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {
         let mut order = Vec::new();
         self.lookup_order(class, singleton, Via::Class, &mut order);
         for (c, via) in &order {
@@ -8251,7 +8354,7 @@ impl HtmlSafeMarks {
                 continue;
             }
             if k.defines.contains(&(method.to_string(), singleton)) {
-                return self.marked.contains(&(c.clone(), method.to_string(), singleton));
+                return defs.contains(&(c.clone(), method.to_string(), singleton));
             }
         }
         false

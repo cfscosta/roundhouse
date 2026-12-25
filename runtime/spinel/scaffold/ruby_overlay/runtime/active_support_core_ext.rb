@@ -190,7 +190,7 @@ class Numeric
 end
 
 class SafeString < String
-  def initialize(value)
+  def initialize(value = "")
     super(value)
     @html_safe = true
   end
@@ -338,6 +338,10 @@ class SafeString < String
   rescue ArgumentError
     # C-level Proc has no Ruby binding.
   end
+end
+
+module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
 end
 
 class String
@@ -2066,6 +2070,32 @@ end
 if defined?(ActiveSupport::Notifications)
   module ActiveSupport
     module Notifications
+      module InstantiationListeningCache
+        SUBSCRIBER_MUTEX = Mutex.new
+
+        def subscribe(*args, **kwargs, &block)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
+        def unsubscribe(subscriber)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
+        def refresh_listening
+          super
+          @instantiation_listening = listening?("instantiation.active_record")
+          nil
+        end
+
+        def instantiation_listening?
+          @instantiation_listening == true
+        end
+      end
+      if respond_to?(:listening?) && respond_to?(:refresh_listening)
+        singleton_class.prepend(InstantiationListeningCache) unless singleton_class.ancestors.include?(InstantiationListeningCache)
+        @instantiation_listening = listening?("instantiation.active_record")
+      end
+
       SqlBind = Struct.new(:name, :value) unless const_defined?(:SqlBind, false)
 
       def self.sql_binds_for(sql)
@@ -2100,16 +2130,26 @@ if defined?(ActiveSupport::Notifications)
           out
         end
 
-        def initialize(raw_sql = nil)
+        def initialize(raw_sql = nil, sql_normalized: false)
           super()
           @__rh_raw_sql = raw_sql
           @__rh_binds_pending = true
+          @__rh_sql_normalized = sql_normalized
+        end
+
+        def __rh_sql_normalized?
+          @__rh_sql_normalized == true
+        end
+
+        def __rh_mark_sql_normalized!
+          @__rh_sql_normalized = true
         end
 
         def initialize_copy(orig)
           super
           @__rh_raw_sql = orig.instance_variable_get(:@__rh_raw_sql)
           @__rh_binds_pending = orig.instance_variable_get(:@__rh_binds_pending)
+          @__rh_sql_normalized = orig.instance_variable_get(:@__rh_sql_normalized)
         end
 
         def __rh_compute_binds
@@ -2278,6 +2318,10 @@ if defined?(ActiveSupport::Notifications)
           block ? HASH_TO_H.bind_call(m, &block) : HASH_TO_H.bind_call(m)
         end
 
+        def to_a
+          @__rh_binds_pending ? __rh_materialize_hash.to_a : super
+        end
+
         def to_hash
           @__rh_binds_pending ? to_h : self
         end
@@ -2333,6 +2377,29 @@ if defined?(ActiveSupport::Notifications)
         end
       end
 
+      def self.__rh_build_sql_payload(statement, cached)
+        norm_sql = respond_to?(:_rh_normalize_notification_sql) ? _rh_normalize_notification_sql(statement) : statement
+        qn = Thread.current[:__rh_sql_query_name]
+        qname = (qn && qn != "SQL") ? qn : "SQL"
+        payload = LazySqlPayload.new(statement, sql_normalized: true)
+        payload[:sql] = norm_sql
+        payload[:name] = qname
+        payload[:cached] = true if cached
+        payload
+      end
+
+      def self.sql_publish(statement, spent, cached)
+        Thread.current[:active_support_publishing_sql] = true
+        begin
+          finish = monotonic_now
+          payload = __rh_build_sql_payload(statement, cached)
+          publish("sql.active_record", finish - spent, finish, payload)
+        ensure
+          Thread.current[:active_support_publishing_sql] = false
+        end
+        nil
+      end
+
       def self.sql(statement, spent = 0.0)
         return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
         return nil if Thread.current[:active_support_publishing_sql] == true
@@ -2349,9 +2416,7 @@ if defined?(ActiveSupport::Notifications)
           begin
             finish = monotonic_now
             start = finish - elapsed
-            payload = LazySqlPayload.new(statement)
-            payload[:sql] = statement
-            payload[:name] = "SQL"
+            payload = __rh_build_sql_payload(statement, false)
             publish("sql.active_record", start, finish, payload)
           ensure
             Thread.current[:active_support_publishing_sql] = false

@@ -24,6 +24,7 @@ fn a_grouped_calculation_answers_the_hash_rails_does() {
         ("Entry.group(:kind).maximum(:score).to_a", r#"[[nil, nil], ["credit", 2.0], ["debit", nil]]"#),
         ("Entry.group(:kind, :region).sum(:amount).to_a", r#"[[[nil, "w"], 0], [["credit", "e"], 60], [["credit", "w"], 41], [["debit", "e"], 7]]"#),
         ("Entry.where(id: 0).group(:kind).sum(:amount).to_a", "[]"),
+        ("Entry.group(:kind).minimum(\"entries.amount\").to_a", r#"[[nil, nil], ["credit", 41], ["debit", 7]]"#),
     ];
     let source = probes.iter().map(|(call, _)| *call).collect::<Vec<_>>().join(",\n     ");
     let expected = probes.iter().map(|(_, value)| *value).collect::<Vec<_>>().join(", ");
@@ -48,6 +49,8 @@ fn a_grouped_calculation_the_runtime_does_not_answer_stays_an_error() {
         ("Entry.group(:kind).sum", "grouped sum", "names no column"),
         ("Entry.group(:status).sum(:amount)", "grouped sum", "enum `status`"),
         ("Entry.group(:kind, :status).maximum(:amount)", "grouped maximum", "enum `status`"),
+        ("Entry.group(:status).group(:kind).sum(:amount)", "grouped sum", "enum `status`"),
+        ("Entry.group(:kind).minimum(\"entries.amount * 2\")", "grouped minimum", "not a column"),
     ] {
         let errors = app(call).check_errors();
         assert!(errors.iter().any(|e| e.contains(construct) && e.contains(reason)), "{call}: {errors:#?}");
