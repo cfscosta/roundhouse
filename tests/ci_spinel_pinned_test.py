@@ -112,7 +112,9 @@ class State(unittest.TestCase):
         read = pinned.read_state(text)
         self.assertEqual({key: (e["good"], e["bad"]) for key, e in read["since"].items()}, {key: (A, B) for key in since})
         # A merge that breaks every test in a way of its own: the body still fits, and the state is let go rather than cut.
-        every = {f"toolchain:{'t' * 60}{i:04d}": {"good": A, "bad": B, "line": f"spinel: a.rb:{i}: {'x' * 250}"} for i in range(400)}
+        # Not a number of its own: sentences are compared with their numbers left out, and these would be one sentence.
+        word = lambda i: "".join(chr(97 + int(digit)) for digit in str(i))
+        every = {f"toolchain:{'t' * 60}{i:04d}": {"good": A, "bad": B, "line": f"spinel: a.rb:1: {word(i)} {'x' * 250}"} for i in range(400)}
         text = pinned.report({"head": B, "pin": PIN, "since": every}, "https://example.com/run", listed=lambda good, bad: ["a7c855e0a7 Merge pull request #1 from x/y: t"] * 500)
         self.assertLessEqual(len(text), pinned.ISSUE_CHARACTERS + 1)
         self.assertIn(f"- and {400 - pinned.SHOWN_SENTENCES} more sentences: the shards' logs have them", text)

@@ -3177,7 +3177,7 @@ fn emit_library_class_with_nested(
         // were resolved inside the child's enclosing segments, which
         // are the parent's followed by the child's own — the position
         // it is spliced into.
-        let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(kid, app), &rb_path);
+        let sidecar = super::rbs::emit_library_class_rbs(&super::rbs::as_declared(kid, app), &rb_path);
         let lines: Vec<&str> = sidecar.content.lines().collect();
         if let Some(block) = child_block(&lines, depth, kid.name.0.as_str()) {
             sidecar_blocks.push(within_namespaces(block, parent.name.0.as_str(), kid.name.0.as_str(), classes));
@@ -3211,7 +3211,7 @@ fn emit_library_class_with_nested(
     // Only once the `.rb` took the body: a sidecar must describe the
     // file beside it, and a child left out of the one stays out of the
     // other.
-    let mut rbs = super::rbs::emit_library_class_rbs(&super::rbs::with_module_self_params_untyped(parent, app), &out_path);
+    let mut rbs = super::rbs::emit_library_class_rbs(&super::rbs::as_declared(parent, app), &out_path);
     let (indent, sidecar_blocks) = if compact_form {
         (String::new(), compact(&raw_sidecar))
     } else {
@@ -9370,9 +9370,15 @@ fn helper_content_for(
 /// spinel (frozen literals). For the in-place string mutators whose bang
 /// form modifies self and returns self-or-nil, `<lvalue> = <lvalue>.<m>(args)`
 /// is equivalent when the bang's value is unused, and frozen-safe.
+/// Not where `<lvalue>` never holds a String: a record's `delete!` is a method
+/// of its own, and an Array is reversed in place.
 fn bang_to_reassign(expr: &mut Expr) {
     let bang_rewrite: Option<Symbol> =
-        if let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*expr.node {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+            && !r.ty.as_ref().is_some_and(never_a_string)
+            // `String#delete!` takes the characters to delete.
+            && !(method.as_str() == "delete!" && args.is_empty())
+        {
             // A reserved-word local (`class:`) or a numbered parameter
             // (`_1`) is not assignable, so it keeps the bang call.
             let is_lv = match &*r.node {
@@ -9415,6 +9421,18 @@ fn bang_to_reassign(expr: &mut Expr) {
             ExprNode::Send { recv: Some(r), method: base, args, block: None, parenthesized },
         );
         *expr.node = ExprNode::Assign { target, value: call };
+    }
+}
+
+fn never_a_string(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Array { .. } | Ty::Hash { .. } | Ty::Nil => true,
+        Ty::Class { id, .. } => {
+            !matches!(id.0.as_str(), crate::analyze::PARAM_VALUE | "ActiveSupport::StringInquirer" | "Object" | "BasicObject")
+        }
+        Ty::Union { variants } => variants.iter().all(never_a_string),
+        _ => false,
     }
 }
 
@@ -14447,7 +14465,7 @@ fn emit_library_class_pair_in(
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
     let rb = emit_library_class_decl_in(lc, app, classes, lowered_models, factories, out_path.clone(), &[], &[]);
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, classes, factories);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::as_declared(lc, app), &out_path, classes, factories);
     vec![rb, rbs]
 }
 
@@ -14480,7 +14498,7 @@ pub(super) fn emit_library_class_pair_with_models(
         synthesized_siblings,
         &[],
     );
-    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, &app.library_classes, &[]);
+    let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::as_declared(lc, app), &out_path, &app.library_classes, &[]);
     vec![rb, rbs]
 }
 
@@ -21985,9 +22003,9 @@ end
         src.push_str("  end\n  nil\nend\n");
     }
 
-    // An eager load's association (`lower::eager_load`): the same IN load
-    // with the chain's conditions and order on the association's table.
-    src.push_str("\ndef self._eager_dispatch(records, name, filter)\n");
+    // An eager load's association (`lower::eager_load`): the rows the
+    // parents' own query keeps of it.
+    src.push_str("\ndef self._eager_dispatch(records, name, filter, query)\n");
     let eager = crate::lower::eager_load::eager_loadable(model);
     if eager.is_empty() {
         src.push_str("  nil\nend\n");
@@ -21997,7 +22015,7 @@ end
             let target = target.0.as_str();
             let _ = write!(
                 src,
-                "  when :{name}\n    ids = []\n    records.each do |r| ids << r.id end\n    loaded = []\n    if ids.length > 0\n      rel = ActiveRecord::Relation.new({target}).where({fk}: ids)\n      filter.conditions.each do |c| rel = rel.where(c) end\n      filter.negations.each do |c| rel = rel.where.not(c) end\n      filter.orders.each do |o| rel = rel.order(o) end\n      loaded = rel.to_a\n    end\n    grouped = {{}}\n    loaded.each do |rec|\n      k = rec.{fk}\n      grouped[k] = [] if grouped[k].nil?\n      grouped[k] << rec\n    end\n    records.each do |r| r._preload_{name}(grouped[r.id] || []) end\n    {target}.preload_associations(loaded, [filter.nested]) unless filter.nested.nil?\n"
+                "  when :{name}\n    ids = []\n    records.each do |r| ids << r.id end\n    loaded = ActiveRecord::Relation.new({target}).eager_rows(query, ids)\n    grouped = {{}}\n    loaded.each do |rec|\n      k = rec.{fk}\n      grouped[k] = [] if grouped[k].nil?\n      grouped[k] << rec\n    end\n    records.each do |r| r._preload_{name}(grouped[r.id] || []) end\n    {target}.preload_associations(loaded, [filter.nested]) unless filter.nested.nil?\n"
             );
         }
         src.push_str("  end\n  nil\nend\n");
@@ -22155,19 +22173,19 @@ end
     if bt_groups.is_empty() {
         src.push_str(
             r#"
-def self.preload_associations(records, specs)
+def self.preload_associations(records, specs, query = nil)
   return nil if records.length == 0
   specs.each do |spec|
     if spec.is_a?(Hash)
       spec.each do |name, nested|
         if nested.is_a?(ActiveRecord::EagerFilter)
-          _eager_dispatch(records, name, nested)
+          _eager_dispatch(records, name, nested, query) unless query.nil?
         else
           _preload_dispatch(records, name, nested)
         end
       end
     elsif spec.is_a?(Array)
-      preload_associations(records, spec)
+      preload_associations(records, spec, query)
     elsif !spec.nil?
       _preload_dispatch(records, spec, nil)
     end
@@ -22197,7 +22215,7 @@ end
         let _ = write!(
             src,
             r#"
-def self.preload_associations(records, specs)
+def self.preload_associations(records, specs, query = nil)
   return nil if records.length == 0
 {init_groups}  rest = []
   specs.each do |spec|
@@ -22209,13 +22227,13 @@ def self.preload_associations(records, specs)
     if spec.is_a?(Hash)
       spec.each do |name, nested|
         if nested.is_a?(ActiveRecord::EagerFilter)
-          _eager_dispatch(records, name, nested)
+          _eager_dispatch(records, name, nested, query) unless query.nil?
         else
           _preload_dispatch(records, name, nested)
         end
       end
     elsif spec.is_a?(Array)
-      preload_associations(records, spec)
+      preload_associations(records, spec, query)
     elsif !spec.nil?
       _preload_dispatch(records, spec, nil)
     end

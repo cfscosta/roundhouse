@@ -22183,6 +22183,9 @@ mod change_table_migrations;
 
 #[path = "emit_and_run/rebuild_with_old_violations.rs"]
 mod rebuild_with_old_violations;
+
+#[path = "emit_and_run/first_or_create_held_list.rs"]
+mod first_or_create_held_list;
 #[path = "emit_and_run/model_delegate_to_reader.rs"]
 mod model_delegate_to_reader;
 #[path = "emit_and_run/private_calls.rs"]
@@ -24849,6 +24852,14 @@ gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::
 mod handed_values;
 #[path = "emit_and_run/written_forms.rs"]
 mod written_forms;
+#[path = "emit_and_run/view_constant_duration.rs"]
+mod view_constant_duration;
+#[path = "emit_and_run/bang_statement.rs"]
+mod bang_statement;
+#[path = "emit_and_run/redirect_to_options_hash.rs"]
+mod redirect_to_options_hash;
+#[path = "emit_and_run/eager_load_sql_text.rs"]
+mod eager_load_sql_text;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 

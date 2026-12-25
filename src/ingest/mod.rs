@@ -172,7 +172,7 @@ pub(crate) mod inherited_alias;
 mod class_macros;
 mod configured_superclass;
 mod gem_hooks;
-pub(crate) use gem_hooks::method_missing_readers;
+pub(crate) use gem_hooks::{aasm_held_types, method_missing_readers};
 mod gem_routes;
 mod gem_shadowed_files;
 mod column_accessors;
