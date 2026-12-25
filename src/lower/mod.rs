@@ -202,6 +202,7 @@ pub mod redirect_back;
 mod render_content_type;
 pub mod numeric_unary;
 pub mod tag_builder;
+pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
@@ -550,7 +551,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // fusing with mid would skip mid rewrites on those new children.
     // Must not move after `kwsplat` (would change kwsplat's view of
     // argument lists).
-    ("tag_builder", &[]),
+    ("view_helper_proxy", &[]),
+    ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
     // plus one fused hook+view+test walk in `fused::apply_fused_mid_rewrites`.
@@ -1085,6 +1087,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("controller_class_render");
     ran!("sum_symbol");
     ran!("uploaded_copy_stream");
+    diags.extend(view_helper_proxy::apply_view_helper_proxy_lowering(app, target));
+    ran!("view_helper_proxy");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -2079,7 +2083,7 @@ pub use importmap_to_library::lower_importmap_to_library_functions;
 pub use library_extras::{extras_from_funcs, extras_from_lcs};
 pub use routes_to_library::{
     lower_routes_to_dispatch_functions, lower_routes_to_library_functions,
-    lower_cruby_route_helpers, lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
+    lower_cruby_route_helpers, lower_rust_route_helpers, lower_typescript_route_helpers, lower_ruby_family_route_helpers, url_options_helper_name,
 };
 pub use schema_to_library::{lower_schema_module_functions, lower_schema_to_library_functions};
 pub use migrations_to_library::lower_migrations_module_functions;
@@ -2125,6 +2129,7 @@ pub use fixtures::{
 pub use persistence::{lower_persistence, BelongsToCheck, DependentChild, LoweredPersistence};
 pub use routes::{flatten_routes, standard_resource_actions, FlatRoute};
 pub use validations::{lower_validations, Check, InclusionValue, LoweredValidation};
+pub(crate) use view_to_library::hands_builder_names;
 pub use view::{
     classify_class_value, classify_errors_field_predicate, classify_form_builder_args,
     classify_form_builder_method, classify_nested_form_child, classify_nested_url_element,

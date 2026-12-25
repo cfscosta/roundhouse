@@ -414,7 +414,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     _ => false,
                 }
             }
-            if args.iter().any(|a| hands(a, params)) {
+            if args.iter().any(|a| hands(a, params)) && !crate::lower::hands_builder_names(expr) {
                 // The Ruby family builds Rails' FormBuilder for it, which no other tree carries.
                 out.push(Diagnostic::unsupported(
                     expr.span,
@@ -502,9 +502,10 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], kind: 
         if let Some(v) = option(name)
             && !formatted(v)
             && !matches!(&*v.node, ExprNode::Lit { value: Literal::Nil })
-            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if already_formatted(kind, value))
+            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if already_formatted(kind, value) || iso_moment(value))
+            && (matches!(&*v.node, ExprNode::Lit { .. }) || !reparsed_bound(kind, v))
         {
-            return Some(format!("a `{name}:` that is not a date, a time or a String in the field's own format is reparsed by Rails at render, which the lowering doesn't model"));
+            return Some(format!("a `{name}:` that is not a date, a time or a String (a literal one in ISO 8601) is read by Rails at render in a form the lowering doesn't model"));
         }
     }
     let value = option("value");
@@ -546,6 +547,34 @@ fn holds_time(ty: Option<&Ty>) -> bool {
         Some(Ty::Union { variants }) => variants.iter().any(|t| matches!(t, Ty::Time)),
         _ => false,
     }
+}
+
+// Not a literal already in the field's format, which every target writes as it is.
+pub(crate) fn reparsed_bound(kind: &str, value: &Expr) -> bool {
+    use crate::expr::Literal;
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Str { value } } => !already_formatted(kind, value),
+        ExprNode::Lit { .. } => false,
+        _ => match value.ty.as_ref() {
+            Some(Ty::Str) => true,
+            Some(Ty::Union { variants }) => {
+                variants.contains(&Ty::Str) && variants.iter().all(|t| matches!(t, Ty::Str | Ty::Nil))
+            }
+            _ => false,
+        },
+    }
+}
+
+// Not whatever `DateTime.parse` reads: Spinel's tree has only `temporal_bound_text`'s forms.
+fn iso_moment(text: &str) -> bool {
+    let Some(day) = text.get(..10) else { return false };
+    let clock = match text.get(10..).and_then(|rest| rest.strip_prefix(['T', ' '])) {
+        None if text.len() == 10 => "00:00:00".to_string(),
+        Some(clock) if clock.len() == 5 => format!("{clock}:00"),
+        Some(clock) => clock.to_string(),
+        None => return false,
+    };
+    already_formatted("datetime-local", &format!("{day}T{clock}"))
 }
 
 /// Whether a written-out `min:` or `max:` is what Rails' reparse would write again: the format's shape, and a day and an
@@ -610,8 +639,9 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<(crate::span::Span, Sy
                 _ => None,
             };
             let given = opts.unwrap_or_default().iter().any(|(k, v)| {
-                matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if matches!(value.as_str(), "value" | "min" | "max"))
-                    && crate::lower::view::is_temporal(v.ty.as_ref())
+                let ExprNode::Lit { value: crate::expr::Literal::Sym { value: name } } = &*k.node else { return false };
+                (matches!(name.as_str(), "value" | "min" | "max") && crate::lower::view::is_temporal(v.ty.as_ref()))
+                    || (matches!(name.as_str(), "min" | "max") && reparsed_bound(kind, v))
             });
             let read = !has_value
                 && column.is_some_and(|c| {
@@ -1238,6 +1268,34 @@ fn unlowered_turbo_refresh_tags(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+// Not left to `lower::time_current`'s own report, which is dropped outside an emit.
+fn registered_date_formats(app: &App) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if app.date_format_names.is_empty() {
+        return out;
+    }
+    fn visit(expr: &Expr, app: &App, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "to_fs" | "to_formatted_s")
+            && matches!(recv.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Date))
+        {
+            let name = match args.first() {
+                None => Some("default".to_string()),
+                Some(format) => crate::lower::time_current::format_name(format),
+            };
+            if name.is_some_and(|name| app.date_format_names.contains(&Symbol::from(name))) {
+                out.push(Diagnostic::unsupported(expr.span, None, "Date#to_fs", "the app registers this format in `Date::DATE_FORMATS`, which is not lowered"));
+            }
+        }
+        expr.node.for_each_child(&mut |child| visit(child, app, out));
+    }
+    crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, app, &mut out));
+    for view in &app.views {
+        visit(&view.body, app, &mut out);
+    }
+    out
+}
+
 /// A `simple_format` the view lowering leaves as written: any form but
 /// `sanitize: false` in a template (`lower::view::simple_format_form`
 /// gives the reason), and every call in a library class, which nothing
@@ -1776,6 +1834,7 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(unlowered_time_tags(app));
     out.extend(unrenderable_association_joins(app));
     out.extend(unlowered_simple_format(app));
+    out.extend(registered_date_formats(app));
     out.extend(unlowered_turbo_refresh_tags(app));
     out.extend(unanswered_grouped_calculations(app));
     out.extend(controller_shadowed_view_helpers(app));

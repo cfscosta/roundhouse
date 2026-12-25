@@ -16,11 +16,24 @@ module TypedStore
   def self.parse(serialized)
     s = serialized.to_s
     return @cache_val if s == @cache_key
-    h = s.empty? ? {} : YAML.safe_load(s)
+    h = s.empty? ? {} : load_yaml(s)
     h = {} unless h.is_a?(Hash)
     @cache_key = s
     @cache_val = h
     h
+  end
+
+  # Not written inline: `typed_store_dates.rb` replaces these three.
+  def self.load_yaml(text)
+    YAML.safe_load(text)
+  end
+
+  def self.dump_yaml(hash)
+    YAML.dump(hash)
+  end
+
+  def self.cast_date(value)
+    value
   end
 
   # The stored value for `key`, or `default` when the hash carries no
@@ -48,12 +61,14 @@ module TypedStore
   # The gem's TypedHash over the stored text: the declared defaults in
   # declaration order, then what is stored (a stored key keeps a
   # default's place, another follows in stored order).
-  def self.normalized(serialized, defaults, integers = [])
+  def self.normalized(serialized, defaults, integers = [], dates = [])
     h = {}
     defaults.each { |k, v| h[k] = v }
     parse(serialized).each do |k, v|
       h[k] = if integers.include?(k)
         cast_integer(v)
+      elsif dates.include?(k)
+        cast_date(v)
       elsif v.is_a?(Array) || v.is_a?(Hash)
         v.dup
       else
@@ -65,19 +80,19 @@ module TypedStore
 
   # Returns the re-serialized store with `key` set — the caller
   # assigns it back to the column ivar.
-  def self.write(serialized, key, value, defaults = {}, integers = [])
-    h = normalized(serialized, defaults, integers)
+  def self.write(serialized, key, value, defaults = {}, integers = [], dates = [])
+    h = normalized(serialized, defaults, integers, dates)
     h[key] = value
     @cache_key = nil
-    YAML.dump(h)
+    dump_yaml(h)
   end
 
   # What the record saves: the TypedHash dumped, as the gem's attribute
   # type serializes it on every save. An empty one over no text stays NULL (the gem's empty default), and over text
   # (`--- {}`) is dumped as that text is.
-  def self.settle(serialized, defaults, integers = [])
-    h = normalized(serialized, defaults, integers)
+  def self.settle(serialized, defaults, integers = [], dates = [])
+    h = normalized(serialized, defaults, integers, dates)
     return nil if h.empty? && serialized.to_s.strip.empty?
-    YAML.dump(h)
+    dump_yaml(h)
   end
 end

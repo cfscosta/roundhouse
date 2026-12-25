@@ -2034,8 +2034,17 @@ impl AssocRegistry {
     /// Such receivers must not fall through to untyped variable-name guessing,
     /// because the lowered `ActiveRecord::Relation` seed reads `<owner>.<assoc>_target`
     /// which the non-model variant does not define.
-    fn owner_has_non_model_type(&self, owner: &Expr) -> bool {
+    /// A built-in type counts only where it has a method of the association's name (`lines`, `values`): a String answers no
+    /// `boosts`, so an owner typed one that reads them was typed wrong, and its name is the better guess.
+    fn owner_has_non_model_type(&self, owner: &Expr, assoc: &Symbol) -> bool {
         use crate::ty::Ty;
+        let answers = |class: &str| {
+            let name = assoc.as_str();
+            crate::ruby_core::instance_methods::object_answers(name)
+                || super::active_support_instance_methods::emitted_object_answers(name)
+                || crate::ruby_core::instance_methods::core_value_definers(name).contains(&class)
+                || super::active_support_instance_methods::core_value_definers(name).contains(&class)
+        };
         let is_non_model_class = |id: &ClassId| {
             !self.is_model(id)
                 && !self.model_parents.values().any(|p| p == id)
@@ -2047,6 +2056,13 @@ impl AssocRegistry {
                 self.non_model_classes.contains(id)
                     || (in_mixed_union && is_non_model_class(id))
             }
+            // Beside a model, the value may be that model, and the name could pick another.
+            Ty::Str => in_mixed_union || answers("String"),
+            Ty::Sym => in_mixed_union || answers("Symbol"),
+            Ty::Int => in_mixed_union || answers("Integer"),
+            Ty::Float => in_mixed_union || answers("Float"),
+            Ty::Array { .. } => in_mixed_union || answers("Array"),
+            Ty::Hash { .. } => in_mixed_union || answers("Hash"),
             _ => true,
         };
         match owner.ty.as_ref() {
@@ -2140,7 +2156,7 @@ impl AssocRegistry {
             Some(models) => {
                 models.into_iter().map(|model| self.declaring_class(model, assoc).and_then(read)).collect()
             }
-            None if self.owner_has_non_model_type(owner)
+            None if self.owner_has_non_model_type(owner, assoc)
                 || self.non_model_assoc_methods.contains(assoc) =>
             {
                 return AssocBuildTarget::Declined;
@@ -4798,7 +4814,7 @@ pub fn assoc_read_target(
         let (target, fk) = assocs.has_many_fk(class, aname)?.clone();
         return Some((Some(class.clone()), target, fk));
     }
-    if assocs.owner_has_non_model_type(owner)
+    if assocs.owner_has_non_model_type(owner, aname)
         || assocs.non_model_assoc_methods.contains(aname)
     {
         return None;
@@ -8180,6 +8196,24 @@ mod tests {
     }
     fn is_rel(e: &Expr) -> bool {
         matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == "__rel")
+    }
+
+    #[test]
+    fn a_built_in_type_rules_a_model_out_only_where_it_has_the_name() {
+        use crate::ty::Ty;
+        // Campfire's `message.boosts.ordered` in a partial whose `message` was typed `String | nil`.
+        let reg = AssocRegistry::default();
+        let mut owner = Expr::new(span(), ExprNode::Var { id: VarId(0), name: Symbol::from("message") });
+        let mut ruled_out = |ty: Ty, assoc: &str| {
+            owner.ty = Some(ty);
+            reg.owner_has_non_model_type(&owner, &Symbol::from(assoc))
+        };
+        let text = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+        assert!(!ruled_out(text(), "boosts"));
+        assert!(ruled_out(text(), "lines"));
+        assert!(!ruled_out(text(), "values"));
+        assert!(ruled_out(text(), "itself"));
+        assert!(ruled_out(Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Str) }, "values"));
     }
 
     #[test]
