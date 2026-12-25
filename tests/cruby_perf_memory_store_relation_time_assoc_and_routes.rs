@@ -5,7 +5,7 @@
 //! 2. Frozen schema lists & schema hashes (`schema_coded_columns`,
 //!    `schema_enum_columns`, `schema_uuid_query_columns`,
 //!    `schema_json_coder_columns`, `schema_column_types`,
-//!    `schema_integer_query_limits`), O(1) `Model#[]` via `_rh_index_ivars`
+//!    `schema_integer_query_limits`), `Model#[]`
 //!    (still honoring partial-select `_missing_attribute`), inline `has_many`
 //!    `CollectionProxy` fast-path (including `dup` owner isolation),
 //!    `Db._current_scopes` zero-depth fast-path (`ScopeStack`), and single-pass
@@ -205,7 +205,6 @@ class PerfPhase4Test < ActiveSupport::TestCase
     )
 
     # O(1) Model#[] reads ivars and falls through for enum/temporal/unloaded checks
-    assert WideItem.respond_to?(:_rh_index_ivars)
     reloaded = WideItem.find(w.id)
     assert_equal "v1", reloaded[:c1]
     assert_equal "v9", reloaded["c9"]

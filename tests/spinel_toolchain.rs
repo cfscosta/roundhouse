@@ -177,6 +177,10 @@ mod format_variant_to_param;
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/find_or_create_scopes_app.rs"]
+mod find_or_create_scopes_app;
+#[path = "spinel_toolchain/find_or_create_scopes.rs"]
+mod find_or_create_scopes;
 #[path = "support/faker_shape_gem.rs"]
 mod faker_shape_gem;
 #[path = "spinel_toolchain/faker_shape_gem.rs"]
@@ -231,6 +235,10 @@ mod core_ext_calendar;
 mod core_ext_calls_app;
 #[path = "spinel_toolchain/core_ext_calls.rs"]
 mod core_ext_calls;
+#[path = "support/grouped_collection_select_app.rs"]
+mod grouped_collection_select_app;
+#[path = "spinel_toolchain/grouped_collection_select.rs"]
+mod grouped_collection_select;
 #[path = "support/form_choice_fields_app.rs"]
 mod form_choice_fields_app;
 #[path = "spinel_toolchain/form_choice_fields.rs"]
@@ -285,6 +293,10 @@ fn ordinary_class_body_calls_run_natively() {
 }
 #[path = "support/select_pairs_required_app.rs"]
 mod select_pairs_required_app;
+#[path = "support/rails_cache_entries_app.rs"]
+mod rails_cache_entries_app;
+#[path = "spinel_toolchain/rails_cache_entries.rs"]
+mod rails_cache_entries;
 #[path = "support/time_zone_readers_app.rs"]
 mod time_zone_readers_app;
 #[path = "spinel_toolchain/time_zone_readers.rs"]

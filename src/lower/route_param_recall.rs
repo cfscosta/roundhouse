@@ -268,6 +268,30 @@ fn url_defaults(app: &App, segments: &HashSet<String>) -> HashMap<ClassId, UrlDe
     out
 }
 
+/// Whether a `default_url_options` gives more than `ActionController::Base#url_from_path` reads of it: a host, its
+/// protocol and its port. One a concern or a class body writes counts as more, and so does a `url_options` of the app's.
+pub(crate) fn urls_default_more_than_a_host(app: &App) -> bool {
+    let of_a_concern =
+        |lc: &crate::dialect::LibraryClass| lc.methods.iter().any(|m| matches!(m.name.as_str(), "default_url_options" | "url_options"));
+    // `self.default_url_options = { locale: "it" }`, `default_url_options[:locale] = "it"`
+    fn names_them(e: &Expr) -> bool {
+        let mut found = matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "default_url_options" | "default_url_options="));
+        e.node.for_each_child(&mut |child| found = found || names_them(child));
+        found
+    }
+    let written = |c: &Controller| {
+        c.actions().any(|a| a.name.as_str() == "url_options")
+            || c.body.iter().any(|item| matches!(item, ControllerBodyItem::Unknown { expr, .. } if names_them(expr)))
+    };
+    app.library_classes.iter().any(of_a_concern)
+        || app.controllers.iter().any(written)
+        || url_defaults(app, &HashSet::default()).values().any(|defaults| match defaults {
+            UrlDefaults::Absent => false,
+            UrlDefaults::Read { map, .. } => map.iter().any(|(key, _)| !matches!(key.as_str(), "host" | "protocol" | "port")),
+            UrlDefaults::Unread(_) => true,
+        })
+}
+
 fn own_definition(c: &Controller) -> Option<&Action> {
     c.actions().find(|a| a.name.as_str() == "default_url_options")
 }

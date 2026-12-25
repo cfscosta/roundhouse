@@ -35,6 +35,10 @@ mod duration_defined_units;
 mod form_field_attribute_order;
 #[path = "emit_and_run/nullable_column_to_s.rs"]
 mod nullable_column_to_s;
+#[path = "support/find_or_create_scopes_app.rs"]
+mod find_or_create_scopes_app;
+#[path = "emit_and_run/find_or_create_scopes.rs"]
+mod find_or_create_scopes;
 #[path = "emit_and_run/find_or_create_block_before_hook.rs"]
 mod find_or_create_block_before_hook;
 #[path = "emit_and_run/eager_load_conditions.rs"]
@@ -104,6 +108,10 @@ mod broadcasts_to_record;
 mod grouped_aggregates;
 #[path = "emit_and_run/grouped_calculation_types.rs"]
 mod grouped_calculation_types;
+#[path = "support/grouped_collection_select_app.rs"]
+mod grouped_collection_select_app;
+#[path = "emit_and_run/grouped_collection_select.rs"]
+mod grouped_collection_select;
 #[path = "support/form_choice_fields_app.rs"]
 mod form_choice_fields_app;
 #[path = "emit_and_run/form_choice_fields.rs"]
@@ -211,6 +219,10 @@ mod previewer_open_tempfile_app;
 mod previewer_open_tempfile;
 #[path = "emit_and_run/framework_surface_rest.rs"]
 mod framework_surface_rest;
+#[path = "support/rails_cache_entries_app.rs"]
+mod rails_cache_entries_app;
+#[path = "emit_and_run/rails_cache_entries.rs"]
+mod rails_cache_entries;
 #[path = "support/time_zone_readers_app.rs"]
 mod time_zone_readers_app;
 #[path = "emit_and_run/time_zone_readers.rs"]
@@ -22179,6 +22191,9 @@ mod change_table_migrations;
 
 #[path = "emit_and_run/rebuild_with_old_violations.rs"]
 mod rebuild_with_old_violations;
+
+#[path = "emit_and_run/first_or_create_held_list.rs"]
+mod first_or_create_held_list;
 #[path = "emit_and_run/model_delegate_to_reader.rs"]
 mod model_delegate_to_reader;
 #[path = "emit_and_run/private_calls.rs"]
@@ -24566,6 +24581,8 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "emit_and_run/static_rows_macro.rs"]
+mod static_rows_macro;
 #[path = "emit_and_run/static_data_macro.rs"]
 mod static_data_macro;
 #[path = "support/loaded_framework_branch_app.rs"]
@@ -24845,6 +24862,14 @@ gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::
 mod handed_values;
 #[path = "emit_and_run/written_forms.rs"]
 mod written_forms;
+#[path = "emit_and_run/view_constant_duration.rs"]
+mod view_constant_duration;
+#[path = "emit_and_run/bang_statement.rs"]
+mod bang_statement;
+#[path = "emit_and_run/redirect_to_options_hash.rs"]
+mod redirect_to_options_hash;
+#[path = "emit_and_run/eager_load_sql_text.rs"]
+mod eager_load_sql_text;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 

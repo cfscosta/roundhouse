@@ -867,7 +867,11 @@ fn untyped_subexpressions_baseline() {
     // hand it the record, the list's name and its owner, unseeded here; relation.rbs and connection.rbs type them.
     // +2 on `_restrict_dependent_destroy_error` (active_record/connection.rb): only generated models call it, so its `kind`
     // and `human_record` are unseeded here; connection.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1760;
+    // +13 on `Relation#eager_rows` and the mark its rows carry (active_record/relation.rb, connection.rb): only a generated
+    // `preload_associations` calls it, so the relation and the ids it is handed are unseeded here; relation.rbs types them.
+    // +18 with `lookup_conditions`, `common_seeds` and `hold_in_list` (active_record/relation.rb): a condition's value, an
+    // `or`'s other side and the loaded list are unseeded here; relation.rbs types them for the RBS-paired gate.
+    const CEILING: usize = 1791;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

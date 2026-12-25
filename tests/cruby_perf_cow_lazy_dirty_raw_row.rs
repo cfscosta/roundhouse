@@ -42,6 +42,12 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
   create_table :dynamic_send_tasks do |t|
     t.string :title, null: false
   end
+  create_table :splat_send_tasks do |t|
+    t.string :title, null: false
+  end
+  create_table :bound_method_tasks do |t|
+    t.string :title, null: false
+  end
 end
 "#;
 
@@ -57,6 +63,7 @@ const TASK_MODEL: &str = r#"class Task < ApplicationRecord
   belongs_to :board
   attribute :scratch, :integer
   attribute :bonus, :integer, default: 5
+  attribute :tag_label, :string
 
   def cached_note
     return @cached_note if defined?(@cached_note)
@@ -120,6 +127,20 @@ const DYNAMIC_SEND_TASK_MODEL: &str = r#"class DynamicSendTask < ApplicationReco
 end
 "#;
 
+const SPLAT_SEND_TASK_MODEL: &str = r#"class SplatSendTask < ApplicationRecord
+  def overwrite(*pair)
+    send(*pair, "ViaSplatSend")
+  end
+end
+"#;
+
+const BOUND_METHOD_TASK_MODEL: &str = r#"class BoundMethodTask < ApplicationRecord
+  def overwrite(new_title)
+    method(:instance_variable_set).call(:@title, new_title)
+  end
+end
+"#;
+
 #[test]
 fn cruby_perf_cow_lazy_dirty_raw_row() {
     let run = emit_and_run::empty_app()
@@ -135,6 +156,8 @@ fn cruby_perf_cow_lazy_dirty_raw_row() {
         .write("app/models/param_default_task.rb", PARAM_DEFAULT_TASK_MODEL)
         .write("app/models/dup_hook_task.rb", DUP_HOOK_TASK_MODEL)
         .write("app/models/dynamic_send_task.rb", DYNAMIC_SEND_TASK_MODEL)
+        .write("app/models/splat_send_task.rb", SPLAT_SEND_TASK_MODEL)
+        .write("app/models/bound_method_task.rb", BOUND_METHOD_TASK_MODEL)
         .write(
             "test/models/perf_cow_lazy_dirty_test.rb",
             r##"require "test_helper"
@@ -258,6 +281,12 @@ class PerfCowLazyDirtyTest < ActiveSupport::TestCase
     assert int_text_rec.changed?
     assert_equal ["42", "42x"], int_text_rec.changes["title"]
 
+    decl_blob_rec = Task.select("id, CAST('BlobLabel' AS BLOB) AS tag_label").find(task.id)
+    assert_instance_of Array, decl_blob_rec.instance_variable_get(:@__rh_raw_row)
+    decl_blob_rec.tag_label << "!"
+    assert decl_blob_rec.changed?
+    assert_equal ["BlobLabel", "BlobLabel!"], decl_blob_rec.changes["tag_label"]
+
     # 11. `reload` resets cleanly; non-column memoization ivar_set does not disqualify CoW
     assert_equal "note:Orig", loaded.cached_note
     loaded.clear_cached_note
@@ -291,6 +320,22 @@ class PerfCowLazyDirtyTest < ActiveSupport::TestCase
     sloaded.overwrite(:instance_variable_set)
     assert sloaded.changed?
     assert_equal ["SendStart", "ViaDynamicSend"], sloaded.changes["title"]
+
+    sprec = SplatSendTask.create!(title: "SplatStart")
+    refute SplatSendTask._rh_cow_lazy_dirty?
+    sploaded = SplatSendTask.find(sprec.id)
+    assert_instance_of Array, sploaded.instance_variable_get(:@__rh_raw_row)
+    sploaded.overwrite(:instance_variable_set, :@title)
+    assert sploaded.changed?
+    assert_equal ["SplatStart", "ViaSplatSend"], sploaded.changes["title"]
+
+    brec = BoundMethodTask.create!(title: "BoundStart")
+    refute BoundMethodTask._rh_cow_lazy_dirty?
+    bloaded = BoundMethodTask.find(brec.id)
+    assert_instance_of Array, bloaded.instance_variable_get(:@__rh_raw_row)
+    bloaded.overwrite("ViaMethodRef")
+    assert bloaded.changed?
+    assert_equal ["BoundStart", "ViaMethodRef"], bloaded.changes["title"]
 
     require "reopened_task_ext"
     rrec = ReopenedTask.create!(title: "ReopenStart")

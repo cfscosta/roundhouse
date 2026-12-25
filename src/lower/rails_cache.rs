@@ -118,7 +118,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     if method.as_str() != "fetch" || args.is_empty() || args.len() > 2 || !is_rails_cache(r) {
         return;
     }
-    if !yields_string(b) {
+    if !yields_string(b) || !args.get(1).is_none_or(only_an_expiry) || !files_under_its_text(&args[0]) {
         return;
     }
 
@@ -160,11 +160,32 @@ fn tail(e: &Expr) -> &Expr {
     }
 }
 
+/// `fetch_str` has no parameter for `force:`, `namespace:`, `version:` or `expires_at:`, which would be lost on it. The
+/// others change nothing a store in this process answers.
+fn only_an_expiry(opts: &Expr) -> bool {
+    let ExprNode::Hash { entries, .. } = &*opts.node else { return false };
+    entries.iter().all(|(k, _)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+            if matches!(value.as_str(), "expires_in" | "race_condition_ttl" | "raw" | "compress" | "compress_threshold" | "skip_nil"))
+    })
+}
+
+/// Not a record, an Array or a Hash: Rails files those by `cache_key`, and `fetch_str` by `to_s`, which can be one text
+/// for two records.
+fn files_under_its_text(key: &Expr) -> bool {
+    !matches!(key.ty, Some(Ty::Array { .. } | Ty::Hash { .. } | Ty::Class { .. }))
+        && !matches!(&*key.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+}
+
 /// Does this block provably yield a String? Either the type walker says
 /// so, or the tail is `render_to_string`, whose contract is a String and
 /// which this pass runs ahead of the render lowering to catch.
 fn yields_string(block: &Expr) -> bool {
-    let ExprNode::Lambda { body, .. } = &*block.node else { return false };
+    let ExprNode::Lambda { body, params, .. } = &*block.node else { return false };
+    // `fetch` hands its block the key; `fetch_str` hands it nothing.
+    if !params.is_empty() {
+        return false;
+    }
     let t = tail(body);
     if matches!(t.ty, Some(Ty::Str)) {
         return true;

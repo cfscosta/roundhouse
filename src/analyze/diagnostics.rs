@@ -223,7 +223,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     None,
                     "form builder method",
                     format!(
-                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field/datetime_field, date_field, month_field, week_field, time_field, check_box, radio_button, select, collection_select, collection_check_boxes, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
+                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field/datetime_field, date_field, month_field, week_field, time_field, check_box, radio_button, select, collection_select, grouped_collection_select, collection_check_boxes, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
                     ),
                 ));
             } else if let Some(opt) = rewritten_option(m, args) {
@@ -256,9 +256,9 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                 && let Some(reason) = crate::lower::view::time_select_refusal(args).map(str::to_string).or_else(|| time_select_column_refusal(app, r.ty.as_ref(), args))
             {
                 out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.time_select`: {reason}")));
-            } else if m == "collection_select" {
-                if let Some(reason) = crate::lower::view::collection_select_refusal(args) {
-                    out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.collection_select`: {reason}")));
+            } else if m == "collection_select" || m == "grouped_collection_select" {
+                if let Some(reason) = crate::lower::view::collection_select_refusal(args, m == "grouped_collection_select") {
+                    out.push(Diagnostic::unsupported(expr.span, None, "form builder field", format!("`form.{m}`: {reason}")));
                 }
             }
         }

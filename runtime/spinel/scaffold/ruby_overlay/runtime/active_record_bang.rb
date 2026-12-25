@@ -1111,7 +1111,11 @@ module ActiveRecord
         end
         unless declared_ops.empty?
           declared_ops.each_with_index do |dop, k|
-            lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
+            if cow_dirty
+              lines << "  __v = raw[#{dop[0].to_i}]; __d = ::Db._row_value(__v, declared_types[#{k}]); __coerced = true if __d.is_a?(::String) && !__d.equal?(__v); send(:#{dop[1].name}, __d)\n"
+            else
+              lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
+            end
           end
         end
         lines << "  if track_dirty\n"
@@ -1233,7 +1237,10 @@ module ActiveRecord
         dn = declared_ops.length
         while k < dn
           dop = declared_ops[k]
-          rec.send(dop[1], ::Db._row_value(raw[dop[0]], dop[2]))
+          rv = raw[dop[0]]
+          dv = ::Db._row_value(rv, dop[2])
+          coerced = true if dv.is_a?(::String) && !dv.equal?(rv)
+          rec.send(dop[1], dv)
           k += 1
         end
       end
@@ -2343,10 +2350,53 @@ if defined?(ActiveSupport)
     RH_TIME_ZONES = ObjectSpace::WeakMap.new
     RH_TIME_ZONE_NAMES = {}
     RH_TIME_ZONE_NAMES_MUTEX = Mutex.new
+    RH_NO_CANON_UTC = Object.new.freeze
+    RH_THREAD_TZ_MUTEX = Mutex.new
+    @__rh_thread_tz_depth = 0
+    @__rh_canon_utc_zone = (
+      (dz = DEFAULT_ZONE[0]) && dz.respond_to?(:name) && dz.name == "UTC"
+    ) ? dz : RH_NO_CANON_UTC
 
     def self.retain_time_zone_name(name)
       s = name.to_s
       RH_TIME_ZONE_NAMES[s] || RH_TIME_ZONE_NAMES_MUTEX.synchronize { RH_TIME_ZONE_NAMES[s] ||= -s }
+    end
+
+    def self._rh_note_thread_tz_change(old_zone, new_zone)
+      if old_zone.nil? && !new_zone.nil?
+        RH_THREAD_TZ_MUTEX.synchronize { @__rh_thread_tz_depth += 1 }
+      elsif !old_zone.nil? && new_zone.nil?
+        RH_THREAD_TZ_MUTEX.synchronize { @__rh_thread_tz_depth -= 1 if @__rh_thread_tz_depth > 0 }
+      end
+      nil
+    end
+
+    class << self
+      alias_method :_rh_shared_set_default_zone, :set_default_zone unless method_defined?(:_rh_shared_set_default_zone)
+      alias_method :_rh_shared_use_zone, :use_zone unless method_defined?(:_rh_shared_use_zone)
+    end
+
+    def self.set_default_zone(name)
+      _rh_shared_set_default_zone(name)
+      @__rh_canon_utc_zone = DEFAULT_ZONE[0] if name.to_s == "UTC" && !DEFAULT_ZONE[0].nil?
+      nil
+    end
+
+    def self.use_zone(zone)
+      previous = Thread.current[:rh_time_zone]
+      previous_label = Thread.current[:rh_time_zone_label]
+      new_zone = zone.nil? ? nil : find_zone!(zone)
+      _rh_note_thread_tz_change(previous, new_zone)
+      Thread.current[:rh_time_zone] = new_zone
+      Thread.current[:rh_time_zone_label] = zone.nil? ? nil : zone.to_s
+      begin
+        yield
+      ensure
+        cur = Thread.current[:rh_time_zone]
+        _rh_note_thread_tz_change(cur, previous)
+        Thread.current[:rh_time_zone] = previous
+        Thread.current[:rh_time_zone_label] = previous_label
+      end
     end
 
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
@@ -2437,21 +2487,29 @@ if defined?(ActiveSupport)
 
     def self.present_db(t)
       return nil if t.nil?
+      if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
+        return t.getutc if t.frozen?
+        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+      end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES[t].nil?
+        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
 
     def self.present(t)
+      if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
+        return t.getutc if t.frozen?
+        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
+      end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES[t].nil?
+        return t if RH_TIME_ZONES.size == 0 || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
@@ -2880,34 +2938,6 @@ module ActiveRecord
         n = name
         return nil if n.nil?
         @_rh_load_name ||= "#{n} Load".freeze
-      end
-
-      RH_KERNEL_PUBLIC_SEND = ::Kernel.instance_method(:public_send)
-      RH_KERNEL_SEND = ::Kernel.instance_method(:send)
-
-      # Table-driven O(1) mass-attribute dispatch backing CRuby models'
-      # `_assign_mass_attribute(name, value)`. Each table entry maps a String
-      # attribute name to `[setter_sym, cast_kind]`. Returns true when `name`
-      # was handled (including raising via `_unknown_mass_attribute` for a
-      # non-public writer) and false when the caller should run its fallback.
-      def _rh_assign_mass_attr(record, name, value, table)
-        spec = table[name]
-        return false if spec.nil?
-        setter = spec[0]
-        unless record.respond_to?(setter)
-          RH_KERNEL_SEND.bind_call(record, :_unknown_mass_attribute, name)
-          return true
-        end
-        val = case spec[1]
-        when :raw then value
-        when :str then ActiveSupport.cast_string(value)
-        when :int then ActiveSupport.cast_integer(value)
-        when :float then ActiveSupport.cast_float(value)
-        when :bool then ActiveSupport.cast_boolean(value)
-        else value
-        end
-        RH_KERNEL_PUBLIC_SEND.bind_call(record, setter, val)
-        true
       end
 
       def _rh_assoc_slots_epoch
