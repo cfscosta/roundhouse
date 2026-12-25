@@ -6,3 +6,4 @@ LINES << [names.call(Plan.deals), names.call(Plan.after(Time.utc(2025, 6, 1))), 
 LINES << Plan.scopes.keys.inspect
 LINES << (begin; Plan.after; rescue ArgumentError => e; e.message; end)
 LINES << (begin; Plan.deals(1); rescue ArgumentError => e; e.message; end)
+LINES << names.call(Plan.firsts(1))

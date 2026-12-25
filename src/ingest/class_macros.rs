@@ -2742,7 +2742,7 @@ impl Run<'_> {
         }
         // `option :x, default: lambda { … }`, and rows of them (active_hash's `data=`): the keys stay readable, a value no
         // fold reaches is the constant it is assigned to.
-        if self.keys_fold(e, env) && !block_writes_local(e, env, false) {
+        if self.keys_fold(e, env) && !block_writes_local(e, env, true) {
             return Ok(Val::Lit(self.eval_keyed(e, env)?));
         }
         // Not run apart from the locals it captures: the slot reads a copy of them, and the run would not see the write.
@@ -2751,7 +2751,7 @@ impl Run<'_> {
         }
         let value = self.substitute(e, env, &HashSet::default())?;
         let truthy = matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::StringInterp { .. } | ExprNode::Lambda { .. }).then_some(true);
-        let lambda = (matches!(&*value.node, ExprNode::Lambda { .. }) && reads_its_own_locals(&value, self.sources)).then(|| value.clone());
+        let lambda = (matches!(&*value.node, ExprNode::Lambda { .. }) && moves_into_a_method(&value, self.sources)).then(|| value.clone());
         let name = self.slot(value);
         if let Some(lambda) = lambda {
             self.lambdas.insert(name.clone(), lambda);
@@ -3827,9 +3827,10 @@ fn runs_with_its_arguments(block: &Expr) -> Option<&Symbol> {
     }
 }
 
-/// Whether `lambda` as written reads and writes no local of the scopes around it. Asked of the whole file: on its own, or in
-/// the IR, a write to an outer local looks like one of its own.
-fn reads_its_own_locals(lambda: &Expr, sources: &[SourceFile]) -> bool {
+/// Whether `lambda` as written does as a method's body what it does run by `instance_exec`. Not where it reads or writes a
+/// local of the scopes around it, leaves by `next` or `break`, asks of the method it stands in, or takes an argument after
+/// its rest. Asked of the whole file: on its own, or in the IR, a write to an outer local looks like one of its own.
+fn moves_into_a_method(lambda: &Expr, sources: &[SourceFile]) -> bool {
     let Some(source) = lambda.span.file.0.checked_sub(1).and_then(|i| sources.get(i as usize)) else { return false };
     let parsed = super::prism::parse_silent(source.text.as_bytes());
     struct Captures {
@@ -3838,8 +3839,13 @@ fn reads_its_own_locals(lambda: &Expr, sources: &[SourceFile]) -> bool {
         depth: Option<u32>,
         seen: bool,
         captured: bool,
+        loops: u32,
     }
     impl Captures {
+        fn leaves(&mut self) {
+            self.captured |= self.depth == Some(1) && self.loops == 0;
+        }
+
         fn local(&mut self, depth: u32) {
             self.captured |= self.depth.is_some_and(|own| depth >= own);
         }
@@ -3849,6 +3855,9 @@ fn reads_its_own_locals(lambda: &Expr, sources: &[SourceFile]) -> bool {
             let outer = self.depth;
             let here = (node.location().start_offset(), node.location().end_offset()) == self.at;
             self.seen |= here;
+            if here && let Some(params) = node.parameters().and_then(|p| p.as_block_parameters_node()).and_then(|p| p.parameters()) {
+                self.captured |= params.posts().iter().next().is_some();
+            }
             self.depth = if here { Some(1) } else { outer.map(|d| d + 1) };
             ruby_prism::visit_lambda_node(self, node);
             self.depth = outer;
@@ -3858,6 +3867,39 @@ fn reads_its_own_locals(lambda: &Expr, sources: &[SourceFile]) -> bool {
             self.depth = outer.map(|d| d + 1);
             ruby_prism::visit_block_node(self, node);
             self.depth = outer;
+        }
+        fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+            self.loops += 1;
+            ruby_prism::visit_while_node(self, node);
+            self.loops -= 1;
+        }
+        fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+            self.loops += 1;
+            ruby_prism::visit_until_node(self, node);
+            self.loops -= 1;
+        }
+        fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+            self.leaves();
+            ruby_prism::visit_next_node(self, node);
+        }
+        fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+            self.leaves();
+            ruby_prism::visit_break_node(self, node);
+        }
+        fn visit_yield_node(&mut self, _: &ruby_prism::YieldNode<'pr>) {
+            self.captured |= self.depth.is_some();
+        }
+        fn visit_super_node(&mut self, _: &ruby_prism::SuperNode<'pr>) {
+            self.captured |= self.depth.is_some();
+        }
+        fn visit_forwarding_super_node(&mut self, _: &ruby_prism::ForwardingSuperNode<'pr>) {
+            self.captured |= self.depth.is_some();
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            self.captured |= self.depth.is_some()
+                && node.receiver().is_none()
+                && matches!(node.name().as_slice(), b"block_given?" | b"__method__" | b"__callee__" | b"binding" | b"proc" | b"lambda" | b"caller" | b"caller_locations");
+            ruby_prism::visit_call_node(self, node);
         }
         fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
             self.local(node.depth());
@@ -3882,7 +3924,7 @@ fn reads_its_own_locals(lambda: &Expr, sources: &[SourceFile]) -> bool {
             ruby_prism::visit_local_variable_operator_write_node(self, node);
         }
     }
-    let mut found = Captures { at: (lambda.span.start as usize, lambda.span.end as usize), depth: None, seen: false, captured: false };
+    let mut found = Captures { at: (lambda.span.start as usize, lambda.span.end as usize), depth: None, seen: false, captured: false, loops: 0 };
     ruby_prism::Visit::visit(&mut found, &parsed.node());
     found.seen && !found.captured
 }

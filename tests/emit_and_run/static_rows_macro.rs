@@ -40,6 +40,10 @@ fn what_is_known_only_when_it_runs_is_still_reported() {
         // Its own `least` in the block is not the one it reads after it, nor is a write a local of its own.
         ("scope", "  least = 2\n  scope :over, -> { [1, 2, 3].select { |least| least > 1 }.size + least }\n"),
         ("scope", "  least = 2\n  scope :over, -> { least = 3 }\n"),
+        ("scope", "  scope :skip, -> { next 7 }\n"),
+        ("scope", "  scope :given, -> { block_given? }\n"),
+        ("scope", "  scope :frame, -> { __method__ }\n"),
+        ("scope", "  scope :tail, ->(*values, last) { [values, last] }\n"),
         // `instance_exec` hands it no block, where a method takes its caller's.
         ("scope", "  scope :blockless, ->(&passed) { passed.nil? }\n"),
         ("scope", "  def self.instance_exec(*) = :own\n\n  scope :one, -> { 1 }\n"),

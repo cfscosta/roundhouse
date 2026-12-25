@@ -11,4 +11,13 @@ class Plan < StaticBase
   scope :deals, -> { all.select { |plan| plan.deal } }
   scope :after, ->(time) { all.select { |plan| plan.since && plan.since > time } }
   scope :named, ->(first, last = "b") { all.select { |plan| plan.name >= first && plan.name <= last } }
+  scope :firsts, ->(count) do
+    found = []
+    all.each do |plan|
+      next if plan.deal
+      found << plan
+      break if found.size >= count
+    end
+    return found
+  end
 end

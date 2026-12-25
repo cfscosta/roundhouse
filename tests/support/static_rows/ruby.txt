@@ -1,6 +1,7 @@
 ["a", true, "none", 2025] ["b", false, "none", 2026] ["c", false, "n", nil]
 [:deal, :note, :name, :deal, :since, :note]
 ["a", "b", "a,b", "b,c"]
-[:deals, :after, :named]
+[:deals, :after, :named, :firsts]
 wrong number of arguments (given 0, expected 1)
 wrong number of arguments (given 1, expected 0)
+b
