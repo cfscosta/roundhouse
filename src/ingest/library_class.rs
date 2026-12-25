@@ -7952,6 +7952,11 @@ impl ModelBases {
         pairs.extend(self.other_superclasses.drain(..).filter(is_abstract));
     }
 
+    /// What the prepass decided over all of the class's openings, else its own body's markers.
+    pub(super) fn is_abstract(&self, name: &str, class: &ruby_prism::ClassNode<'_>) -> bool {
+        self.abstract_classes.get(name).copied().unwrap_or_else(|| abstract_on_self(&abstract_class_writes(class)))
+    }
+
     /// One file's non-abstract `class X < Y` pairs, for `close_over_concrete`.
     pub fn record_concrete(&mut self, source: &[u8], file: &str) {
         let result = parse(source);
@@ -7961,7 +7966,7 @@ impl ModelBases {
             let mut full = scope.clone();
             full.extend(path);
             let owner = full.join("::");
-            if self.abstract_classes.get(&owner).copied().unwrap_or_else(|| abstract_on_self(&abstract_class_writes(&class))) {
+            if self.is_abstract(&owner, &class) {
                 continue;
             }
             let Some(parent) = self.resolve_class_superclass(&scope, &nesting, &class) else { continue };

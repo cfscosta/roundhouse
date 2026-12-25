@@ -496,7 +496,15 @@ fn emit_model_classes(
         synthesized.push((name, anchor));
     }
 
-    lcs.iter()
+    let by_name: crate::det::HashMap<&str, &LibraryClass> = lcs.iter().map(|lc| (lc.name.0.as_str(), lc)).collect();
+    let depth = |lc: &LibraryClass| {
+        std::iter::successors(Some(lc), |lc| by_name.get(lc.parent.as_ref()?.0.as_str()).copied()).take(lcs.len()).count()
+    };
+    let mut ordered: Vec<&LibraryClass> = lcs.iter().collect();
+    // Not the models' own order: `FooBar` and `Foo_Bar` share a file, where a superclass must come first.
+    ordered.sort_by_cached_key(|lc| depth(lc));
+    let files = ordered
+        .into_iter()
         .flat_map(|lc| {
             let out_path = class_paths::class_rb(lc.name.0.as_str());
             library::emit_library_class_pair_with_models(
@@ -507,7 +515,8 @@ fn emit_model_classes(
                 &synthesized,
             )
         })
-        .collect()
+        .collect();
+    library::append_shared_paths(files)
 }
 
 /// Emit `config/schema.rb` in spinel-blog shape — a `Schema` module

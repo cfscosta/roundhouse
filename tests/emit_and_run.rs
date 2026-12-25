@@ -24977,3 +24977,7 @@ mod loop_hook_alias;
 mod loop_alias_reader_splat_app;
 #[path = "emit_and_run/loop_alias_reader_splat.rs"]
 mod loop_alias_reader_splat;
+#[path = "support/model_name_collision_app.rs"]
+mod model_name_collision_app;
+#[path = "emit_and_run/model_name_collision.rs"]
+mod model_name_collision;

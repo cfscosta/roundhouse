@@ -179,6 +179,8 @@ fn ingest_registered_model(
             .resolve_class_superclass(&scope, &nesting, &class)
             .is_some_and(|parent| model_bases.is_tableless(&parent) && !model_bases.contains(&parent)),
     };
+    // An abstract class's table is only the one it declares: Rails answers nil for `table_name` otherwise.
+    let tableless = tableless || (table_decl.is_none() && model_bases.is_abstract(class_name.as_str(), &class));
     // Not the name the class would map to: every pass looks a model's table up by it.
     let table_name = if tableless && schema.tables.contains_key(&Symbol::from(table_name.as_str())) { String::new() } else { table_name };
     let attributes = if let Some(table) = schema.tables.get(&Symbol::from(table_name.as_str())) {

@@ -497,7 +497,7 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
         });
         lms
     };
-    super::par_render::map(app, classes, &roots, |(lc, kids)| {
+    let files = super::par_render::map(app, classes, &roots, |(lc, kids)| {
         let lc: &LibraryClass = lc;
         // `underscore`, not `snake_case`: a namespaced reopen
         // (lobsters' `ActiveRecord::Base.q`, `Net::HTTP`,
@@ -517,8 +517,15 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
     })
     .into_iter()
     .flatten()
-    .fold((Vec::<EmittedFile>::new(), HashMap::<PathBuf, usize>::default()), |(mut out, mut at), file| {
-        // Not left to the tree's last-wins dedupe: a module opened in two files (rolify's `Rolify`) would lose one opening's methods.
+    .collect();
+    append_shared_paths(files)
+}
+
+// Not left to the tree's last-wins dedupe: a module opened in two files (rolify's `Rolify`) would lose one opening's methods.
+pub(super) fn append_shared_paths(files: Vec<EmittedFile>) -> Vec<EmittedFile> {
+    let mut out: Vec<EmittedFile> = Vec::with_capacity(files.len());
+    let mut at: HashMap<PathBuf, usize> = HashMap::default();
+    for file in files {
         match at.get(&file.path) {
             Some(&i) if out[i].content == file.content => {}
             Some(&i) => {
@@ -530,9 +537,8 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
                 out.push(file);
             }
         }
-        (out, at)
-    })
-    .0
+    }
+    out
 }
 
 /// A class opened in several gem files (graphql-client's `Client`, in
