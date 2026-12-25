@@ -451,7 +451,9 @@ module RoundhouseTimeZoneLoad
       base = str.dup
       base.remove_instance_variable(:@__rh_z)
       t = super(base)
-      ActiveSupport::RH_TIME_ZONES[t] = zname if ActiveSupport.const_defined?(:RH_TIME_ZONES)
+      if ActiveSupport.const_defined?(:RH_TIME_ZONES)
+        ActiveSupport::RH_TIME_ZONES[t] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
+      end
       t
     else
       super

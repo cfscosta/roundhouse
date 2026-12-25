@@ -1000,7 +1000,7 @@ module ActiveSupport
       def local(*args)
         out = super
         if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
-          ActiveSupport::RH_TIME_ZONES[out] = @name
+          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
         end
         out
       end
@@ -1018,7 +1018,7 @@ module ActiveSupport
           ActiveSupport.local_time(year, month, day, hour, min, whole_sec, nsec)
         end
         if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
-          ActiveSupport::RH_TIME_ZONES[out] = @name
+          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
         end
         out
       end unless method_defined?(:local)

@@ -2021,6 +2021,13 @@ if defined?(ActiveSupport)
     # attaching ivars to `Time` instances (which allocates a `FL_EXIVAR` global
     # side-table slot on every hydrated timestamp).
     RH_TIME_ZONES = ObjectSpace::WeakMap.new
+    RH_TIME_ZONE_NAMES = {}
+    RH_TIME_ZONE_NAMES_MUTEX = Mutex.new
+
+    def self.retain_time_zone_name(name)
+      s = name.to_s
+      RH_TIME_ZONE_NAMES[s] || RH_TIME_ZONE_NAMES_MUTEX.synchronize { RH_TIME_ZONE_NAMES[s] ||= -s }
+    end
 
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
       guess = Time.utc(y, mo, d, h, mi, s).to_i
@@ -2254,7 +2261,7 @@ if defined?(ActiveSupport)
         res = super
         zname = instance_variable_defined?(:@name) ? instance_variable_get(:@name) : nil
         if res.is_a?(Time) && zname && zname != "UTC"
-          ActiveSupport::RH_TIME_ZONES[res] = zname
+          ActiveSupport::RH_TIME_ZONES[res] = ActiveSupport.retain_time_zone_name(zname)
         end
         res
       end

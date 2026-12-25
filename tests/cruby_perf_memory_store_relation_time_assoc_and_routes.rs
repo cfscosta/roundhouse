@@ -252,8 +252,9 @@ class PerfPhase4Test < ActiveSupport::TestCase
     assert_equal 0, bod.hour
     assert_equal(-10800, bod.utc_offset)
 
-    # Requested zone name preserved on TimeZone#local, and Etc/UTC -> UTC clears registry entry
-    tokyo_local = ActiveSupport::TimeZone.lookup("Tokyo").local(2026, 1, 1)
+    # Requested zone name preserved on TimeZone#local (including across GC), and Etc/UTC -> UTC clears registry entry
+    tokyo_local = ActiveSupport::TimeZone.lookup(+"Tokyo").local(2026, 1, 1)
+    GC.start
     assert_equal "Tokyo", tokyo_local.time_zone.name
     etc_utc = Time.utc(2026, 6, 15, 12, 0, 0).in_time_zone("Etc/UTC")
     assert_equal "Etc/UTC", etc_utc.time_zone.name
@@ -261,10 +262,13 @@ class PerfPhase4Test < ActiveSupport::TestCase
     assert_equal "UTC", plain_utc.time_zone.name
     assert_equal "Etc/UTC", etc_utc.time_zone.name
 
-    # Explicit non-UTC zone survives dup, clone, MemoryStore, and Marshal across DST boundary
-    ny_pre_dst = ActiveSupport::TimeZone.lookup("America/New_York").local(2026, 3, 7, 12, 0, 0)
+    # Explicit non-UTC zone survives dup, clone, MemoryStore, Marshal, and GC across DST boundary
+    ny_pre_dst = ActiveSupport::TimeZone.lookup(+"America/New_York").local(2026, 3, 7, 12, 0, 0)
+    GC.start
     ActiveSupport.use_zone("UTC") do
-      [ny_pre_dst.dup, ny_pre_dst.clone, Marshal.load(Marshal.dump(ny_pre_dst))].each do |copied|
+      marshaled = Marshal.load(Marshal.dump(ny_pre_dst))
+      GC.start
+      [ny_pre_dst.dup, ny_pre_dst.clone, marshaled].each do |copied|
         assert_empty copied.instance_variables
         assert_equal "America/New_York", copied.time_zone.name
         next_day = ActiveSupport.days_since(copied, 1)
@@ -276,6 +280,21 @@ class PerfPhase4Test < ActiveSupport::TestCase
       roundtripped = store.read("ny_nested")[:when_at]
       assert_equal "America/New_York", roundtripped.time_zone.name
       assert_equal(-14400, ActiveSupport.days_since(roundtripped, 1).utc_offset)
+
+      # Custom native Ruby timezone objects bypass both fast paths so mutations do not leak
+      custom_zone_cls = Struct.new(:label)
+      custom_zone_cls.define_method(:local_to_utc) { |t| t - 3600 }
+      custom_zone_cls.define_method(:utc_to_local) { |t| t + 3600 }
+      custom_zone_cls.define_method(:abbr) { |_t| label }
+      custom_zone_cls.define_method(:name) { label }
+      cz = custom_zone_cls.new("Z1")
+      t_custom_frozen = Time.new(2026, 1, 1, 0, 0, 0, in: cz).freeze
+      t_custom_mut = Time.new(2026, 1, 1, 0, 0, 0, in: cz)
+      store.write("custom_tz_frozen", t_custom_frozen)
+      store.write("custom_tz_mut", t_custom_mut)
+      cz.label = "MUTATED"
+      refute_same cz, store.read("custom_tz_frozen").zone
+      refute_same cz, store.read("custom_tz_mut").zone
     end
 
     # In-place .utc mutation must not trick present_in_zone into keeping wrong offset

@@ -340,6 +340,12 @@ module Rails
       end
     end
 
+    def plain_time?(val)
+      return false unless val.instance_variables.empty?
+      z = val.zone
+      z.nil? || (z.instance_of?(String) && z.instance_variables.empty?)
+    end
+
     def deeply_immutable?(val, depth, seen, budget)
       return true if val.nil? || val.equal?(true) || val.equal?(false) ||
                      val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
@@ -348,8 +354,13 @@ module Rails
       return false unless val.frozen?
       budget[0] -= 1
       return false if budget[0] < 0
-      if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+      if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
         return false unless val.instance_variables.empty?
+        seen[val] = true
+        return true
+      end
+      if val.instance_of?(Time)
+        return false unless plain_time?(val)
         seen[val] = true
         return true
       end
@@ -387,8 +398,11 @@ module Rails
     def plain_copyable?(val, depth, visiting, verified, budget)
       return true if val.nil? || val.equal?(true) || val.equal?(false) ||
                      val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+      if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
         return val.instance_variables.empty?
+      end
+      if val.instance_of?(Time)
+        return plain_time?(val)
       end
       return false if depth >= FAST_PATH_MAX_DEPTH
       return false if visiting.key?(val)
