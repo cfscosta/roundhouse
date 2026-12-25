@@ -365,6 +365,10 @@ mod hash_enumerator_with_index;
 mod optional_block_param_yield_contract;
 #[path = "spinel_toolchain/optional_block_param_yield.rs"]
 mod optional_block_param_yield;
+#[path = "support/param_selector_send.rs"]
+mod param_selector_send_contract;
+#[path = "spinel_toolchain/param_selector_send.rs"]
+mod param_selector_send;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "spinel_toolchain/each_with_index.rs"]

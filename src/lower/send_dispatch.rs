@@ -52,7 +52,7 @@ use crate::det::HashMap;
 use crate::analyze::ClassInfo;
 use crate::app::App;
 use crate::diagnostic::Diagnostic;
-use crate::dialect::{ControllerBodyItem, ModelBodyItem};
+use crate::dialect::{ControllerBodyItem, MethodDef, ModelBodyItem};
 use crate::expr::{Arm, Expr, ExprNode, Literal, Pattern};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
@@ -106,44 +106,37 @@ pub fn apply_send_static_dispatch(
 /// `:last`. The literals ARE the name set, so the parameter is bound to
 /// them exactly as Shape A binds a block parameter to its collection.
 ///
-/// Call sites counted: a constant receiver that resolves to the class
-/// (by its full name, or a trailing part of it naming exactly one
-/// class), and a receiver-less or `self` call from the class's own
-/// methods. Any other call of the same method name on an untyped
-/// receiver, or one typed as the class, could pass anything, so it
-/// leaves the parameter unproven and the site on the residue ledger.
+/// The method may be any app class's, module's or model's own. Call sites
+/// counted: a constant receiver that resolves to the class (by its full
+/// name, or a trailing part of it naming exactly one class) or to one that
+/// inherits, includes or extends it, and a receiver-less or `self` call.
+/// Any other call of the same method name on an untyped receiver, or one
+/// typed as such a class, could pass anything, so it leaves the parameter
+/// unproven and the site on the residue ledger.
 fn apply_param_selector_dispatch(
     app: &mut App,
     providers: &HashProviders,
     registry: &HashMap<ClassId, ClassInfo>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    use crate::dialect::MethodReceiver;
-    // (class, method, receiver) -> per positional index: Some(names)
-    // while every call passes a Symbol literal there, None once one
-    // does not.
-    type Key = (ClassId, Symbol, bool);
-    // Not unknown for a call that leaves a positional out: it passes the Symbol default (Warden's `method = :push`).
-    let mut targets: HashMap<Key, Vec<Option<String>>> = HashMap::default();
-    for lc in &app.library_classes {
-        for m in &lc.methods {
-            let positional: Vec<Option<String>> = m
-                .params
-                .iter()
-                .filter(|p| !p.keyword && !p.rest && !p.forwarding)
-                .map(|p| match p.default.as_ref().map(|d| &*d.node) {
-                    Some(ExprNode::Lit { value: Literal::Sym { value } }) => Some(value.as_str().to_string()),
-                    _ => None,
-                })
-                .collect();
-            // Or one with a Symbol default, which may hand it on to one that sends it.
-            if !positional.is_empty() && (body_has_param_send(&m.body, &m.params) || positional.iter().any(Option::is_some)) {
-                targets.insert((lc.name.clone(), m.name.clone(), m.receiver == MethodReceiver::Class), positional);
-            }
+    let mut targets: HashMap<SelectorKey, SelectorTarget> = HashMap::default();
+    let mut sends = false;
+    for_each_app_method(app, &mut |class, m| {
+        let Some(defaults) = positional_defaults(m) else { return };
+        let param_send = body_has_param_send(&m.body, &m.params, false);
+        let named_send = param_send || body_has_param_send(&m.body, &m.params, true);
+        sends |= named_send;
+        // Or one with a Symbol default, which may hand it on to one that sends it.
+        let own = param_send || defaults.iter().any(Option::is_some);
+        if own || named_send {
+            targets.insert(selector_key(class, m), SelectorTarget { defaults, uncalled_is_empty: own });
         }
-    }
+    });
     if targets.is_empty() {
         return;
+    }
+    if sends {
+        add_forwarding_methods(app, &mut targets);
     }
     // A constant path resolves to the ONE app class whose name is the
     // path or ends with `::path`; two candidates (a duplicate name counts
@@ -178,13 +171,6 @@ fn apply_param_selector_dispatch(
                 .or_insert_with(|| (1, c.clone()));
         }
     }
-    let resolve = |path: &[Symbol]| -> Option<ClassId> {
-        let joined = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-        match by_tail.get(&joined) {
-            Some((1, c)) => Some(c.clone()),
-            _ => None,
-        }
-    };
     // Not the class alone: a call on it reaches the modules it extends (`Warden::Manager.after_set_user`, of `Warden::Hooks`).
     let mut extended: HashMap<ClassId, Vec<ClassId>> = HashMap::default();
     for lc in &app.library_classes {
@@ -194,134 +180,67 @@ fn apply_param_selector_dispatch(
             {
                 for a in args {
                     if let ExprNode::Const { path } = &*a.node
-                        && let Some(m) = resolve(path.iter().filter(|s| !s.as_str().is_empty()).cloned().collect::<Vec<_>>().as_slice())
+                        && let Some((1, m)) = by_tail.get(&constant_key(path))
                     {
-                        extended.entry(lc.name.clone()).or_default().push(m);
+                        extended.entry(lc.name.clone()).or_default().push(m.clone());
                     }
                 }
             }
         }
     }
-    // The per-send questions about `targets`, answered from an index.
-    let target_classes: crate::det::HashSet<&ClassId> = targets.keys().map(|k| &k.0).collect();
-    let mut targets_by_method: HashMap<&Symbol, Vec<&Key>> = HashMap::default();
+    let mut by_method: HashMap<&Symbol, Vec<&SelectorKey>> = HashMap::default();
     for k in targets.keys() {
-        targets_by_method.entry(&k.1).or_default().push(k);
+        by_method.entry(&k.1).or_default().push(k);
     }
-    let mut seen: HashMap<Key, Vec<Option<Vec<String>>>> = HashMap::default();
-    let mut poisoned: crate::det::HashSet<Key> = crate::det::HashSet::default();
-    // A library method's body, by its span: the key and positional names an argument it hands on names.
-    let mut enclosing_by_span: HashMap<(crate::span::FileId, u32, u32), (Key, Vec<Symbol>)> = HashMap::default();
-    for lc in &app.library_classes {
-        for m in &lc.methods {
-            let names = m.params.iter().filter(|p| !p.keyword && !p.rest && !p.forwarding).map(|p| p.name.clone()).collect();
-            enclosing_by_span.insert((m.body.span.file, m.body.span.start, m.body.span.end), ((lc.name.clone(), m.name.clone(), m.receiver == MethodReceiver::Class), names));
-        }
-    }
-    // Not unknown for an argument a caller hands on: it takes that caller's names (`after_authentication`'s `method`).
-    let mut forwards: Vec<(Key, usize, Key, usize)> = Vec::new();
-    let record = |key: &Key, args: &[Expr], enclosing: Option<&(Key, Vec<Symbol>)>, seen: &mut HashMap<Key, Vec<Option<Vec<String>>>>, forwards: &mut Vec<(Key, usize, Key, usize)>| {
-        let Some(defaults) = targets.get(key) else { return };
-        let slots = seen.entry(key.clone()).or_insert_with(|| vec![Some(Vec::new()); defaults.len()]);
-        // Not past a splat: where the positionals end is the run time's.
-        let plain = args.iter().all(|a| !matches!(&*a.node, ExprNode::Splat { .. }));
-        for (i, slot) in slots.iter_mut().enumerate() {
-            match (slot.as_mut(), args.get(i).map(|a| &*a.node), &defaults[i]) {
-                (Some(names), Some(ExprNode::Lit { value: Literal::Sym { value } }), _) => {
-                    push_unique(names, value.as_str().to_string());
-                }
-                (Some(names), None, Some(default)) if plain => push_unique(names, default.clone()),
-                (Some(_), Some(ExprNode::Var { name, .. }), _)
-                    if let Some((from, params)) = enclosing
-                        && let Some(j) = params.iter().position(|p| p == name) =>
-                {
-                    forwards.push((key.clone(), i, from.clone(), j));
-                }
-                _ => *slot = None,
-            }
-        }
+    // A method's body, by its span: its key, and the positional names an argument it hands on can name.
+    // None for a body several classes share (a concern's, spliced into each): which one's callers gave the name is unknown.
+    let mut enclosing: HashMap<(crate::span::FileId, u32, u32), Option<Enclosing>> = HashMap::default();
+    for_each_app_method(app, &mut |class, m| {
+        // Not a name bound again: what it holds when it is handed on is not what the caller gave.
+        let names = positionals(m).map(|p| (bindings(&m.body, &p.name, true) == 0).then(|| p.name.clone())).collect();
+        enclosing
+            .entry((m.body.span.file, m.body.span.start, m.body.span.end))
+            .and_modify(|shared| *shared = None)
+            .or_insert_with(|| Some((selector_key(class, m), names)));
+    });
+    let mut calls = SelectorCalls {
+        targets: &targets,
+        by_method,
+        by_tail,
+        extended,
+        registry,
+        ancestors: HashMap::default(),
+        seen: HashMap::default(),
+        poisoned: crate::det::HashSet::default(),
+        forwards: Vec::new(),
     };
-    {
-        let mut visit = |owner: Option<&ClassId>, body: &Expr| {
-            let enclosing = enclosing_by_span.get(&(body.span.file, body.span.start, body.span.end));
-            fn walk(
-                e: &Expr,
-                owner: Option<&ClassId>,
-                resolve: &dyn Fn(&[Symbol]) -> Option<ClassId>,
-                extended: &HashMap<ClassId, Vec<ClassId>>,
-                target_classes: &crate::det::HashSet<&ClassId>,
-                targets_by_method: &HashMap<&Symbol, Vec<&Key>>,
-                f: &mut dyn FnMut(Key, &[Expr], bool),
-            ) {
-                if let ExprNode::Send { recv, method, args, .. } = &*e.node {
-                    match recv.as_ref().map(|r| (&*r.node, r.ty.as_ref())) {
-                        Some((ExprNode::Const { path }, _)) => {
-                            if let Some(c) = resolve(path) {
-                                for m in extended.get(&c).map(Vec::as_slice).unwrap_or_default() {
-                                    f((m.clone(), method.clone(), false), args, false);
-                                }
-                                f((c, method.clone(), true), args, false);
-                            }
-                        }
-                        None | Some((ExprNode::SelfRef, _)) => {
-                            if let Some(c) = owner {
-                                for class_side in [true, false] {
-                                    f((c.clone(), method.clone(), class_side), args, false);
-                                }
-                            }
-                        }
-                        Some((_, ty)) => {
-                            let unknown = match ty {
-                                None | Some(Ty::Untyped) | Some(Ty::Var { .. }) => true,
-                                Some(Ty::Class { id, .. }) => target_classes.contains(id),
-                                _ => false,
-                            };
-                            if unknown {
-                                for k in targets_by_method.get(method).map(Vec::as_slice).unwrap_or_default() {
-                                    f((*k).clone(), args, true);
-                                }
-                            }
-                        }
-                    }
-                }
-                e.node.for_each_child(&mut |c| {
-                    walk(c, owner, resolve, extended, target_classes, targets_by_method, f)
-                });
-            }
-            walk(body, owner, &resolve, &extended, &target_classes, &targets_by_method, &mut |key, args, poison| {
-                if poison {
-                    poisoned.insert(key);
-                } else {
-                    record(&key, args, enclosing, &mut seen, &mut forwards);
-                }
-            });
-        };
-        super::for_each_owned_hook_body_ref(app, &mut |owner, body| visit(owner, body));
-        for view in &app.views {
-            visit(None, &view.body);
-        }
-        for tm in &app.test_modules {
-            if let Some(setup) = &tm.setup {
-                visit(None, setup);
-            }
-            for t in &tm.tests {
-                visit(None, &t.body);
-            }
-            for h in &tm.helpers {
-                visit(None, &h.body);
-            }
+    super::for_each_owned_hook_body_ref(app, &mut |owner, body| {
+        calls.visit(owner, enclosing.get(&(body.span.file, body.span.start, body.span.end)).and_then(Option::as_ref), body)
+    });
+    for view in &app.views {
+        calls.visit(None, None, &view.body);
+    }
+    for tm in &app.test_modules {
+        let helpers = tm.helpers.iter().map(|h| &h.body);
+        for body in tm.setup.iter().chain(tm.tests.iter().map(|t| &t.body)).chain(helpers) {
+            calls.visit(None, None, body);
         }
     }
+    let SelectorCalls { mut seen, mut poisoned, forwards, .. } = calls;
     // A forwarded position takes its caller's names; one the caller's own callers left unknown is unknown.
-    for _ in 0..16 {
+    // Each round only adds a name or gives one up, so this ends.
+    loop {
         let mut changed = false;
         for (to, i, from, j) in &forwards {
-            // Not "never called" for a caller that is no target: its calls were not recorded, so what it is handed is unknown.
             let given = match seen.get(from) {
                 Some(slots) => slots.get(*j).cloned().unwrap_or(None),
-                None if targets.contains_key(from) => Some(Vec::new()),
-                None => None,
+                // Not "never called" for a caller only its forwarding made a target, or for none: what reaches it (a job's
+                // `perform`, `new`) may be no call of its name.
+                None => targets.get(from).filter(|t| t.uncalled_is_empty).map(|_| Vec::new()),
             };
+            if poisoned.contains(from) {
+                changed |= poisoned.insert(to.clone());
+            }
             let Some(slot) = seen.get_mut(to).and_then(|slots| slots.get_mut(*i)) else { continue };
             match (slot.as_mut(), given) {
                 (Some(names), Some(more)) => {
@@ -343,42 +262,287 @@ fn apply_param_selector_dispatch(
             break;
         }
     }
-    for (to, _, from, _) in &forwards {
-        if poisoned.contains(from) {
-            poisoned.insert(to.clone());
+    let mut ground = |class: &ClassId, m: &mut MethodDef| {
+        let key = selector_key(class, m);
+        if poisoned.contains(&key) {
+            return;
         }
-    }
+        let Some(slots) = seen.get(&key) else { return };
+        let mut owned: Vec<(Symbol, Vec<Expr>)> = Vec::new();
+        for (p, slot) in positionals(m).zip(slots) {
+            let Some(names) = slot else { continue };
+            if names.is_empty() || rebinds(&m.body, &p.name) {
+                continue;
+            }
+            let elems = names
+                .iter()
+                .map(|n| Expr::new(
+                    m.body.span,
+                    ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } },
+                ))
+                .collect();
+            owned.push((p.name.clone(), elems));
+        }
+        if owned.is_empty() {
+            return;
+        }
+        let bindings: Vec<IterBinding<'_>> =
+            owned.iter().map(|(n, e)| IterBinding { name: n, elems: e, in_place: false }).collect();
+        rewrite(&mut m.body, &HashMap::default(), providers, &HashMap::default(), &bindings, registry, diags);
+    };
     for lc in &mut app.library_classes {
         for m in &mut lc.methods {
-            let key = (lc.name.clone(), m.name.clone(), m.receiver == MethodReceiver::Class);
-            if poisoned.contains(&key) {
-                continue;
-            }
-            let Some(slots) = seen.get(&key) else { continue };
-            let positional: Vec<&crate::dialect::Param> =
-                m.params.iter().filter(|p| !p.keyword && !p.rest && !p.forwarding).collect();
-            let mut owned: Vec<(Symbol, Vec<Expr>)> = Vec::new();
-            for (i, p) in positional.iter().enumerate() {
-                let Some(Some(names)) = slots.get(i) else { continue };
-                if names.is_empty() || param_reassigned(&m.body, &p.name) {
-                    continue;
-                }
-                let elems = names
-                    .iter()
-                    .map(|n| Expr::new(
-                        m.body.span,
-                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from(n.as_str()) } },
-                    ))
-                    .collect();
-                owned.push((p.name.clone(), elems));
-            }
-            if owned.is_empty() {
-                continue;
-            }
-            let bindings: Vec<IterBinding<'_>> =
-                owned.iter().map(|(n, e)| IterBinding { name: n, elems: e, in_place: false }).collect();
-            rewrite(&mut m.body, &HashMap::default(), providers, &HashMap::default(), &bindings, registry, diags);
+            ground(&lc.name, m);
         }
+    }
+    for model in &mut app.models {
+        for item in &mut model.body {
+            if let ModelBodyItem::Method { method, .. } = item {
+                ground(&model.name, method);
+            }
+        }
+    }
+}
+
+/// (class, method, whether it is the class's own).
+type SelectorKey = (ClassId, Symbol, bool);
+
+struct SelectorTarget {
+    /// Per positional, its Symbol default: what a call that leaves it out passes (Warden's `method = :push`).
+    defaults: Vec<Option<String>>,
+    /// With no call of it in the app, it passes nothing on.
+    uncalled_is_empty: bool,
+}
+
+fn selector_key(class: &ClassId, m: &MethodDef) -> SelectorKey {
+    (class.clone(), m.name.clone(), m.receiver == crate::dialect::MethodReceiver::Class)
+}
+
+fn for_each_app_method<'a>(app: &'a App, f: &mut dyn FnMut(&'a ClassId, &'a MethodDef)) {
+    for lc in &app.library_classes {
+        lc.methods.iter().for_each(|m| f(&lc.name, m));
+    }
+    for model in &app.models {
+        model.methods().for_each(|m| f(&model.name, m));
+    }
+}
+
+fn positionals(m: &MethodDef) -> impl Iterator<Item = &crate::dialect::Param> {
+    m.params.iter().filter(|p| !p.keyword && !p.rest && !p.forwarding)
+}
+
+/// Each positional's Symbol default; None without a positional, or with one past a rest, whose place the call decides.
+fn positional_defaults(m: &MethodDef) -> Option<Vec<Option<String>>> {
+    let past_rest = m.params.iter().skip_while(|p| !p.rest || p.keyword).skip(1).any(|p| !p.keyword && !p.forwarding);
+    let defaults: Vec<Option<String>> = positionals(m)
+        .map(|p| match p.default.as_ref().map(|d| &*d.node) {
+            Some(ExprNode::Lit { value: Literal::Sym { value } }) => Some(value.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    (!defaults.is_empty() && !past_rest).then_some(defaults)
+}
+
+/// Add each method that hands a parameter of its own on to a target (`outer`'s `direct(gadget, role)`), and each that
+/// hands one on to those.
+fn add_forwarding_methods(app: &App, targets: &mut HashMap<SelectorKey, SelectorTarget>) {
+    fn handed_to<'e>(e: &'e Expr, m: &MethodDef, out: &mut Vec<&'e Symbol>) {
+        if let ExprNode::Send { method, args, .. } = &*e.node
+            && args.iter().any(|a| matches!(&*a.node, ExprNode::Var { name, .. } if positionals(m).any(|p| p.name == *name)))
+        {
+            out.push(method);
+        }
+        e.node.for_each_child(&mut |c| handed_to(c, m, out));
+    }
+    let mut rest: Vec<(SelectorKey, Vec<Option<String>>, Vec<&Symbol>)> = Vec::new();
+    for_each_app_method(app, &mut |class, m| {
+        let key = selector_key(class, m);
+        if targets.contains_key(&key) {
+            return;
+        }
+        let Some(defaults) = positional_defaults(m) else { return };
+        let mut to = Vec::new();
+        handed_to(&m.body, m, &mut to);
+        if !to.is_empty() {
+            rest.push((key, defaults, to));
+        }
+    });
+    let mut names: crate::det::HashSet<Symbol> = targets.keys().map(|k| k.1.clone()).collect();
+    loop {
+        let (found, left): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(_, _, to)| to.iter().any(|m| names.contains(*m)));
+        if found.is_empty() {
+            return;
+        }
+        for (key, defaults, _) in found {
+            names.insert(key.1.clone());
+            targets.insert(key, SelectorTarget { defaults, uncalled_is_empty: false });
+        }
+        rest = left;
+    }
+}
+
+/// What the app's calls pass the targets.
+struct SelectorCalls<'a> {
+    targets: &'a HashMap<SelectorKey, SelectorTarget>,
+    by_method: HashMap<&'a Symbol, Vec<&'a SelectorKey>>,
+    by_tail: HashMap<String, (usize, ClassId)>,
+    extended: HashMap<ClassId, Vec<ClassId>>,
+    registry: &'a HashMap<ClassId, ClassInfo>,
+    /// Each class asked about, with every class and module its methods come from.
+    ancestors: HashMap<ClassId, crate::det::HashSet<ClassId>>,
+    /// Per positional: Some(names) while every call passes a Symbol literal there, None once one does not.
+    seen: HashMap<SelectorKey, Vec<Option<Vec<String>>>>,
+    poisoned: crate::det::HashSet<SelectorKey>,
+    /// (to, position, from, position): an argument a caller hands on takes that caller's names
+    /// (`after_authentication`'s `method`).
+    forwards: Vec<(SelectorKey, usize, SelectorKey, usize)>,
+}
+
+type Enclosing = (SelectorKey, Vec<Option<Symbol>>);
+
+impl SelectorCalls<'_> {
+    fn visit(&mut self, owner: Option<&ClassId>, enclosing: Option<&Enclosing>, e: &Expr) {
+        match &*e.node {
+            ExprNode::Send { recv, method, args, .. } => {
+                if let Some(keys) = self.by_method.get(method).cloned() {
+                    for key in keys {
+                        self.call(key, owner, enclosing, recv.as_ref(), args);
+                    }
+                }
+                // `x.send(:direct, …)`, `method(:direct)`: a call by name, which passes what this does not read.
+                if is_send_method(method.as_str())
+                    || matches!(method.as_str(), "try" | "try!" | "method" | "public_method" | "instance_method" | "alias_method" | "delegate")
+                {
+                    for name in args.iter().filter_map(literal_text) {
+                        self.poison_named(&Symbol::from(name), None);
+                    }
+                }
+            }
+            ExprNode::MethodRef { name, .. } => self.poison_named(name, None),
+            ExprNode::Super { .. } => {
+                if let Some(((class, method, _), _)) = enclosing {
+                    self.poison_named(method, Some(class));
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| self.visit(owner, enclosing, c));
+    }
+
+    fn poison_named(&mut self, method: &Symbol, except: Option<&ClassId>) {
+        for key in self.by_method.get(method).map(Vec::as_slice).unwrap_or_default() {
+            if except != Some(&key.0) {
+                self.poisoned.insert((*key).clone());
+            }
+        }
+    }
+
+    fn call(&mut self, key: &SelectorKey, owner: Option<&ClassId>, enclosing: Option<&Enclosing>, recv: Option<&Expr>, args: &[Expr]) {
+        let reaches = match recv.map(|r| (&*r.node, r.ty.as_ref())) {
+            None | Some((ExprNode::SelfRef, _)) => match owner {
+                // Not only the class's own calls: a module's reach what its includers have beside it.
+                Some(c) => self.related(c, &key.0) || !self.answers(c, &key.1),
+                None => true,
+            },
+            Some((ExprNode::Const { path }, ty)) => match self.resolve(owner, path) {
+                Some(c) => self.extended.get(&c).is_some_and(|m| m.contains(&key.0)) || self.related(&c, &key.0),
+                None => {
+                    // Not a class's name: a constant may hold the module (`HOLDER = Describe`).
+                    let joined = constant_key(path);
+                    let names_a_class = self.by_tail.contains_key(&joined) || self.registry.contains_key(&ClassId(Symbol::from(joined)));
+                    if !names_a_class && self.may_be(ty, &key.0) {
+                        self.poisoned.insert(key.clone());
+                    }
+                    false
+                }
+            },
+            Some((_, ty)) => {
+                if self.may_be(ty, &key.0) {
+                    self.poisoned.insert(key.clone());
+                }
+                false
+            }
+        };
+        if reaches {
+            self.record(key, enclosing, args);
+        }
+    }
+
+    fn record(&mut self, key: &SelectorKey, enclosing: Option<&Enclosing>, args: &[Expr]) {
+        let defaults = &self.targets[key].defaults;
+        let slots = self.seen.entry(key.clone()).or_insert_with(|| vec![Some(Vec::new()); defaults.len()]);
+        // Not past a splat: where the positionals end is the run time's.
+        let placed = args.iter().take_while(|a| !matches!(&*a.node, ExprNode::Splat { .. })).count();
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let plain = i < placed || placed == args.len();
+            match (slot.as_mut(), args.get(i).map(|a| &*a.node), &defaults[i]) {
+                (Some(names), Some(ExprNode::Lit { value: Literal::Sym { value } }), _) if plain => {
+                    push_unique(names, value.as_str().to_string());
+                }
+                (Some(names), None, Some(default)) if plain => push_unique(names, default.clone()),
+                (Some(_), Some(ExprNode::Var { name, .. }), _)
+                    if plain
+                        && let Some((from, params)) = enclosing
+                        && let Some(j) = params.iter().position(|p| p.as_ref() == Some(name)) =>
+                {
+                    self.forwards.push((key.clone(), i, from.clone(), j));
+                }
+                _ => *slot = None,
+            }
+        }
+    }
+
+    /// The class a constant names: as Ruby looks it up from `owner` outward, else the one its trailing part names.
+    fn resolve(&self, owner: Option<&ClassId>, path: &[Symbol]) -> Option<ClassId> {
+        let joined = constant_key(path);
+        let mut scope = owner.map(|c| c.0.as_str());
+        while let Some(at) = scope {
+            let id = ClassId(Symbol::from(format!("{at}::{joined}")));
+            if self.registry.contains_key(&id) {
+                return Some(id);
+            }
+            scope = at.rsplit_once("::").map(|(outer, _)| outer);
+        }
+        self.by_tail.get(&joined).filter(|(n, _)| *n == 1).map(|(_, c)| c.clone())
+    }
+
+    /// Whether a value typed `ty` may answer `class`'s methods.
+    fn may_be(&mut self, ty: Option<&Ty>, class: &ClassId) -> bool {
+        match ty {
+            None | Some(Ty::Untyped | Ty::Var { .. } | Ty::SelfInstance) => true,
+            Some(Ty::Class { id, .. } | Ty::Relation { of: id }) => self.related(id, class),
+            // A has_many reader types as its records' Array, and answers their class's methods.
+            Some(Ty::Array { elem }) if matches!(&**elem, Ty::Class { .. }) => self.may_be(Some(elem), class),
+            Some(Ty::Union { variants }) => variants.iter().any(|v| self.may_be(Some(v), class)),
+            Some(ty) => builtin_class(ty).is_some_and(|name| name == class.0.as_str()),
+        }
+    }
+
+    /// Whether one of the two takes methods from the other.
+    fn related(&mut self, a: &ClassId, b: &ClassId) -> bool {
+        a == b || self.ancestors(a).contains(b) || self.ancestors(b).contains(a)
+    }
+
+    fn ancestors(&mut self, class: &ClassId) -> &crate::det::HashSet<ClassId> {
+        let registry = self.registry;
+        self.ancestors.entry(class.clone()).or_insert_with(|| {
+            let mut all = crate::det::HashSet::default();
+            let mut stack = vec![class.clone()];
+            while let Some(c) = stack.pop() {
+                if let Some(info) = registry.get(&c).filter(|_| all.insert(c.clone())) {
+                    stack.extend(info.parent.iter().chain(&info.includes).chain(&info.class_method_extensions).cloned());
+                }
+            }
+            all
+        })
+    }
+
+    /// Whether `class` has a method of the name, its own or taken from another.
+    fn answers(&mut self, class: &ClassId, method: &Symbol) -> bool {
+        let registry = self.registry;
+        self.ancestors(class).iter().any(|c| {
+            registry.get(c).is_some_and(|i| i.instance_methods.contains_key(method) || i.class_methods.contains_key(method))
+        })
     }
 }
 
@@ -542,7 +706,7 @@ fn apply_pattern_name_dispatch(app: &mut App, registry: &HashMap<ClassId, ClassI
                     return None;
                 }
                 let dispatch = Dispatch { names, string_scrutinee: true };
-                let arms = build_arms(&dispatch, recv, rest, e.span, registry);
+                let arms = build_arms(&dispatch, recv, rest, e.span, registry, method);
                 let mut case = Expr::new(e.span, ExprNode::Case { scrutinee: name.clone(), arms });
                 case.ty = e.ty.clone();
                 Some(case)
@@ -551,45 +715,23 @@ fn apply_pattern_name_dispatch(app: &mut App, registry: &HashMap<ClassId, ClassI
     }
 }
 
-/// True when `body` sends with a parameter as the method name.
-fn body_has_param_send(body: &Expr, params: &[crate::dialect::Param]) -> bool {
-    let mut found = false;
-    fn walk(e: &Expr, params: &[crate::dialect::Param], found: &mut bool) {
-        if *found {
-            return;
-        }
-        if let ExprNode::Send { method, args, .. } = &*e.node {
-            if is_send_method(method.as_str()) || method.as_str() == "try" {
-                if let Some(ExprNode::Var { name, .. }) = args.first().map(|a| &*a.node) {
-                    if params.iter().any(|p| &p.name == name) {
-                        *found = true;
-                        return;
-                    }
-                }
+/// Whether `body` sends a parameter's name: the parameter itself, or with `built` a String or Symbol built around it.
+fn body_has_param_send(body: &Expr, params: &[crate::dialect::Param], built: bool) -> bool {
+    fn reads(name: &Expr, params: &[crate::dialect::Param], built: bool) -> bool {
+        match &*name.node {
+            ExprNode::Var { name, .. } => !built && params.iter().any(|p| &p.name == name),
+            ExprNode::StringInterp { parts } if built => parts.iter().any(|part| matches!(part,
+                crate::expr::InterpPart::Expr { expr } if reads(expr, params, false))),
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. } if method.as_str() == "to_sym" && args.is_empty() => {
+                built && reads(r, params, true)
             }
+            _ => false,
         }
-        e.node.for_each_child(&mut |c| walk(c, params, found));
     }
-    walk(body, params, &mut found);
-    found
-}
-
-/// True when `body` assigns to the local `name` anywhere.
-fn param_reassigned(body: &Expr, name: &Symbol) -> bool {
-    let mut found = false;
-    fn walk(e: &Expr, name: &Symbol, found: &mut bool) {
-        if *found {
-            return;
-        }
-        if let ExprNode::Assign { target: crate::expr::LValue::Var { name: n, .. }, .. } = &*e.node {
-            if n == name {
-                *found = true;
-                return;
-            }
-        }
-        e.node.for_each_child(&mut |c| walk(c, name, found));
-    }
-    walk(body, name, &mut found);
+    let mut found = matches!(&*body.node, ExprNode::Send { method, args, .. }
+        if (is_send_method(method.as_str()) || !built && method.as_str() == "try")
+            && args.first().is_some_and(|name| reads(name, params, built)));
+    body.node.for_each_child(&mut |c| found = found || body_has_param_send(c, params, built));
     found
 }
 
@@ -1087,11 +1229,11 @@ fn rewrite(
             .iter()
             .map(|name| Arm { pattern: Pattern::Lit { value: literal(name) }, guard: None, body: named(name) })
             .collect();
-        arms.extend(build_arms(&Dispatch { names: Vec::new(), string_scrutinee: true }, recv, rest, span, registry));
+        arms.extend(build_arms(&Dispatch { names: Vec::new(), string_scrutinee: true }, recv, rest, span, registry, method));
         *e.node = ExprNode::Case { scrutinee: target.clone(), arms };
         return;
     }
-    let arms = build_arms(&dispatch, recv, rest, span, registry);
+    let arms = build_arms(&dispatch, recv, rest, span, registry, method);
     *e.node = ExprNode::Case { scrutinee: target.clone(), arms };
     // Keep the site type: analyze bounded the dynamic send by the
     // union of reachable method returns, and the case evaluates to
@@ -1391,12 +1533,30 @@ fn recv_class(recv: &Option<Expr>) -> Option<ClassId> {
     }
 }
 
+/// Whether `name` may be private or protected on a `class`, or on any class where the receiver's is unknown.
+fn may_be_private(registry: &HashMap<ClassId, ClassInfo>, class: Option<&ClassId>, name: &Symbol) -> bool {
+    let Some(class) = class else {
+        return registry.values().any(|c| c.nonpublic_instance_methods.contains(name));
+    };
+    let mut seen = crate::det::HashSet::default();
+    let mut stack = vec![class];
+    while let Some(c) = stack.pop() {
+        let Some(info) = registry.get(c).filter(|_| seen.insert(c)) else { continue };
+        if info.nonpublic_instance_methods.contains(name) {
+            return true;
+        }
+        stack.extend(info.parent.iter().chain(&info.includes));
+    }
+    false
+}
+
 fn build_arms(
     dispatch: &Dispatch,
     recv: &Option<Expr>,
     rest: &[Expr],
     span: Span,
     registry: &HashMap<ClassId, ClassInfo>,
+    sent_by: &Symbol,
 ) -> Vec<Arm> {
     let all_durations = dispatch.string_scrutinee
         && dispatch.names.iter().all(|n| duration_plural(n).is_some());
@@ -1415,14 +1575,19 @@ fn build_arms(
             } else {
                 Symbol::from(name.as_str())
             };
+            // `send` reaches a private method, which a call with a receiver does not.
+            let by_name = sent_by.as_str() != "public_send"
+                && recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef))
+                && may_be_private(registry, class.as_ref(), &called);
+            let sym = || Expr { ty: Some(Ty::Sym), ..Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: called.clone() } }) };
             let mut body = Expr::new(
                 span,
                 ExprNode::Send {
                     recv: recv.clone(),
-                    method: called.clone(),
-                    args: rest.to_vec(),
+                    method: if by_name { sent_by.clone() } else { called.clone() },
+                    args: by_name.then(sym).into_iter().chain(rest.iter().cloned()).collect(),
                     block: None,
-                    parenthesized: !rest.is_empty(),
+                    parenthesized: by_name || !rest.is_empty(),
                 },
             );
             // The residual-diagnostics audit walks hook output — an
