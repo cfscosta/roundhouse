@@ -104,6 +104,10 @@ mod broadcasts_to_record;
 mod grouped_aggregates;
 #[path = "emit_and_run/grouped_calculation_types.rs"]
 mod grouped_calculation_types;
+#[path = "support/grouped_collection_select_app.rs"]
+mod grouped_collection_select_app;
+#[path = "emit_and_run/grouped_collection_select.rs"]
+mod grouped_collection_select;
 #[path = "support/form_choice_fields_app.rs"]
 mod form_choice_fields_app;
 #[path = "emit_and_run/form_choice_fields.rs"]
@@ -211,6 +215,10 @@ mod previewer_open_tempfile_app;
 mod previewer_open_tempfile;
 #[path = "emit_and_run/framework_surface_rest.rs"]
 mod framework_surface_rest;
+#[path = "support/rails_cache_entries_app.rs"]
+mod rails_cache_entries_app;
+#[path = "emit_and_run/rails_cache_entries.rs"]
+mod rails_cache_entries;
 #[path = "support/time_zone_readers_app.rs"]
 mod time_zone_readers_app;
 #[path = "emit_and_run/time_zone_readers.rs"]
@@ -24569,6 +24577,8 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "emit_and_run/serialize_yaml.rs"]
 mod serialize_yaml;
+#[path = "emit_and_run/static_rows_macro.rs"]
+mod static_rows_macro;
 #[path = "emit_and_run/static_data_macro.rs"]
 mod static_data_macro;
 #[path = "support/loaded_framework_branch_app.rs"]

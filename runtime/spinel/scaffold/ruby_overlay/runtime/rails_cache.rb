@@ -88,14 +88,40 @@ module Rails
       end
     end
 
-    def fetch(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      entry = @shards[s][k]
-      return decode(entry[0]) if entry && !expired?(entry)
-      value = yield
-      write(key, value, opts)
+    def fetch(key, opts = nil)
+      force = !opts.nil? && opts[:force]
+      unless block_given?
+        raise ArgumentError, "Missing block: Calling `Cache#fetch` with `force: true` requires a block." if force
+        return read(key, opts)
+      end
+      unless force
+        encoded = live_encoded(entry_key(key, opts), entry_version(key, opts))
+        return decode(encoded) unless encoded.nil?
+      end
+      write_options = WriteOptions.new(opts.nil? ? {} : opts.dup)
+      value = yield(key, write_options)
+      write(key, value, write_options.to_h) unless value.nil? && !opts.nil? && opts[:skip_nil]
       value
+    end
+
+    # What `fetch` hands its block second, to set the expiry from the value.
+    class WriteOptions
+      def initialize(options) = @options = options
+      def to_h = @options
+      def version = @options[:version]
+      def version=(version)
+        @options[:version] = version
+      end
+      def expires_in = @options[:expires_in]
+      def expires_in=(expires_in)
+        @options.delete(:expires_at)
+        @options[:expires_in] = expires_in
+      end
+      def expires_at = @options[:expires_at]
+      def expires_at=(expires_at)
+        @options.delete(:expires_in)
+        @options[:expires_at] = expires_at
+      end
     end
 
     # The typed seam `src/lower/rails_cache.rs` rewrites provably-String
@@ -160,12 +186,12 @@ module Rails
       s = shard_of(k)
       @mutexes[s].synchronize do
         entry = @shards[s][k]
-        if entry && !expired?(entry) && entry[0].is_a?(String)
-          n = entry[0].to_i + amount
-          @shards[s][k] = [n.to_s.freeze, entry[1]]
+        if entry && !expired?(entry)
+          n = decode(entry[0]).to_i + amount
+          @shards[s][k] = [ImmutableBox.new(n), entry[1], entry[2]]
           n
         else
-          store_in_shard(@shards[s], k, [amount.to_s.freeze, ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil])
+          store_in_shard(@shards[s], k, [ImmutableBox.new(amount), ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil])
           amount
         end
       end
@@ -173,43 +199,46 @@ module Rails
 
     # Rails' `increment(name, amount = 1, expires_in:)`, the call
     # `rate_limit` makes on the controller's `cache_store`.
-    def increment(key, amount = 1, expires_in: 0)
-      increment_str(key, amount, expires_in.to_i)
+    def increment(key, amount = 1, expires_in: 0, **options)
+      increment_str(entry_key(key, options), amount, expires_in.to_i)
     end
 
-    def read(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      entry = @shards[s][k]
-      return nil if entry.nil?
-      encoded = expired?(entry) ? live_encoded_after_expiry_recheck(s, k) : entry[0]
+    def decrement(key, amount = 1, expires_in: 0, **options)
+      increment_str(entry_key(key, options), -amount, expires_in.to_i)
+    end
+
+    def read(key, opts = nil)
+      encoded = live_encoded(entry_key(key, opts), entry_version(key, opts))
       encoded.nil? ? nil : decode(encoded)
     end
 
-    def write(key, value, opts = {})
+    def write(key, value, opts = nil)
       expires_at = nil
-      ttl = opts[:expires_in]
-      expires_at = monotonic_now + ttl.to_f if ttl
+      unless opts.nil?
+        ttl = opts[:expires_in]
+        expires_at = ttl ? monotonic_now + ttl.to_f : opts[:expires_at]&.to_f
+      end
       # Freeze plain Strings so `read_str` can hand them back without a copy
       # while `read` still dups. Deeply immutable graphs avoid Marshal and
       # read zero-copy; plain mutable graphs copy directly without Marshal;
       # records and custom classes stay on Marshal for full fidelity.
       encoded = encode(value)
-      k = key.to_s
+      k = entry_key(key, opts)
+      version = entry_version(key, opts)
       s = shard_of(k)
-      if opts[:unless_exist]
+      if !opts.nil? && opts[:unless_exist]
         stored = false
         @mutexes[s].synchronize do
           entry = @shards[s][k]
           if entry.nil? || expired?(entry)
-            store_in_shard(@shards[s], k, [encoded, expires_at])
+            store_in_shard(@shards[s], k, [encoded, expires_at, version])
             stored = true
           end
         end
         return stored
       end
-      @mutexes[s].synchronize { store_in_shard(@shards[s], k, [encoded, expires_at]) }
-      value
+      @mutexes[s].synchronize { store_in_shard(@shards[s], k, [encoded, expires_at, version]) }
+      true
     end
 
     def store_in_shard(bucket, key, entry)
@@ -222,54 +251,64 @@ module Rails
     end
     private :store_in_shard
 
-    def delete(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      @mutexes[s].synchronize { @shards[s].delete(k) }
+    def delete(key, opts = nil)
+      delete_entry(entry_key(key, opts))
+    end
+
+    def delete_multi(names, opts = nil)
+      names.count { |name| delete(name, opts) }
+    end
+
+    # `/^a/` is the start of the name, not of the namespace before it.
+    def delete_matched(matcher, opts = nil)
+      prefix = entry_key("", opts)
+      @shards.each do |bucket|
+        bucket.keys.each { |k| delete_entry(k) if k.start_with?(prefix) && k.delete_prefix(prefix).match?(matcher) }
+      end
       nil
     end
 
-    def exist?(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      entry = @shards[s][k]
-      return false if entry.nil?
-      return true unless expired?(entry)
-      !live_encoded_after_expiry_recheck(s, k).nil?
+    def cleanup(_opts = nil)
+      @shards.each_with_index do |bucket, s|
+        bucket.keys.each { |k| live_encoded_after_expiry_recheck(s, k) }
+      end
+      nil
+    end
+
+    def exist?(key, opts = nil)
+      !live_encoded(entry_key(key, opts), entry_version(key, opts)).nil?
     end
 
     # Rails' `ActiveSupport::Cache::Store#read_multi(*names)`: returns a Hash
     # mapping only the requested keys that are present (and unexpired) in the
     # store to their decoded values.
     def read_multi(*names)
+      opts = names.last.instance_of?(Hash) ? names.pop : nil
       out = {}
       names.each do |name|
-        k = name.to_s
-        s = shard_of(k)
-        entry = @shards[s][k]
-        next if entry.nil?
-        encoded = expired?(entry) ? live_encoded_after_expiry_recheck(s, k) : entry[0]
+        encoded = live_encoded(entry_key(name, opts), entry_version(name, opts))
         out[name] = decode(encoded) unless encoded.nil?
       end
       out
     end
 
     # Rails' `ActiveSupport::Cache::Store#write_multi(hash, options = nil)`.
-    def write_multi(hash, opts = {})
+    def write_multi(hash, opts = nil)
       hash.each { |name, value| write(name, value, opts) }
       true
     end
 
     # Rails' `ActiveSupport::Cache::Store#fetch_multi(*names, **options, &block)`.
     def fetch_multi(*names, **opts)
-      found = read_multi(*names)
+      raise ArgumentError, "Missing block: `Cache#fetch_multi` requires a block." unless block_given?
+      found = opts[:force] ? {} : read_multi(*names, opts)
       out = {}
       names.each do |name|
         if found.key?(name)
           out[name] = found[name]
         else
           value = yield(name)
-          write(name, value, opts)
+          write(name, value, opts) unless value.nil? && opts[:skip_nil]
           out[name] = value
         end
       end
@@ -286,6 +325,43 @@ module Rails
 
     private
 
+    # The name an entry is filed under. A String is nearly every one, and the fragment seam's own.
+    def entry_key(key, opts)
+      name = key.is_a?(String) ? key.to_s : ActiveSupport::Cache.expanded_key(key)
+      namespace = opts.nil? ? nil : opts[:namespace]
+      return name if namespace.nil?
+      namespace = namespace.call if namespace.respond_to?(:call)
+      "#{namespace}:#{name}"
+    end
+
+    # An entry of another version is a miss: a record's `cache_key` has no time in it.
+    def entry_version(key, opts)
+      given = opts.nil? ? nil : opts[:version]
+      return given.to_s unless given.nil?
+      return nil if key.is_a?(String) || key.is_a?(Symbol)
+      expanded_version(key)
+    end
+
+    def expanded_version(key)
+      return key.cache_version&.to_s if key.respond_to?(:cache_version)
+      return nil unless key.is_a?(Array)
+      versions = key.filter_map { |element| expanded_version(element) }
+      versions.empty? ? nil : versions.join("/")
+    end
+
+    def live_encoded(k, version)
+      s = shard_of(k)
+      entry = @shards[s][k]
+      return nil if entry.nil?
+      return nil if version && entry[2] && version != entry[2]
+      expired?(entry) ? live_encoded_after_expiry_recheck(s, k, version) : entry[0]
+    end
+
+    def delete_entry(k)
+      s = shard_of(k)
+      @mutexes[s].synchronize { !@shards[s].delete(k).nil? }
+    end
+
     # Same tail-byte mix as Spinel's `Rails::Cache#shard_of`: fragment
     # keys share a long `views/…` prefix and differ in the id/timestamp
     # at the end; hashing the head would pin a whole room on one shard.
@@ -297,13 +373,13 @@ module Rails
 
     # Unlocked path already saw expiry. Re-check under the shard lock so
     # a write that landed in between is returned, not discarded as a miss.
-    def live_encoded_after_expiry_recheck(s, k)
+    def live_encoded_after_expiry_recheck(s, k, version = nil)
       encoded = nil
       @mutexes[s].synchronize do
         entry = @shards[s][k]
         if entry && expired?(entry)
           @shards[s].delete(k)
-        elsif entry
+        elsif entry && !(version && entry[2] && version != entry[2])
           encoded = entry[0]
         end
       end
@@ -312,7 +388,7 @@ module Rails
 
     FAST_PATH_MAX_NODES = 20_000
 
-    # Entry = [encoded_value, expires_at_or_nil].
+    # Entry = [encoded_value, expires_at_or_nil, version_or_nil].
     # - Plain String: frozen String copy (shared zero-copy by `read_str`, dup'd by `read`).
     # - ImmutableBox: deeply frozen/primitive value returned zero-copy.
     # - CopyBox: acyclic plain Ruby graph copied on write and on read (preserving

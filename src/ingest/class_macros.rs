@@ -313,7 +313,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
             }
             let redefined = call_table.contains_key(&Symbol::from("define_method"))
                 || call_table.contains_key(&Symbol::from("define_singleton_method"));
-            let mut run = Run { table: &call_table, ambiguous_methods: &call_ambiguous, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), owner: model.name.0.clone(), sources, instance_methods: None, cvars: HashMap::default(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: HashSet::default(), class_side_known: false, framework_side: None, block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new(), deferred_captures: Vec::new() };
+            let mut run = Run { table: &call_table, ambiguous_methods: &call_ambiguous, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), lambdas: HashMap::default(), owner: model.name.0.clone(), sources, instance_methods: None, cvars: HashMap::default(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: HashSet::default(), instance_defined: HashSet::default(), class_side_known: false, framework_side: None, block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new(), deferred_captures: Vec::new() };
             let result = if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lambda { .. })) {
                 Err("it is passed a block other than a literal one".to_string())
             } else if redefined {
@@ -580,7 +580,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 continue;
             }
             let empty_ambiguous = HashSet::default();
-            let mut run = Run { table: &table, ambiguous_methods: &empty_ambiguous, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), class_side_known, framework_side: framework_side.as_ref(), block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new(), deferred_captures: Vec::new() };
+            let mut run = Run { table: &table, ambiguous_methods: &empty_ambiguous, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), lambdas: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), instance_defined: added.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private).map(|m| m.name.clone()).collect(), class_side_known, framework_side: framework_side.as_ref(), block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new(), deferred_captures: Vec::new() };
             let result = if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lambda { .. })) {
                 Err("it is passed a block other than a literal one".to_string())
             } else if redefined {
@@ -1742,6 +1742,8 @@ struct Run<'a> {
     aliases: Vec<(Symbol, Symbol, Span)>,
     /// One constant per captured String, so every method shares it.
     strings: HashMap<(String, usize), Symbol>,
+    /// The lambdas slots were assigned, that read no local around them.
+    lambdas: HashMap<Symbol, Expr>,
     owner: Symbol,
     sources: &'a [SourceFile],
     /// The instance methods the class has without this run, by name, for
@@ -1758,6 +1760,8 @@ struct Run<'a> {
     foreign: Vec<(String, MethodDef)>,
     /// The class-side methods the class's earlier calls in its body defined, for a `respond_to?` of one.
     class_defined: HashSet<Symbol>,
+    /// The instance side's, for an `instance_methods.include?` of one: `field :deal`, then `deal` in the rows of `data=`.
+    instance_defined: HashSet<Symbol>,
     /// Every ancestor of the class is one this program defines, so `respond_to?` of another name is false.
     class_side_known: bool,
     /// The class side known up to Rails modules of `FRAMEWORK_CLASS_SIDE`: the class methods those add.
@@ -2064,6 +2068,16 @@ impl Run<'_> {
                         }
                         let [name] = args.as_slice() else { return Err("a definition is given other than one name".into()) };
                         let Some(block) = block else { return Err("a definition has no block".into()) };
+                        // `define_method(name) { |*args| instance_exec(*args, &body) }` of a lambda the macro was given: a
+                        // method takes what the lambda takes, checks their number as it does, and runs it on the same object.
+                        if self.method_def(&Symbol::from("instance_exec")).is_none()
+                            && let Some(lambda) = runs_with_its_arguments(block).and_then(|body| self.held_lambda(body, env))
+                            // Not one that takes a block: the method would be handed its caller's, which `instance_exec` is not.
+                            && matches!(&*lambda.node, ExprNode::Lambda { block_param: None, .. })
+                        {
+                            let name = lit(name.span, Literal::Sym { value: self.literal_name(name, env)? });
+                            return self.define(receiver, &name, &lambda, &Env::default()).map(|()| false);
+                        }
                         if !definition_syntax_kept(st, self.sources) {
                             return Err("a definition uses syntax the expansion would erase".into());
                         }
@@ -2726,31 +2740,23 @@ impl Run<'_> {
         if let Some(v) = self.fold(e, env) {
             return Ok(v);
         }
-        // `option :x, default: lambda { … }`: the keys stay readable, a value no fold reaches is the constant it is assigned to.
-        if let ExprNode::Hash { entries, kwargs } = &*e.node {
-            let mut kept = Vec::new();
-            for (k, v) in entries {
-                let Some(Val::Lit(k)) = self.fold(k, env) else { break };
-                let v = match self.fold(v, env) {
-                    Some(Val::Lit(v)) => v,
-                    _ => {
-                        let value = self.substitute(v, env, &HashSet::default())?;
-                        const_read(v.span, self.slot(value))
-                    }
-                };
-                kept.push((k, v));
-            }
-            if kept.len() == entries.len() {
-                return Ok(Val::Lit(Expr::new(e.span, ExprNode::Hash { entries: kept, kwargs: *kwargs })));
-            }
+        // `option :x, default: lambda { … }`, and rows of them (active_hash's `data=`): the keys stay readable, a value no
+        // fold reaches is the constant it is assigned to.
+        if self.keys_fold(e, env) && !block_writes_local(e, env, true) {
+            return Ok(Val::Lit(self.eval_keyed(e, env)?));
         }
         // Not run apart from the locals it captures: the slot reads a copy of them, and the run would not see the write.
         if block_writes_local(e, env, false) {
             return Err("a block whose value is known only when it runs changes a local it captures".into());
         }
         let value = self.substitute(e, env, &HashSet::default())?;
-        let truthy = matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::StringInterp { .. }).then_some(true);
-        Ok(Val::Slot { name: self.slot(value), truthy })
+        let truthy = matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::StringInterp { .. } | ExprNode::Lambda { .. }).then_some(true);
+        let lambda = (matches!(&*value.node, ExprNode::Lambda { .. }) && moves_into_a_method(&value, self.sources)).then(|| value.clone());
+        let name = self.slot(value);
+        if let Some(lambda) = lambda {
+            self.lambdas.insert(name.clone(), lambda);
+        }
+        Ok(Val::Slot { name, truthy })
     }
 
     fn fold(&mut self, e: &Expr, env: &Env) -> Option<Val> {
@@ -2820,6 +2826,15 @@ impl Run<'_> {
                 }
                 Some(Val::Lit(lit(e.span, Literal::Bool { value: false })))
             }
+            // `body.respond_to?(:call)` of a lambda the macro was given.
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if method.as_str() == "respond_to?"
+                    && let ExprNode::Var { name, .. } = &*r.node
+                    && self.held_lambda(name, env).is_some()
+                    && matches!(args.as_slice(), [arg] if matches!(&*arg.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "call")) =>
+            {
+                Some(Val::Lit(lit(e.span, Literal::Bool { value: true })))
+            }
             // Not answered for a name `Object` may hold: whether Ruby counts it turns on its visibility.
             ExprNode::Send { recv, method, args, block: None, .. }
                 if method.as_str() == "method_defined?"
@@ -2835,7 +2850,8 @@ impl Run<'_> {
                             || self.foreign.iter().any(|(t, m)| t == target && m.visibility != MethodVisibility::Private && &m.name == name)
                     }
                     None => {
-                        self.instance_methods?.contains(name)
+                        self.instance_defined.contains(name)
+                            || self.instance_methods?.contains(name)
                             || self.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private && &m.name == name)
                     }
                 };
@@ -3291,6 +3307,49 @@ impl Run<'_> {
         }
     }
 
+    /// Whether `e` is a Hash whose keys are all known, or an Array of such.
+    fn keys_fold(&mut self, e: &Expr, env: &Env) -> bool {
+        match &*e.node {
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, _)| matches!(self.fold(k, env), Some(Val::Lit(_)))),
+            ExprNode::Array { elements, .. } => {
+                !elements.is_empty() && elements.iter().all(|row| matches!(&*row.node, ExprNode::Hash { .. }) && self.keys_fold(row, env))
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_keyed(&mut self, e: &Expr, env: &Env) -> Result<Expr, String> {
+        match &*e.node {
+            ExprNode::Array { elements, style } => {
+                let elements = elements.iter().map(|row| self.eval_keyed(row, env)).collect::<Result<Vec<_>, _>>()?;
+                Ok(Expr::new(e.span, ExprNode::Array { elements, style: style.clone() }))
+            }
+            ExprNode::Hash { entries, kwargs } => {
+                let mut kept = Vec::new();
+                for (k, v) in entries {
+                    let Some(Val::Lit(k)) = self.fold(k, env) else { return Err("a key is known only when it runs".into()) };
+                    let v = match self.fold(v, env) {
+                        Some(Val::Lit(v)) => v,
+                        _ => {
+                            let value = self.substitute(v, env, &HashSet::default())?;
+                            const_read(v.span, self.slot(value))
+                        }
+                    };
+                    kept.push((k, v));
+                }
+                Ok(Expr::new(e.span, ExprNode::Hash { entries: kept, kwargs: *kwargs }))
+            }
+            _ => Err("a value is known only when it runs".into()),
+        }
+    }
+
+    fn held_lambda(&self, name: &Symbol, env: &Env) -> Option<Expr> {
+        match env.get(name)? {
+            Val::Slot { name, .. } => self.lambdas.get(name).cloned(),
+            Val::Lit(_) => None,
+        }
+    }
+
     fn slot(&mut self, value: Expr) -> Symbol {
         // Not a slot of a slot (`_2 = _1`): the body would hoist that alias above the value it names.
         if let ExprNode::Const { path } = &*value.node
@@ -3743,6 +3802,133 @@ fn plain_param(name: Symbol) -> Param {
 }
 
 /// The names a block's parameters bind: none for a block that is not a literal one.
+/// The lambda `body` in `{ |*args| instance_exec(*args, &body) }`.
+fn runs_with_its_arguments(block: &Expr) -> Option<&Symbol> {
+    let ExprNode::Lambda { params, rest_param: Some(rest), extra_params, block_param: None, body, .. } = &*block.node else { return None };
+    let call = match &*body.node {
+        ExprNode::Seq { exprs } => match exprs.as_slice() {
+            [only] => only,
+            _ => return None,
+        },
+        _ => body,
+    };
+    let ExprNode::Send { recv, method, args, block: Some(run), .. } = &*call.node else { return None };
+    let named = |e: &Expr, name: &Symbol| matches!(&*e.node, ExprNode::Var { name: n, .. } if n == name);
+    let passed = matches!(args.as_slice(), [arg] if matches!(&*arg.node, ExprNode::Splat { value } if named(value, rest)));
+    match &*run.node {
+        ExprNode::Var { name, .. }
+            if name != rest
+                && passed
+                && method.as_str() == "instance_exec"
+                && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                && params.is_empty()
+                && extra_params.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `lambda` as written does as a method's body what it does run by `instance_exec`. Not where it reads or writes a
+/// local of the scopes around it, leaves by `next` or `break`, asks of the method it stands in, or takes an argument after
+/// its rest. Asked of the whole file: on its own, or in the IR, a write to an outer local looks like one of its own.
+fn moves_into_a_method(lambda: &Expr, sources: &[SourceFile]) -> bool {
+    let Some(source) = lambda.span.file.0.checked_sub(1).and_then(|i| sources.get(i as usize)) else { return false };
+    let parsed = super::prism::parse_silent(source.text.as_bytes());
+    struct Captures {
+        at: (usize, usize),
+        // How many scopes deep in the lambda, once inside it.
+        depth: Option<u32>,
+        seen: bool,
+        captured: bool,
+        loops: u32,
+    }
+    impl Captures {
+        fn leaves(&mut self) {
+            self.captured |= self.depth == Some(1) && self.loops == 0;
+        }
+
+        fn local(&mut self, depth: u32) {
+            self.captured |= self.depth.is_some_and(|own| depth >= own);
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Captures {
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let outer = self.depth;
+            let here = (node.location().start_offset(), node.location().end_offset()) == self.at;
+            self.seen |= here;
+            if here && let Some(params) = node.parameters().and_then(|p| p.as_block_parameters_node()).and_then(|p| p.parameters()) {
+                self.captured |= params.posts().iter().next().is_some();
+            }
+            self.depth = if here { Some(1) } else { outer.map(|d| d + 1) };
+            ruby_prism::visit_lambda_node(self, node);
+            self.depth = outer;
+        }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let outer = self.depth;
+            self.depth = outer.map(|d| d + 1);
+            ruby_prism::visit_block_node(self, node);
+            self.depth = outer;
+        }
+        fn visit_while_node(&mut self, node: &ruby_prism::WhileNode<'pr>) {
+            self.loops += 1;
+            ruby_prism::visit_while_node(self, node);
+            self.loops -= 1;
+        }
+        fn visit_until_node(&mut self, node: &ruby_prism::UntilNode<'pr>) {
+            self.loops += 1;
+            ruby_prism::visit_until_node(self, node);
+            self.loops -= 1;
+        }
+        fn visit_next_node(&mut self, node: &ruby_prism::NextNode<'pr>) {
+            self.leaves();
+            ruby_prism::visit_next_node(self, node);
+        }
+        fn visit_break_node(&mut self, node: &ruby_prism::BreakNode<'pr>) {
+            self.leaves();
+            ruby_prism::visit_break_node(self, node);
+        }
+        fn visit_yield_node(&mut self, _: &ruby_prism::YieldNode<'pr>) {
+            self.captured |= self.depth.is_some();
+        }
+        fn visit_super_node(&mut self, _: &ruby_prism::SuperNode<'pr>) {
+            self.captured |= self.depth.is_some();
+        }
+        fn visit_forwarding_super_node(&mut self, _: &ruby_prism::ForwardingSuperNode<'pr>) {
+            self.captured |= self.depth.is_some();
+        }
+        fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+            self.captured |= self.depth.is_some()
+                && node.receiver().is_none()
+                && matches!(node.name().as_slice(), b"block_given?" | b"__method__" | b"__callee__" | b"binding" | b"proc" | b"lambda" | b"caller" | b"caller_locations");
+            ruby_prism::visit_call_node(self, node);
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.local(node.depth());
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.local(node.depth());
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+    }
+    let mut found = Captures { at: (lambda.span.start as usize, lambda.span.end as usize), depth: None, seen: false, captured: false, loops: 0 };
+    ruby_prism::Visit::visit(&mut found, &parsed.node());
+    found.seen && !found.captured
+}
+
 fn block_params(block: &Expr) -> HashSet<Symbol> {
     let ExprNode::Lambda { params, rest_param, extra_params, block_param, .. } = &*block.node else { return HashSet::default() };
     params.iter().chain(rest_param).chain(block_param).cloned().chain(extra_params.iter().map(|p| p.name.clone())).collect()
