@@ -1,0 +1,35 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+# Install a gem an app locks to a Git revision where an emitted tree looks for it:
+#
+#     scripts/install-locked-git-gem <app>/Gemfile.lock surfguard
+#
+# For a CI lane that boots the tree with bare `ruby`. A tree that runs under
+# `bundle install` has the checkout already.
+require "bundler"
+require "tmpdir"
+
+lockfile, name = ARGV
+abort "usage: install-locked-git-gem <Gemfile.lock> <gem>" if name.nil?
+
+spec = Bundler::LockfileParser.new(File.read(lockfile)).specs.find { |s| s.name == name }
+abort "#{lockfile} does not lock #{name}" if spec.nil?
+source = spec.source
+abort "#{name} is not a Git gem in #{lockfile}; use gem install" unless source.is_a?(Bundler::Source::Git)
+# Not `source.revision`, which looks for a Gemfile in the current directory.
+revision = source.options.fetch("revision")
+
+Dir.mktmpdir do |dir|
+  gemfile = File.join(dir, "Gemfile")
+  File.write(gemfile, <<~GEMFILE)
+    source "https://rubygems.org"
+    gem #{name.inspect}, git: #{source.uri.inspect}, ref: #{revision.inspect}
+  GEMFILE
+  # BUNDLE_PATH would put the checkout where a tree run without Bundler never looks.
+  env = { "BUNDLE_GEMFILE" => gemfile, "BUNDLE_PATH" => nil, "BUNDLE_APP_CONFIG" => dir }
+  system(env, "bundle", "install", "--quiet", exception: true)
+end
+
+checkout = Gem.path.map { |root| File.join(root, "bundler", "gems", "#{name}-#{revision[0, 12]}") }.find { |path| File.directory?(path) }
+abort "#{name}: no checkout under #{Gem.path.join(", ")}" if checkout.nil?
+puts checkout

@@ -18972,9 +18972,8 @@ fn require_path_for_body_const(
         // the class its initializer prepends the SSRF guard onto.
         "WebPush" => Some("runtime/web_push".to_string()),
         // `Surfguard` — basecamp/surfguard's address policy, ported into
-        // `runtime/ruby/surfguard.rb`. Anchored for every target: the
-        // gem is a GIT dependency, so no `gem install` and no bare
-        // `require` reaches it on the ruby family either. campfire's
+        // `runtime/ruby/surfguard.rb`, swapped for the gem on the
+        // CRuby/JRuby trees (`project::ruby_family_runtime_files`). campfire's
         // `RestrictedHTTP::PrivateNetworkGuard` is a two-line shim over
         // it, and `Push::Subscription` names `Surfguard::Unresolvable`
         // in a rescue clause — a NameError there took the whole suite
