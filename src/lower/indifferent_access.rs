@@ -185,6 +185,13 @@ fn rewrite_node(span: Span, decisions: u64, node: &mut ExprNode) -> Option<Expr>
     if method.as_str() == "with_indifferent_access" && args.is_empty() && matches!(recv.ty, Some(Ty::Hash { .. })) {
         return Some(support_call(span, "indifferent", vec![recv.clone()]));
     }
+    if method.as_str() == "dig"
+        && block.is_none()
+        && let Some(at) = recv.ty.as_ref().and_then(|ty| first_key_into_indifferent(ty, args))
+    {
+        args[at..].iter_mut().for_each(convert_key);
+        return None;
+    }
     let typed = recv.ty.as_ref().is_some_and(is_indifferent_receiver);
     let maybe = read_from_indifferent(recv) || recv.ty.as_ref().is_some_and(may_be_indifferent);
     if !typed && !(maybe && converts_untyped(method.as_str())) {
@@ -287,6 +294,44 @@ fn is_indifferent_receiver(ty: &Ty) -> bool {
     let leaves = leaves(ty);
     leaves.iter().any(|v| indifferent::value_of(v).is_some())
         && leaves.iter().all(|v| indifferent::value_of(v).is_some() || **v == Ty::Nil)
+}
+
+// Not where a plain Hash may stand there too: its Symbol key is not the String.
+fn first_key_into_indifferent(ty: &Ty, keys: &[Expr]) -> Option<usize> {
+    if may_be_indifferent(ty) {
+        return None;
+    }
+    let mut at = vec![ty];
+    for (i, key) in keys.iter().enumerate() {
+        if matches!(&*key.node, ExprNode::Splat { .. }) {
+            return None;
+        }
+        at = at
+            .into_iter()
+            .flat_map(leaves)
+            .flat_map(|ty| match (ty, &*key.node) {
+                (Ty::Hash { value, .. }, _) => Some(&**value),
+                (Ty::Array { elem }, _) => Some(&**elem),
+                (Ty::Record { row }, ExprNode::Lit { value: Literal::Sym { value } }) => row.fields.get(value),
+                _ => None,
+            })
+            .flat_map(leaves)
+            .collect();
+        if at.iter().any(|ty| indifferent::value_of(ty).is_some()) {
+            let next = keys.get(i + 1)?;
+            // Not an Array where the next key is a name: its `dig` raises on one.
+            let named = matches!(&*next.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
+            let plain = at.iter().any(|ty| match ty {
+                Ty::Hash { .. } | Ty::Record { .. } | Ty::Untyped | Ty::Var { .. } => true,
+                // Not an object of the app's own class: its `dig` reads the key as it is given.
+                Ty::Class { .. } => indifferent::value_of(ty).is_none(),
+                Ty::Array { .. } => !named,
+                _ => false,
+            });
+            return (!plain).then_some(i + 1);
+        }
+    }
+    None
 }
 
 fn is_class_const(expr: &Expr) -> bool {

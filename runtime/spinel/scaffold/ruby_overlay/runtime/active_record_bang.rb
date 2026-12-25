@@ -2832,6 +2832,34 @@ module ActiveRecord
         @_rh_load_name ||= "#{n} Load".freeze
       end
 
+      RH_KERNEL_PUBLIC_SEND = ::Kernel.instance_method(:public_send)
+      RH_KERNEL_SEND = ::Kernel.instance_method(:send)
+
+      # Table-driven O(1) mass-attribute dispatch backing CRuby models'
+      # `_assign_mass_attribute(name, value)`. Each table entry maps a String
+      # attribute name to `[setter_sym, cast_kind]`. Returns true when `name`
+      # was handled (including raising via `_unknown_mass_attribute` for a
+      # non-public writer) and false when the caller should run its fallback.
+      def _rh_assign_mass_attr(record, name, value, table)
+        spec = table[name]
+        return false if spec.nil?
+        setter = spec[0]
+        unless record.respond_to?(setter)
+          RH_KERNEL_SEND.bind_call(record, :_unknown_mass_attribute, name)
+          return true
+        end
+        val = case spec[1]
+        when :raw then value
+        when :str then ActiveSupport.cast_string(value)
+        when :int then ActiveSupport.cast_integer(value)
+        when :float then ActiveSupport.cast_float(value)
+        when :bool then ActiveSupport.cast_boolean(value)
+        else value
+        end
+        RH_KERNEL_PUBLIC_SEND.bind_call(record, setter, val)
+        true
+      end
+
       def _rh_assoc_slots_epoch
         ActiveRecord::Base.instance_variable_get(:@__rh_assoc_slots_epoch)
       end

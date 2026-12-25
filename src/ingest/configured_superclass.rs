@@ -406,6 +406,8 @@ struct Eval<'a> {
     depth: usize,
     /// A class outside the library classes (a model) whose class side the evaluation reads: its methods, and the framework settings it answers.
     subject: Option<(String, Vec<MethodDef>, HashMap<String, Val>)>,
+    /// The class methods the subject's superclasses define, which its own modules come ahead of.
+    inherited_side: Vec<MethodDef>,
     /// The methods running, innermost last: where each was found, its name and side, and what it was given, for `super`.
     calls: Vec<(String, String, MethodReceiver, Vec<Val>, Option<Val>)>,
     /// The routes drawn on a `Router`, one list per open block.
@@ -424,6 +426,7 @@ struct Eval<'a> {
     passed_over: bool,
     /// `include M` / `extend M` run on a class, in order: the class, which, the module.
     mixed_in: Vec<(String, &'static str, String)>,
+    ancestors: HashMap<String, Vec<String>>,
     /// The modules whose `self.included(base)` ran to its end where they were included.
     hooked: HashSet<String>,
     /// A routing method's own calls on a gem's class that changed state: the class, the method, what it was given.
@@ -472,7 +475,7 @@ const SCOPE_KEYS: &[&str] = &["path", "as", "module", "constraints", "defaults",
 impl<'a> Eval<'a> {
     fn new(app: &'a App) -> Self {
         let known = app.library_classes.iter().map(|c| c.name.0.as_str().to_string()).collect();
-        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names: app.load_hook_extended_macros.iter().flat_map(|m| app.library_classes.iter().filter(move |c| c.name == *m)).flat_map(|c| c.methods.iter().map(|d| d.name.as_str().to_string())).collect(), known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), by_name: std::cell::OnceCell::new() }
+        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names: app.load_hook_extended_macros.iter().flat_map(|m| app.library_classes.iter().filter(move |c| c.name == *m)).flat_map(|c| c.methods.iter().map(|d| d.name.as_str().to_string())).collect(), known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), by_name: std::cell::OnceCell::new() }
     }
 
     /// The constant `expr` names once the initializers that call on its root have run.
@@ -1291,9 +1294,14 @@ impl<'a> Eval<'a> {
                 let kind = if kind == "include" { "include" } else { "extend" };
                 for a in &argv {
                     let Val::Class(m) = a else { unreachable!() };
-                    self.mixed_in.push((c.clone(), kind, m.clone()));
+                    // Not again for a module the class or a superclass has: a Concern's `append_features` returns there.
+                    let had = kind == "include" && self.mixed_in.iter().any(|(o, k, had)| *k == "include" && had == m && self.descends(c, o));
+                    if !had {
+                        self.mixed_in.push((c.clone(), kind, m.clone()));
+                    }
                     // A Concern's `included` block runs on the includer: its class attributes, and the defaults it sets them to.
                     if kind == "include"
+                        && !had
                         && let Some(items) = self.concern_items.get(&ClassId(Symbol::from(m.as_str())))
                     {
                         let items = items.clone();
@@ -1304,7 +1312,12 @@ impl<'a> Eval<'a> {
                                 ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "class_attribute" => {
                                     for arg in args {
                                         if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
-                                            self.singleton_attrs.push((c.clone(), value.as_str().to_string(), "accessor"));
+                                            let name = value.as_str().to_string();
+                                            // Not the superclass's value: declaring the attribute again starts it at nil.
+                                            if matches!(self.attribute_holder(c, &name), Val::Class(holder) if holder != *c) {
+                                                self.class_ivars.insert((c.clone(), name.clone()), Val::Nil);
+                                            }
+                                            self.singleton_attrs.push((c.clone(), name, "class_attribute"));
                                         }
                                     }
                                 }
@@ -1380,7 +1393,7 @@ impl<'a> Eval<'a> {
                 }
                 return Ok(Val::Nil);
             }
-            let attr = |name: &str, want: &str| self.singleton_attrs.iter().any(|(o, n, k)| o == c && n == name && (*k == "accessor" || *k == want));
+            let attr = |name: &str, want: &str| self.singleton_attrs.iter().any(|(o, n, k)| n == name && self.descends(c, o) && (matches!(*k, "accessor" | "class_attribute") || *k == want));
             if let Some(name) = method.strip_suffix('=')
                 && let [v] = argv.as_slice()
                 && attr(name, "writer")
@@ -1390,7 +1403,9 @@ impl<'a> Eval<'a> {
                 return Ok(v);
             }
             if argv.is_empty() && attr(method, "reader") {
-                return Ok(self.ivar(&this, method).unwrap_or(Val::Nil));
+                let holder = self.attribute_holder(c, method);
+                self.note_read(&holder, method.to_string())?;
+                return Ok(self.ivar(&holder, method).unwrap_or(Val::Nil));
             }
         }
         // A method the program defines answers before anything built in.
@@ -2012,6 +2027,11 @@ impl<'a> Eval<'a> {
                 let (def, scope) = match self.lookup(&holder, method.as_str()) {
                     Some(found) => found,
                     None => {
+                        if let Val::Class(c) = &holder
+                            && self.singleton_attrs.iter().any(|(o, n, k)| n == method.as_str() && *k == "class_attribute" && self.descends(c, o))
+                        {
+                            return Some(Slot::Ivar(self.attribute_holder(c, method.as_str()), method.as_str().to_string()));
+                        }
                         let Val::Obj(i) = &holder else { return None };
                         holder = Val::Class(self.heap[*i].class.clone());
                         self.lookup(&holder, method.as_str()).filter(|(d, _)| cvar_reader(d).is_some())?
@@ -2286,15 +2306,23 @@ impl<'a> Eval<'a> {
         if let (Val::Class(c), Some((subject, ..))) = (this, &self.subject)
             && c == subject
         {
-            for (_, _, module) in self.mixed_in.iter().rev().filter(|(owner, kind, _)| owner == c && *kind == "include") {
-                for decl in self.classes.iter().rev().filter(|lc| lc.name.0.as_str() == module) {
-                    if let Some(m) = decl.methods.iter().rev().find(|m| {
-                        m.receiver == MethodReceiver::Class && m.name.as_str() == name && self.class_side_spans.contains(&m.name_span)
-                    }) {
+            let mixed = |own: bool| {
+                self.mixed_in.iter().rev().filter(move |(owner, kind, _)| (owner == c) == own && self.descends(c, owner) && *kind == "include").find_map(|(_, _, module)| {
+                    self.classes.iter().rev().filter(|lc| lc.name.0.as_str() == module).find_map(|decl| {
+                        let m = decl.methods.iter().rev().find(|m| {
+                            m.receiver == MethodReceiver::Class && m.name.as_str() == name && self.class_side_spans.contains(&m.name_span)
+                        })?;
                         let scope = m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| module.clone());
-                        return Some((m.clone(), scope));
-                    }
-                }
+                        Some((m.clone(), scope))
+                    })
+                })
+            };
+            let inherited = || {
+                let m = self.inherited_side.iter().rev().find(|m| m.name.as_str() == name)?;
+                Some((m.clone(), m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| c.clone())))
+            };
+            if let Some(found) = mixed(true).or_else(inherited).or_else(|| mixed(false)) {
+                return Some(found);
             }
         }
         if matches!(this, Val::Router) {
@@ -2465,6 +2493,120 @@ impl<'a> Eval<'a> {
             current = class.parent.as_ref().map(|p| p.0.as_str().to_string()).filter(|_| seen < 32);
         }
         false
+    }
+
+    fn descends(&self, class: &str, owner: &str) -> bool {
+        class == owner || self.ancestors.get(class).is_some_and(|above| above.iter().any(|a| a == owner))
+    }
+
+    fn attribute_holder(&self, class: &str, name: &str) -> Val {
+        let inherited = self.singleton_attrs.iter().any(|(o, n, k)| n == name && *k == "class_attribute" && self.descends(class, o));
+        let above = self.ancestors.get(class).filter(|_| inherited).into_iter().flatten().map(String::as_str);
+        let set = |c: &&str| {
+            let holder = Holder::Class(c.to_string());
+            self.class_ivars.contains_key(&(c.to_string(), name.to_string()))
+                || self.unsure.get(&holder).is_some_and(|names| names.iter().any(|(n, _)| n == name))
+        };
+        Val::Class(std::iter::once(class).chain(above).find(set).unwrap_or(class).to_string())
+    }
+
+    fn between_macros(&mut self, e: &Expr, model: &str) {
+        let mut names: HashSet<String> = HashSet::default();
+        if let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node
+            && method.as_str() == "include"
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        {
+            for arg in args {
+                let ExprNode::Const { path } = &*arg.node else { continue };
+                let written = path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::");
+                let Some(module) = self.resolve(&written, Some(model)) else { continue };
+                for item in self.concern_items.get(&ClassId(Symbol::from(module.as_str()))).into_iter().flatten() {
+                    if let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item
+                        && let ExprNode::Send { recv: None, method, args, .. } = &*expr.node
+                        && method.as_str() == "class_attribute"
+                    {
+                        names.extend(args.iter().filter_map(|a| match &*a.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
+                            _ => None,
+                        }));
+                    }
+                }
+            }
+        } else {
+            let known: HashSet<String> =
+                self.singleton_attrs.iter().filter(|(o, _, k)| *k == "class_attribute" && self.descends(model, o)).map(|(_, n, _)| n.clone()).collect();
+            if !known.is_empty() {
+                self.attributes_written(e, model, &known, &mut names, &mut HashSet::default());
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let kept = (self.passed_over, self.class_body.len());
+        self.passed_over = false;
+        let mut frame = Frame { this: Val::Class(model.to_string()), locals: HashMap::default(), block: None, scope: Some(model.to_string()) };
+        let ran = self.value(e, &mut frame).is_ok() && !self.passed_over;
+        self.passed_over = kept.0;
+        self.class_body.truncate(kept.1);
+        if !ran {
+            for name in names {
+                self.make_unsure(&(model.to_string(), true, name));
+            }
+        }
+    }
+
+    fn attributes_written(&self, e: &Expr, model: &str, known: &HashSet<String>, out: &mut HashSet<String>, seen: &mut HashSet<String>) {
+        let own = |r: &Option<Expr>| r.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef));
+        let mut write = |name: &str| {
+            if known.contains(name) {
+                out.insert(name.to_string());
+            }
+        };
+        let mut calls: Vec<String> = Vec::new();
+        visit(e, &mut |x| match &*x.node {
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => match target {
+                LValue::Attr { recv, name } if matches!(&*recv.node, ExprNode::SelfRef) => write(name.as_str()),
+                LValue::Ivar { name } => write(name.as_str()),
+                LValue::Index { recv, .. } => {
+                    if let ExprNode::Send { recv, method, .. } = &*recv.node
+                        && own(recv)
+                    {
+                        write(method.as_str());
+                    }
+                }
+                _ => {}
+            },
+            ExprNode::Send { recv, method, args, .. } if own(recv) => {
+                let method = match (method.as_str(), args.first().map(|a| &*a.node)) {
+                    ("send" | "public_send" | "__send__", Some(ExprNode::Lit { value: Literal::Sym { value } })) => value.as_str(),
+                    ("send" | "public_send" | "__send__", Some(ExprNode::Lit { value: Literal::Str { value } })) => value.as_str(),
+                    (name, _) => name,
+                };
+                match method.strip_suffix('=') {
+                    Some(name) => write(name),
+                    None => calls.push(method.to_string()),
+                }
+            }
+            ExprNode::Send { recv: Some(r), method, .. } => {
+                if let ExprNode::Send { recv, method: reader, args, .. } = &*r.node
+                    && own(recv)
+                    && args.is_empty()
+                    && (method.as_str().ends_with('!')
+                        || matches!(method.as_str(), "<<" | "[]=" | "push" | "append" | "concat" | "unshift" | "prepend" | "insert" | "delete" | "delete_at"
+                            | "delete_if" | "keep_if" | "clear" | "replace" | "pop" | "shift" | "store" | "update" | "add"))
+                {
+                    write(reader.as_str());
+                }
+            }
+            _ => {}
+        });
+        for name in calls {
+            if seen.insert(name.clone())
+                && let Some((def, _)) = self.lookup(&Val::Class(model.to_string()), &name)
+            {
+                self.attributes_written(&def.body, model, known, out, seen);
+            }
+        }
     }
 
     fn ivar(&self, this: &Val, name: &str) -> Option<Val> {
@@ -3541,13 +3683,59 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
     let initializers = initializer_statements(vfs, dir, gem_dirs);
     let mut rewrites: Vec<(usize, usize, Vec<Expr>, Vec<Expr>, Vec<String>)> = Vec::new();
     let mut seen_macros: HashSet<String> = HashSet::default();
-    for (mi, model) in app.models.iter().enumerate() {
+    let ancestors = model_ancestors(&app.models);
+    // Not in source order: a superclass's body has run by the time a subclass's does.
+    let mut order: Vec<usize> = (0..app.models.len()).collect();
+    order.sort_by_key(|&mi| ancestors.get(app.models[mi].name.0.as_str()).map_or(0, Vec::len));
+    // Not one per call: a macro that accumulates would start from the empty value each time.
+    let mut evals: HashMap<String, Option<Eval>> = HashMap::default();
+    let roots: HashSet<String> = macros.iter().filter_map(|(owner, _)| owner.split("::").next().map(str::to_string)).collect();
+    let calls_macro = app.models.iter().any(|m| {
+        m.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+            if matches!(&*expr.node, ExprNode::Send { recv: None, method, block: None, .. } if macros.iter().any(|(_, d)| d.name == *method))))
+    });
+    if !calls_macro {
+        return;
+    }
+    for root in roots {
+        let mut eval = Eval::new(app);
+        eval.ancestors = ancestors.clone();
+        let replayed = eval.replay(&initializers, &root).is_ok();
+        // Not what the replayed initializers mixed in or hooked: only the models' own doings are checked and written.
+        eval.passed_over = false;
+        eval.mixed_in.clear();
+        eval.singleton_attrs.clear();
+        evals.insert(root, replayed.then_some(eval));
+    }
+    for mi in order {
+        let model = &app.models[mi];
         let name = model.name.0.to_string();
+        // The extended modules' instance methods answer on the model's class side, as Ruby's `extend` gives them.
+        let mut class_side: Vec<MethodDef> = macros.iter().map(|(_, d)| {
+            let mut d = d.clone();
+            d.receiver = MethodReceiver::Class;
+            d
+        }).collect();
+        let class_methods = |of: &str| app.models.iter().filter(|m| m.name.0.as_str() == of).flat_map(|m| m.methods()).filter(|m| m.receiver == MethodReceiver::Class).cloned().collect::<Vec<_>>();
+        class_side.extend(class_methods(&name));
+        let inherited_side: Vec<MethodDef> = ancestors.get(&name).into_iter().flatten().rev().flat_map(|above| class_methods(above)).collect();
+        for eval in evals.values_mut().flatten() {
+            eval.inherited_side = inherited_side.clone();
+            eval.subject = Some((name.clone(), class_side.clone(), HashMap::default()));
+        }
         for (bi, item) in model.body.iter().enumerate() {
             let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
-            let ExprNode::Send { recv: None, method, block: None, .. } = &*expr.node else { continue };
-            let Some((_, def)) = macros.iter().find(|(_, d)| d.name == *method) else { continue };
-            seen_macros.insert(method.to_string());
+            let called = match &*expr.node {
+                ExprNode::Send { recv: None, method, block: None, .. } => macros.iter().find(|(_, d)| d.name == *method),
+                _ => None,
+            };
+            let Some((owner, def)) = called else {
+                for eval in evals.values_mut().flatten() {
+                    eval.between_macros(expr, &name);
+                }
+                continue;
+            };
+            seen_macros.insert(def.name.to_string());
             let mut mixes = false;
             visit(&def.body, &mut |e| {
                 if let ExprNode::Send { recv: None, method, .. } = &*e.node
@@ -3559,26 +3747,11 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
             if !mixes {
                 continue;
             }
-            // The extended modules' instance methods answer on the model's class side, as Ruby's `extend` gives them.
-            let mut class_side: Vec<MethodDef> = macros.iter().map(|(_, d)| {
-                let mut d = d.clone();
-                d.receiver = MethodReceiver::Class;
-                d
-            }).collect();
-            class_side.extend(model.methods().filter(|m| m.receiver == MethodReceiver::Class).cloned());
-            let mut eval = Eval::new(app);
-            let Some(owner) = macros.iter().find(|(_, d)| d.name == *method).map(|(c, _)| c.clone()) else { continue };
-            let root = owner.split("::").next().unwrap_or_default().to_string();
-            if eval.replay(&initializers, &root).is_err() {
-                continue;
-            }
-            eval.subject = Some((name.clone(), class_side, HashMap::default()));
-            // Not what the gems' files did as they loaded: only the call's own doings are the model's.
+            let Some(Some(eval)) = evals.get_mut(owner.split("::").next().unwrap_or_default()) else { continue };
             eval.passed_over = false;
-            // Not what the replayed initializers mixed in or hooked: only the call's own doings are checked and written.
-            eval.mixed_in.clear();
-            eval.singleton_attrs.clear();
             eval.hooked.clear();
+            eval.class_body.clear();
+            let (mixed_before, attrs_before, tick_before) = (eval.mixed_in.len(), eval.singleton_attrs.len(), eval.tick);
             let written_before: HashSet<(Holder, String)> = eval.written.keys().cloned().collect();
             let cvars_before = eval.cvars.len();
             let evaled_before: usize = eval.evaled.values().map(Vec::len).sum();
@@ -3589,9 +3762,14 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
                 && eval.unsure.len() == unsure_before
                 && eval.cvars.len() == cvars_before
                 && eval.evaled.values().map(Vec::len).sum::<usize>() == evaled_before
-                && eval.singleton_attrs.iter().all(|(c, _, _)| *c == name)
-                && eval.mixed_in.iter().all(|(c, _, _)| *c == name)
-                && eval.written.keys().filter(|k| !written_before.contains(*k)).all(|(h, _)| matches!(h, Holder::Class(c) if *c == name));
+                && eval.singleton_attrs[attrs_before..].iter().all(|(c, _, _)| *c == name)
+                && eval.mixed_in[mixed_before..].iter().all(|(c, _, _)| *c == name)
+                && eval.written.iter().all(|(k, tick)| match &k.0 {
+                    Holder::Class(c) if *c == name => true,
+                    // A list a superclass holds, changed in place, is the superclass's too.
+                    Holder::Class(c) if eval.descends(&name, c) => *tick <= tick_before,
+                    _ => written_before.contains(k),
+                });
             if !ran {
                 continue;
             }
@@ -3599,7 +3777,8 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
             // Not a module whose `included` hook ran here and that has no instance surface of its own (devise's `Devise::Orm`): what the hook included stands for it.
             let surfaceless = |m: &str| app.library_classes.iter().filter(|c| c.name.0.as_str() == m).all(|c| c.methods.iter().all(|d| d.receiver == MethodReceiver::Class) && c.includes.is_empty())
                 && !app.concern_model_items.contains_key(&ClassId(Symbol::from(m)));
-            for (_, kind, module) in &eval.mixed_in {
+            let mut extends = false;
+            for (_, kind, module) in &eval.mixed_in[mixed_before..] {
                 if *kind == "include" && eval.hooked.contains(module) && surfaceless(module) {
                     continue;
                 }
@@ -3609,18 +3788,19 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
                     if module.ends_with("::ClassMethods") && eval.mixed_in.iter().any(|(_, k, m)| *k == "include" && Some(m) == owner.as_ref()) {
                         continue;
                     }
-                    includes.clear();
+                    extends = true;
                     break;
                 }
                 let path: Vec<Symbol> = std::iter::once(Symbol::from("")).chain(module.split("::").map(Symbol::from)).collect();
                 let constant = Expr::new(expr.span, ExprNode::Const { path });
                 includes.push(Expr::new(expr.span, ExprNode::Send { recv: None, method: Symbol::from("include"), args: vec![constant], block: None, parenthesized: false }));
             }
-            if includes.is_empty() {
+            // Not a call that only extends or mixes nothing in; one whose modules an earlier call brought still sets what it sets.
+            if extends || (includes.is_empty() && !eval.mixed_in.iter().any(|(c, kind, _)| *kind == "include" && eval.descends(&name, c))) {
                 continue;
             }
             // What the call left set on the model's class side (`self.devise_modules |= selected`), after the modules that declare it.
-            let mut settings: Vec<(&String, &Val)> = eval.class_ivars.iter().filter(|((c, n), _)| *c == name && !written_before.contains(&(Holder::Class(c.clone()), n.clone()))).map(|((_, n), v)| (n, v)).collect();
+            let mut settings: Vec<(&String, &Val)> = eval.class_ivars.iter().filter(|((c, n), _)| *c == name && eval.written.get(&(Holder::Class(c.clone()), n.clone())).is_some_and(|t| *t > tick_before)).map(|((_, n), v)| (n, v)).collect();
             settings.sort_by(|a, b| a.0.cmp(b.0));
             let mut complete = true;
             for (setting, value) in settings {
@@ -4038,6 +4218,22 @@ fn ruby_value_literal(v: &Val) -> Option<String> {
         Val::Class(c) if c.split("::").all(|seg| seg.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())) => Some(c.clone()),
         other => ruby_literal(other),
     }
+}
+
+fn model_ancestors(models: &[crate::dialect::Model]) -> HashMap<String, Vec<String>> {
+    let bare = |id: &ClassId| id.0.as_str().trim_start_matches("::").to_string();
+    let parents: HashMap<String, String> = models.iter().filter_map(|m| Some((bare(&m.name), bare(m.parent.as_ref()?)))).collect();
+    let mut out: HashMap<String, Vec<String>> = HashMap::default();
+    for model in models {
+        let mut above: Vec<String> = Vec::new();
+        let mut at = parents.get(&bare(&model.name));
+        while let Some(parent) = at.filter(|p| models.iter().any(|m| bare(&m.name) == **p) && !above.contains(p) && **p != bare(&model.name)) {
+            above.push(parent.clone());
+            at = parents.get(parent);
+        }
+        out.insert(bare(&model.name), above);
+    }
+    out
 }
 
 /// The statements a hook `class_eval`d on the model, read as the model's own body declarations (`validates_presence_of`).
