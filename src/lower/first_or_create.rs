@@ -40,6 +40,8 @@ use crate::ty::Ty;
 type ModelColumns = crate::det::HashMap<ClassId, CreationModel>;
 
 struct CreationModel {
+    /// `None` where a foreign key alone does not make the row: creating through a `through:` has_many writes the join row too.
+    collections: crate::det::HashMap<Symbol, Option<ClassId>>,
     fields: Option<crate::det::HashMap<Symbol, Ty>>,
     foreign_keys: crate::det::HashMap<Symbol, Symbol>,
     initialization_hook: bool,
@@ -90,7 +92,13 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
                 model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
             }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
                 || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
+        let collections = model.associations().filter_map(|assoc| match assoc {
+            crate::dialect::Association::HasMany { name, target, through, scope, as_interface, .. } =>
+                Some((name.clone(), (through.is_none() && scope.is_none() && as_interface.is_none()).then(|| target.clone()))),
+            _ => None,
+        }).collect();
         (model.name.clone(), CreationModel {
+            collections,
             fields: (!unsupported_initializer).then_some(fields), foreign_keys, initialization_hook,
             deferred_hook: own_hook && !other_hook,
         })
@@ -606,6 +614,12 @@ fn ledger_scoped_creations(e: &Expr, models: &ModelColumns, diagnostics: &mut Ve
                 || matches!(recv.ty.as_ref(), Some(Ty::Relation { of }) if models.contains_key(of))
                 || matches!(recv.ty.as_ref(), Some(Ty::Array { elem }) if matches!(&**elem, Ty::Class { id, .. } if models.contains_key(id))))
         {
+            if keyed_collection_creation(e, models) {
+                diagnostics.push(super::residue_diagnostic("relation_residue", "dynamic_relation", e.span, "association_find_or_create",
+                    "association `find_or_create_by!` is not folded to SQL at transpile time; executes on the runtime Relation in ruby-family targets, unsupported at strict-target emit".to_string()));
+                e.node.for_each_child(&mut |child| ledger_scoped_creations(child, models, diagnostics));
+                return;
+            }
             // Name the cause: the ledger entry is the unsupported list,
             // and the three gaps close in different places.
             let cause = if let Some(reason) = scoped_creation_refusal(e, models) {
@@ -625,6 +639,46 @@ fn ledger_scoped_creations(e: &Expr, models: &ModelColumns, diagnostics: &mut Ve
         }
     }
     e.node.for_each_child(&mut |child| ledger_scoped_creations(child, models, diagnostics));
+}
+
+fn keyed_collection_creation(e: &Expr, models: &ModelColumns) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return false };
+    let ExprNode::Send { recv: owner, method: name, args: read_args, block: None, .. } = &*recv.node else { return false };
+    if method.as_str() != "find_or_create_by!" || args.len() != 1 || !read_args.is_empty() {
+        return false;
+    }
+    // Not by the name alone where two models declare it: an owner of unknown type may be the one whose association is a `through:`.
+    let owner_model = match owner.as_ref().and_then(|o| o.ty.as_ref()).map(Ty::peel_nilable) {
+        Some(Ty::Class { id, .. }) => models.get(id).filter(|m| m.collections.contains_key(name)),
+        _ => None,
+    };
+    let declaring = match owner_model {
+        Some(model) => vec![&model.collections[name]],
+        None => models.values().filter_map(|m| m.collections.get(name)).collect(),
+    };
+    let own = owner.as_ref().is_none_or(|o| matches!(&*o.node, ExprNode::SelfRef));
+    let Some(Some(target)) = declaring.first().filter(|first| (own || declaring.len() == 1) && declaring.iter().all(|d| d == *first)) else {
+        return false;
+    };
+    let Some(target) = models.get(target) else { return false };
+    let ExprNode::Hash { entries, .. } = &*args[0].node else { return false };
+    let keys = entries.iter().map(|(key, _)| match &*key.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value),
+        _ => None,
+    }).collect::<Option<Vec<_>>>();
+    let Some(keys) = keys else { return false };
+    // Not a polymorphic key, which is two columns in the lookup.
+    if !target.fields.as_ref().is_some_and(|fields| keys.iter().all(|key| fields.contains_key(*key))) {
+        return false;
+    }
+    if !keys.iter().any(|key| target.foreign_keys.contains_key(*key)) {
+        return true;
+    }
+    // Not a value or an owner that runs code: the lookup and the new record each read it.
+    let mut columns = crate::det::HashSet::default();
+    creation_pairs(&args[0]).is_some()
+        && owner.as_ref().is_none_or(super::scope_chain::owner_repeats_safely)
+        && keys.iter().all(|key| columns.insert(target.foreign_keys.get(*key).unwrap_or(*key)))
 }
 
 fn rename_block_param(expr: &mut Expr, id: VarId, name: &Symbol, replacement: &Symbol) {

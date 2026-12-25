@@ -3894,6 +3894,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "minimum"
                             // Array answers neither: acts_as_follower's `follows.find_or_create_by(…)`
                             | "find_or_create_by"
+                            | "find_or_create_by!"
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
@@ -4583,6 +4584,7 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
                 // `merge_scope_attributes`', because the query half needs
                 // the same conditions anyway.
                 | "find_or_create_by"
+                | "find_or_create_by!"
                 // The same lookup, building rather than saving on a miss:
                 // `Relation#find_or_initialize_by` gives the new record the
                 // scope's attributes, as Rails' does through an
@@ -4859,7 +4861,7 @@ pub(crate) fn owner_reads_once(owner: &Expr) -> bool {
 /// `__hold_<name>`'s receiver and inside the constructor's key (or
 /// inverse) argument — so an owner this does not admit (`Shelf.counted`,
 /// `Room.find(id)`) would be evaluated once per mention.
-fn owner_repeats_safely(owner: &Expr) -> bool {
+pub(crate) fn owner_repeats_safely(owner: &Expr) -> bool {
     matches!(&*owner.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
 }
 

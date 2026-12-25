@@ -856,6 +856,10 @@ mod bigint_string;
 mod inline_batch_walks_app;
 #[path = "emit_and_run/inline_batch_walks.rs"]
 mod inline_batch_walks;
+#[path = "support/has_many_find_or_create_bang_app.rs"]
+mod has_many_find_or_create_bang_app;
+#[path = "emit_and_run/has_many_find_or_create_bang.rs"]
+mod has_many_find_or_create_bang;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]
