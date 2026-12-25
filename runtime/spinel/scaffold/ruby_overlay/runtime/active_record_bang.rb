@@ -15,6 +15,56 @@ end
 
 module ActiveRecord
   class Base
+    EMPTY_SCHEMA_SYMBOLS = [].freeze
+    EMPTY_SCHEMA_HASH = {}.freeze
+
+    def self.schema_coded_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_enum_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_uuid_query_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_json_coder_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_column_types
+      EMPTY_SCHEMA_HASH
+    end
+
+    def self.schema_integer_query_limits
+      EMPTY_SCHEMA_HASH
+    end
+
+    def self._rh_assoc_proxy_slots(name)
+      epoch = ActiveRecord::Base._rh_assoc_slots_epoch
+      if @_rh_assoc_slots_epoch != epoch
+        @_rh_assoc_slots_epoch = epoch
+        @_rh_assoc_slots = {}
+      end
+      cache = (@_rh_assoc_slots ||= {})
+      slots = cache[name]
+      return slots unless slots.nil?
+      sname = name.to_s
+      # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
+      slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
+        attr = sname.delete_prefix("rich_text_")
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname].freeze
+      elsif method_defined?(:"rich_text_#{sname}_loaded?")
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}"].freeze
+      else
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname].freeze
+      end
+      key = name.is_a?(Symbol) ? name : -sname
+      cache[key] = slots
+    end
+
     alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
 
     def _assign_attributes_hash(attributes)
@@ -1737,8 +1787,10 @@ module ActiveRecord
     class AssociationProxy
       def initialize(owner, name)
         @owner = owner
-        @name = name.to_s
-        @loaded_ivar, @cache_ivar, @reader_name = resolve_slots(@owner, @name)
+        slots = owner.class._rh_assoc_proxy_slots(name)
+        @loaded_ivar = slots[0]
+        @cache_ivar = slots[1]
+        @reader_name = slots[2]
       end
 
       def loaded?
@@ -1762,19 +1814,6 @@ module ActiveRecord
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
         nil
-      end
-
-      private
-
-      def resolve_slots(owner, name)
-        # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
-        if name.start_with?("rich_text_") && owner.class.method_defined?(:"#{name}_loaded?")
-          attr = name.delete_prefix("rich_text_")
-          return [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", name]
-        elsif owner.class.method_defined?(:"rich_text_#{name}_loaded?")
-          return [:"@__rich_text_#{name}_loaded", :"@__rich_text_#{name}", "rich_text_#{name}"]
-        end
-        [:"@#{name}_loaded", :"@#{name}_cache", name]
       end
     end
   end
@@ -2071,6 +2110,15 @@ if defined?(ActiveSupport)
   # calls do not re-open and re-parse `/usr/share/zoneinfo/...` on every timestamp.
   # Keyed by `[tzdir, iana]` so tests overriding `ENV["TZDIR"]` stay isolated, and
   # only valid `TimeZoneData` instances are cached (invalid names still raise).
+  if ActiveSupport.const_defined?(:TimeZoneData)
+    module ActiveSupportTimeZoneDataFrozenName
+      def initialize(name, *rest)
+        super(name.is_a?(String) && !name.frozen? ? -name.dup : name, *rest)
+      end
+    end
+    ActiveSupport::TimeZoneData.prepend(ActiveSupportTimeZoneDataFrozenName)
+  end
+
   if ActiveSupport.respond_to?(:find_zone!)
     module ActiveSupportFindZoneCache
       ZONE_CACHE = {}
@@ -2083,7 +2131,7 @@ if defined?(ActiveSupport)
         key = "#{dir}\0#{iana}"
         hit = ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] }
         return hit unless hit.nil?
-        data = super(zone)
+        data = super(raw.frozen? ? raw : -raw.dup)
         ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] ||= data }
       end
     end
@@ -2091,6 +2139,18 @@ if defined?(ActiveSupport)
   end
 
   module ActiveSupport
+    # Store non-UTC explicit zones for Time objects in a WeakMap instead of
+    # attaching ivars to `Time` instances (which allocates a `FL_EXIVAR` global
+    # side-table slot on every hydrated timestamp).
+    RH_TIME_ZONES = ObjectSpace::WeakMap.new
+    RH_TIME_ZONE_NAMES = {}
+    RH_TIME_ZONE_NAMES_MUTEX = Mutex.new
+
+    def self.retain_time_zone_name(name)
+      s = name.to_s
+      RH_TIME_ZONE_NAMES[s] || RH_TIME_ZONE_NAMES_MUTEX.synchronize { RH_TIME_ZONE_NAMES[s] ||= -s }
+    end
+
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
       guess = Time.utc(y, mo, d, h, mi, s).to_i
       epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
@@ -2114,20 +2174,38 @@ if defined?(ActiveSupport)
       present_in_zone(Time.at(epoch, nsec, :nsec), zone)
     end
 
+    def self.time_zone_name_match?(existing, zname)
+      return false if existing.nil?
+      return true if existing.equal?(zname)
+      existing.is_a?(String) ? existing == zname : existing.name == zname
+    end
+    private_class_method :time_zone_name_match?
+
     def self.present_in_zone(t, zone)
-      if ActiveSupport::JSON.utc_zone_name?(zone.name)
-        if t.utc? &&
-           t.instance_variable_defined?(:@__rh_zone) &&
-           t.instance_variable_get(:@__rh_zone).equal?(zone) &&
-           t.instance_variable_defined?(:@__rh_time_zone_name) &&
-           t.instance_variable_get(:@__rh_time_zone_name) == zone.name
-          return t
+      zname = retain_time_zone_name(zone.name)
+      if ActiveSupport::JSON.utc_zone_name?(zname)
+        existing = RH_TIME_ZONES[t]
+        if zname == "UTC"
+          return t if t.utc? && !t.frozen? && existing.nil?
+          res = t.getutc
+          RH_TIME_ZONES.delete(res) unless existing.nil?
+          return res
+        else
+          return t if t.utc? && !t.frozen? && time_zone_name_match?(existing, zname)
+          res = t.getutc
+          RH_TIME_ZONES[res] = zname
+          return res
         end
-        res = t.getutc
-      else
-        res = t.getlocal(zone.offset_at(t.to_i))
       end
-      res.instance_variable_set(:@__rh_zone, zone) unless res.frozen?
+      existing = RH_TIME_ZONES[t]
+      if time_zone_name_match?(existing, zname) && t.utc_offset == zone.offset_at(t.to_i)
+        return t unless t.frozen?
+        res = t.dup
+        RH_TIME_ZONES[res] = zname
+        return res
+      end
+      res = t.getlocal(zone.offset_at(t.to_i))
+      RH_TIME_ZONES[res] = zname
       res
     end
 
@@ -2135,32 +2213,66 @@ if defined?(ActiveSupport)
       return nil if t.nil?
       zone = current_zone
       return t.getlocal if zone.nil?
-      if ActiveSupport::JSON.utc_zone_name?(zone.name) && t.utc? &&
-         t.instance_variable_defined?(:@__rh_zone) &&
-         t.instance_variable_get(:@__rh_zone).equal?(zone) &&
-         t.instance_variable_defined?(:@__rh_time_zone_name) &&
-         t.instance_variable_get(:@__rh_time_zone_name) == zone.name
-        return t
-      end
       present_in_zone(t, zone)
     end
 
     def self.in_time_zone(t, zone)
+      req_name = if zone.nil?
+        nil
+      elsif zone.respond_to?(:offset_at)
+        zone.name
+      else
+        zone.respond_to?(:name) ? zone.name : zone.to_s
+      end
       resolved = if zone.nil?
         current_zone
       elsif zone.respond_to?(:offset_at)
         zone
       else
-        find_zone!(zone.respond_to?(:name) ? zone.name : zone.to_s)
+        find_zone!(req_name)
       end
       if t.is_a?(Date) && !t.is_a?(Time)
         return resolved ? local_time_in_zone(resolved, t.year, t.month, t.day, 0, 0, 0, 0) : Time.local(t.year, t.month, t.day, 0, 0, 0)
       end
-      resolved.nil? ? t.getlocal : present_in_zone(t, resolved)
+      return t.getlocal if resolved.nil?
+      if req_name == "UTC" && ActiveSupport::JSON.utc_zone_name?(resolved.name)
+        existing = RH_TIME_ZONES[t]
+        return t if t.utc? && !t.frozen? && existing.nil?
+        res = t.getutc
+        RH_TIME_ZONES.delete(res) unless existing.nil?
+        return res
+      end
+      present_in_zone(t, resolved)
     end
 
+    def self.resolve_stored_zone(zone)
+      return nil if zone.nil?
+      return zone unless zone.is_a?(String)
+      cz = current_zone
+      return cz if !cz.nil? && cz.name == zone
+      dz = DEFAULT_ZONE[0]
+      return dz if !dz.nil? && dz.name == zone
+      iana = ZONE_NAMES[zone] || zone
+      if iana == "UTC" || iana == "Etc/UTC" || iana == "Etc/UCT" || iana == "GMT" || iana == "Etc/GMT" ||
+         ActiveSupport::JSON.utc_zone_name?(zone)
+        return TimeZoneData.new(zone, [], [], 0, [], [])
+      end
+      find_zone!(zone)
+    end
+
+    def self.stored_zone_for_time(t)
+      z = RH_TIME_ZONES[t]
+      return nil if z.nil?
+      if t.utc?
+        zname = z.is_a?(String) ? z : z.name
+        return nil unless ActiveSupport::JSON.utc_zone_name?(zname)
+      end
+      resolve_stored_zone(z)
+    end
+    private_class_method :stored_zone_for_time
+
     def self.time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
-      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      zone = stored_zone_for_time(t)
       return local_time_in_zone(zone, y, mo, d, h, mi, s, nsec) unless zone.nil?
       if t.utc?
         return Time.at(Time.utc(y, mo, d, h, mi, s).to_i, nsec, :nsec).getutc
@@ -2179,7 +2291,7 @@ if defined?(ActiveSupport)
     def self.elapsed(t, seconds)
       return t if seconds == 0
       moved = t + seconds
-      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      zone = stored_zone_for_time(t)
       return present_in_zone(moved, zone) unless zone.nil?
       zone = current_zone
       return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
@@ -2288,8 +2400,10 @@ if defined?(ActiveSupport)
     module ActiveSupportTimeZoneLocalTag
       def local(*args)
         res = super
-        data = instance_variable_get(:@data)
-        res.instance_variable_set(:@__rh_zone, data) if res.is_a?(Time) && !res.frozen? && data
+        zname = instance_variable_defined?(:@name) ? instance_variable_get(:@name) : nil
+        if res.is_a?(Time) && zname && zname != "UTC"
+          ActiveSupport::RH_TIME_ZONES[res] = ActiveSupport.retain_time_zone_name(zname)
+        end
         res
       end
     end
@@ -2514,12 +2628,17 @@ module ActiveRecord
     @__rh_models_by_table = nil
     @__rh_models_by_table_mutex = Mutex.new
     @__rh_prepend_epoch = 0
+    @__rh_assoc_slots_epoch = 0
 
     class << self
       def _rh_load_name
         n = name
         return nil if n.nil?
         @_rh_load_name ||= "#{n} Load".freeze
+      end
+
+      def _rh_assoc_slots_epoch
+        ActiveRecord::Base.instance_variable_get(:@__rh_assoc_slots_epoch)
       end
 
       def _rh_prepend_epoch
@@ -2530,18 +2649,27 @@ module ActiveRecord
         ActiveRecord::Base.instance_variable_set(:@__rh_prepend_epoch, _rh_prepend_epoch + 1)
       end
 
-      def method_added(method_name)
+      def _rh_bump_assoc_slots_epoch!
+        ActiveRecord::Base.instance_variable_set(:@__rh_assoc_slots_epoch, _rh_assoc_slots_epoch + 1)
+      end
+
+      def _rh_bump_prepend_epoch!
         _rh_bump_direct_hydration_epoch!
+        _rh_bump_assoc_slots_epoch!
+      end
+
+      def method_added(method_name)
+        _rh_bump_prepend_epoch!
         super
       end
 
       def method_removed(method_name)
-        _rh_bump_direct_hydration_epoch!
+        _rh_bump_prepend_epoch!
         super
       end
 
       def method_undefined(method_name)
-        _rh_bump_direct_hydration_epoch!
+        _rh_bump_prepend_epoch!
         super
       end
 
@@ -2685,12 +2813,12 @@ module ActiveRecord
   # observe the real caller frame on `include` and `extend`.
   module DirectHydrationMixinHook
     def append_features(base)
-      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      ActiveRecord::Base._rh_bump_prepend_epoch!
       super
     end
 
     def prepend_features(base)
-      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      ActiveRecord::Base._rh_bump_prepend_epoch!
       super
     end
 
@@ -2700,17 +2828,17 @@ module ActiveRecord
     end
 
     def method_added(method_name)
-      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      ActiveRecord::Base._rh_bump_prepend_epoch!
       super
     end
 
     def method_removed(method_name)
-      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      ActiveRecord::Base._rh_bump_prepend_epoch!
       super
     end
 
     def method_undefined(method_name)
-      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      ActiveRecord::Base._rh_bump_prepend_epoch!
       super
     end
   end

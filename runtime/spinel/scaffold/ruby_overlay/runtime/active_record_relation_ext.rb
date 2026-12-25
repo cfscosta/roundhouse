@@ -783,10 +783,19 @@ module ActiveRecord
     # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
     # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites
     # statically-typed call sites; dynamic hashes and test-side calls arrive here.
+    # Resolve once per entry point so nested `where_args! -> add_condition ->
+    # hash_conditions` calls do not re-scan and re-allocate the condition Hash.
     alias_method :rh_shared_where_args!, :where_args!
 
     def where_args!(condition, args)
-      rh_shared_where_args!(resolve_belongs_to_conditions(condition), args)
+      resolved = resolve_belongs_to_conditions(condition)
+      prev = @__rh_cond_resolved
+      @__rh_cond_resolved = true
+      begin
+        rh_shared_where_args!(resolved, args)
+      ensure
+        @__rh_cond_resolved = prev
+      end
     end
 
     alias_method :rh_shared_not, :not
@@ -801,24 +810,49 @@ module ActiveRecord
     alias_method :rh_shared_add_condition, :add_condition
 
     def add_condition(condition, args, negate)
-      rh_shared_add_condition(resolve_belongs_to_conditions(condition), args, negate)
+      return rh_shared_add_condition(condition, args, negate) if @__rh_cond_resolved
+      resolved = resolve_belongs_to_conditions(condition)
+      prev = @__rh_cond_resolved
+      @__rh_cond_resolved = true
+      begin
+        rh_shared_add_condition(resolved, args, negate)
+      ensure
+        @__rh_cond_resolved = prev
+      end
     end
 
     alias_method :rh_shared_hash_conditions, :hash_conditions
 
     def hash_conditions(hash)
+      return rh_shared_hash_conditions(hash) if @__rh_cond_resolved
       rh_shared_hash_conditions(resolve_belongs_to_conditions(hash))
     end
 
     def resolve_belongs_to_conditions(condition)
       return condition unless condition.is_a?(Hash) && !condition.empty?
+      cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
+      if cols
+        all_schema_syms = true
+        condition.each_key do |k|
+          if k.is_a?(Symbol)
+            unless cols.include?(k)
+              all_schema_syms = false
+              break
+            end
+          else
+            all_schema_syms = false
+            break
+          end
+        end
+        return condition if all_schema_syms
+      end
       if @model.respond_to?(:reflect_on_association)
-        cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
         rewritten = nil
         condition.each do |k, v|
-          ks = k.to_s
-          if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(k.to_sym))
-            refl = @model.reflect_on_association(k)
+          ks = k.is_a?(Symbol) ? k.name : k.to_s
+          ksym = k.is_a?(Symbol) ? k : k.to_sym
+          if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(ksym))
+            refl = @model.reflect_on_association(ksym)
             if refl && refl.macro == :belongs_to
               unless rewritten
                 rewritten = {}
@@ -830,7 +864,7 @@ module ActiveRecord
               rewritten[refl.foreign_key.to_sym] = coerce_belongs_to_value(v)
               if refl.polymorphic?
                 type_key = :"#{ks}_type"
-                unless condition.key?(type_key) || condition.key?(type_key.to_s)
+                unless condition.key?(type_key) || condition.key?(type_key.name)
                   if v.is_a?(ActiveRecord::Base)
                     rewritten[type_key] = v.class.respond_to?(:polymorphic_name) ? v.class.polymorphic_name : v.class.name
                   elsif v.nil?
@@ -848,7 +882,7 @@ module ActiveRecord
         end
         condition = rewritten if rewritten
       end
-      _expand_association_conditions(condition)
+      _expand_association_conditions(condition, cols)
     end
 
     def coerce_belongs_to_value(val)
@@ -1254,38 +1288,37 @@ module ActiveRecord
 
     private
 
-    def _expand_association_conditions(hash)
-      cols = @model.schema_columns
-      changed = false
-      out = {}
+    def _expand_association_conditions(hash, cols = nil)
+      cols ||= @model.schema_columns
+      out = nil
       hash.each do |k, v|
-        ksym = k.to_sym
+        ksym = k.is_a?(Symbol) ? k : k.to_sym
         if !cols.include?(ksym) && !v.is_a?(Hash)
-          type_col = :"#{ksym}_type"
-          id_col = :"#{ksym}_id"
+          ks = k.is_a?(Symbol) ? k.name : k.to_s
+          type_col = :"#{ks}_type"
+          id_col = :"#{ks}_id"
           if cols.include?(type_col) && cols.include?(id_col)
             if v.is_a?(ActiveRecord::Base)
-              changed = true
-              out[type_col] = v.class.name
+              out ||= _copy_prefix_hash(hash, k)
+              out[type_col] = v.class.respond_to?(:base_class) ? v.class.base_class.name : v.class.name
               out[id_col] = v._primary_key_value
+              next
             elsif v.nil?
-              changed = true
+              out ||= _copy_prefix_hash(hash, k)
               out[type_col] = nil
               out[id_col] = nil
+              next
             elsif v.is_a?(Array) && !v.empty? && v.all? { |item| item.is_a?(ActiveRecord::Base) }
-              types = v.map { |item| item.class.name }.uniq
+              types = v.map { |item| item.class.respond_to?(:base_class) ? item.class.base_class.name : item.class.name }.uniq
               if types.length == 1
-                changed = true
+                out ||= _copy_prefix_hash(hash, k)
                 out[type_col] = types[0]
                 out[id_col] = v.map(&:_primary_key_value)
-              else
-                out[k] = v
+                next
               end
-            else
-              out[k] = v
             end
           elsif cols.include?(id_col)
-            changed = true
+            out ||= _copy_prefix_hash(hash, k)
             if v.is_a?(ActiveRecord::Base)
               out[id_col] = v._primary_key_value
             elsif v.is_a?(Array)
@@ -1293,15 +1326,23 @@ module ActiveRecord
             else
               out[id_col] = v
             end
-          else
-            out[k] = v
+            next
           end
-        else
-          out[k] = v
         end
+        out[k] = v if out
       end
-      changed ? out : hash
+      out || hash
     end
+
+    def _copy_prefix_hash(hash, stop_key)
+      copied = {}
+      hash.each do |pk, pv|
+        break if pk.equal?(stop_key)
+        copied[pk] = pv
+      end
+      copied
+    end
+    private :_copy_prefix_hash
 
     def _cruby_pluck_decoder(col)
       if col.is_a?(String) && col.include?(".")
@@ -2650,34 +2691,9 @@ module ActiveRecord
     end
   end
 
-  # Expand `where(assoc: record)` hashes on CRuby when `assoc` is not itself a
-  # schema column, matching Rails' `PredicateBuilder` for polymorphic
-  # (`<assoc>_type` + `<assoc>_id`) and standard `<assoc>_id` associations.
-  module RelationRecordHashConditions
-    def hash_conditions(hash)
-      if hash.is_a?(Hash) && @model.respond_to?(:schema_columns)
-        cols = @model.schema_columns
-        needs_expand = hash.any? do |k, v|
-          !cols.include?(k.to_sym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
-        end
-        if needs_expand
-          merged = {}
-          hash.each do |k, v|
-            ksym = k.to_sym
-            if !cols.include?(ksym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
-              merged[:"#{k}_type"] = v.nil? ? nil : v.class.base_class.name if cols.include?(:"#{k}_type")
-              merged[:"#{k}_id"] = v.nil? ? nil : v._primary_key_value
-            else
-              merged[k] = v
-            end
-          end
-          return super(merged)
-        end
-      end
-      super
-    end
-  end
-  Relation.prepend(RelationRecordHashConditions)
+  # Note: association-name expansion for `where(assoc: record)` (both standard
+  # `<assoc>_id` and polymorphic `<assoc>_type` + `<assoc>_id`) is handled in a
+  # single pass by `Relation#resolve_belongs_to_conditions` above.
 
   # Cache records loaded through an unrefined root `has_many` association
   # `Relation` onto its persisted owner (`owner._preload_<assoc>(rows)`), and
