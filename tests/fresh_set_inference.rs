@@ -37,6 +37,9 @@ class UniqueValues
   def keys
     [:a, :b, :a].to_set.to_a
   end
+  def member(value)
+    value.presence_in(Set.new(["a"]).to_a.tap { |items| items.first })
+  end
 end
 "#;
 
@@ -136,6 +139,8 @@ raise unless values.forwarded == [2, 1]
 raise unless values.combined == [2, 1, 3]
 raise unless values.numbers.to_a == [2, 1]
 raise unless values.keys == [:a, :b]
+raise unless values.member("a") == "a"
+raise unless values.member("b").nil?
 raise unless values.after_mutation == [1, 2, "other"]
 raise unless values.changed_numbers == [2, 1, "other"]
 raise unless values.forwarded == [2, 1]
@@ -353,6 +358,9 @@ fn an_aliased_set_conversion_cannot_ground_presence_in() {
         "names.to_a.reverse",
         "names.to_a.to_a",
         "names.to_a.reverse.dup",
+        r#"Set.new(["a"]).to_a || []"#,
+        "nil || names.to_a",
+        "true && names.to_a",
     ] {
         assert_presence_in_unsupported(&format!(
             r#"
@@ -379,6 +387,9 @@ fn a_callee_can_alias_an_array_passed_directly_from_a_set() {
         (r#"Set.new(["a"]).to_a"#, "items"),
         ("[:a].to_set.to_a", "items"),
         ("value ? names.to_a : names.to_a.dup", "items"),
+        (r#"Set.new(["a"]).to_a || []"#, "items"),
+        ("(names.to_a || []).dup", "items"),
+        (r#"(value ? names.to_a : ["a"]).dup"#, "items"),
         ("items: names.to_a", "items:"),
         ("**{items: [:a].to_set.to_a}", "items:"),
     ] {
@@ -396,6 +407,43 @@ end
 "#
         ));
     }
+}
+
+#[test]
+fn a_mixed_set_conversion_cannot_ground_presence_in() {
+    for list in [
+        r#"Set.new(["a"]).to_a.tap { |items| items << 7 }"#,
+        r#"Set.new(["a"]).to_a << 7"#,
+        "[:a].to_set.to_a.push(7)",
+        r#"Set.new(["a"]).to_a + [7]"#,
+        r#"Set.new(["a"]).to_a.reverse.dup.push(7).reverse"#,
+        r#"Set.new(["a"]).to_a.then { |items| other = items; other << 7; items }"#,
+    ] {
+        assert_presence_in_unsupported(&format!(
+            r#"
+class Values
+  def member(value) = value.presence_in({list})
+end
+"#
+        ));
+    }
+}
+
+#[test]
+fn a_tap_block_can_mutate_the_array_before_checking_membership() {
+    assert_presence_in_unsupported(
+        r#"
+class Values
+  def member(value)
+    Set.new(["a"]).to_a.tap do |items|
+      other = items
+      other << 7
+      return value.presence_in(items)
+    end
+  end
+end
+"#,
+    );
 }
 
 #[test]

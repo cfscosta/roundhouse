@@ -3408,10 +3408,17 @@ impl<'a> BodyTyper<'a> {
                     });
                 }
 
-                let recv_ty = match recv.as_mut() {
+                let mut recv_ty = match recv.as_mut() {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
+                if let (Some(r), Some(ty @ Ty::Array { .. })) = (recv.as_mut(), recv_ty.as_ref())
+                    && !fresh_set::reads_array(method.as_str(), args, block.as_ref())
+                    && let Some(open) = fresh_set::stored_set_array(self.classes, r, ty, false)
+                {
+                    r.ty = Some(open.clone());
+                    recv_ty = Some(open);
+                }
                 // An untyped `object.errors` whose block imports what it yields (see `imported_errors`).
                 let recv_ty = match recv.as_mut() {
                     Some(r) => match self.imported_errors_ty(r, recv_ty.as_ref(), method, block.as_ref(), ctx) {
