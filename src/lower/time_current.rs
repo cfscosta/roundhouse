@@ -372,7 +372,7 @@ fn is_whole_days(e: &Expr) -> bool {
 ///
 /// A DateTime is never zoned either: `DateTime#to_fs` formats in its
 /// own offset, so a `DateTime` constructor or a `to_datetime` is plain.
-fn is_plain_time_receiver(recv: &Expr) -> bool {
+pub(crate) fn is_plain_time_receiver(recv: &Expr) -> bool {
     let ExprNode::Send { recv: Some(r), method, .. } = &*recv.node else { return false };
     if method.as_str() == "to_datetime" {
         return true;

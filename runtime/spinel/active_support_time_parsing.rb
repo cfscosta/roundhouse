@@ -279,3 +279,13 @@ module ActiveSupport
     (t - offset).getlocal(offset)
   end
 end
+
+class Time
+  # For what `lower::time_calendar` leaves to it (`Time.zone.at(secs)`, `Time.zone.name`), as the overlay has for CRuby.
+  def self.zone
+    data = ActiveSupport.current_zone
+    return nil if data.nil?
+    name = data.equal?(ActiveSupport::DEFAULT_ZONE[0]) ? Rails.application.config_time_zone : data.name
+    ActiveSupport::TimeZone.new(name, data)
+  end
+end
