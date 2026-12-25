@@ -40,10 +40,12 @@ use crate::ty::Ty;
 type ModelColumns = crate::det::HashMap<ClassId, CreationModel>;
 
 struct CreationModel {
-    /// `None` where a foreign key alone does not make the row: creating through a `through:` has_many writes the join row too.
-    collections: crate::det::HashMap<Symbol, Option<(ClassId, Symbol)>>,
     fields: Option<crate::det::HashMap<Symbol, Ty>>,
     foreign_keys: crate::det::HashMap<Symbol, Symbol>,
+    primary_key: Symbol,
+    /// The has_many associations and the column that names their owner. `None` where the owner's key alone does not make
+    /// the row: creating through a `through:` one writes the join row too, and a scope's conditions are the record's.
+    lists: crate::det::HashMap<Symbol, Option<Symbol>>,
     initialization_hook: bool,
     /// The hook is only this model's own callbacks, which its synthesized
     /// `initialize` lets a caller defer (`DEFER_INITIALIZE_CALLBACKS`).
@@ -57,7 +59,11 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             .map(|(key, ty)| (key.clone(), ty.clone())).collect();
         let mut foreign_keys = crate::det::HashMap::default();
         for assoc in model.associations() {
-            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, .. } = assoc {
+            // Not one whose key holds another column of the target than its primary key: the lookup reads a record by that.
+            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, primary_key, .. } = assoc
+                && super::scope_chain::association_primary_key(&app.models, target, primary_key.as_ref())
+                    == super::scope_chain::association_primary_key(&app.models, target, None)
+            {
                 fields.insert(name.clone(), Ty::Class { id: target.clone(), args: vec![].into() });
                 foreign_keys.insert(name.clone(), foreign_key.clone());
             }
@@ -92,14 +98,13 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
                 model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
             }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
                 || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
-        let collections = model.associations().filter_map(|assoc| match assoc {
-            crate::dialect::Association::HasMany { name, target, foreign_key, through, scope, as_interface, .. } =>
-                Some((name.clone(), (through.is_none() && scope.is_none() && as_interface.is_none()).then(|| (target.clone(), foreign_key.clone())))),
+        let lists = model.associations().filter_map(|assoc| match assoc {
+            crate::dialect::Association::HasMany { name, foreign_key, through, scope, .. } =>
+                Some((name.clone(), (through.is_none() && scope.is_none()).then(|| foreign_key.clone()))),
             _ => None,
         }).collect();
         (model.name.clone(), CreationModel {
-            collections,
-            fields: (!unsupported_initializer).then_some(fields), foreign_keys, initialization_hook,
+            fields: (!unsupported_initializer).then_some(fields), foreign_keys, primary_key, lists, initialization_hook,
             deferred_hook: own_hook && !other_hook,
         })
     }).collect();
@@ -606,6 +611,125 @@ fn scoped_statement_model(
     }
 }
 
+/// Whether the call left as written is the runtime's `Relation#find_or_create_by(!)`, answering as Rails does: the
+/// conditions evaluated once, an association key looked up by its column (`scope_chain::keyed_find_or`), the block handed
+/// the record before it is saved.
+fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
+    let ExprNode::Send { recv: Some(recv), method: _, args, block, .. } = &*e.node else { return false };
+    let mut owner_keys: Vec<Symbol> = Vec::new();
+    let id = match (recv.ty.as_ref(), &*recv.node) {
+        (_, ExprNode::Const { path }) => ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::"))),
+        (Some(Ty::Relation { of }), _) => of.clone(),
+        // Not any Array of records: one that is no association's reader, nor a scope of one, has no such method.
+        (Some(Ty::Array { elem }), _) => {
+            let Ty::Class { id, .. } = &**elem else { return false };
+            let Some(keys) = list_keys(recv, models) else { return false };
+            owner_keys = keys;
+            id.clone()
+        }
+        _ => return false,
+    };
+    // `create_with` is the CRuby overlay's alone.
+    if chain_calls(recv, "create_with") {
+        return false;
+    }
+    let Some(model) = models.get(&id) else { return false };
+    let Some(columns) = model.fields.as_ref() else { return false };
+    let [arg] = args.as_slice() else { return false };
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return false };
+    let mut seen = crate::det::HashSet::default();
+    let keys_fit = entries.iter().all(|(key, _)| {
+        let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return false };
+        let column = model.foreign_keys.get(key).unwrap_or(key);
+        // Not the owner's own key: Rails gives the record the list's owner whatever the condition says.
+        (columns.contains_key(key) || *key == model.primary_key) && !owner_keys.contains(column) && seen.insert(column.clone())
+    });
+    keys_fit
+        && match block.as_ref().map(|block| &*block.node) {
+            None => true,
+            // Rails yields before the initialization callbacks; the runtime's `new` has run them by then.
+            Some(ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. }) =>
+                params.len() <= 1 && extra_params.is_empty() && !model.initialization_hook && !leaves_block(body)
+                    // Rails gives the record the list's owner again before it is saved, whatever the block wrote.
+                    && !writes_attribute(body, &|name| owner_keys.contains(model.foreign_keys.get(name).unwrap_or(name)))
+                    && !params.first().is_some_and(|param| rebinds(body, param)),
+            _ => false,
+        }
+}
+
+/// Of the calls `runtime_answers` leaves, those no strict target has been shown to compile.
+pub(crate) fn needs_ruby_runtime(e: &Expr, is_model: &dyn Fn(&ClassId) -> bool) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, block, .. } = &*e.node else { return false };
+    fn on_model_chain(e: &Expr) -> bool {
+        matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if matches!(&*recv.node, ExprNode::Const { .. }) || on_model_chain(recv))
+    }
+    matches!(method.as_str(), "find_or_create_by" | "find_or_create_by!")
+        && (block.is_some() || method.as_str() == "find_or_create_by!" || on_model_chain(recv))
+        && match (recv.ty.as_ref(), &*recv.node) {
+            (_, ExprNode::Const { path }) => is_model(&ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")))),
+            (Some(Ty::Relation { .. }), _) => true,
+            (Some(Ty::Array { elem }), _) => matches!(&**elem, Ty::Class { id, .. } if is_model(id)),
+            _ => false,
+        }
+}
+
+/// The owner's column of the has_many `e` reads, itself or under a scope: of each it may be, where the owner's class is
+/// not known. `None` for any other list.
+fn list_keys(e: &Expr, models: &ModelColumns) -> Option<Vec<Symbol>> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
+    if args.is_empty() {
+        let declared: Vec<&Option<Symbol>> = match recv.as_ref().map(|owner| (owner.ty.as_ref().map(Ty::peel_nilable), &*owner.node)) {
+            Some((Some(Ty::Class { id, .. }), _)) if models.get(id).is_some_and(|m| m.lists.contains_key(method)) => vec![&models[id].lists[method]],
+            // The class is the body's own, which is not at hand.
+            None | Some((_, ExprNode::SelfRef)) => models.values().filter_map(|m| m.lists.get(method)).collect(),
+            _ => Vec::new(),
+        };
+        if !declared.is_empty() {
+            return declared.into_iter().cloned().collect();
+        }
+    }
+    super::scope_chain::is_relation_chain_method(method.as_str()).then(|| recv.as_ref().and_then(|r| list_keys(r, models))).flatten()
+}
+
+fn chain_calls(e: &Expr, name: &str) -> bool {
+    match &*e.node {
+        ExprNode::Send { recv: Some(recv), method, .. } => method.as_str() == name || chain_calls(recv, name),
+        ExprNode::Send { recv: None, method, .. } => method.as_str() == name,
+        _ => false,
+    }
+}
+
+fn writes_attribute(e: &Expr, named: &dyn Fn(&Symbol) -> bool) -> bool {
+    let written = |target: &LValue| matches!(target, LValue::Attr { name, .. } if named(name));
+    let mut found = match &*e.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => written(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(written),
+        ExprNode::Send { recv: Some(_), method, .. } => method.as_str().strip_suffix('=').is_some_and(|name| named(&Symbol::from(name))),
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found |= writes_attribute(c, named));
+    found
+}
+
+/// Whether the block's own name for the record comes to name something else, which has no type of its own in the block.
+fn rebinds(e: &Expr, param: &Symbol) -> bool {
+    let names = |target: &LValue| matches!(target, LValue::Var { name, .. } if name == param);
+    let mut found = match &*e.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => names(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(names),
+        ExprNode::BeginRescue { rescues, .. } => rescues.iter().any(|clause| clause.binding.as_ref() == Some(param)),
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found |= rebinds(c, param));
+    found
+}
+
+fn leaves_block(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Break { .. } | ExprNode::Next { .. } | ExprNode::Return { .. } | ExprNode::Redo | ExprNode::Retry);
+    e.node.for_each_child(&mut |c| found |= leaves_block(c));
+    found
+}
+
 fn ledger_scoped_creations(e: &Expr, models: &ModelColumns, diagnostics: &mut Vec<crate::diagnostic::Diagnostic>) {
     if let ExprNode::Send { recv: Some(recv), method, block, .. } = &*e.node {
         if matches!(method.as_str(), "find_or_create_by" | "find_or_create_by!")
@@ -613,13 +737,8 @@ fn ledger_scoped_creations(e: &Expr, models: &ModelColumns, diagnostics: &mut Ve
             && (has_model_root(recv, models)
                 || matches!(recv.ty.as_ref(), Some(Ty::Relation { of }) if models.contains_key(of))
                 || matches!(recv.ty.as_ref(), Some(Ty::Array { elem }) if matches!(&**elem, Ty::Class { id, .. } if models.contains_key(id))))
+            && !runtime_answers(e, models)
         {
-            if keyed_collection_creation(e, models) {
-                diagnostics.push(super::residue_diagnostic("relation_residue", "dynamic_relation", e.span, "association_find_or_create",
-                    "association `find_or_create_by!` is not folded to SQL at transpile time; executes on the runtime Relation in ruby-family targets, unsupported at strict-target emit".to_string()));
-                e.node.for_each_child(&mut |child| ledger_scoped_creations(child, models, diagnostics));
-                return;
-            }
             // Name the cause: the ledger entry is the unsupported list,
             // and the three gaps close in different places.
             let cause = if let Some(reason) = scoped_creation_refusal(e, models) {
@@ -639,50 +758,6 @@ fn ledger_scoped_creations(e: &Expr, models: &ModelColumns, diagnostics: &mut Ve
         }
     }
     e.node.for_each_child(&mut |child| ledger_scoped_creations(child, models, diagnostics));
-}
-
-fn keyed_collection_creation(e: &Expr, models: &ModelColumns) -> bool {
-    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else { return false };
-    let ExprNode::Send { recv: owner, method: name, args: read_args, block: None, .. } = &*recv.node else { return false };
-    if method.as_str() != "find_or_create_by!" || args.len() != 1 || !read_args.is_empty() {
-        return false;
-    }
-    // Not by the name alone where two models declare it: an owner of unknown type may be the one whose association is a `through:`.
-    let owner_model = match owner.as_ref().and_then(|o| o.ty.as_ref()).map(Ty::peel_nilable) {
-        Some(Ty::Class { id, .. }) => models.get(id).filter(|m| m.collections.contains_key(name)),
-        _ => None,
-    };
-    let declaring = match owner_model {
-        Some(model) => vec![&model.collections[name]],
-        None => models.values().filter_map(|m| m.collections.get(name)).collect(),
-    };
-    let own = owner.as_ref().is_none_or(|o| matches!(&*o.node, ExprNode::SelfRef));
-    let Some(Some((target, owner_key))) = declaring.first().filter(|first| (own || declaring.len() == 1) && declaring.iter().all(|d| d == *first)) else {
-        return false;
-    };
-    let Some(target) = models.get(target) else { return false };
-    let ExprNode::Hash { entries, .. } = &*args[0].node else { return false };
-    let keys = entries.iter().map(|(key, _)| match &*key.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => Some(value),
-        _ => None,
-    }).collect::<Option<Vec<_>>>();
-    let Some(keys) = keys else { return false };
-    // Not a condition on the owner's own key: the new record would take it over the owner's.
-    if keys.iter().any(|key| *key == owner_key || target.foreign_keys.get(*key) == Some(owner_key)) {
-        return false;
-    }
-    // Not a polymorphic key, which is two columns in the lookup.
-    if !target.fields.as_ref().is_some_and(|fields| keys.iter().all(|key| fields.contains_key(*key))) {
-        return false;
-    }
-    if !keys.iter().any(|key| target.foreign_keys.contains_key(*key)) {
-        return true;
-    }
-    // Not a value or an owner that runs code: the lookup and the new record each read it.
-    let mut columns = crate::det::HashSet::default();
-    creation_pairs(&args[0]).is_some()
-        && owner.as_ref().is_none_or(super::scope_chain::owner_repeats_safely)
-        && keys.iter().all(|key| columns.insert(target.foreign_keys.get(*key).unwrap_or(*key)))
 }
 
 fn rename_block_param(expr: &mut Expr, id: VarId, name: &Symbol, replacement: &Symbol) {

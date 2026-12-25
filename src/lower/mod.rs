@@ -272,6 +272,7 @@ pub use create_block::apply_create_block_inline;
 pub use duration::apply_duration_lowering;
 pub use and_return::apply_and_return_lowering;
 pub use first_or_create::apply_first_or_create_lowering;
+pub(crate) use first_or_create::needs_ruby_runtime;
 pub use authenticate_by::apply_authenticate_by_lowering;
 pub use group_count::apply_group_count_lowering;
 pub use dead_default::apply_dead_default_lowering;

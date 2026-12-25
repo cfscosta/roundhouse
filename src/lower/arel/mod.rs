@@ -715,7 +715,13 @@ fn requires_relation_receiver(method: &str) -> bool {
         || matches!(method, "find_by" | "find_by!" | "sole" | "find_sole_by" | "exists?")
         // Not a lifted SELECT: Array answers none of the bulk writes, so the hydrated rows would raise NoMethodError.
         || matches!(method, "delete_all" | "update_all" | "destroy_all" | "touch_all")
+        || builds_from_conditions(method)
         || is_dynamic_finder(method)
+}
+
+/// The finders that build a record of the relation's own conditions, with a block for it or without: Array has none of them.
+fn builds_from_conditions(method: &str) -> bool {
+    matches!(method, "find_or_create_by" | "find_or_create_by!" | "find_or_initialize_by" | "create_or_find_by" | "create_or_find_by!")
 }
 
 /// A calculation over a column (`count(:col)`, `maximum(:id)`, `sum(:votes)`, the column a literal or not): the hydrated
@@ -1404,10 +1410,12 @@ fn rewrite_arel_inner(
     // materialized rows, not a chain link — the claim stays.
     let unlifted_relation_consumer = matches!(
         expr.node.as_ref(),
-        ExprNode::Send { recv: Some(_), block: None, method, args, .. }
-            if requires_relation_receiver_or_scope(method, scopes)
-                || is_id_finder(method.as_str(), args)
-                || is_column_calculation(method.as_str(), args)
+        ExprNode::Send { recv: Some(_), block, method, args, .. }
+            if block.is_none()
+                && (requires_relation_receiver_or_scope(method, scopes)
+                    || is_id_finder(method.as_str(), args)
+                    || is_column_calculation(method.as_str(), args))
+                || builds_from_conditions(method.as_str())
     );
     let walks_batches = ruby_read_values.is_some() && batch_walked(expr).is_some();
     if unlifted_relation_consumer || walks_batches || typed_from_source(expr, registry).is_some() {
@@ -1650,7 +1658,9 @@ fn rewrite_arel_spine_args(
             changed |= rewrite_arel_spine_args(r, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
         }
         for i in 0..args.len() {
-            changed |= if reads_from && i == 0 {
+            // `or` / `and` / `merge` take the other relation's conditions, which its rows do not hold.
+            let takes_relation = matches!(method.as_str(), "or" | "and" | "merge") && !matches!(&*args[i].node, ExprNode::Hash { .. });
+            changed |= if (reads_from || takes_relation) && i == 0 {
                 rewrite_arel_branch_keeping_relation(&mut args[i], schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)
             } else if ruby_read_values.is_some() {
                 rewrite_arel_argument(recv.as_ref(), method, args, i, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor)

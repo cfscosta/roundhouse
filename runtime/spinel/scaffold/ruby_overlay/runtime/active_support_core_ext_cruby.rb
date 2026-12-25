@@ -254,6 +254,19 @@ module ActiveSupport
     end
   end
 
+  # Delegate lowered `ActiveSupport.squish` / `squish!` to the CRuby pure-C
+  # `String#squish` / `squish!` fast path instead of the shared runtime's
+  # per-character `text.chars` + regex loop.
+  singleton_class.send(:remove_method, :squish) if respond_to?(:squish)
+  def self.squish(text)
+    text.squish
+  end
+
+  singleton_class.send(:remove_method, :squish!) if respond_to?(:squish!)
+  def self.squish!(text)
+    text.squish!
+  end
+
   # Lock-free RCU cache for `ActiveSupport.find_zone!` when `ENV["TZDIR"]` is
   # unset (production default). Avoids repeated `File.file?` + `2x File.binread`
   # + TZif binary parsing on every zone lookup while honoring custom `TZDIR`

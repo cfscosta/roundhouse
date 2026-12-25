@@ -869,10 +869,12 @@ fn untyped_subexpressions_baseline() {
     // and `human_record` are unseeded here; connection.rbs types them for the RBS-paired gate.
     // +13 on `Relation#eager_rows` and the mark its rows carry (active_record/relation.rb, connection.rb): only a generated
     // `preload_associations` calls it, so the relation and the ids it is handed are unseeded here; relation.rbs types them.
-    // MEASURED 1799 on an enum's write cast by its input's own type (1773): `enum_stored_int` and `enum_cast_int` read their
+    // +18 with `lookup_conditions`, `common_seeds` and `hold_in_list` (active_record/relation.rb): a condition's value, an
+    // `or`'s other side and the loaded list are unseeded here; relation.rbs types them for the RBS-paired gate.
+    // MEASURED 1817 on an enum's write cast by its input's own type (1791): `enum_stored_int` and `enum_cast_int` read their
     // unseeded `value`, `labels`, `values` and `attr` (active_record/relation.rb), and `update_columns` hands the column's
     // name and value to `_enum_where_value` (active_record/connection.rb); relation.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1799;
+    const CEILING: usize = 1817;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

@@ -1,0 +1,5 @@
+first = Article.create!(title: "ann", body: "A body long enough for validation.")
+Comment.create!(article_id: first.id, commenter: "ann", body: "C <1>")
+Comment.create!(article_id: first.id, commenter: "bo", body: "D")
+second = Article.create!(title: "T & \"U\"", body: "A body long enough for validation.")
+Comment.create!(article_id: second.id, commenter: "cy", body: "E")

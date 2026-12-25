@@ -732,6 +732,9 @@ jobs:
           ROUNDHOUSE_REQUIRE_PREREQUISITES: "1"
         run: |
           mkdir -p "$(dirname "$ROUNDHOUSE_SKIP_LOG")"
+          # The directories this Ruby answers. Unset, each transpile starts a Ruby to ask for them, once per test process.
+          GEM_PATH="$(ruby -e 'print Gem.path.join(":")')"
+          export GEM_PATH
           python3 scripts/ci-resources.py --out "$RUNNER_TEMP/unit-resources/tests" -- \
             python3 scripts/ci-unit-tests.py run \
               --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \

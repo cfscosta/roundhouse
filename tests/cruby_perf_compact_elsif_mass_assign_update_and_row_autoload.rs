@@ -1,5 +1,5 @@
 //! CRuby compact codegen & lazy Row autoloads: flat `elsif` chains,
-//! table-driven O(1) `_assign_mass_attribute`, deduplicated `update`/`update!`,
+//! `_assign_mass_attribute` as a `case` on the name, deduplicated `update`/`update!`,
 //! and lazy `autoload` for synthesized `<Model>Row` classes in `app/models.rb`.
 
 #[path = "support/prerequisite.rs"]
@@ -144,13 +144,12 @@ assert_eq(Class, WidgetRow.class)
 assert_eq(Class, Group::StepRow.class)
 assert_eq(nil, Object.autoload?(:WidgetRow), "autoload should clear after constant loads")
 
-# 2. Emitted Ruby uses flat `elsif`, O(1) `_rh_mass_attrs`, and deduplicated `_rh_apply_update_attrs`
+# 2. Emitted Ruby uses flat `elsif`, a `case` on the attribute's name, and deduplicated `_rh_apply_update_attrs`
 widget_rb = File.read("app/models/widget.rb")
 assert_eq(true, widget_rb.include?("elsif self.count >= 50"), "expected flat elsif in emitted widget.rb")
 assert_eq(false, widget_rb.include?("else\n    if self.count >= 50"), "expected no nested else-if")
-assert_eq(true, widget_rb.include?("def self._rh_mass_attrs"), "expected table-driven _rh_mass_attrs")
+assert_eq(true, widget_rb.include?("def _assign_mass_attribute(name, value)\n    case name\n    when \"id\"\n"), "expected a case on the name")
 assert_eq(true, widget_rb.include?("def _rh_apply_update_attrs("), "expected deduplicated _rh_apply_update_attrs")
-assert_eq(false, File.read("app/models/note.rb").include?("_rh_mass_attrs"), "a model of a few columns keeps the comparisons")
 note = Note.new
 note.assign_attributes("title" => "T", "stars" => "3", "pinned" => "1", "source" => nil)
 assert_eq(["T", nil, 3, true, nil], [note.title, note.body, note.stars, note.pinned, note.source])

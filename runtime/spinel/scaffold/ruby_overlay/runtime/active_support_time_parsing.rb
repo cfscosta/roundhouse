@@ -425,12 +425,15 @@ class Time
     end
 
     def self.zone=(value)
+      prev = Thread.current[:rh_time_zone]
       if value.nil?
+        ActiveSupport._rh_note_thread_tz_change(prev, nil) if ActiveSupport.respond_to?(:_rh_note_thread_tz_change)
         Thread.current[:rh_time_zone] = nil
         Thread.current[:rh_time_zone_name] = nil
       else
         display = value.is_a?(ActiveSupport::TimeZone) ? value.name : value.to_s
         data = ActiveSupport.find_zone!(display)
+        ActiveSupport._rh_note_thread_tz_change(prev, data) if ActiveSupport.respond_to?(:_rh_note_thread_tz_change)
         Thread.current[:rh_time_zone] = data
         Thread.current[:rh_time_zone_name] = [data, display]
       end
