@@ -182,6 +182,8 @@ Rails.application.routes.draw do
       patch :refresh
       patch :stream_plain
       get :nonliteral_formats
+      get :fallback_format
+      get :stream_locals
     end
   end
   get "/api_keys", to: "api_keys#index", as: :api_keys
@@ -227,6 +229,15 @@ class ProjectsController < ApplicationController
     render :show, formats: [:html, mark_format_attempt]
   end
 
+  def fallback_format
+    @attempted = false
+    render :show, formats: [:js, :html]
+  end
+
+  def stream_locals
+    render :show, formats: [:turbo_stream], locals: { slug: "secret-42" }
+  end
+
   private
 
   def mark_format_attempt
@@ -255,6 +266,8 @@ end
 const UPDATED_TURBO_STREAM_ERB: &str = r#"<turbo-stream action="replace" target="project_<%= @project.id %>"><template>Updated <%= @project.name %> (<%= @was_form %>)</template></turbo-stream>"#;
 
 const SHOW_HTML_ERB: &str = r#"<div>shown:<%= @attempted %></div>"#;
+
+const SHOW_TURBO_STREAM_ERB: &str = r#"<turbo-stream action="update" target="slug_box"><template><%= slug %></template></turbo-stream>"#;
 
 const FAKE_GATEWAY_HELPER_RB: &str = r#"
 require Rails.root.join("db/migrate/20260102000001_add_notes_to_projects")
@@ -340,6 +353,14 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_equal "1", response.headers["X-Format-Attempt"]
     assert_includes response.body, "shown:true"
+
+    get fallback_format_project_path(project)
+    assert_response :success
+    assert_includes response.body, "shown:false"
+
+    get stream_locals_project_path(project)
+    assert_response :success
+    assert_includes response.body, "<template>secret-42</template>"
 
     patch project_path(project), params: { project: { name: "Alpha" } }, as: :json
     assert_response :success
@@ -683,6 +704,27 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     conn.execute("DELETE FROM owners WHERE id = 7")
     assert_equal [], conn.select_rows("SELECT id FROM ref_items")
 
+    # add_reference with table-level CHECK constraint, dependent VIEW, case-variant name, and non-ASCII table names
+    conn.execute("INSERT INTO owners (id) VALUES (7)")
+    conn.execute("CREATE TABLE checked_items (id INTEGER PRIMARY KEY, label TEXT, CHECK (id > 0))")
+    conn.execute("INSERT INTO checked_items (id, label) VALUES (1, 'ok')")
+    conn.execute("CREATE VIEW checked_items_view AS SELECT id, label FROM checked_items")
+    ActiveRecord::Base.transaction do
+      conn.add_reference(:CHECKED_ITEMS, :owner, foreign_key: true, default: 7)
+    end
+    assert_equal [[1, "ok", 7]], conn.select_rows("SELECT id, label, owner_id FROM checked_items")
+    assert_equal [[1, "ok"]], conn.select_rows("SELECT id, label FROM checked_items_view")
+    assert_equal 1, conn.check_constraints(:checked_items).length
+
+    conn.execute('CREATE TABLE "ä" (id INTEGER PRIMARY KEY)')
+    conn.execute('INSERT INTO "ä" (id) VALUES (7)')
+    conn.execute('CREATE TABLE "Ä" (id INTEGER PRIMARY KEY, note TEXT)')
+    conn.execute('INSERT INTO "Ä" (id, note) VALUES (1, \'row\')')
+    ActiveRecord::Base.transaction do
+      conn.add_reference("Ä", :owner, foreign_key: { to_table: "ä" }, default: 7)
+    end
+    assert_raises(StandardError) { conn.execute('DELETE FROM "ä" WHERE id = 7') }
+
     ActiveRecord::Migration.suppress_messages do
       pool.migration_context.run(:up, 20260102000001)
     end
@@ -772,6 +814,7 @@ fn cruby_collection_proxy_turbo_render_active_model_jobs_and_test_helpers() {
             .write("app/controllers/sessions_controller.rb", SESSIONS_CONTROLLER_RB)
             .write("app/views/projects/updated.turbo_stream.erb", UPDATED_TURBO_STREAM_ERB)
             .write("app/views/projects/show.html.erb", SHOW_HTML_ERB)
+            .write("app/views/projects/show.turbo_stream.erb", SHOW_TURBO_STREAM_ERB)
             .write("config/initializers/inflections.rb", INFLECTIONS_RB)
             .write("config/locales/en.yml", LOCALE_EN_YML)
             .write("config/routes/extra.rb", EXTRA_ROUTES_RB)
@@ -803,6 +846,7 @@ fn named_routes_omits_controller_and_action_for_endpoint_refused_routes() {
             "config/routes.rb",
             r#"Rails.application.routes.draw do
   get "/health_proc", to: ->(_env) { [200, {}, ["ok"]] }, as: :health_proc
+  get "/:endpoint", to: "projects#index", as: :endpoint_seg, constraints: { endpoint: /(\d)\1/ }
 end
 "#,
         );
@@ -811,5 +855,9 @@ end
     assert!(
         routes_rb.contains(r#""health_proc" => ["GET", "/health_proc(.:format)", "", ""]"#),
         "expected empty controller/action for endpoint-refused route, got:\n{routes_rb}"
+    );
+    assert!(
+        routes_rb.contains(r#""endpoint_seg" => ["GET", "/:endpoint(.:format)", "projects", "index"]"#),
+        "expected controller/action preserved for :endpoint segment route, got:\n{routes_rb}"
     );
 }

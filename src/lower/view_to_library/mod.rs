@@ -4398,17 +4398,38 @@ fn action_template_locals_keys(
         }
     }
 
-    fn extract_format_from_expr(expr: &Expr) -> Option<String> {
-        let mut last: Option<String> = None;
+    fn extract_formats_from_expr(expr: &Expr) -> Option<Vec<String>> {
+        let mut last: Option<Vec<String>> = None;
         visit_kwarg_entries(expr, &mut |entries| {
             for (k, v) in entries {
-                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format") {
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "format" | "formats")) {
                     match &*v.node {
                         ExprNode::Lit { value: Literal::Sym { value } } => {
-                            last = Some(value.as_str().to_string());
+                            last = Some(vec![value.as_str().to_string()]);
                         }
                         ExprNode::Lit { value: Literal::Str { value } } => {
-                            last = Some(value.clone());
+                            last = Some(vec![value.clone()]);
+                        }
+                        ExprNode::Array { elements, .. } if !elements.is_empty() => {
+                            let mut fmts = Vec::with_capacity(elements.len());
+                            let mut all_lit = true;
+                            for el in elements {
+                                match &*el.node {
+                                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                                        fmts.push(value.as_str().to_string());
+                                    }
+                                    ExprNode::Lit { value: Literal::Str { value } } => {
+                                        fmts.push(value.clone());
+                                    }
+                                    _ => {
+                                        all_lit = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_lit {
+                                last = Some(fmts);
+                            }
                         }
                         _ => {}
                     }
@@ -4416,6 +4437,58 @@ fn action_template_locals_keys(
             }
         });
         last
+    }
+
+    fn resolve_targets_for_formats(
+        target: &str,
+        formats_opt: Option<&[String]>,
+        fallback_format: Option<&str>,
+        own_module: Option<&str>,
+        inheritor_modules: &[String],
+        allow_root_fallback: bool,
+        existing_views: &crate::det::HashSet<(String, String)>,
+    ) -> Vec<(String, String)> {
+        if let Some(fmts) = formats_opt {
+            if fmts.len() == 1 {
+                return resolve_targets(
+                    target,
+                    Some(fmts[0].as_str()),
+                    own_module,
+                    inheritor_modules,
+                    allow_root_fallback,
+                    existing_views,
+                );
+            }
+            for fmt in fmts {
+                let candidates = resolve_targets(
+                    target,
+                    Some(fmt.as_str()),
+                    own_module,
+                    inheritor_modules,
+                    allow_root_fallback,
+                    existing_views,
+                );
+                if candidates.iter().any(|k| existing_views.contains(k)) {
+                    return candidates;
+                }
+            }
+            return resolve_targets(
+                target,
+                fmts.first().map(String::as_str),
+                own_module,
+                inheritor_modules,
+                allow_root_fallback,
+                existing_views,
+            );
+        }
+        resolve_targets(
+            target,
+            fallback_format,
+            own_module,
+            inheritor_modules,
+            allow_root_fallback,
+            existing_views,
+        )
     }
 
     fn resolve_targets(
@@ -4625,24 +4698,24 @@ fn action_template_locals_keys(
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty()
             {
-                let mut trailing_format: Option<String> = None;
+                let mut trailing_formats: Option<Vec<String>> = None;
                 for a in &args[1..] {
-                    if let Some(f) = extract_format_from_expr(a) {
-                        trailing_format = Some(f);
+                    if let Some(f) = extract_formats_from_expr(a) {
+                        trailing_formats = Some(f);
                     }
                 }
                 match &*args[0].node {
                     ExprNode::Lit { value: Literal::Sym { value } } => {
                         let target = value.as_str();
-                        let fmt = trailing_format.as_deref().or(active_format);
                         let mut keys = Vec::new();
                         for a in &args[1..] {
                             keys.extend(extract_locals_from_expr(a));
                         }
                         if !keys.is_empty() {
-                            for key in resolve_targets(
+                            for key in resolve_targets_for_formats(
                                 target,
-                                fmt,
+                                trailing_formats.as_deref(),
+                                active_format,
                                 own_module,
                                 inheritor_modules,
                                 false,
@@ -4654,15 +4727,16 @@ fn action_template_locals_keys(
                     }
                     ExprNode::Lit { value: Literal::Str { value } } => {
                         // `mark_render_format` does not tag String targets with
-                        // negotiated formats — only explicit `format:` applies.
+                        // negotiated formats — only explicit `format:` / `formats:` applies.
                         let mut keys = Vec::new();
                         for a in &args[1..] {
                             keys.extend(extract_locals_from_expr(a));
                         }
                         if !keys.is_empty() {
-                            for key in resolve_targets(
+                            for key in resolve_targets_for_formats(
                                 value,
-                                trailing_format.as_deref(),
+                                trailing_formats.as_deref(),
+                                None,
                                 own_module,
                                 inheritor_modules,
                                 true,
@@ -4675,9 +4749,8 @@ fn action_template_locals_keys(
                     _ => {
                         let (target, has_partial) = extract_render_target_from_expr(&args[0]);
                         if !has_partial {
-                            let fmt_owned = trailing_format
-                                .or_else(|| extract_format_from_expr(&args[0]));
-                            let fmt = fmt_owned.as_deref().or(active_format);
+                            let fmts_owned = trailing_formats
+                                .or_else(|| extract_formats_from_expr(&args[0]));
                             let mut keys = extract_locals_from_expr(&args[0]);
                             for a in &args[1..] {
                                 keys.extend(extract_locals_from_expr(a));
@@ -4685,9 +4758,10 @@ fn action_template_locals_keys(
                             if !keys.is_empty()
                                 && let Some(t) = target.as_deref()
                             {
-                                for key in resolve_targets(
+                                for key in resolve_targets_for_formats(
                                     t,
-                                    fmt,
+                                    fmts_owned.as_deref(),
+                                    active_format,
                                     own_module,
                                     inheritor_modules,
                                     false,

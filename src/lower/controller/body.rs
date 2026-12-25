@@ -2191,20 +2191,14 @@ fn normalize_explicit_render_format(args: &[Expr]) -> (Vec<Expr>, bool, bool) {
                             let extracted = match &*v.node {
                                 ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
                                 ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
-                                ExprNode::Array { elements, .. } => {
-                                    if elements.iter().all(|el| {
-                                        matches!(
-                                            &*el.node,
-                                            ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }
-                                        )
-                                    }) {
-                                        elements.first().and_then(|first| match &*first.node {
-                                            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
-                                            ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
-                                            _ => None,
-                                        })
-                                    } else {
-                                        None
+                                // Only collapse single-element `formats: [:fmt]` into `format: :fmt`;
+                                // multi-element fallback lists (`formats: [:js, :html]`) must remain
+                                // intact so template lookup can select the first available template.
+                                ExprNode::Array { elements, .. } if elements.len() == 1 => {
+                                    match &*elements[0].node {
+                                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                                        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                                        _ => None,
                                     }
                                 }
                                 _ => None,

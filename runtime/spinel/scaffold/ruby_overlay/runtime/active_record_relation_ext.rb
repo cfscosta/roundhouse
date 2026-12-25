@@ -2181,16 +2181,16 @@ module ActiveRecord
       # under enabled foreign keys without disabling cascades across migrations.
       if foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
         table_str = table.to_s
-        rebuild_sqlite_table_for_constraint(table_str) do |ddl, tmp_table|
+        rebuild_sqlite_table_for_constraint(table_str, preserve_views: true) do |ddl, tmp_table, resolved_table|
           hdr = ddl.match(/\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)\s*\(/i)
           open_idx = hdr ? (hdr.end(0) - 1) : ddl.index("(")
           close_idx = open_idx && matching_paren_index(ddl, open_idx)
-          raise ArgumentError, "Cannot parse CREATE TABLE SQL for #{table_str}" if close_idx.nil?
-          ref_target = fk_to_table.casecmp?(table_str) ? tmp_table : fk_to_table
+          raise ArgumentError, "Cannot parse CREATE TABLE SQL for #{resolved_table}" if close_idx.nil?
+          ref_target = fk_to_table.downcase(:ascii) == resolved_table.downcase(:ascii) ? tmp_table : fk_to_table
           rebuild_fk = +" REFERENCES #{quote_table_name(ref_target)} (#{quote_column_name(fk_pk)})"
           rebuild_fk << " ON DELETE #{fk_on_delete}" if fk_on_delete
           rebuild_fk << " ON UPDATE #{fk_on_update}" if fk_on_update
-          "#{ddl[0...close_idx]}, #{col_def}#{rebuild_fk}#{ddl[close_idx..]}"
+          insert_column_before_table_constraints(ddl, open_idx, close_idx, "#{col_def}#{rebuild_fk}")
         end
       else
         execute("ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{col_def}#{fk_sql}")
@@ -2211,6 +2211,53 @@ module ActiveRecord
     alias_method :add_belongs_to, :add_reference
 
     private
+
+    def insert_column_before_table_constraints(ddl, open_idx, close_idx, col_sql)
+      item_starts = [open_idx + 1]
+      depth = 0
+      in_quote = nil
+      i = open_idx + 1
+      while i < close_idx
+        ch = ddl[i]
+        if in_quote
+          if in_quote == "]"
+            in_quote = nil if ch == "]"
+          elsif ch == in_quote
+            if ddl[i + 1] == in_quote
+              i += 1
+            else
+              in_quote = nil
+            end
+          end
+        elsif ch == "-" && ddl[i + 1] == "-"
+          nl = ddl.index("\n", i + 2)
+          i = nl ? nl : close_idx
+        elsif ch == "/" && ddl[i + 1] == "*"
+          ce = ddl.index("*/", i + 2)
+          i = ce ? (ce + 1) : close_idx
+        elsif ch == "'" || ch == '"' || ch == "`"
+          in_quote = ch
+        elsif ch == "["
+          in_quote = "]"
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+        elsif ch == "," && depth == 0
+          item_starts << (i + 1)
+        end
+        i += 1
+      end
+      constraint_pos = item_starts.find do |pos|
+        slice = ddl[pos...close_idx].lstrip
+        slice.match?(/\A(?:CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|CHECK\b|FOREIGN\s+KEY\b)/i)
+      end
+      if constraint_pos
+        "#{ddl[0...constraint_pos]} #{col_sql},#{ddl[constraint_pos..]}"
+      else
+        "#{ddl[0...close_idx]}, #{col_sql}#{ddl[close_idx..]}"
+      end
+    end
 
     def fk_action_sql(action)
       return nil if action.nil?
