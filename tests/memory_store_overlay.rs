@@ -241,6 +241,25 @@ begin
   raise "cap entry dropped" unless cache.read_str("lock/cap") == "1"
   raise "cap reacquired" unless cache.write("lock/cap", "2", unless_exist: true) == false
   cache.clear
+  cache.write("live/text", "t")
+  cache.write("live/count", 1)
+  ActiveSupport::Cache::NullStore.new.delete_matched(/live/)
+  raise "null store" unless [cache.read("live/text"), cache.read("live/count")] == ["t", 1]
+  cache.write("versioned", 1, version: 1, unless_exist: true)
+  raise "versioned" unless cache.read("versioned").nil?
+  wide = [0]
+  25.times { wide = [wide, wide] }
+  deep = {}
+  25.times { inner = Hash.new(deep); inner[:child] = deep; deep = inner }
+  round = []
+  round << round
+  [wide, deep, round].each { |value| raise "kept" unless cache.write("shared", value) && cache.read("shared").nil? }
+  cache.write("count", "0")
+  8.times.map { Thread.new { 200.times { cache.increment("count") } } }.each(&:join)
+  raise "count #{cache.read("count")}" unless cache.read("count") == 1600
+  won = 8.times.map { |i| Thread.new { cache.write("won", i.even? ? "s" : i, unless_exist: true) } }.map(&:value)
+  raise "won #{won}" unless won.count(true) == 1
+  cache.clear
   full.each { |k| cache.write_str(k, "v", 0) }
   cache.write_str("lock/cap", "w", 0)
   raise "cap write dropped" unless cache.read_str("lock/cap") == "w"

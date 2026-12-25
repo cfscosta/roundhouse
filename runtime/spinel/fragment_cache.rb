@@ -182,11 +182,12 @@ module Rails
         end
         unless_exist = !!opts[:unless_exist]
       end
-      return !exist?(k) if unless_exist && ttl_present && ttl <= 0.0
+      # Not kept with a `version:`, which has no place here: a read of another version would answer it.
+      versioned = opts.is_a?(Hash) && !opts[:version].nil?
+      return !exist?(k) if unless_exist && (versioned || (ttl_present && ttl <= 0.0))
       return write_value(k, value, ttl, unless_exist) if unless_exist && !value.is_a?(String)
       return write_if_absent_str(k, value, ttl) if unless_exist
-      # Not kept with a `version:`, which has no place here: a read of another version would answer it.
-      if (ttl_present && ttl <= 0.0) || (opts.is_a?(Hash) && !opts[:version].nil?)
+      if versioned || (ttl_present && ttl <= 0.0)
         delete(k)
       elsif value.is_a?(String)
         write_str(k, value, ttl)
@@ -232,7 +233,10 @@ module Rails
       left[0] = left[0] - 1
       return false if left[0] < 0 || depth > 100
       return value.all? { |item| storable?(item, left, depth + 1) } if value.is_a?(Array)
-      return value.all? { |name, item| storable?(name, left, depth + 1) && storable?(item, left, depth + 1) } if value.is_a?(Hash)
+      if value.is_a?(Hash)
+        return false unless storable?(value.default, left, depth + 1)
+        return value.all? { |name, item| storable?(name, left, depth + 1) && storable?(item, left, depth + 1) }
+      end
       value.nil? || value == true || value == false || value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer) || value.is_a?(Float)
     end
 
@@ -259,27 +263,8 @@ module Rails
       nil
     end
 
-    # A String's count goes on as an Integer, which is what Rails reads back after.
     def increment(key, amount = 1, expires_in: 0)
-      k = ActiveSupport::Cache.expanded_key(key)
-      s = shard_of(k)
-      count = 0
-      SHARD_LOCKS[s].synchronize do
-        if live_text_locked?(s, k)
-          due = SHARD_EXPIRES[s][k]
-          text = SHARD_ENTRIES[s][k].to_s
-          left = due == 0.0 ? 0.0 : due - Time.now.to_f
-          if left > 0.0
-            VALUES.write(k, text.to_i, { expires_in: left })
-          elsif due == 0.0
-            VALUES.write(k, text.to_i)
-          end
-        end
-        SHARD_ENTRIES[s].delete(k)
-        SHARD_EXPIRES[s].delete(k)
-        count = VALUES.increment_str(k, amount, expires_in.to_i)
-      end
-      count
+      increment_str(ActiveSupport::Cache.expanded_key(key), amount, expires_in.to_i)
     end
 
     def decrement(key, amount = 1, expires_in: 0)
@@ -303,35 +288,27 @@ module Rails
       out
     end
 
-    # The sharded twin of the shared `increment_str`: read-modify-write
-    # under the shard's lock, so two workers counting the same key do
-    # not both see the same old value. The expiry is kept from the
-    # first write in the window, as the shared version's note says.
+    # A String's count goes on as an Integer, which is what Rails reads back after.
     def increment_str(key, amount, ttl)
       k = key.to_s
       s = shard_of(k)
-      entries = SHARD_ENTRIES[s]
-      expires = SHARD_EXPIRES[s]
-      ttl_f = ttl.to_f
-      n = 0
+      count = 0
       SHARD_LOCKS[s].synchronize do
-        hit = entries[k]
-        due = expires[k]
-        now = Time.now.to_f
-        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
-          n = amount
-          if entries.size >= SHARD_MAX && !entries.key?(k)
-            entries.clear
-            expires.clear
+        if live_text_locked?(s, k)
+          due = SHARD_EXPIRES[s][k]
+          text = SHARD_ENTRIES[s][k].to_s
+          left = due == 0.0 ? 0.0 : due - Time.now.to_f
+          if left > 0.0
+            VALUES.write(k, text.to_i, { expires_in: left })
+          elsif due == 0.0
+            VALUES.write(k, text.to_i)
           end
-          entries[k] = amount.to_s
-          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
-        else
-          n = hit.to_i + amount
-          entries[k] = n.to_s
         end
+        SHARD_ENTRIES[s].delete(k)
+        SHARD_EXPIRES[s].delete(k)
+        count = VALUES.increment_str(k, amount, ttl)
       end
-      n
+      count
     end
 
     def forget(k)
