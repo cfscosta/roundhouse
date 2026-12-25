@@ -848,3 +848,51 @@ if "<p>top admin 1</p>" not in body:
     raise AssertionError(body)
 "#);
 }
+
+/// #2675: a write is committed as it runs, so the next server process reads it, and explicit transactions still roll back.
+#[test]
+#[ignore]
+fn writes_survive_the_process() {
+    let (emitted, errors) = emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    run_probe(&emitted, r#"import os, sqlite3, subprocess, sys
+
+PATH = "storage/probe.sqlite3"
+CHILD = """
+import asyncio, sys
+from app import db
+from app.schema_sql import CREATE_TABLES
+from app.v2 import dispatch
+from app.v2.models import Article
+
+db.open_production_db(sys.argv[1], CREATE_TABLES)
+if sys.argv[2] == "write":
+    made = dispatch.handle("POST", "/articles", params={"article[title]": "kept", "article[body]": "a body long enough"})
+    assert made.status in (302, 303), made.status
+    db.Db.exec("BEGIN")
+    Article.create_bang({"title": "rolled back", "body": "a body long enough"})
+    db.Db.exec("ROLLBACK")
+    db.Db.exec("BEGIN")
+    Article.create_bang({"title": "outer", "body": "a body long enough"})
+    db.Db.exec("SAVEPOINT inner_one")
+    Article.create_bang({"title": "inner", "body": "a body long enough"})
+    db.Db.exec("ROLLBACK TO SAVEPOINT inner_one")
+    db.Db.exec("RELEASE SAVEPOINT inner_one")
+    db.Db.exec("COMMIT")
+    assert not db.conn().in_transaction
+print([a.title for a in Article.all()])
+"""
+
+def child(mode):
+    out = subprocess.run([sys.executable, "-c", CHILD, PATH, mode], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise AssertionError(out.stderr)
+    return out.stdout.strip()
+
+os.makedirs("storage", exist_ok=True)
+got = [child("write"), child("read"), [r[0] for r in sqlite3.connect(PATH).execute("SELECT title FROM articles ORDER BY id")]]
+want = ["['kept', 'outer']", "['kept', 'outer']", ["kept", "outer"]]
+if got != want:
+    raise AssertionError(f"{got!r}")
+"#);
+}
