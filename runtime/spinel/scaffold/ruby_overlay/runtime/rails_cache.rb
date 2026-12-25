@@ -75,10 +75,13 @@ module Rails
 
     # Wrapper for acyclic plain mutable Ruby graphs (Array/Hash/String/SafeString/
     # Time/Date/Data/Struct/primitives) duplicated directly without Marshal overhead.
+    # `immutable_nodes` records maximal deeply-immutable container subtrees discovered
+    # on write so reads return those subtrees zero-copy without re-traversing them.
     class CopyBox
-      attr_reader :value
-      def initialize(value)
+      attr_reader :value, :immutable_nodes
+      def initialize(value, immutable_nodes = nil)
         @value = value
+        @immutable_nodes = immutable_nodes
       end
     end
 
@@ -340,13 +343,12 @@ module Rails
 
     private
 
-    # Same tail-byte mix as Spinel's `Rails::Cache#shard_of`: fragment
-    # keys share a long `views/…` prefix and differ in the id/timestamp
-    # at the end; hashing the head would pin a whole room on one shard.
+    # Hash all key bytes via Ruby's native `String#hash` so structured keys with
+    # shared prefixes AND shared suffixes (e.g. trailing `/` or common timestamps)
+    # distribute uniformly across all 32 shards instead of piling onto one shard
+    # and tripping its per-shard byte budget.
     def shard_of(k)
-      n = k.bytesize
-      return 0 if n == 0
-      ((k.getbyte(n - 1) * 31) + k.getbyte(n / 2)) % SHARD_COUNT
+      k.hash & (SHARD_COUNT - 1)
     end
 
     # Unlocked path already saw expiry. Re-check under the shard lock so
@@ -365,7 +367,7 @@ module Rails
       encoded
     end
 
-    FAST_PATH_MAX_NODES = 20_000
+    FAST_PATH_MAX_NODES = 250_000
 
     # Entry = [encoded_value, expires_at_or_nil, estimated_bytes].
     # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
@@ -383,9 +385,14 @@ module Rails
         copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
         return copy.freeze
       end
-      return ImmutableBox.new(value) if deeply_immutable?(value, 0, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
-      if plain_copyable?(value, 0, {}.compare_by_identity, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
-        return CopyBox.new(deep_copy_plain(value, {}.compare_by_identity))
+      states = {}.compare_by_identity
+      cls_cache = {}.compare_by_identity
+      state = classify_plain_graph(value, 0, {}.compare_by_identity, states, [FAST_PATH_MAX_NODES], cls_cache)
+      return ImmutableBox.new(value) if state == 2
+      if state == 1
+        used_imm = {}.compare_by_identity
+        copied = deep_copy_plain(value, {}.compare_by_identity, states, used_imm)
+        return CopyBox.new(copied, used_imm.empty? ? nil : used_imm)
       end
       [Marshal.dump(value)]
     end
@@ -394,7 +401,7 @@ module Rails
       if encoded.is_a?(ImmutableBox)
         encoded.value
       elsif encoded.is_a?(CopyBox)
-        deep_copy_plain(encoded.value, {}.compare_by_identity)
+        deep_copy_plain(encoded.value, {}.compare_by_identity, encoded.immutable_nodes)
       elsif encoded.is_a?(Array)
         Marshal.load(encoded[0])
       else
@@ -487,192 +494,186 @@ module Rails
         val.singleton_methods(false).empty?
     end
 
-    def plain_data?(val)
+    def plain_data?(val, cls_cache = nil)
       return false unless defined?(::Data) && val.is_a?(::Data)
-      cls = val.class
-      return false if cls.equal?(::Data) || cls.name.nil?
       return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
-      return false if cls.method_defined?(:marshal_dump) || cls.private_method_defined?(:marshal_dump) ||
-                      cls.method_defined?(:_dump) || cls.private_method_defined?(:_dump)
-      cls.method(:new).source_location.nil? &&
-        cls.instance_method(:initialize).owner == ::Data &&
-        cls.instance_method(:deconstruct).owner == ::Data
+      cls = val.class
+      if cls_cache && cls_cache.key?(cls)
+        return cls_cache[cls]
+      end
+      ok = !cls.equal?(::Data) && !cls.name.nil? &&
+           !cls.method_defined?(:marshal_dump) && !cls.private_method_defined?(:marshal_dump) &&
+           !cls.method_defined?(:_dump) && !cls.private_method_defined?(:_dump) &&
+           cls.method(:new).source_location.nil? &&
+           cls.instance_method(:initialize).owner == ::Data &&
+           cls.instance_method(:deconstruct).owner == ::Data
+      cls_cache[cls] = ok if cls_cache
+      ok
     end
 
-    def plain_struct?(val)
+    def plain_struct?(val, cls_cache = nil)
       return false unless val.is_a?(::Struct)
-      cls = val.class
-      return false if cls.equal?(::Struct) || cls.name.nil?
       return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
-      return false if cls.method_defined?(:marshal_dump) || cls.private_method_defined?(:marshal_dump) ||
-                      cls.method_defined?(:_dump) || cls.private_method_defined?(:_dump)
-      init_copy_owner = cls.instance_method(:initialize_copy).owner
-      cls.instance_method(:dup).owner == ::Kernel &&
-        (init_copy_owner == ::Struct || init_copy_owner == ::Kernel) &&
-        cls.instance_method(:[]).owner == ::Struct &&
-        cls.instance_method(:[]=).owner == ::Struct &&
-        cls.instance_method(:size).owner == ::Struct
+      cls = val.class
+      if cls_cache && cls_cache.key?(cls)
+        return cls_cache[cls]
+      end
+      ok = if cls.equal?(::Struct) || cls.name.nil? ||
+              cls.method_defined?(:marshal_dump) || cls.private_method_defined?(:marshal_dump) ||
+              cls.method_defined?(:_dump) || cls.private_method_defined?(:_dump)
+        false
+      else
+        init_copy_owner = cls.instance_method(:initialize_copy).owner
+        cls.instance_method(:dup).owner == ::Kernel &&
+          (init_copy_owner == ::Struct || init_copy_owner == ::Kernel) &&
+          cls.instance_method(:[]).owner == ::Struct &&
+          cls.instance_method(:[]=).owner == ::Struct &&
+          cls.instance_method(:size).owner == ::Struct
+      end
+      cls_cache[cls] = ok if cls_cache
+      ok
     end
 
-    def deeply_immutable?(val, depth, seen, budget)
-      return true if val.nil? || val.equal?(true) || val.equal?(false) ||
-                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      return true if seen.key?(val)
-      return false if depth >= FAST_PATH_MAX_DEPTH
-      return false unless val.frozen?
-      budget[0] -= 1
-      return false if budget[0] < 0
+    # Single-pass graph classifier:
+    # - 2: deeply immutable plain graph (returned zero-copy via ImmutableBox or
+    #      skipped inside CopyBox reads)
+    # - 1: acyclic plain graph containing at least one mutable node (CopyBox)
+    # - 0: cyclic, custom/ivar-bearing, too deep, or over node budget (Marshal)
+    def classify_plain_graph(val, depth, visiting, states, budget, cls_cache = nil)
+      return 2 if val.nil? || val.equal?(true) || val.equal?(false) ||
+                  val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
       if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
-        return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
-        seen[val] = true
-        return true
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        return 0 unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+        return val.frozen? ? 2 : 1
       end
       if plain_safe_string?(val)
-        seen[val] = true
-        return true
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        return val.frozen? ? 2 : 1
       end
       if val.instance_of?(Time)
-        return false unless plain_time?(val)
-        seen[val] = true
-        return true
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        return plain_time?(val) ? (val.frozen? ? 2 : 1) : 0
       end
-      if val.instance_of?(Array)
-        return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
-        seen[val] = true
-        i = 0
-        n = val.length
-        while i < n
-          return false unless deeply_immutable?(val[i], depth + 1, seen, budget)
-          i += 1
-        end
-        return true
-      end
-      if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil? ||
-                        !val.instance_variables.empty? || !val.singleton_methods(false).empty?
-        seen[val] = true
-        return false unless deeply_immutable?(val.default, depth + 1, seen, budget)
-        val.each do |k, v|
-          return false unless deeply_immutable?(k, depth + 1, seen, budget) && deeply_immutable?(v, depth + 1, seen, budget)
-        end
-        return true
-      end
-      if plain_data?(val)
-        seen[val] = true
-        vals = val.deconstruct
-        i = 0
-        n = vals.length
-        while i < n
-          return false unless deeply_immutable?(vals[i], depth + 1, seen, budget)
-          i += 1
-        end
-        return true
-      end
-      if plain_struct?(val)
-        seen[val] = true
-        i = 0
-        n = val.size
-        while i < n
-          return false unless deeply_immutable?(val[i], depth + 1, seen, budget)
-          i += 1
-        end
-        return true
-      end
-      false
-    end
-
-    def plain_copyable?(val, depth, visiting, verified, budget)
-      return true if val.nil? || val.equal?(true) || val.equal?(false) ||
-                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
-        return val.instance_variables.empty? && val.singleton_methods(false).empty?
-      end
-      if plain_safe_string?(val)
-        return true
-      end
-      if val.instance_of?(Time)
-        return plain_time?(val)
-      end
-      return false if depth >= FAST_PATH_MAX_DEPTH
-      return false if visiting.key?(val)
-      return true if verified.key?(val)
+      return 0 if depth >= FAST_PATH_MAX_DEPTH
+      return 0 if visiting.key?(val)
+      cached = states[val]
+      return cached unless cached.nil?
       budget[0] -= 1
-      return false if budget[0] < 0
+      return 0 if budget[0] < 0
       if val.instance_of?(Array)
-        return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+        return 0 unless val.instance_variables.empty? && val.singleton_methods(false).empty?
         visiting[val] = true
+        all_imm = val.frozen?
         i = 0
         n = val.length
         while i < n
-          unless plain_copyable?(val[i], depth + 1, visiting, verified, budget)
+          st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, cls_cache)
+          if st == 0
             visiting.delete(val)
-            return false
+            return 0
           end
+          all_imm = false if st != 2
           i += 1
         end
         visiting.delete(val)
-        verified[val] = true
-        return true
+        state = all_imm ? 2 : 1
+        states[val] = state
+        return state
       end
       if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil? ||
-                        !val.instance_variables.empty? || !val.singleton_methods(false).empty?
+        return 0 if val.compare_by_identity? || !val.default_proc.nil? ||
+                    !val.instance_variables.empty? || !val.singleton_methods(false).empty?
         visiting[val] = true
-        unless plain_copyable?(val.default, depth + 1, visiting, verified, budget)
+        all_imm = val.frozen?
+        st_def = classify_plain_graph(val.default, depth + 1, visiting, states, budget, cls_cache)
+        if st_def == 0
           visiting.delete(val)
-          return false
+          return 0
         end
+        all_imm = false if st_def != 2
         val.each do |k, v|
-          unless plain_copyable?(k, depth + 1, visiting, verified, budget) &&
-                 plain_copyable?(v, depth + 1, visiting, verified, budget)
+          sk = classify_plain_graph(k, depth + 1, visiting, states, budget, cls_cache)
+          if sk == 0
             visiting.delete(val)
-            return false
+            return 0
           end
+          sv = classify_plain_graph(v, depth + 1, visiting, states, budget, cls_cache)
+          if sv == 0
+            visiting.delete(val)
+            return 0
+          end
+          all_imm = false if sk != 2 || sv != 2
         end
         visiting.delete(val)
-        verified[val] = true
-        return true
+        state = all_imm ? 2 : 1
+        states[val] = state
+        return state
       end
-      if plain_data?(val)
+      if plain_data?(val, cls_cache)
         visiting[val] = true
+        all_imm = val.frozen?
         vals = val.deconstruct
         i = 0
         n = vals.length
         while i < n
-          unless plain_copyable?(vals[i], depth + 1, visiting, verified, budget)
+          st = classify_plain_graph(vals[i], depth + 1, visiting, states, budget, cls_cache)
+          if st == 0
             visiting.delete(val)
-            return false
+            return 0
           end
+          all_imm = false if st != 2
           i += 1
         end
         visiting.delete(val)
-        verified[val] = true
-        return true
+        state = all_imm ? 2 : 1
+        states[val] = state
+        return state
       end
-      if plain_struct?(val)
+      if plain_struct?(val, cls_cache)
         visiting[val] = true
+        all_imm = val.frozen?
         i = 0
         n = val.size
         while i < n
-          unless plain_copyable?(val[i], depth + 1, visiting, verified, budget)
+          st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, cls_cache)
+          if st == 0
             visiting.delete(val)
-            return false
+            return 0
           end
+          all_imm = false if st != 2
           i += 1
         end
         visiting.delete(val)
-        verified[val] = true
-        return true
+        state = all_imm ? 2 : 1
+        states[val] = state
+        return state
       end
-      false
+      0
     end
 
-    def deep_copy_plain(val, memo)
+    def deep_copy_plain(val, memo, immutable_nodes = nil, collect_imm = nil)
       return val if val.nil? || val.equal?(true) || val.equal?(false) ||
                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+      if immutable_nodes && immutable_nodes[val] == 2
+        collect_imm[val] = 2 if collect_imm
+        return val
+      end
       return memo[val] if memo.key?(val)
+      if val.instance_of?(Time)
+        copy = val.frozen? ? val : val.dup
+        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES)
+          rz = ActiveSupport::RH_TIME_ZONES[val]
+          ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+        end
+        memo[val] = copy
+        return copy
+      end
       if val.instance_of?(String) || (defined?(::SafeString) && val.instance_of?(::SafeString)) ||
-         val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+         (defined?(Date) && val.instance_of?(Date))
         copy = val.frozen? ? val : val.dup
         memo[val] = copy
         return copy
@@ -683,15 +684,15 @@ module Rails
         i = 0
         n = val.length
         while i < n
-          out[i] = deep_copy_plain(val[i], memo)
+          out[i] = deep_copy_plain(val[i], memo, immutable_nodes, collect_imm)
           i += 1
         end
         return val.frozen? ? out.freeze : out
       end
       if val.instance_of?(Hash)
-        out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default, memo))
+        out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default, memo, immutable_nodes, collect_imm))
         memo[val] = out
-        val.each { |k, v| out[deep_copy_plain(k, memo)] = deep_copy_plain(v, memo) }
+        val.each { |k, v| out[deep_copy_plain(k, memo, immutable_nodes, collect_imm)] = deep_copy_plain(v, memo, immutable_nodes, collect_imm) }
         return val.frozen? ? out.freeze : out
       end
       if defined?(::Data) && val.is_a?(::Data)
@@ -701,7 +702,7 @@ module Rails
         changed = false
         i = 0
         while i < n
-          c = deep_copy_plain(orig[i], memo)
+          c = deep_copy_plain(orig[i], memo, immutable_nodes, collect_imm)
           changed = true unless c.equal?(orig[i])
           copied[i] = c
           i += 1
@@ -716,7 +717,7 @@ module Rails
         i = 0
         n = val.size
         while i < n
-          out[i] = deep_copy_plain(val[i], memo)
+          out[i] = deep_copy_plain(val[i], memo, immutable_nodes, collect_imm)
           i += 1
         end
         return val.frozen? ? out.freeze : out

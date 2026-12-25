@@ -103,6 +103,38 @@ begin
   store.write("frozen_struct", frozen_st)
   raise "expected zero-copy immutable Struct" unless store.read("frozen_struct").equal?(frozen_st)
 
+  # 4b. CopyBox shares deeply-immutable subtrees zero-copy while isolating mutable siblings
+  deep_sub = [FrozenPoint.new(x: 1, y: 2), FrozenPoint.new(x: 3, y: 4)].freeze
+  mixed_row = MetricRow.new(name: deep_sub, items: [+"m"])
+  store.write("mixed_imm_sub", mixed_row)
+  mixed_hit1 = store.read("mixed_imm_sub")
+  mixed_hit2 = store.read("mixed_imm_sub")
+  raise "expected deeply-immutable subtree shared zero-copy" unless mixed_hit1.name.equal?(deep_sub) && mixed_hit2.name.equal?(deep_sub)
+  mixed_hit1.items[0] << "!"
+  raise "mutable sibling leaked across CopyBox reads" unless mixed_hit2.items == ["m"]
+
+  # 4c. Large graphs (>20,000 nodes) stay on CopyBox without Marshal fallback
+  large_items = Array.new(25_000) { |idx| FrozenPoint.new(x: idx, y: idx + 1) }
+  store.write("large_data_graph", large_items)
+  large_hit = store.read("large_data_graph")
+  raise "expected large graph length 25000" unless large_hit.length == 25_000 && large_hit[24_999].x == 24_999
+
+  # 4d. Non-UTC Time with RH_TIME_ZONES preserves zone across CopyBox write/read
+  unless ActiveSupport.const_defined?(:RH_TIME_ZONES)
+    ActiveSupport.const_set(:RH_TIME_ZONES, ObjectSpace::WeakMap.new)
+  end
+  tz_time = Time.utc(2026, 6, 1, 15, 0, 0).getlocal(-10_800)
+  ActiveSupport::RH_TIME_ZONES[tz_time] = "America/Sao_Paulo".freeze
+  store.write("zoned_time", [tz_time])
+  tz_hit = store.read("zoned_time")[0]
+  raise "expected fresh Time copy" if tz_hit.equal?(tz_time)
+  raise "expected RH_TIME_ZONES preserved, got #{ActiveSupport::RH_TIME_ZONES[tz_hit].inspect}" unless ActiveSupport::RH_TIME_ZONES[tz_hit] == "America/Sao_Paulo"
+
+  # 4e. Keys with identical prefixes and suffixes spread across multiple shards
+  shard_set = {}
+  64.times { |idx| shard_set[store.send(:shard_of, "metric/v6/#{idx}/30d-29926770/#{idx * 75}//1798027527/")] = true }
+  raise "expected keys with shared prefix/suffix to spread across shards, got only #{shard_set.size}" unless shard_set.size >= 16
+
   raise "expected 0 Marshal dumps/loads for SafeString/Data/Struct fast paths, got #{marshal_dumps}/#{marshal_loads}" unless marshal_dumps == 0 && marshal_loads == 0
 
   # 5. Custom initialize Data, custom []= Struct, and singleton-method objects fall back to Marshal
