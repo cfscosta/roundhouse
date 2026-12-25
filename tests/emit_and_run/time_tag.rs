@@ -8,6 +8,7 @@
 //! rebuilt the call.
 
 use super::emit_and_run;
+use super::time_tag_text_app::{missing_text_app, missing_text_script, MISSING_TEXT, MISSING_TEXT_PAGE};
 
 /// real-blog's show page, with the article's `created_at` fixed.
 fn app(markup: &str) -> emit_and_run::Overlay {
@@ -210,4 +211,17 @@ fn an_unlowered_time_tag_in_an_unreachable_jbuilder_template_is_a_warning() {
         .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"orphan\", to: \"articles#orphan\"\n")
         .check_errors();
     assert!(errors.iter().any(|e| e.contains("time_tag not supported")), "a routed template keeps the error: {errors:?}");
+}
+
+#[test]
+fn a_time_tag_text_missing_at_render_is_the_localized_time() {
+    missing_text_app(MISSING_TEXT).run_ruby(&missing_text_script(MISSING_TEXT_PAGE)).assert_passes();
+}
+
+#[test]
+fn a_missing_time_tag_text_takes_the_locale_s_long_format() {
+    missing_text_app("<%= time_tag @article.created_at, Article.subtitle_for(\"none\") %>")
+        .write("config/locales/en.yml", "en:\n  time:\n    formats:\n      long: \"%Y/%m\"\n")
+        .run_ruby(&missing_text_script("<time datetime=\"2026-11-01T09:30:15Z\">2026/11</time>"))
+        .assert_passes();
 }

@@ -498,9 +498,10 @@ fn emit_model_classes(
     lcs.iter()
         .flat_map(|lc| {
             let out_path = class_paths::class_rb(lc.name.0.as_str());
-            library::emit_library_class_pair_with_synthesized(
+            library::emit_library_class_pair_with_models(
                 lc,
                 app,
+                lcs,
                 out_path,
                 &synthesized,
             )
@@ -1043,6 +1044,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "time_ago_in_words"
             | "distance_of_time_in_words"
             | "truncate"
+            | "truncate_safe"
             | "simple_format"
             | "dom_id"
             | "dom_class"
@@ -1059,6 +1061,7 @@ fn is_safe_view_helper_method(method: &str) -> bool {
             | "mail_to"
             | "button_to"
             | "image_tag"
+            | "favicon_link_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
             | "javascript_tag"
@@ -1082,11 +1085,13 @@ fn is_options_hash_view_helper(method: &str) -> bool {
             | "mail_to"
             | "button_to"
             | "image_tag"
+            | "favicon_link_tag"
             | "stylesheet_link_tag"
             | "javascript_include_tag"
             | "javascript_tag"
             | "simple_format"
             | "truncate"
+            | "truncate_safe"
     )
 }
 
@@ -2110,21 +2115,34 @@ fn emit_spinel_with_param_binds_inner(app: &App, param_binds: bool, cruby: bool)
             // match Ruby.
             let mut companion_block = String::new();
             if !lowered.inner_classes.is_empty() {
+                let inner_classes_scope: Option<Vec<LibraryClass>> = lowered
+                    .inner_classes
+                    .iter()
+                    .any(|c| c.name.0.as_str().contains("::"))
+                    .then(|| {
+                        let mut combined = Vec::with_capacity(app.library_classes.len() + lowered.inner_classes.len() + 1);
+                        combined.extend(app.library_classes.iter().cloned());
+                        combined.push(lc_for_emit.clone());
+                        combined.extend(lowered.inner_classes.iter().cloned());
+                        combined
+                    });
+                let classes_for_inner = inner_classes_scope.as_deref().unwrap_or(&app.library_classes);
                 for inner in &lowered.inner_classes {
                     let inner_rb_path = PathBuf::from("test")
                         .join(format!("{}_inner.rb", test_file_stem(inner.name.0.as_str())));
-                    let inner_emitted = library::emit_library_class_decl_with_synthesized(
+                    let inner_emitted = library::emit_library_class_decl_with_synthesized_in(
                         inner,
                         app,
+                        classes_for_inner,
                         inner_rb_path.clone(),
                         &fixture_siblings,
                     );
                     let stripped = strip_require_headers(&inner_emitted.content);
+                    let root_name = inner.name.0.as_str().split("::").next().unwrap_or("");
                     let keep_nested = cruby
                         && !inner.is_module
-                        && !inner.name.0.as_str().contains("::")
                         && tm_opt.is_some_and(|tm| {
-                            tm.body_classes.contains(&inner.name)
+                            tm.body_classes.iter().any(|b| b.0.as_str() == root_name)
                                 && !tm.prepends.iter().any(|(_, m, _)| m == &inner.name)
                         });
                     if keep_nested {

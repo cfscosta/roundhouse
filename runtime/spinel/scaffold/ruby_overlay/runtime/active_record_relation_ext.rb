@@ -474,6 +474,7 @@ module ActiveRecord
     # columns from joined tables return typed Ruby values (`true`/`false`, etc.)
     # rather than raw `1`/`0` integers.
     QUALIFIED_COLUMN_RE = /\A[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\z/.freeze
+    PLUCK_DECODE_PROBE = '["__rh_probe__"]'.freeze
 
     alias_method :rh_shared_pluck, :pluck
 
@@ -514,9 +515,9 @@ module ActiveRecord
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
       prior = @select_sql
-      begin
+      sql = begin
         @select_sql = projections.join(", ")
-        rows = ActiveRecord.adapter.select_rows(bound_sql)
+        bound_sql
       ensure
         @select_sql = prior
       end
@@ -527,19 +528,107 @@ module ActiveRecord
           _cruby_column_type(target_model, table_name, target_col)
         end
         row_key = unambiguous ? plain_keys[idx] : "v#{idx}"
-        [target_model, target_col, col_type, row_key]
-      end
-      if columns.length == 1
-        target_model, target_col, col_type, first_key = decoders[0]
-        return rows.map { |row| _cruby_decode_plucked_typed(target_model, target_col, col_type, row[first_key]) }
+        custom_decode = if target_model.method(:decode_plucked).owner == ActiveRecord::Base.singleton_class
+          false
+        elsif col_type == :json || col_type == :jsonb ||
+              (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
+          true
+        else
+          begin
+            !target_model.decode_plucked(target_col, PLUCK_DECODE_PROBE).equal?(PLUCK_DECODE_PROBE)
+          rescue StandardError
+            true
+          end
+        end
+        raw_pass = !custom_decode && col_type != :boolean && col_type != :datetime && col_type != :date && col_type != :decimal
+        [target_model, target_col, col_type, row_key, raw_pass]
       end
       ncols = columns.length
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_current_row)
+        stmt = (defined?(SqliteAdapter::DML_QUERY) && sql.match?(SqliteAdapter::DML_QUERY)) ?
+          Db.exec_returning(ActiveRecord::Relation.inline_sql(sql)) :
+          Db.prepare(sql)
+        begin
+          if Db.column_count(stmt) == ncols
+            types = Db.respond_to?(:_stmt_types) ? Db._stmt_types(stmt) : nil
+            is_blob = Array.new(ncols) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
+            out = []
+            if ncols == 1
+              target_model, target_col, col_type, _row_key, raw_pass = decoders[0]
+              blob0 = is_blob[0]
+              if raw_pass
+                while Db.step?(stmt)
+                  raw = Db._current_row(stmt)
+                  v = raw ? raw[0] : Db.column_value(stmt, 0)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  out << v
+                end
+              else
+                while Db.step?(stmt)
+                  raw = Db._current_row(stmt)
+                  v = raw ? raw[0] : Db.column_value(stmt, 0)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  out << _cruby_decode_plucked_typed(target_model, target_col, col_type, v)
+                end
+              end
+            elsif decoders.all? { |d| d[4] }
+              while Db.step?(stmt)
+                raw = Db._current_row(stmt)
+                values = Array.new(ncols)
+                i = 0
+                while i < ncols
+                  v = raw ? raw[i] : Db.column_value(stmt, i)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  values[i] = v
+                  i += 1
+                end
+                out << values
+              end
+            else
+              while Db.step?(stmt)
+                raw = Db._current_row(stmt)
+                values = Array.new(ncols)
+                i = 0
+                while i < ncols
+                  v = raw ? raw[i] : Db.column_value(stmt, i)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  d = decoders[i]
+                  values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
+                  i += 1
+                end
+                out << values
+              end
+            end
+            return out
+          end
+        ensure
+          Db.finalize(stmt)
+        end
+      end
+      rows = ActiveRecord.adapter.select_rows(sql)
+      if ncols == 1
+        target_model, target_col, col_type, first_key, raw_pass = decoders[0]
+        return raw_pass ? rows.map { |row| row[first_key] } : rows.map { |row| _cruby_decode_plucked_typed(target_model, target_col, col_type, row[first_key]) }
+      end
       rows.map do |row|
         values = Array.new(ncols)
         i = 0
         while i < ncols
-          target_model, target_col, col_type, row_key = decoders[i]
-          values[i] = _cruby_decode_plucked_typed(target_model, target_col, col_type, row[row_key])
+          d = decoders[i]
+          v = row[d[3]]
+          values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
           i += 1
         end
         values
@@ -649,7 +738,7 @@ module ActiveRecord
       refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(attributes || {}))
       yield created if block_given?
-      created.save!
+      save_in_list(created, true)
       created
     end
 
@@ -997,6 +1086,15 @@ module ActiveRecord
       self
     end
 
+    # A list read through its reader's proxy is given its owner here.
+    def list_owner
+      @inverse_owner || @__assoc_owner
+    end
+
+    def list_name
+      @inverse_name || @__assoc_name
+    end
+
     # Collection-proxy builders/creators with optional args, block, and `<<`.
     def build(conditions = {}, &block)
       if conditions.is_a?(Array)
@@ -1046,14 +1144,11 @@ module ActiveRecord
         return conditions.map { |c| _create_through_assoc(c, bang, &block) }
       end
       refuse_unsaved_owner
-      if @__assoc_owner && @__assoc_owner.respond_to?(:new_record?) && @__assoc_owner.new_record?
-        raise ActiveRecord::RecordNotSaved, "You cannot call create unless the parent is saved"
-      end
       rec = build(conditions, &block)
       saved = false
       rec.instance_variable_set(:@__rh_creating_through_assoc, [@__assoc_owner, @__assoc_name]) if @__assoc_owner && @__assoc_name
       begin
-        saved = bang ? (rec.save!; true) : !!rec.save
+        saved = save_in_list(rec, bang)
       ensure
         rec.remove_instance_variable(:@__rh_creating_through_assoc) if rec.instance_variable_defined?(:@__rh_creating_through_assoc)
         if saved && @__assoc_owner && @__assoc_name
@@ -1716,13 +1811,66 @@ module ActiveRecord
       def sum(*args, &block)
         return super(*args, &block) if block
         return super() if args.empty?
-        return _relation.sum(*args) if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
+        if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String) || (defined?(Arel::Nodes::Node) && args[0].is_a?(Arel::Nodes::Node)))
+          return _relation.sum(*args)
+        end
         super(*args)
+      end
+
+      def pick(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
+        _relation.pick(*cols)
+      end
+
+      def pluck(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
+        _relation.pluck(*cols)
+      end
+
+      def _in_memory_pluck_columns?(cols)
+        !cols.empty? &&
+          cols.all? { |c| c.is_a?(Symbol) || (c.is_a?(String) && /\A[a-zA-Z_]\w*\z/.match?(c)) } &&
+          any? { |r| r.respond_to?(:new_record?) && r.new_record? }
+      end
+      private :_in_memory_pluck_columns?
+
+      def excluding(*records)
+        _relation.excluding(*records)
+      end
+
+      def without(*records)
+        _relation.without(*records)
+      end
+
+      def sole
+        _relation.sole
+      end
+
+      def find_sole_by(*args, **kwargs)
+        kwargs.empty? ? _relation.find_sole_by(*args) : _relation.find_sole_by(*args, **kwargs)
+      end
+
+      def maximum(expr)
+        _relation.maximum(expr)
+      end
+
+      def minimum(expr)
+        _relation.minimum(expr)
       end
 
       def take(limit = nil)
         return self[0] if limit.nil?
         super(limit)
+      end
+
+      # `Array#first` raises for a count below zero, where Rails' `first` answers none.
+      def first(limit = nil)
+        return self[0] if limit.nil?
+        super(limit < 0 ? 0 : limit)
       end
 
       def as_json(options = nil)
@@ -1977,6 +2125,13 @@ module ActiveRecord
         return nil if refl.nil?
         refl._target_class_name = _association_class_name(name)
         refl
+      end
+
+      def reflect_on_all_associations(macro = nil)
+        all = _association_names.map { |name| reflect_on_association(name) }.compact
+        return all if macro.nil?
+        want = macro.to_sym
+        all.select { |r| r.macro == want }
       end
     end
   end

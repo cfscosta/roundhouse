@@ -68,6 +68,36 @@ const MODEL: &str = r##"
     [rows.to_a.minimum(:title), rows.to_a.in_order_of(:title, %w[c a]).map(&:title), rows.to_a.second_to_last.title]
   end
 
+  def self.core_ext_sentence_copy
+    names = ["one"]
+    names.to_sentence << "!"
+    names
+  end
+
+  def self.core_ext_cache_keys
+    [[:a, 1..3], [Set.new([:x, "y"]), 7], [["b", 2], nil]].map { |key| ActiveSupport::Cache.expand_cache_key(key) }
+  end
+
+  def self.core_ext_filtered
+    given = { "token" => "t", "id" => 2, "user" => { "name" => "n", "token" => "u" } }.with_indifferent_access
+    filtered = ActiveSupport::ParameterFilter.new([:token]).filter(given)
+    [filtered[:token], filtered[:id], filtered["id"], filtered[:user][:name], filtered[:user][:token], given[:token]]
+  end
+
+  def self.core_ext_string_options
+    name = "Capital"
+    [
+      name.camelize(:lower), "HTMLTidy".camelize(:lower), "admin/post_item".camelcase(:lower), "a_b".camelize(:upper),
+      "employee id".humanize, "employee_id".humanize, "author id".titleize,
+      name.foreign_key(false), "Admin::Post".foreign_key(true), "foo bar baz".remove(" bar", "z"), "a b\tc\nd-".remove(" ", "-"),
+    ]
+  end
+
+  def self.core_ext_range_in_range
+    range = 3..5
+    [(1..10).include?(range), (1..10) === range, (1..4).include?(range), (1..10).include?(4), (1..10) === 11]
+  end
+
   def self.core_ext_from(source)
     from(source).count
   end
@@ -97,6 +127,15 @@ got = Article.core_ext_edges
 raise got.inspect unless got == [[[1], [3]], [2, 3, 9], [:b, :a], 7, [1, 2, 3, nil], ["a"]]
 got = Article.core_ext_records
 raise got.inspect unless got == ["a", ["c", "a"], "b"]
+raise Article.core_ext_sentence_copy.inspect unless Article.core_ext_sentence_copy == ["one"]
+got = Article.core_ext_cache_keys
+raise got.inspect unless got == ["a/1/2/3", "x/y/7", "b/2/"]
+got = Article.core_ext_filtered
+raise got.inspect unless got == ["[FILTERED]", 2, 2, "n", "[FILTERED]", "t"]
+got = Article.core_ext_string_options
+raise got.inspect unless got == ["capital", "hTMLTidy", "admin::PostItem", "AB", "Employee id", "Employee", "Author Id", "capitalid", "post_id", "foo ba", "ab\tc\nd"]
+got = Article.core_ext_range_in_range
+raise got.inspect unless got == [true, true, false, true, false]
 raise "from" unless Article.core_ext_from("articles") == 3
 puts "core ext calls passed"
 "##;

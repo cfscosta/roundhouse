@@ -47,3 +47,19 @@ fn a_payloads_arguments_deserialize_on_spinel() {
     run.assert_passes();
     assert!(run.stdout.contains("arguments deserialize passed"), "{}", run.stdout);
 }
+
+#[test]
+fn cruby_job_arguments_preserve_keyword_hashes_across_json() {
+    emit_and_run::real_blog().run_ruby(r#"
+plain = {count: 2}
+keywords = Hash.ruby2_keywords_hash(plain)
+payload = ActiveJob::Arguments.serialize([plain, keywords])
+raise payload.inspect unless payload[0]["_aj_symbol_keys"] == ["count"]
+raise payload.inspect unless payload[1]["_aj_ruby2_keywords"] == ["count"]
+args = ActiveJob::Arguments.deserialize(JSON.parse(JSON.generate(payload)))
+raise if Hash.ruby2_keywords_hash?(args[0])
+raise unless Hash.ruby2_keywords_hash?(args[1])
+consume = ->(count:) { count }
+raise unless consume.call(*args.drop(1)) == 2
+"#).assert_passes();
+}

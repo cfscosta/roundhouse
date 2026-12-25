@@ -1,5 +1,7 @@
 # frozen_string_literal: true
+require "digest"
 require "json"
+require "securerandom"
 # CRuby overlay session codec (`from_cookie` / `to_cookie`). CSRF
 # minting lives in `runtime/ruby/action_controller/authenticity_token.rb`.
 #
@@ -8,6 +10,76 @@ require "json"
 # for callers that want a flat, deterministic text of a session.
 module ActionDispatch
   class Session
+    # Rails' `ActionDispatch::Session::SessionId` (`Rack::Session::SessionId`):
+    # identifies a browser session independently of its stored hash entries and
+    # rotates whenever `reset_session` / `clear` / `destroy` runs.
+    class SessionId
+      attr_reader :public_id
+
+      def initialize(public_id = SecureRandom.hex(16))
+        @public_id = public_id.to_s
+      end
+
+      def private_id
+        "2::#{Digest::SHA256.hexdigest(@public_id)}"
+      end
+
+      def to_s
+        @public_id
+      end
+
+      def empty?
+        @public_id.empty?
+      end
+
+      def ==(other)
+        case other
+        when SessionId
+          @public_id == other.public_id
+        when String
+          @public_id == other
+        else
+          false
+        end
+      end
+      alias_method :eql?, :==
+
+      def hash
+        @public_id.hash
+      end
+
+      def inspect
+        "#<ActionDispatch::Session::SessionId #{@public_id.inspect}>"
+      end
+    end
+
+    module SessionIdMethods
+      def id
+        stored = self["session_id"]
+        if stored.is_a?(String) && !stored.empty?
+          @_session_id = SessionId.new(stored) if @_session_id.nil? || @_session_id.public_id != stored
+        elsif @_session_id.nil?
+          @_session_id = SessionId.new
+        end
+        @_session_id
+      end
+
+      def _rh_set_session_id(sid)
+        @_session_id = sid.is_a?(SessionId) ? sid : SessionId.new(sid)
+      end
+
+      def clear
+        res = super
+        @_session_id = SessionId.new
+        res
+      end
+
+      def destroy
+        clear
+      end
+    end
+    prepend SessionIdMethods
+
     # Decode a `_session` cookie value into a Session. Tolerates a
     # missing/garbled cookie by starting empty — the benchmark never
     # sends one on first contact, and a stale cookie shape after a
@@ -54,6 +126,33 @@ module ActionDispatch
       end
       val
     end
+  end
+
+  # Keep `Session#id` and `CookieStore`'s persisted `"session_id"` entry
+  # bound to the same identity across browser requests and `reset_session`.
+  if defined?(ActionDispatch::CookieStore)
+    module CookieStoreSessionIdSync
+      def restore(raw, name)
+        session = super
+        sid = session["session_id"]
+        session._rh_set_session_id(sid) if sid.is_a?(String) && !sid.empty?
+        session
+      end
+
+      def cookie_value(session, name)
+        data = session.to_hash
+        if !data.key?("session_id") || data["session_id"].to_s.empty?
+          sid = session.respond_to?(:id) ? session.id.public_id : ActionDispatch::CookieStore.generate_sid
+          data = { "session_id" => sid }.merge(data)
+        end
+        ActionController::MessageEncryptor.encrypt(
+          Rails.application.secret_key_base,
+          ActiveSupport::JSON.encode(data),
+          "cookie." + name, "null"
+        )
+      end
+    end
+    CookieStore.singleton_class.prepend(CookieStoreSessionIdSync)
   end
 end
 

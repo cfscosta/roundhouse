@@ -995,6 +995,14 @@ impl<'a> BodyTyper<'a> {
         }
     }
 
+    pub(super) fn with_dynamically_loaded_constants(
+        self,
+        names: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.dynamically_loaded_constants.borrow_mut().extend(names);
+        self
+    }
+
     /// The classes whose parent chain reaches `of`, in `classes`' iteration order.
     pub(super) fn strict_descendants(&self, of: &ClassId) -> std::sync::Arc<[ClassId]> {
         if let Some(found) = self.strict_descendants.borrow().get(of) {
@@ -2390,11 +2398,22 @@ impl<'a> BodyTyper<'a> {
         Some(self.dispatch_on(Some(&ty), method, None, std::slice::from_ref(operand), true))
     }
 
+    pub(super) fn rebinds_block_self(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
+        matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
+            && !self.owns_operator(ty, method, class_object)
+            && !(matches!(ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
+                && self.owns_operator(ty, method, false))
+    }
+
     fn owns_operator(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
         match ty {
             Some(Ty::Union { variants }) => !variants.is_empty()
                 && variants.iter().all(|ty| self.owns_operator(Some(ty), method, class_object)),
-            Some(Ty::Class { id, .. }) => {
+            Some(class_ty @ Ty::Class { id, .. }) => {
+                // Comparable's operator, over the instance's own `<=>`.
+                if !class_object && self.comparable_owner(Some(class_ty), method) {
+                    return true;
+                }
                 let mut current = Some(id);
                 for _ in 0..32 {
                     let Some(id) = current else { break };
@@ -2547,8 +2566,9 @@ impl<'a> BodyTyper<'a> {
                         // path (`FactoryModel::Result`) just because the
                         // leaf name also exists locally — that collision
                         // is a different constant (`data_factory_constants`).
-                        let leaf = path.last();
+                        let leaf = path.last().cloned();
                         let locally_owned = leaf
+                            .as_ref()
                             .is_some_and(|n| ctx.constants.get_own(n).is_some());
                         let enclosing = match &ctx.self_ty {
                             Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
@@ -2569,6 +2589,22 @@ impl<'a> BodyTyper<'a> {
                         let value = self.typed_constants
                             .and_then(|values| values.get(declaration))
                             .cloned()
+                            .or_else(|| {
+                                // Constants declared earlier on the enclosing class or test module
+                                // (such as `Struct.new(...)` aliases lowered to inner classes) live
+                                // in `ctx.constants` own scope rather than `self.typed_constants`.
+                                if path.len() == 1
+                                    || enclosing
+                                        .zip(decl_owner)
+                                        .is_some_and(|(enc, owner)| enc == owner)
+                                {
+                                    leaf.as_ref()
+                                        .and_then(|l| ctx.constants.get_own(l).cloned())
+                                        .filter(|t| !matches!(t, Ty::Var { .. }))
+                                } else {
+                                    None
+                                }
+                            })
                             .or_else(|| runtime.as_ref().map(|ty| (**ty).clone()));
                         let id: crate::ident::ClassId = (**name).clone();
                         match value {
@@ -2737,10 +2773,14 @@ impl<'a> BodyTyper<'a> {
                 let ty = match ty {
                     Ty::Var { .. } if platform_guarded => const_resolution::platform_constant_type(written_class_id(path).0.as_str()).unwrap_or(ty),
                     Ty::Var { .. }
-                        if self
-                            .dynamically_loaded_constants
-                            .borrow()
-                            .contains(written_class_id(path).0.as_str()) =>
+                        if {
+                            let dyn_consts = self.dynamically_loaded_constants.borrow();
+                            dyn_consts.contains(written_class_id(path).0.as_str())
+                                || path
+                                    .iter()
+                                    .find(|seg| !seg.as_str().is_empty())
+                                    .is_some_and(|head| dyn_consts.contains(head.as_str()))
+                        } =>
                     {
                         Ty::Untyped
                     }
@@ -3643,11 +3683,7 @@ impl<'a> BodyTyper<'a> {
                         class_object_receiver,
                         b,
                     );
-                    if matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
-                        && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver)
-                        && !(matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
-                            && self.owns_operator(recv_ty.as_ref(), method, false))
-                    {
+                    if self.rebinds_block_self(recv_ty.as_ref(), method, class_object_receiver) {
                         if let Some(receiver) = recv.as_ref() {
                             block_ctx.self_ty = recv_ty.clone();
                             block_ctx.class_side = self.is_class_object(receiver, ctx);
@@ -4456,7 +4492,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 let site = self.translate_site(ctx, &scope, &mailer, expr.decisions);
                 if translate
-                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref()).is_some()
+                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site).is_some()
                 {
                     return Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
                 }

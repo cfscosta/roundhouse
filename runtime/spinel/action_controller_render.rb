@@ -28,6 +28,11 @@ module ActionController
       nil
     end
 
+    # The type of a render whose call names none: `type`, unless the action has set one.
+    def rendered_content_type(type)
+      @_content_type_explicit && !@_content_type.to_s.empty? ? @_content_type.to_s : type
+    end
+
     def render_keyword_options(body = nil, status: :ok, content_type: nil, location: nil, json: RENDER_UNSET, plain: RENDER_UNSET, html: RENDER_UNSET, layout: RENDER_UNSET, callback: RENDER_UNSET)
       unless layout.equal?(RENDER_UNSET) || layout == false
         raise ArgumentError, "unknown keyword: :layout"
@@ -53,7 +58,7 @@ module ActionController
           end
         else
           body_text = ActionController::JsonRender.body(json, json_render_escape)
-          content_type = "application/json; charset=utf-8" if content_type.nil?
+          content_type = rendered_content_type("application/json; charset=utf-8") if content_type.nil?
         end
       else
         unless callback.equal?(RENDER_UNSET)
@@ -61,7 +66,7 @@ module ActionController
         end
         if !plain.equal?(RENDER_UNSET)
           body_text = plain.to_s
-          content_type = "text/plain" if content_type.nil?
+          content_type = rendered_content_type("text/plain") if content_type.nil?
         elsif !html.equal?(RENDER_UNSET)
           body_text = ActionView::ViewHelpers.html_escape(html.to_s)
           content_type = "text/html" if content_type.nil?
@@ -69,6 +74,8 @@ module ActionController
           body_text = body.nil? ? "" : body
         end
       end
+      # Rails' `_set_html_content_type`, which a truthy `html:` gets whichever option is sent.
+      content_type = "text/html" if !html.equal?(RENDER_UNSET) && html
       render(body_text, status: status, content_type: content_type, location: location)
     end
 

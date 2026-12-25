@@ -19,6 +19,16 @@ module ActiveJob
     STR_REWRITTEN_BYTES = Regexp.new("[" + STR_ESCAPES.keys.map { |one| format("\\x%02x", one.ord) }.join + "]", Regexp::NOENCODING).freeze
 
     class << self
+      # Keep the VM's keyword flag for callbacks and serialized job arguments.
+      # The portable fallback remembers a bounded set of copies by identity.
+      def ruby2_keywords_hash(hash)
+        Hash.ruby2_keywords_hash(hash)
+      end
+
+      def ruby2_keywords_hash?(hash)
+        Hash.ruby2_keywords_hash?(hash)
+      end
+
       alias_method :str_walk, :str
 
       def str(value)

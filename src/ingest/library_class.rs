@@ -1059,26 +1059,93 @@ fn ingest_library_classes_impl(
 /// reports. So does one below any code the file's class bodies run after
 /// the factory: the write moves up to the factory, and that code could tell
 /// (`Sel.const_defined?(:LEVELS)`).
+pub(super) fn is_rails_root_path(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "freeze" && args.is_empty() =>
+        {
+            is_rails_root_path(recv)
+        }
+        // `Rails.root` / `Rails.root.join("config/examples")`: pure runtime
+        // Pathname construction with no user-code side effects between writes.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "root"
+                && args.is_empty()
+                && matches!(
+                    &*recv.node,
+                    ExprNode::Const { path }
+                        if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["Rails"])
+                ) =>
+        {
+            true
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "join"
+                && !args.is_empty()
+                && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Str { .. } })) =>
+        {
+            is_rails_root_path(recv)
+        }
+        _ => false,
+    }
+}
+
 fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
     let runs = |statement: &Expr| match &*statement.node {
         ExprNode::Assign { value, .. } => !data_literal(value),
         _ => !data_literal(statement),
     };
+    let file_defines_rails = classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+        c.name.0.as_str() == "Rails" || c.name.0.as_str().ends_with("::Rails")
+    });
+    let file_defines_name = |target: &str| {
+        classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+            let cname = c.name.0.as_str();
+            cname == target || cname.ends_with(&format!("::{target}"))
+        })
+    };
+    const SAFE_STDLIB_INCLUDES: &[&str] = &[
+        "Enumerable",
+        "Comparable",
+        "Kernel",
+        "Forwardable",
+        "Singleton",
+        "MonitorMixin",
+        "Observable",
+    ];
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
-            class.constants.iter().map(|(_, value)| value)
+            let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
                 .chain(&class.class_ivar_initializers)
                 .chain(&class.unknown_calls)
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+                .collect();
+            if class.includes.len() == class.include_spans.len() {
+                for (inc, span) in class.includes.iter().zip(&class.include_spans) {
+                    let raw = inc.0.as_str();
+                    let rooted = raw.starts_with("::");
+                    let name = raw.trim_start_matches("::");
+                    let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
+                        && !file_defines_name(name)
+                        && (rooted || !class.name.0.as_str().contains("::"));
+                    if !resolves_to_stdlib {
+                        spans.push(span.start);
+                    }
+                }
+            } else {
+                spans.extend(class.include_spans.iter().map(|span| span.start));
+            }
+            spans
         })
         .collect();
     for opening in openings {
         let [(_, value)] = opening.constants.as_slice() else { continue };
         let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
         let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
-        if data_literal(value)
+        let allowed_value = data_literal(value) || (!file_defines_rails && is_rails_root_path(value));
+        if allowed_value
             && value.span.start >= declaration_span.end
             && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
         {
@@ -3781,6 +3848,9 @@ impl DeclBody {
                     || (method.as_str() == "autoload" && matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } })))
                     || (matches!(method.as_str(), "private_constant" | "public_constant" | "private_class_method" | "public_class_method")
                         && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
+                    || (matches!(method.as_str(), "private" | "protected" | "public")
+                        && !args.is_empty()
+                        && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
                     // `class_attribute :filename, instance_reader: false` (active_hash's `ActiveFile::Base`): names and
                     // literal options declare accessors and read no class variable; a `default:` is read where it stands.
                     || (method.as_str() == "class_attribute"
@@ -4758,7 +4828,10 @@ fn walk_decl_body_hosted<'pr>(
                 module_function_active = false;
                 bare_visibility_marker = true;
             }
-            if visibility.names_inherited(&statement) {
+            if visibility.names_inherited(&statement)
+                || (!mode.is_class_side()
+                    && visibility::is_direct_named_visibility_marker(&statement))
+            {
                 out.unknown_calls.push(ingest_expr(&statement, file)?);
             }
             continue;
@@ -7589,8 +7662,8 @@ pub struct ModelBases {
     /// Tableless models a subclass extends on the model path (see
     /// `record_tableless`).
     tableless: crate::det::HashSet<String>,
-    /// Every `class X < Y` under `app/models`: the child, its lexical
-    /// scope, the parent as written, and whether the child writes its
+    /// Every `class X < Y` under `app/models`: the child, the modules its
+    /// parent is looked up through, the parent as written, and whether the child writes its
     /// own `initialize`.
     tableless_pairs: Vec<(String, Vec<String>, Vec<String>, bool)>,
     /// Every concrete model under `app/models`, with the table its body declares (`concrete_model_table`).
@@ -7667,11 +7740,11 @@ impl ModelBases {
                 full.join("::")
             });
             let bare = &parent_path[0];
-            for outer in superclass_enclosing(scope, nesting, class) {
+            for outer in superclass_enclosing(nesting, class) {
                 let candidate = format!("{outer}::{bare}");
-                // A concrete model too (`class Local < Base` in `module RailsSettings`), which the bases set does not hold: the
+                // A concrete or tableless model too (`class Local < Base` in `module RailsSettings`), which the bases set does not hold: the
                 // nearest class of the name, the app's or a gem's, as Ruby looks it up.
-                if own.as_deref() != Some(candidate.as_str()) && (self.contains(&candidate) || self.concrete.contains_key(&candidate)) {
+                if own.as_deref() != Some(candidate.as_str()) && (self.contains(&candidate) || self.concrete.contains_key(&candidate) || self.tableless.contains(&candidate)) {
                     return Some(candidate);
                 }
             }
@@ -7691,7 +7764,7 @@ impl ModelBases {
             let owner = full.join("::");
             let writes = abstract_class_writes(&class);
             if let Some(parent) = self.resolve_class_superclass(&scope, &nesting, &class) {
-                let pair = (owner.clone(), parent, superclass_enclosing(&scope, &nesting, &class));
+                let pair = (owner.clone(), parent, superclass_enclosing(&nesting, &class));
                 if abstract_on_self(&writes) {
                     pairs.push(pair);
                 } else {
@@ -7745,7 +7818,7 @@ impl ModelBases {
             let Some(parent) = self.resolve_class_superclass(&scope, &nesting, &class) else { continue };
             let table = super::model::table_name_decl(&class, file);
             // A bare parent is kept with the modules it is looked up through ([`superclass_enclosing`]): a concrete `Admin::Base` is found from `module Admin`, and from `module Ledger; class ::Special < Item` its `Ledger::Item`.
-            let lexical = if class.superclass().and_then(|n| constant_path_of(&n)).is_some_and(|p| p.len() == 1) { superclass_enclosing(&scope, &nesting, &class) } else { Vec::new() };
+            let lexical = if class.superclass().and_then(|n| constant_path_of(&n)).is_some_and(|p| p.len() == 1) { superclass_enclosing(&nesting, &class) } else { Vec::new() };
             if file.contains(super::source_gems::MOUNT) {
                 self.gem_concrete.insert(owner.clone());
             }
@@ -7844,7 +7917,7 @@ impl ModelBases {
         let root = result.node();
         // The file's primary class only: it is the one `classify_class_file`
         // routes to the model path.
-        let Some((scope, class)) = super::util::primary_class_with_scope(&root) else { return };
+        let Some((scope, nesting, class)) = super::util::primary_class_with_nesting(&root) else { return };
         let Some(path) = class_name_path(&class) else { return };
         let mut full = scope.clone();
         full.extend(path);
@@ -7855,8 +7928,7 @@ impl ModelBases {
             }
             None => {}
             Some(parent) => {
-                let lookup = superclass_lookup_scope(&scope, &class).to_vec();
-                self.tableless_pairs.push((full.join("::"), lookup, parent, own_initialize))
+                self.tableless_pairs.push((full.join("::"), superclass_enclosing(&nesting, &class), parent, own_initialize))
             }
         }
     }
@@ -7881,19 +7953,12 @@ impl ModelBases {
         }
     }
 
-    /// The tableless model `parent_path` names from `scope`, resolved the
-    /// way Ruby's constant lookup walks the enclosing modules.
-    pub fn resolve_tableless(&self, scope: &[String], parent_path: &[String]) -> Option<String> {
+    pub fn resolve_tableless(&self, enclosing: &[String], parent_path: &[String]) -> Option<String> {
         let joined = parent_path.join("::");
-        if parent_path.len() == 1 {
-            let mut segs = scope.to_vec();
-            while !segs.is_empty() {
-                let candidate = format!("{}::{}", segs.join("::"), joined);
-                if self.tableless.contains(&candidate) {
-                    return Some(candidate);
-                }
-                segs.pop();
-            }
+        if parent_path.len() == 1
+            && let Some(found) = enclosing.iter().map(|outer| format!("{outer}::{joined}")).find(|c| self.tableless.contains(c))
+        {
+            return Some(found);
         }
         self.tableless.contains(&joined).then_some(joined)
     }
@@ -7923,36 +7988,11 @@ impl ModelBases {
 /// through ([`superclass_enclosing`]).
 pub type BasePair = (String, String, Vec<String>);
 
-/// The modules a bare superclass name is looked up through, innermost
-/// first: none for a rooted superclass (`< ::Record`), which names the
-/// top level. A class with no rooted declaration around it looks through
-/// its scope, longest first, as it always has here (`class Admin::User <
-/// Base` finds `Admin::Base`). Under a rooted declaration (`class
-/// ::Entry`, or `module ::Export::Inner` in `module Ledger`), Ruby reads
-/// the name where the `class` line is written: its lexical nesting
-/// alone (`[Export::Inner, Ledger]`, without `Export`). A rooted
-/// declaration is there exactly when the nesting names a module the
-/// scope doesn't.
-pub(super) fn superclass_enclosing(scope: &[String], nesting: &[String], class: &ruby_prism::ClassNode<'_>) -> Vec<String> {
-    if class.superclass().is_some_and(|node| node.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p))) {
-        return Vec::new();
-    }
-    let prefixes: Vec<String> = (1..=scope.len()).rev().map(|n| scope[..n].join("::")).collect();
-    if super::util::is_rooted(&class.constant_path()) || nesting.iter().any(|outer| !prefixes.contains(outer)) {
-        return nesting.to_vec();
-    }
-    prefixes
-}
-
-/// The modules a class's superclass is looked up through: none for
-/// `::Foo`, which is rooted at the top level.
-fn superclass_lookup_scope<'a>(
-    scope: &'a [String],
-    class: &ruby_prism::ClassNode<'_>,
-) -> &'a [String] {
+// Not every prefix of the class's scope: Ruby opens `Export::Inner` alone for `module Export::Inner`, never `Export`.
+pub(super) fn superclass_enclosing(nesting: &[String], class: &ruby_prism::ClassNode<'_>) -> Vec<String> {
     match class.superclass() {
-        Some(node) if node.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p)) => &[],
-        _ => scope,
+        Some(node) if node.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p)) => Vec::new(),
+        _ => nesting.to_vec(),
     }
 }
 
@@ -8019,7 +8059,7 @@ pub fn classify_class_file(source: &[u8], bases: &ModelBases) -> Option<ClassKin
                 .and_then(|n| constant_path_of(&n))
                 .is_some_and(|p| {
                     bases
-                        .resolve_tableless(superclass_lookup_scope(&scope, &class), &p)
+                        .resolve_tableless(&superclass_enclosing(&nesting, &class), &p)
                         .is_some()
                 }) =>
         {
@@ -9644,7 +9684,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // concern wins over an includer's own, and an includer-only one
         // is a NameError there): the module body's constants, under the
         // class-body folding rules.
-        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file);
+        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file)
+            .for_deferred_hook();
         let block_visibility = super::visibility::Visibility::resolve(Some(&body), file, Some(&id)).ok();
         let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
         let mut items: Vec<ModelBodyItem> = Vec::new();
@@ -9866,6 +9907,44 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     && is_direct
                     && inner.as_singleton_class_node().is_some_and(|sc| sc.expression().as_self_node().is_some() && only_defs(sc.body()))
                 {
+                    continue;
+                }
+                // Direct named visibility marker (`private :assoc=, :assoc_ids=`)
+                // naming a generated or inherited method: carry it to every
+                // includer with `INHERITED_VISIBILITY` so model lowering and
+                // private-call analysis enforce it on the includer.
+                if is_concern
+                    && is_direct
+                    && !prepended
+                    && super::visibility::is_direct_named_visibility_marker(&inner)
+                {
+                    let unresolved: Vec<&str> = block_visibility
+                        .as_ref()
+                        .map(|v| v.included_inherited_names(&inner))
+                        .unwrap_or_default();
+                    if !unresolved.is_empty()
+                        && let Ok(mut expr) = super::expr::ingest_expr(&inner, file)
+                    {
+                        if let crate::expr::ExprNode::Send { args, .. } = &mut *expr.node {
+                            args.retain(|arg| match &*arg.node {
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Sym { value },
+                                } => unresolved.contains(&value.as_str()),
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Str { value },
+                                } => unresolved.contains(&value.as_str()),
+                                _ => false,
+                            });
+                        }
+                        expr.decisions |= crate::expr::INHERITED_VISIBILITY;
+                        items.push(ModelBodyItem::Unknown {
+                            expr,
+                            leading_comments: Vec::new(),
+                            leading_blank_line: false,
+                        });
+                    } else {
+                        unclaimed = true;
+                    }
                     continue;
                 }
                 // What a model's own body reads beyond one call per item

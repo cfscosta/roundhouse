@@ -190,7 +190,7 @@ class Numeric
 end
 
 class SafeString < String
-  def initialize(value)
+  def initialize(value = "")
     super(value)
     @html_safe = true
   end
@@ -338,6 +338,10 @@ class SafeString < String
   rescue ArgumentError
     # C-level Proc has no Ruby binding.
   end
+end
+
+module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
 end
 
 class String
@@ -593,12 +597,14 @@ end
 class Array
   # AS `to_sentence` with its three connector options, :en defaults:
   # "a", "a and b", "a, b, and c".
-  def to_sentence(words_connector: ", ", two_words_connector: " and ", last_word_connector: ", and ")
+  def to_sentence(options = {})
+    options.assert_valid_keys(:words_connector, :two_words_connector, :last_word_connector, :locale)
+    raise ArgumentError, "to_sentence reads no locale here: pass its connectors instead of locale:" if options.key?(:locale)
     case length
-    when 0 then ""
-    when 1 then self[0].to_s
-    when 2 then "#{self[0]}#{two_words_connector}#{self[1]}"
-    else "#{self[0..-2].join(words_connector)}#{last_word_connector}#{self[-1]}"
+    when 0 then +""
+    when 1 then "#{self[0]}"
+    when 2 then "#{self[0]}#{options.fetch(:two_words_connector, " and ")}#{self[1]}"
+    else "#{self[0..-2].join(options.fetch(:words_connector, ", "))}#{options.fetch(:last_word_connector, ", and ")}#{self[-1]}"
     end
   end
 
@@ -801,7 +807,8 @@ end
 class String
   unless method_defined?(:camelize)
     def camelize(first_letter = :upper)
-      s = sub(/^[a-z\d]*/) { |m| first_letter == :lower ? m : m.capitalize }
+      raise ArgumentError, "Invalid option, use either :upper or :lower." unless first_letter == :upper || first_letter == :lower
+      s = first_letter == :lower ? sub(/\A\w/) { |m| m.downcase } : sub(/^[a-z\d]*/) { |m| m.capitalize }
       s.gsub(%r{(?:_|(/))([a-z\d]*)}i) { "#{$1}#{$2.capitalize}" }.gsub("/", "::")
     end
   end
@@ -816,7 +823,7 @@ class String
   unless method_defined?(:humanize)
     def humanize(capitalize: true, keep_id_suffix: false)
       s = tr("_", " ").lstrip
-      s = s.delete_suffix(" id") unless keep_id_suffix
+      s = s.delete_suffix(" id") if !keep_id_suffix && end_with?("_id")
       s = s.downcase
       capitalize ? s.sub(/\A[[:alpha:]]/) { |m| m.upcase } : s
     end
@@ -1864,18 +1871,90 @@ if defined?(Rails::Logger)
         self
       end
 
+      def _rh_local_level_key
+        @__rh_local_level_key ||= :"__rh_rails_logger_local_level_#{object_id}"
+      end
+
+      def _rh_coerce_level(value)
+        return value if value.is_a?(Integer)
+        idx = Rails::Logger::SEVERITIES.index(value.to_s.downcase)
+        raise ArgumentError, "invalid log level: #{value}" if idx.nil?
+        idx
+      end
+
+      def local_level
+        Thread.current[_rh_local_level_key]
+      end
+
+      def local_level=(value)
+        Thread.current[_rh_local_level_key] = value.nil? ? nil : _rh_coerce_level(value)
+      end
+
+      def level
+        local_level || (@level || 0)
+      end
+
+      def _rh_target_accepts?(target, lvl, sev, silenced)
+        return false unless target.respond_to?(lvl)
+        base = target.respond_to?(:level) && target.level.is_a?(Integer) ? target.level : 0
+        threshold = silenced ? (base > silenced ? base : silenced) : base
+        threshold <= sev
+      end
+
+      def _rh_accepts?(lvl, sev)
+        silenced = local_level
+        self_threshold = silenced || (@level || 0)
+        return true if lvl != :debug && self_threshold <= sev
+        broadcasts.any? { |b| _rh_target_accepts?(b, lvl, sev, silenced) }
+      end
+
+      def debug?
+        _rh_accepts?(:debug, 0)
+      end
+
+      def info?
+        _rh_accepts?(:info, 1)
+      end
+
+      def warn?
+        _rh_accepts?(:warn, 2)
+      end
+
+      def error?
+        _rh_accepts?(:error, 3)
+      end
+
+      def fatal?
+        _rh_accepts?(:fatal, 4)
+      end
+
+      def silence(temporary_level = 3)
+        previous = local_level
+        self.local_level = temporary_level
+        yield self
+      ensure
+        Thread.current[_rh_local_level_key] = previous
+      end
+
       { debug: 0, info: 1, warn: 2, error: 3, fatal: 4 }.each do |lvl, sev|
         orig = :"_rh_orig_#{lvl}"
         next if method_defined?(orig)
         alias_method orig, lvl
+        tag = lvl.to_s.upcase.freeze
         define_method(lvl) do |message = nil, &block|
-          self_accepts = lvl != :debug && (@level || 0) <= sev
-          targets = broadcasts.select do |b|
-            b.respond_to?(lvl) && (!b.respond_to?(:level) || !b.level.is_a?(Integer) || b.level <= sev)
-          end
+          silenced = local_level
+          self_threshold = silenced || (@level || 0)
+          self_accepts = lvl != :debug && self_threshold <= sev
+          targets = broadcasts.select { |b| _rh_target_accepts?(b, lvl, sev, silenced) }
           return nil unless self_accepts || !targets.empty?
           msg = message.nil? && block ? block.call : message
-          __send__(orig, msg) if self_accepts
+          if self_accepts
+            if silenced.nil?
+              __send__(orig, msg)
+            else
+              Rails.log_line("[rails] #{tag} #{msg}")
+            end
+          end
           targets.each { |b| b.public_send(lvl, msg) }
           nil
         end
@@ -1958,7 +2037,10 @@ module ActiveSupport
     # short 32-hex-char SHA-256 digest used for cache keys and view digests.
     class Digest
       class << self
-        attr_writer :hash_digest_class
+        def hash_digest_class=(klass)
+          raise ArgumentError, "#{klass} is expected to implement hexdigest class method" unless klass.respond_to?(:hexdigest)
+          @hash_digest_class = klass
+        end
 
         def hash_digest_class
           @hash_digest_class ||= ::Digest::SHA256
@@ -1988,6 +2070,32 @@ end
 if defined?(ActiveSupport::Notifications)
   module ActiveSupport
     module Notifications
+      module InstantiationListeningCache
+        SUBSCRIBER_MUTEX = Mutex.new
+
+        def subscribe(*args, **kwargs, &block)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
+        def unsubscribe(subscriber)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
+        def refresh_listening
+          super
+          @instantiation_listening = listening?("instantiation.active_record")
+          nil
+        end
+
+        def instantiation_listening?
+          @instantiation_listening == true
+        end
+      end
+      if respond_to?(:listening?) && respond_to?(:refresh_listening)
+        singleton_class.prepend(InstantiationListeningCache) unless singleton_class.ancestors.include?(InstantiationListeningCache)
+        @instantiation_listening = listening?("instantiation.active_record")
+      end
+
       SqlBind = Struct.new(:name, :value) unless const_defined?(:SqlBind, false)
 
       def self.sql_binds_for(sql)
@@ -2022,16 +2130,26 @@ if defined?(ActiveSupport::Notifications)
           out
         end
 
-        def initialize(raw_sql = nil)
+        def initialize(raw_sql = nil, sql_normalized: false)
           super()
           @__rh_raw_sql = raw_sql
           @__rh_binds_pending = true
+          @__rh_sql_normalized = sql_normalized
+        end
+
+        def __rh_sql_normalized?
+          @__rh_sql_normalized == true
+        end
+
+        def __rh_mark_sql_normalized!
+          @__rh_sql_normalized = true
         end
 
         def initialize_copy(orig)
           super
           @__rh_raw_sql = orig.instance_variable_get(:@__rh_raw_sql)
           @__rh_binds_pending = orig.instance_variable_get(:@__rh_binds_pending)
+          @__rh_sql_normalized = orig.instance_variable_get(:@__rh_sql_normalized)
         end
 
         def __rh_compute_binds
@@ -2200,6 +2318,10 @@ if defined?(ActiveSupport::Notifications)
           block ? HASH_TO_H.bind_call(m, &block) : HASH_TO_H.bind_call(m)
         end
 
+        def to_a
+          @__rh_binds_pending ? __rh_materialize_hash.to_a : super
+        end
+
         def to_hash
           @__rh_binds_pending ? to_h : self
         end
@@ -2255,6 +2377,29 @@ if defined?(ActiveSupport::Notifications)
         end
       end
 
+      def self.__rh_build_sql_payload(statement, cached)
+        norm_sql = respond_to?(:_rh_normalize_notification_sql) ? _rh_normalize_notification_sql(statement) : statement
+        qn = Thread.current[:__rh_sql_query_name]
+        qname = (qn && qn != "SQL") ? qn : "SQL"
+        payload = LazySqlPayload.new(statement, sql_normalized: true)
+        payload[:sql] = norm_sql
+        payload[:name] = qname
+        payload[:cached] = true if cached
+        payload
+      end
+
+      def self.sql_publish(statement, spent, cached)
+        Thread.current[:active_support_publishing_sql] = true
+        begin
+          finish = monotonic_now
+          payload = __rh_build_sql_payload(statement, cached)
+          publish("sql.active_record", finish - spent, finish, payload)
+        ensure
+          Thread.current[:active_support_publishing_sql] = false
+        end
+        nil
+      end
+
       def self.sql(statement, spent = 0.0)
         return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
         return nil if Thread.current[:active_support_publishing_sql] == true
@@ -2271,9 +2416,7 @@ if defined?(ActiveSupport::Notifications)
           begin
             finish = monotonic_now
             start = finish - elapsed
-            payload = LazySqlPayload.new(statement)
-            payload[:sql] = statement
-            payload[:name] = "SQL"
+            payload = __rh_build_sql_payload(statement, false)
             publish("sql.active_record", start, finish, payload)
           ensure
             Thread.current[:active_support_publishing_sql] = false
@@ -2546,6 +2689,53 @@ module ActiveSupport
     nil
   end
 
+  unless const_defined?(:StringInquirer, false)
+    class StringInquirer < String
+      def method_missing(method_name, *args, &block)
+        name = method_name.to_s
+        if name.end_with?("?") && args.empty? && block.nil?
+          self == name.delete_suffix("?")
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(method_name, include_private = false)
+        method_name.to_s.end_with?("?") || super
+      end
+    end
+  end
+
+  unless const_defined?(:EnvironmentInquirer, false)
+    class EnvironmentInquirer < StringInquirer
+      LOCAL_ENVIRONMENTS = %w[development test].freeze
+
+      def initialize(env)
+        raise ArgumentError, "'local' is a reserved environment name" if env.to_s == "local"
+        super(env.to_s)
+      end
+
+      def local?
+        LOCAL_ENVIRONMENTS.include?(self)
+      end
+    end
+  end
+
+  # Return a real `TZInfo::Timezone` from `ActiveSupport::TimeZone#tzinfo` on
+  # CRuby when the `tzinfo` gem is available (matching Rails and enabling
+  # scheduling gems such as `et-orbi` / `fugit` that check `is_a?(TZInfo::Timezone)`),
+  # falling back to `ActiveSupport::TimeZoneInfo` when `tzinfo` is absent.
+  if const_defined?(:TimeZone)
+    module TimeZoneTzinfoReal
+      def tzinfo
+        info = super
+        return info unless info.is_a?(ActiveSupport::TimeZoneInfo)
+        info._tzinfo_real || info
+      end
+    end
+    TimeZone.prepend(TimeZoneTzinfoReal)
+  end
+
   # Extend `ActiveSupport::TimeZoneInfo` on CRuby with TZInfo period/offset
   # conversion methods used by scheduling gems (e.g. `et-orbi` / `fugit`).
   class TimeZoneInfo
@@ -2629,4 +2819,20 @@ end
 ::Time.include(RoundhouseDayOfWeekCalculations) unless ::Time.method_defined?(:next_occurring)
 if defined?(ActiveSupport::TimeWithZone) && !ActiveSupport::TimeWithZone.method_defined?(:next_occurring)
   ActiveSupport::TimeWithZone.include(RoundhouseDayOfWeekCalculations)
+end
+
+module ActiveSupport
+  # Prepended, not reopened: the shared `filter_hash` may load after this file.
+  module IndifferentParameterFilter
+    private
+
+    def filter_hash(params, full_parent_key, original_params)
+      filtered = super
+      params.is_a?(HashWithIndifferentAccess) ? HashWithIndifferentAccess.new(filtered) : filtered
+    end
+  end
+
+  class ParameterFilter
+    prepend IndifferentParameterFilter
+  end
 end

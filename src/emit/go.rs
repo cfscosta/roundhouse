@@ -87,6 +87,8 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
     // emitted). Per-class tables are set by `emit_library_class`.
     expr::set_all_nullable_columns(nullable_column_go_tys(app));
     expr::reset_error_classes();
+    expr::set_emits_app(false);
+    expr::set_class_constants(&[], &[]);
 
     // Hand-written runtime — copied verbatim under `app/v2/`.
     // Emitted FIRST so the transpiled framework runtime files can
@@ -503,8 +505,40 @@ func main() {\n\
             }
         }
 
+        expr::set_emits_app(true);
+        let constant_owners: Vec<_> = lowered_models.iter().chain(&lowered_controllers).collect();
+        let constant_readers: Vec<_> = constant_owners.iter().copied().chain(&lowered_views).collect();
+        expr::set_class_constants(&constant_owners, &constant_readers);
+        let mut controller_chain: crate::det::HashSet<String> =
+            crate::det::HashSet::default();
+        controller_chain.insert("ActionControllerBase".to_string());
+        loop {
+            let before = controller_chain.len();
+            for lc in units.iter().flat_map(|u| u.classes.iter())
+                .chain(lowered_models.iter())
+                .chain(lowered_controllers.iter())
+                .chain(lowered_route_helpers.iter())
+                .chain(lowered_importmap.iter())
+                .chain(lowered_views.iter())
+            {
+                let sanitized = lc.name.0.as_str().replace("::", "");
+                if controller_chain.contains(&sanitized) {
+                    continue;
+                }
+                if let Some(parent) = lc.parent.as_ref() {
+                    let parent_san = parent.0.as_str().replace("::", "");
+                    if controller_chain.contains(&parent_san) {
+                        controller_chain.insert(sanitized);
+                    }
+                }
+            }
+            if controller_chain.len() == before {
+                break;
+            }
+        }
+
         for lc in &lowered_models {
-            let class_text = match library::emit_library_class_with_registry(lc, &variadic_ctors, &ar_chain) {
+            let class_text = match library::emit_library_class_with_chains(lc, &variadic_ctors, &ar_chain, &controller_chain) {
                 Ok(s) => s,
                 Err(e) => format!("// emit error: {e}\n"),
             };
@@ -526,7 +560,7 @@ func main() {\n\
         }
 
         for lc in &lowered_controllers {
-            let class_text = match library::emit_library_class_with_registry(lc, &variadic_ctors, &ar_chain) {
+            let class_text = match library::emit_library_class_with_chains(lc, &variadic_ctors, &ar_chain, &controller_chain) {
                 Ok(s) => s,
                 Err(e) => format!("// emit error: {e}\n"),
             };
@@ -981,7 +1015,7 @@ fn emit_dispatch_file(app: &App) -> EmittedFile {
     s.push_str("// style bracket-notation keys like `article[title]` land as\n");
     s.push_str("// nested maps so `params[\"article\"][\"title\"]` resolves.\n");
     s.push_str(
-        "func Dispatch(controller string, action string, pathParams map[string]string, r *http.Request) (body string, status int64, contentType string, location string, flash map[string]string) {\n",
+        "func Dispatch(controller string, action string, pathParams map[string]string, r *http.Request) (body string, status int64, contentType string, location string, cacheControl string, flash map[string]string) {\n",
     );
     s.push_str("\tparams := map[string]RoundhouseParamValue{}\n");
     s.push_str("\tfor k, v := range pathParams {\n");
@@ -1043,13 +1077,13 @@ fn emit_dispatch_file(app: &App) -> EmittedFile {
             // (notice_was/alert_was diff) — the show-once sweep. The
             // caller (router_glue.go) writes the result back to the
             // cookie; an empty map clears it so the notice shows once.
-            s.push_str("\t\treturn finalBody, c.Status, c.ContentType, c.Location, c.Flash.ToPersisted()\n");
+            s.push_str("\t\treturn finalBody, c.Status, c.ContentType, c.Location, c.CacheControl.ToHeader(), c.Flash.ToPersisted()\n");
         } else {
-            s.push_str("\t\treturn c.Body, c.Status, c.ContentType, c.Location, c.Flash.ToPersisted()\n");
+            s.push_str("\t\treturn c.Body, c.Status, c.ContentType, c.Location, c.CacheControl.ToHeader(), c.Flash.ToPersisted()\n");
         }
     }
     s.push_str("\t}\n");
-    s.push_str("\treturn \"\", 404, \"\", \"\", nil\n");
+    s.push_str("\treturn \"\", 404, \"\", \"\", \"\", nil\n");
     s.push_str("}\n");
     EmittedFile {
         path: output_path(OutputKind::Dispatch).path,
@@ -1268,7 +1302,9 @@ pub(super) fn nullable_column_go_tys(app: &crate::App) -> Vec<(String, String, S
         for c in &table.columns {
             if c.nullable && !c.primary_key {
                 let ty = crate::lower::model_to_library::ty_of_column_slot(c);
-                out.push((m.name.0.as_str().to_string(), c.name.as_str().to_string(), ty::go_ty_ptr(Some(&ty))));
+                // Not the reader's name for a datetime: that is a method answering time.Time, and the pointer is its `<col>_raw` text
+                let field = crate::lower::model_to_library::col_storage_name(c);
+                out.push((m.name.0.as_str().to_string(), field.as_str().to_string(), ty::go_ty_ptr(Some(&ty))));
             }
         }
     }

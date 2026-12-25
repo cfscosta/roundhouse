@@ -429,6 +429,74 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
     let mut roots: Vec<(&LibraryClass, Vec<&LibraryClass>)> = roots.into_iter().zip(children).collect();
     order_unranked_openings(&mut roots, app);
     hoist_nested_superclasses(&mut roots);
+    // Pre-lower any ancestor models reachable from library classes carrying
+    // `INHERITED_VISIBILITY` markers serially before `par_render::map` so
+    // worker threads never call `build_methods` (which draws read IDs).
+    let lowered_models: Vec<LibraryClass> = if app.models.is_empty()
+        || !lcs.iter().any(|lc| lc.unknown_calls.iter().any(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0))
+    {
+        Vec::new()
+    } else {
+        let mut needed: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+        let mut queue: Vec<ClassId> = lcs
+            .iter()
+            .filter(|lc| lc.unknown_calls.iter().any(|c| c.decisions & crate::expr::INHERITED_VISIBILITY != 0))
+            .flat_map(|lc| lc.parent.iter().cloned().chain(lc.includes.iter().cloned()))
+            .collect();
+        while let Some(cur) = queue.pop() {
+            if !needed.insert(cur.clone()) {
+                continue;
+            }
+            for c in classes.iter().chain(app.library_classes.iter()).filter(|c| c.name == cur) {
+                if let Some(p) = &c.parent {
+                    queue.push(p.clone());
+                }
+                queue.extend(c.includes.iter().cloned());
+            }
+            for m in app.models.iter().filter(|m| m.name == cur) {
+                if let Some(p) = &m.parent {
+                    queue.push(p.clone());
+                }
+                queue.extend(crate::analyze::model_includes(m));
+            }
+        }
+        let mut lms: Vec<LibraryClass> = app
+            .models
+            .iter()
+            .filter(|m| needed.contains(&m.name))
+            .map(|m| {
+                let (methods, _) = crate::emit::diagnostics::scope(|| {
+                    crate::lower::model_to_library::build_methods(m, &app.models, &app.schema, &Default::default())
+                });
+                LibraryClass {
+                    name: m.name.clone(),
+                    is_module: false,
+                    parent: m.parent.clone(),
+                    parent_span: Default::default(),
+                    includes: crate::analyze::model_includes(m),
+                    include_spans: Vec::new(),
+                    include_statements: Vec::new(),
+                    ran: Vec::new(),
+                    methods,
+                    nullable_columns: Default::default(),
+                    origin: None,
+                    constants: Vec::new(),
+                    conditional_definitions: Vec::new(),
+                    unknown_calls: Vec::new(),
+                    class_ivar_initializers: Vec::new(),
+                    unopened_name_segments: Default::default(),
+                }
+            })
+            .collect();
+        // Run the Ruby-family model method synthesizers (scopes, preload scopes,
+        // `has_one` builders) so `lowered_models` matches the emitted parent's
+        // final Ruby method inventory when filtering inherited visibility markers.
+        crate::emit::diagnostics::scope(|| {
+            apply_scope_lowering(&mut lms, app);
+            apply_has_one_builders(&mut lms, app);
+        });
+        lms
+    };
     super::par_render::map(app, classes, &roots, |(lc, kids)| {
         let lc: &LibraryClass = lc;
         // `underscore`, not `snake_case`: a namespaced reopen
@@ -438,12 +506,12 @@ pub(super) fn emit_library_class_decls(app: &App) -> Vec<EmittedFile> {
         // Makefile's dependency list.
         let out_path = super::class_paths::class_rb(lc.name.0.as_str());
         let mut files = if kids.is_empty() {
-            emit_library_class_pair_in(lc, app, classes, &factories, out_path)
+            emit_library_class_pair_in(lc, app, classes, &lowered_models, &factories, out_path)
         } else {
-            emit_library_class_with_nested(lc, kids, app, classes, &factories, out_path)
+            emit_library_class_with_nested(lc, kids, app, classes, &lowered_models, &factories, out_path)
         };
         for block in &data_blocks {
-            splice_data_block(&mut files, block, app, classes, &factories);
+            splice_data_block(&mut files, block, app, classes, &lowered_models, &factories);
         }
         files
     })
@@ -2814,6 +2882,7 @@ fn splice_data_block(
     block: &LibraryClass,
     app: &App,
     classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
     factories: &[DataFactoryOwner],
 ) {
     let name = block.name.0.as_str();
@@ -2824,7 +2893,7 @@ fn splice_data_block(
     let last = name.rsplit("::").next().unwrap_or(name);
     let indent = "  ".repeat(depth - 1);
     let rb_path = super::class_paths::class_rb(name);
-    let rendered = emit_library_class_decl_in(block, app, classes, factories, rb_path.clone(), &[], &[]);
+    let rendered = emit_library_class_decl_in(block, app, classes, lowered_models, factories, rb_path.clone(), &[], &[]);
     let lines: Vec<&str> = rendered.content.lines().collect();
     let mut hoisted = Vec::new();
     for line in lines.iter().filter(|line| line.starts_with("require_relative ")) {
@@ -3003,6 +3072,7 @@ fn emit_library_class_with_nested(
     kids: &[&LibraryClass],
     app: &App,
     classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
     factories: &[DataFactoryOwner],
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
@@ -3048,7 +3118,7 @@ fn emit_library_class_with_nested(
     let mut hoisted: Vec<String> = Vec::new();
     for kid in kids {
         let rb_path = super::class_paths::class_rb(kid.name.0.as_str());
-        let rendered = emit_library_class_decl_in(kid, app, classes, factories, rb_path.clone(), &[], &[]);
+        let rendered = emit_library_class_decl_in(kid, app, classes, lowered_models, factories, rb_path.clone(), &[], &[]);
         let lines: Vec<&str> = rendered.content.lines().collect();
         // Requires belong at the top of the file that now holds the
         // class, not buried inside a class body where they would still
@@ -3114,10 +3184,10 @@ fn emit_library_class_with_nested(
         }
     }
     if blocks.is_empty() {
-        return emit_library_class_pair_in(parent, app, classes, factories, out_path);
+        return emit_library_class_pair_in(parent, app, classes, lowered_models, factories, out_path);
     }
     let own_header_indent = "  ".repeat(depth - 1);
-    let mut rb = emit_library_class_decl_in(parent, app, classes, factories, out_path.clone(), &[], &blocks);
+    let mut rb = emit_library_class_decl_in(parent, app, classes, lowered_models, factories, out_path.clone(), &[], &blocks);
     let compact = |blocks: &[String]| -> Vec<String> {
         blocks.iter().map(|b| indent_lines(b, 1)).collect()
     };
@@ -3186,6 +3256,12 @@ fn nested_dependencies(kid: &LibraryClass, kids: &[&LibraryClass]) -> BTreeSet<S
         requires.extend(nested_names_in_paths(outer, &header, &names).into_iter()
             .filter(|name| name.as_str() != kid.name.0.as_str()));
     }
+    // Not so for a namespace that assigns a segment of this kid's name: the kid's header looks that constant up.
+    let name = kid.name.0.as_str();
+    requires.extend(name.match_indices("::").filter_map(|(end, _)| {
+        let (owner, _) = name[..end].rsplit_once("::")?;
+        (names.contains(owner) && program_writes_constant(&name[..end], kids.iter().copied())).then(|| owner.to_string())
+    }));
     requires
 }
 
@@ -3481,6 +3557,31 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
     if between.is_empty() || opens("module") || opens("class") {
         return block;
     }
+    // Not `module Parts` for a segment the program assigns (`Parts = Gizmo`): Ruby finds the class it holds there, a TypeError.
+    let alias = (0..between.len())
+        .find(|&i| program_writes_constant(&format!("{parent}::{}", between[..=i].join("::")), classes))
+        .unwrap_or(between.len());
+    let (between, path) = between.split_at(alias);
+    let block = if path.is_empty() {
+        block
+    } else {
+        let simple = segments[segments.len() - 1];
+        let names_it = |rest: &str| rest.strip_prefix(simple).is_some_and(|after| after.is_empty() || after.starts_with([' ', ';']));
+        let path = path.join("::");
+        // Not the first line alone: a `Data.define` class is assigned, then reopened.
+        block
+            .lines()
+            .map(|line| match line.split_once(' ') {
+                Some((keyword @ ("class" | "module"), rest)) if names_it(rest) => format!("{keyword} {path}::{rest}"),
+                _ if line.starts_with(&format!("{simple} = ")) => format!("{path}::{line}"),
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if between.is_empty() {
+        return block;
+    }
     let mut out = String::new();
     let mut name = parent.to_string();
     for (i, seg) in between.iter().enumerate() {
@@ -3497,6 +3598,16 @@ fn within_namespaces(block: String, parent: &str, child: &str, classes: &[Librar
         }
     }
     out
+}
+
+fn program_writes_constant<'a>(name: &str, classes: impl IntoIterator<Item = &'a LibraryClass>) -> bool {
+    let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
+    classes.into_iter().any(|class| {
+        class.constants.iter().any(|(constant, _)| {
+            (class.name.0.as_str() == owner && constant.as_str() == last)
+                || (class.is_file_constants() && constant.as_str() == name)
+        })
+    })
 }
 
 /// Every constant the shipped Ruby runtime defines, qualified: each
@@ -4039,6 +4150,9 @@ pub(crate) fn emit_relation_scope_delegates(app: &App) -> Option<EmittedFile> {
         let mut names: Vec<&Symbol> = per.keys().collect();
         names.sort_by_key(|n| n.as_str());
         for n in names {
+            if per[n].is_private {
+                continue;
+            }
             let key = n.as_str().to_string();
             if RELATION_BUILTINS.contains(&key.as_str())
                 || by_name.contains_key(&key)
@@ -4641,6 +4755,19 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
             _ => false,
         })
     });
+    let has_restrict_dependent = app.models.iter().any(|m| {
+        m.body.iter().any(|item| matches!(
+            item,
+            crate::dialect::ModelBodyItem::Association {
+                assoc: crate::dialect::Association::HasMany { dependent, .. }
+                    | crate::dialect::Association::HasOne { dependent, .. },
+                ..
+            } if matches!(
+                dependent,
+                crate::dialect::Dependent::RestrictWithError | crate::dialect::Dependent::RestrictWithException
+            )
+        ))
+    });
     // An app that asks this pass for nothing but a has_many's `size`, `empty?` and `any?` gets those three rewritten
     // in its methods, and none of what the pass does to a body whole: no relation seeded from an ivar another method
     // bound, no copy of a shared concern's methods.
@@ -4652,6 +4779,7 @@ pub(crate) fn apply_scope_lowering(lcs: &mut [LibraryClass], app: &App) {
         && !crate::lower::scope_chain::any_assoc_extensions(&assocs)
         && !wants_model_chain
         && !has_uniqueness_conditions
+        && !has_restrict_dependent
         && query_arguments.is_empty()
         && app.relation_params.chained.is_empty();
     if cardinality_alone && !wants_cardinality {
@@ -7010,12 +7138,15 @@ fn through_owner_type_predicate(table: &str, as_interface: &Option<Symbol>, owne
 /// and for "never loaded". A caller that chains on further clears that
 /// memo and re-queries, which is what every chain method here does and
 /// what Rails does to a loaded relation.
+///
+/// The relation knows whose list it is (`_inversed_from`): it creates
+/// only while its owner is saved.
 fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
     let span = Span::synthetic;
     // Last in the chain, after any scope graft: the scope's conditions
     // belong to the QUERY, and this hands the finished relation the
     // records an eager load already fetched.
-    Expr::new(
+    let preloaded = Expr::new(
         span(),
         ExprNode::Send {
             recv: Some(relation),
@@ -7029,6 +7160,19 @@ fn through_reader_body(name: &Symbol, relation: Expr) -> Expr {
                     span(),
                     ExprNode::Ivar { name: Symbol::from(format!("{}_loaded", name.as_str())) },
                 ),
+            ],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    Expr::new(
+        span(),
+        ExprNode::Send {
+            recv: Some(preloaded),
+            method: Symbol::from("_inversed_from"),
+            args: vec![
+                Expr::new(span(), ExprNode::SelfRef),
+                Expr::new(span(), ExprNode::Lit { value: Literal::Sym { value: name.clone() } }),
             ],
             block: None,
             parenthesized: true,
@@ -8330,6 +8474,7 @@ fn is_framework_view_helper(name: &str) -> bool {
     matches!(
         name,
         "image_tag"
+            | "favicon_link_tag"
             // pagy9.rb's `Pagy::Frontend#pagy_url_for`, shipped only for an app locking a pagy before 43.
             | "pagy_url_for"
             // `include ActionView::RecordIdentifier` brings `dom_id`
@@ -8910,7 +9055,7 @@ enum Runtime {
 pub(crate) fn is_view_helper_element(method: &str) -> bool {
     matches!(
         method,
-            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "content_tag"
+            "raw" | "link_to" | "link_to_if" | "link_to_raw" | "content_tag_html" | "button_to" | "button_to_raw" | "mail_to" | "image_tag" | "favicon_link_tag" | "content_tag"
                 | "javascript_include_tag" | "javascript_tag" | "label_tag" | "submit_tag" | "form_tag" | "form_with"
                 // The rest of FormTagHelper — the BUILDER-LESS field
                 // tags, which return an element exactly the way
@@ -14290,17 +14435,18 @@ pub(super) fn emit_library_class_pair(
     app: &App,
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
-    emit_library_class_pair_in(lc, app, &app.library_classes, &[], out_path)
+    emit_library_class_pair_in(lc, app, &app.library_classes, &[], &[], out_path)
 }
 
 fn emit_library_class_pair_in(
     lc: &LibraryClass,
     app: &App,
     classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
     factories: &[DataFactoryOwner],
     out_path: PathBuf,
 ) -> Vec<EmittedFile> {
-    let rb = emit_library_class_decl_in(lc, app, classes, factories, out_path.clone(), &[], &[]);
+    let rb = emit_library_class_decl_in(lc, app, classes, lowered_models, factories, out_path.clone(), &[], &[]);
     let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, classes, factories);
     vec![rb, rbs]
 }
@@ -14312,11 +14458,27 @@ pub(super) fn emit_library_class_pair_with_synthesized(
     out_path: PathBuf,
     synthesized_siblings: &[(String, String)],
 ) -> Vec<EmittedFile> {
-    let rb = emit_library_class_decl_with_synthesized(
+    emit_library_class_pair_with_models(lc, app, &[], out_path, synthesized_siblings)
+}
+
+/// Pair variant for model emission that also supplies the lowered model slice
+/// so visibility-marker filtering inspects lowered ancestor methods directly.
+pub(super) fn emit_library_class_pair_with_models(
+    lc: &LibraryClass,
+    app: &App,
+    lowered_models: &[LibraryClass],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+) -> Vec<EmittedFile> {
+    let rb = emit_library_class_decl_in(
         lc,
         app,
+        &app.library_classes,
+        lowered_models,
+        &[],
         out_path.clone(),
         synthesized_siblings,
+        &[],
     );
     let rbs = super::rbs::emit_library_class_rbs_with_factories(&super::rbs::with_module_self_params_untyped(lc, app), &out_path, &app.library_classes, &[]);
     vec![rb, rbs]
@@ -14568,6 +14730,32 @@ fn emit_library_class_decl_in(
     lc: &LibraryClass,
     app: &App,
     classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
+    factories: &[DataFactoryOwner],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+    nested: &[NestedBlock],
+) -> EmittedFile {
+    emit_library_class_decl_in_with_requires(
+        lc,
+        app,
+        classes,
+        classes,
+        lowered_models,
+        factories,
+        out_path,
+        synthesized_siblings,
+        nested,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_library_class_decl_in_with_requires(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    require_classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
     factories: &[DataFactoryOwner],
     out_path: PathBuf,
     synthesized_siblings: &[(String, String)],
@@ -14585,7 +14773,17 @@ fn emit_library_class_decl_in(
     let path = out_path.clone();
     super::expr::with_emitted_file(&path, || {
         super::expr::with_core_class_reopen(is_core_class_name(lc.name.0.as_str()), || {
-            emit_library_class_decl_inner(lc, app, classes, factories, out_path, synthesized_siblings, nested)
+            emit_library_class_decl_inner(
+                lc,
+                app,
+                classes,
+                require_classes,
+                lowered_models,
+                factories,
+                out_path,
+                synthesized_siblings,
+                nested,
+            )
         })
     })
 }
@@ -14606,6 +14804,30 @@ pub(super) fn emit_library_class_decl_with_synthesized(
     emit_library_class_decl_with_nested(lc, app, out_path, synthesized_siblings, &[])
 }
 
+pub(super) fn emit_library_class_decl_with_synthesized_in(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    out_path: PathBuf,
+    synthesized_siblings: &[(String, String)],
+) -> EmittedFile {
+    // Keep the widened `classes` scope for constant and nesting resolution
+    // (e.g. `FakeService::Connection`), while restricting emitted `app/models/`
+    // requires and `subclass_requires` to classes that actually have emitted
+    // files (`app.library_classes`).
+    emit_library_class_decl_in_with_requires(
+        lc,
+        app,
+        classes,
+        &app.library_classes,
+        &[],
+        &[],
+        out_path,
+        synthesized_siblings,
+        &[],
+    )
+}
+
 fn emit_library_class_decl_with_nested(
     lc: &LibraryClass,
     app: &App,
@@ -14618,7 +14840,7 @@ fn emit_library_class_decl_with_nested(
     // emitter is a free function reached from a dozen callers. A reopen
     // of a core class needs its `self.` receivers kept (see the elision
     // in `expr.rs`); everything else is emitted exactly as before.
-    emit_library_class_decl_in(lc, app, &app.library_classes, &[], out_path, synthesized_siblings, nested)
+    emit_library_class_decl_in(lc, app, &app.library_classes, &[], &[], out_path, synthesized_siblings, nested)
 }
 
 /// Render an indented method with named visibility directives that cannot leak
@@ -14806,10 +15028,13 @@ fn rewrite_renamed_concern_super(
 /// Assemble a library class's Ruby file with its requires and declarations.
 /// Reattach lifted Data methods by declaration span, preserving the factory's
 /// position and including dependencies from its methods and parameter defaults.
+#[allow(clippy::too_many_arguments)]
 fn emit_library_class_decl_inner(
     lc: &LibraryClass,
     app: &App,
     classes: &[LibraryClass],
+    require_classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
     factories: &[DataFactoryOwner],
     out_path: PathBuf,
     synthesized_siblings: &[(String, String)],
@@ -14897,6 +15122,8 @@ fn emit_library_class_decl_inner(
                 || (call.decisions & crate::expr::BODY_STATEMENT != 0 && super::expr::carries_body_statements())
                 || inherited_class_method_call(app, classes, lc, call))
                 && !call.span.is_synthetic()
+                && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+                && !is_local_only_visibility_marker(lc, call)
         })
         .collect();
     // Kept out of `replayed_in_place`: that list is what turns on
@@ -14990,15 +15217,7 @@ fn emit_library_class_decl_inner(
         // A segment the program assigns (`Parts = Gizmo` in `module
         // Net::Widget`) is whatever that constant holds, often a class:
         // neither it nor anything below it is a namespace to declare.
-        let written = |name: &str| {
-            let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
-            classes.iter().chain(&app.library_classes).any(|class| {
-                class.constants.iter().any(|(constant, _)| {
-                    (class.name.0.as_str() == owner && constant.as_str() == last)
-                        || (class.is_file_constants() && constant.as_str() == name)
-                })
-            })
-        };
+        let written = |name: &str| program_writes_constant(name, classes.iter().chain(&app.library_classes));
         for end in 2..outer_segments.len() {
             let prefix = outer_segments[..end].join("::");
             if written(&prefix) {
@@ -15092,7 +15311,7 @@ fn emit_library_class_decl_inner(
             }
             let guarded = read_statement_cleanup(module);
             let rendered = super::expr::with_emitted_file(&path, || {
-                emit_library_class_decl_inner(guarded.as_ref(), app, classes, factories, path.clone(), &[], &[])
+                emit_library_class_decl_inner(guarded.as_ref(), app, classes, require_classes, lowered_models, factories, path.clone(), &[], &[])
             });
             rendered.content.lines().map(str::trim_start).filter(|l| l.starts_with("require")).all(|line| {
                 line.strip_prefix("require_relative ")
@@ -15194,7 +15413,7 @@ fn emit_library_class_decl_inner(
             .iter()
             .find(|(n, _)| n == first)
             .map(|(_, a)| a.clone())
-            .or_else(|| require_path_for_body_const(path, app, classes, name))?;
+            .or_else(|| require_path_for_body_const(path, app, require_classes, name))?;
         if !load_time && !load_time_bodies && anchor.starts_with("app/models/") {
             return None;
         }
@@ -15278,6 +15497,12 @@ fn emit_library_class_decl_inner(
         .iter()
         .find(|m| m.name == lc.name && !m.span.is_synthetic())
         .map(|m| m.span.file);
+    let carried_visibility: Vec<Expr> = lc
+        .unknown_calls
+        .iter()
+        .filter(|call| call.decisions & crate::expr::INHERITED_VISIBILITY != 0)
+        .filter_map(|call| filter_carried_visibility_call(call, lc, app, classes, lowered_models))
+        .collect();
     let blocks: &[crate::app::IncludedBlock] = app.included_blocks.get(&lc.name).map_or(&[], Vec::as_slice);
     let in_block = |span: &crate::span::Span| app.in_included_block(&lc.name, *span);
     // The one order of the body, whichever file or list has the item (`crate::class_body`).
@@ -15341,7 +15566,7 @@ fn emit_library_class_decl_inner(
             }
         }
     }
-    let (moved_methods, moved_includes) =
+    let (mut moved_methods, moved_includes) =
         methods_traveling_with_constant_call(lc, &positioned, same_file_method);
     let method_in_ordered_body = |m: &MethodDef| {
         ordered_body
@@ -15413,7 +15638,7 @@ fn emit_library_class_decl_inner(
     // A subclass's file requires this one as it loads (its superclass): a method body naming the subclass
     // (ApplicationController's `devise_controller?`, `is_a?(::DeviseController)`) requires it after the class, where
     // the cycle finds this class defined.
-    let parents: HashMap<&str, &str> = classes
+    let parents: HashMap<&str, &str> = require_classes
         .iter()
         .filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::"))))
         .chain(app.controllers.iter().filter_map(|c| c.parent.as_ref().map(|p| (c.name.0.as_str(), p.0.as_str().trim_start_matches("::")))))
@@ -15602,6 +15827,92 @@ fn emit_library_class_decl_inner(
     let late_require = |inc: &ClassId| -> BTreeSet<String> {
         late_includes.iter().filter(|(late, _)| *late == inc).map(|(_, r)| r.clone()).collect()
     };
+    // Inherited-method visibility directives whose effective include/statement
+    // position is in this class's file run at that point in `body` so later
+    // class-body statements (e.g. `HAS_BUILD = respond_to?(:build)`) observe
+    // the narrowed visibility while earlier statements keep the original one.
+    let visibility_body_file = body_file
+        .or(model_file)
+        .or_else(|| eager.first().map(|&i| lc.constants[i].1.span.file))
+        .or_else(|| (!lc.parent_span.is_synthetic()).then_some(lc.parent_span.file))
+        .or_else(|| lc.include_spans.iter().find(|s| !s.is_synthetic()).map(|s| s.file))
+        .or_else(|| lc.methods.iter().find(|m| !m.name_span.is_synthetic()).map(|m| m.name_span.file));
+    let mut in_body_visibility: Vec<&Expr> = Vec::new();
+    let mut in_body_replayed: Vec<&Expr> = Vec::new();
+    if positioned.is_empty()
+        && let Some(vfile) = visibility_body_file
+    {
+        let replayed_for_extend: Vec<&Expr> = if replays_foreign_class_body(lc, app, classes) {
+            lc.unknown_calls
+                .iter()
+                .filter(|call| {
+                    !is_preserved_external_include(call)
+                        && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+                        && !is_local_only_visibility_marker(lc, call)
+                })
+                .collect()
+        } else {
+            replayed_class_body_calls(lc, app, classes)
+        };
+        for call in &carried_visibility {
+            if !call.span.is_synthetic() && call.span.file == vfile {
+                if let ExprNode::Send { method: marker, args, .. } = &*call.node {
+                    let side = if marker.as_str().ends_with("_class_method") {
+                        MethodReceiver::Class
+                    } else {
+                        MethodReceiver::Instance
+                    };
+                    if side == MethodReceiver::Class {
+                        for ext in &replayed_for_extend {
+                            if matches!(
+                                &*ext.node,
+                                ExprNode::Send { recv: None, method, block: None, .. }
+                                    if method.as_str() == "extend"
+                            ) && !ext.span.is_synthetic()
+                                && ext.span.file == vfile
+                                && ext.span.start < call.span.start
+                                && !in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, *ext))
+                                && !constant_calls.iter().any(|kept| std::ptr::eq(*kept, *ext))
+                                && !(ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, *ext)))
+                            {
+                                body.push((ran.place_of(ext), BodyItem::Call(ext)));
+                                in_body_replayed.push(ext);
+                            }
+                        }
+                    }
+                    if !ordered_body {
+                        for arg in args {
+                            let target_name = match &*arg.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                                ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                                _ => continue,
+                            };
+                            for (m_idx, m) in lc.methods.iter().enumerate() {
+                                if m.receiver == side
+                                    && m.name.as_str() == target_name
+                                    && moved_methods.binary_search(&m_idx).is_err()
+                                {
+                                    let same_file = !m.name_span.is_synthetic() && m.name_span.file == vfile;
+                                    if same_file && m.name_span.start > call.span.start {
+                                        continue;
+                                    }
+                                    let method_at = if same_file { ran.place(m.name_span) } else { ran.place_of(call) };
+                                    body.push((method_at, BodyItem::Method(m)));
+                                    let pos = moved_methods.binary_search(&m_idx).unwrap_err();
+                                    moved_methods.insert(pos, m_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                body.push((ran.place_of(call), BodyItem::Call(call)));
+                in_body_visibility.push(call);
+            }
+        }
+        if !in_body_visibility.is_empty() {
+            body.sort_by_key(|(start, _)| *start);
+        }
+    }
     // …and each eager initializer's own, in order, because WHERE those go
     // matters. A class body runs top to bottom, and a required file can
     // read this one's earlier constants — campfire's `ContentFilters`
@@ -16109,6 +16420,7 @@ fn emit_library_class_decl_inner(
                 }
                 writeln!(s, "{body_pad}end").unwrap();
                 // `X::NAME = …` below the factory: in its block, a bare write would be the owner's.
+                below_constants.sort_by_key(|(_, value)| value.span.start);
                 for (name, value) in below_constants {
                     writeln!(s, "{body_pad}{}::{} = {}", cname.as_str(), name.as_str(), super::emit_expr(value).trim_end()).unwrap();
                 }
@@ -16377,11 +16689,17 @@ fn emit_library_class_decl_inner(
     let in_body = |call: &&Expr| {
         constant_calls.iter().any(|kept| std::ptr::eq(*kept, *call))
             || (ordered_body && replayed_in_place.iter().any(|kept| std::ptr::eq(*kept, *call)))
+            || in_body_replayed.iter().any(|kept| std::ptr::eq(*kept, *call))
     };
     let replayed: Vec<&Expr> = if replays_foreign_class_body(lc, app, classes) {
         lc.unknown_calls
             .iter()
-            .filter(|call| !is_preserved_external_include(call) && !in_body(call))
+            .filter(|call| {
+                !is_preserved_external_include(call)
+                    && !in_body(call)
+                    && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+                    && !is_local_only_visibility_marker(lc, call)
+            })
             .collect()
     } else {
         for call in &dropped {
@@ -16433,6 +16751,30 @@ fn emit_library_class_decl_inner(
             writeln!(s).unwrap();
             nested.borrow_mut().write_include(&mut s, depth, lc, inc);
             writeln!(s, "{body_pad}{}", include_line(inc)).unwrap();
+        }
+    }
+
+    // Inherited-method visibility directives (`private :foo` naming an
+    // ancestor or concern method with no local `def` on this class) that could
+    // not be interleaved at their include point in `body` run after includes
+    // and methods so Ruby applies the override locally without modifying the
+    // ancestor.
+    let inherited_visibility_calls: Vec<&Expr> = carried_visibility
+        .iter()
+        .filter(|call| !in_body_visibility.iter().any(|kept| std::ptr::eq(*kept, *call)))
+        .collect();
+    if !inherited_visibility_calls.is_empty() {
+        if !lc.methods.is_empty() || !lc.includes.is_empty() {
+            writeln!(s).unwrap();
+        }
+        for call in inherited_visibility_calls {
+            for line in super::emit_expr(call).lines() {
+                if line.is_empty() {
+                    writeln!(s).unwrap();
+                } else {
+                    writeln!(s, "{body_pad}{line}").unwrap();
+                }
+            }
         }
     }
 
@@ -17454,11 +17796,276 @@ pub(crate) fn replayed_class_body_calls<'a>(lc: &'a LibraryClass, app: &App, cla
             matches!(
                 &*call.node,
                 ExprNode::Send { recv: None, method, .. }
-                    if matches!(method.as_str(), "discard_on" | "retry_on")
+                    if matches!(method.as_str(), "discard_on" | "retry_on" | "limits_concurrency")
             )
         }));
     }
     lc.unknown_calls.iter().filter(|call| picked.iter().any(|p| std::ptr::eq(*p, *call))).collect()
+}
+
+/// Narrow an `INHERITED_VISIBILITY` directive (`private :a, :b`) to only the
+/// method names actually carried on `lc`, its superclass chain, or its
+/// included/extended modules. A gem method roundhouse does not carry (e.g.
+/// rolify's `private :has_role?`) must not be emitted, or Ruby raises `NameError`.
+fn filter_carried_visibility_call(
+    call: &Expr,
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
+) -> Option<Expr> {
+    let ExprNode::Send { method, args, .. } = &*call.node else { return None };
+    let side = if method.as_str().ends_with("_class_method") {
+        MethodReceiver::Class
+    } else {
+        MethodReceiver::Instance
+    };
+    let kept: Vec<Expr> = args
+        .iter()
+        .filter(|arg| {
+            let target_name = match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                _ => return false,
+            };
+            method_carried_on_hierarchy(lc, app, classes, lowered_models, side, target_name, call.span)
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mut narrowed = call.clone();
+    if let ExprNode::Send { args: ref mut narrowed_args, .. } = *narrowed.node {
+        *narrowed_args = kept;
+    }
+    Some(narrowed)
+}
+
+fn extended_modules_for_class(
+    target: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    before_span: Option<Span>,
+) -> Vec<ClassId> {
+    if target.is_module {
+        return Vec::new();
+    }
+    let emitted_calls: Vec<&Expr> = if replays_foreign_class_body(target, app, classes) {
+        target
+            .unknown_calls
+            .iter()
+            .filter(|call| {
+                !is_preserved_external_include(call)
+                    && call.decisions & crate::expr::INHERITED_VISIBILITY == 0
+                    && !is_local_only_visibility_marker(target, call)
+            })
+            .collect()
+    } else {
+        replayed_class_body_calls(target, app, classes)
+    };
+    let mut out = Vec::new();
+    for call in emitted_calls {
+        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+            continue;
+        };
+        if method.as_str() != "extend" {
+            continue;
+        }
+        if let Some(marker_span) = before_span
+            && !marker_span.is_synthetic()
+            && !call.span.is_synthetic()
+            && call.span.file == marker_span.file
+            && call.span.start >= marker_span.start
+        {
+            continue;
+        }
+        for arg in args {
+            let ExprNode::Const { path } = &*arg.node else { continue };
+            let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+            let written = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+            let nested = if rooted { written.clone() } else { format!("{}::{written}", target.name.0.as_str()) };
+            if let Some(m) = classes.iter().chain(app.library_classes.iter()).find(|c| {
+                c.is_module && (c.name.0.as_str() == written || (!rooted && c.name.0.as_str() == nested))
+            }) {
+                out.push(m.name.clone());
+            }
+        }
+    }
+    out
+}
+
+fn model_has_lowered_method(
+    model: &crate::dialect::Model,
+    app: &App,
+    side: MethodReceiver,
+    target_name: &str,
+) -> bool {
+    if model.body.iter().any(|item| {
+        matches!(
+            item,
+            crate::dialect::ModelBodyItem::Method { method, .. }
+                if method.receiver == side && method.name.as_str() == target_name
+        ) || matches!(
+            item,
+            crate::dialect::ModelBodyItem::Scope { scope, .. }
+                if side == MethodReceiver::Class && scope.name.as_str() == target_name
+        )
+    }) {
+        return true;
+    }
+    let (lowered, _) = crate::emit::diagnostics::scope(|| {
+        crate::lower::model_to_library::build_methods(model, &app.models, &app.schema, &Default::default())
+    });
+    lowered.iter().any(|m| m.receiver == side && m.name.as_str() == target_name)
+}
+
+fn method_carried_on_hierarchy(
+    lc: &LibraryClass,
+    app: &App,
+    classes: &[LibraryClass],
+    lowered_models: &[LibraryClass],
+    side: MethodReceiver,
+    target_name: &str,
+    marker_span: Span,
+) -> bool {
+    if lc.methods.iter().any(|m| {
+        m.receiver == side
+            && m.name.as_str() == target_name
+            && !( !marker_span.is_synthetic()
+                && !m.name_span.is_synthetic()
+                && m.name_span.file == marker_span.file
+                && m.name_span.start > marker_span.start )
+    }) {
+        return true;
+    }
+    if side == MethodReceiver::Instance {
+        let mut queue: Vec<ClassId> = Vec::new();
+        let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+        queue.push(lc.name.clone());
+        if let Some(p) = &lc.parent {
+            queue.push(p.clone());
+        }
+        queue.extend(lc.includes.iter().cloned());
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            let mut found_in_lowered = false;
+            for lm in lowered_models.iter().filter(|c| c.name == cur) {
+                found_in_lowered = true;
+                if lm.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                    return true;
+                }
+                if let Some(p) = &lm.parent {
+                    queue.push(p.clone());
+                }
+                queue.extend(lm.includes.iter().cloned());
+            }
+            let mut found_in_classes = false;
+            for opening in classes.iter().filter(|c| c.name == cur) {
+                found_in_classes = true;
+                if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                    return true;
+                }
+                if let Some(p) = &opening.parent {
+                    queue.push(p.clone());
+                }
+                queue.extend(opening.includes.iter().cloned());
+            }
+            if !found_in_classes {
+                for opening in app.library_classes.iter().filter(|c| c.name == cur) {
+                    if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                        return true;
+                    }
+                    if let Some(p) = &opening.parent {
+                        queue.push(p.clone());
+                    }
+                    queue.extend(opening.includes.iter().cloned());
+                }
+            }
+            for model in app.models.iter().filter(|m| m.name == cur) {
+                if !found_in_lowered && model_has_lowered_method(model, app, MethodReceiver::Instance, target_name) {
+                    return true;
+                }
+                if let Some(p) = &model.parent {
+                    queue.push(p.clone());
+                }
+                queue.extend(crate::analyze::model_includes(model));
+            }
+        }
+        return false;
+    }
+    // Class-side lookup follows only the superclass chain and emitted `extend`
+    // modules (whose instance methods become class methods); an ordinary
+    // `include` of a module does not expose that module's singleton methods.
+    let mut class_queue: Vec<ClassId> = Vec::new();
+    let mut seen_classes: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    let mut extended_mods: Vec<ClassId> = extended_modules_for_class(lc, app, classes, Some(marker_span));
+    class_queue.push(lc.name.clone());
+    if let Some(p) = &lc.parent {
+        class_queue.push(p.clone());
+    }
+    while let Some(cur) = class_queue.pop() {
+        if !seen_classes.insert(cur.clone()) {
+            continue;
+        }
+        let before = (cur == lc.name).then_some(marker_span);
+        let mut found_in_lowered = false;
+        for lm in lowered_models.iter().filter(|c| c.name == cur) {
+            found_in_lowered = true;
+            if lm.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
+                return true;
+            }
+            if let Some(p) = &lm.parent {
+                class_queue.push(p.clone());
+            }
+            extended_mods.extend(extended_modules_for_class(lm, app, classes, before));
+        }
+        let mut found_in_classes = false;
+        for opening in classes.iter().filter(|c| c.name == cur && !c.is_module) {
+            found_in_classes = true;
+            if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
+                return true;
+            }
+            if let Some(p) = &opening.parent {
+                class_queue.push(p.clone());
+            }
+            extended_mods.extend(extended_modules_for_class(opening, app, classes, before));
+        }
+        if !found_in_classes {
+            for opening in app.library_classes.iter().filter(|c| c.name == cur && !c.is_module) {
+                if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == target_name) {
+                    return true;
+                }
+                if let Some(p) = &opening.parent {
+                    class_queue.push(p.clone());
+                }
+                extended_mods.extend(extended_modules_for_class(opening, app, classes, before));
+            }
+        }
+        for model in app.models.iter().filter(|m| m.name == cur) {
+            if !found_in_lowered && model_has_lowered_method(model, app, MethodReceiver::Class, target_name) {
+                return true;
+            }
+            if let Some(p) = &model.parent {
+                class_queue.push(p.clone());
+            }
+        }
+    }
+    let mut seen_mods: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
+    while let Some(mod_id) = extended_mods.pop() {
+        if !seen_mods.insert(mod_id.clone()) {
+            continue;
+        }
+        for opening in classes.iter().chain(app.library_classes.iter()).filter(|c| c.name == mod_id) {
+            if opening.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name) {
+                return true;
+            }
+            extended_mods.extend(opening.includes.iter().cloned());
+        }
+    }
+    false
 }
 
 fn is_active_job_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
@@ -17483,9 +18090,61 @@ fn is_active_job_subclass(lc: &LibraryClass, classes: &[LibraryClass]) -> bool {
     false
 }
 
+fn is_local_only_visibility_marker(lc: &LibraryClass, call: &Expr) -> bool {
+    if call.decisions & crate::expr::INHERITED_VISIBILITY != 0 || call.span.is_synthetic() {
+        return false;
+    }
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*call.node else {
+        return false;
+    };
+    if !matches!(
+        method.as_str(),
+        "public" | "protected" | "private" | "private_class_method" | "public_class_method"
+    ) || args.is_empty()
+    {
+        return false;
+    }
+    let side = if method.as_str().ends_with("_class_method") {
+        MethodReceiver::Class
+    } else {
+        MethodReceiver::Instance
+    };
+    let expected_vis = match method.as_str() {
+        "private" | "private_class_method" => crate::dialect::MethodVisibility::Private,
+        "protected" => crate::dialect::MethodVisibility::Protected,
+        _ => crate::dialect::MethodVisibility::Public,
+    };
+    args.iter().all(|a| {
+        let target_name = match &*a.node {
+            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+            _ => return false,
+        };
+        let has_instance = lc
+            .methods
+            .iter()
+            .any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == target_name);
+        lc.methods.iter().any(|m| {
+            let receiver_matches = m.receiver == side
+                || (lc.is_module
+                    && side == MethodReceiver::Instance
+                    && !has_instance
+                    && m.receiver == MethodReceiver::Class
+                    && m.visibility == expected_vis);
+            receiver_matches
+                && m.name.as_str() == target_name
+                && !m.name_span.is_synthetic()
+                && m.name_span.file == call.span.file
+                && m.name_span.start < call.span.start
+        })
+    })
+}
+
 /// A class-body call of `lc` that isn't written back but that a pass models, so it isn't dropped.
 pub(crate) fn models_class_body_call(app: &App, lc: &LibraryClass, call: &Expr) -> bool {
-    is_preserved_external_include(call)
+    call.decisions & crate::expr::INHERITED_VISIBILITY != 0
+        || is_local_only_visibility_marker(lc, call)
+        || is_preserved_external_include(call)
         || crate::lower::job_payload::modelled_class_body_call(app, lc, call)
         || crate::lower::sti_scope::models_class_body_setting(app, lc, call)
         || crate::ingest::inherited_alias::carried_by_copy(lc, call)
@@ -18410,6 +19069,13 @@ pub(super) fn walk_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
     if let ExprNode::Const { path } = &*e.node {
         out.insert(path.iter().map(|s| s.as_str().to_string()).collect());
     }
+    // Not in the runtime file that calls it: every app would then load the i18n runtime, and most never localize.
+    if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+        && matches!(method.as_str(), "localize" | "l")
+        && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers"))
+    {
+        out.insert(vec!["I18n".to_string()]);
+    }
     e.node.for_each_child(&mut |child| walk_const_paths(child, out));
 }
 
@@ -18920,6 +19586,7 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     "integer" => "cast_integer",
                     "float" => "cast_float",
                     "decimal" => "cast_decimal",
+                    "date" => "cast_date",
                     "datetime" => "cast_datetime",
                     _ => continue,
                 };
@@ -19103,8 +19770,9 @@ fn apply_dynamic_human_attribute_name(lcs: &mut [LibraryClass], app: &App) {
             continue;
         }
         let arms: String = names.iter().map(|(attr, name)| format!("    when {} then {}\n", super::expr::ruby_quoted(attr), super::expr::ruby_quoted(name))).collect();
+        let default_loc = super::expr::ruby_quoted(&app.i18n.locale);
         let src = format!(
-            "def self.human_attribute_name(attr, options = {{}})\n  case attr.to_s\n{arms}  else ActiveSupport.humanize(attr.to_s.tr(\".\", \"_\"))\n  end\nend\n"
+            "def self.human_attribute_name(attr, options = {{}})\n  if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale) && ::I18n.locale.to_s != {default_loc}\n    return super\n  end\n  case attr.to_s\n{arms}  else ActiveSupport.humanize(attr.to_s.tr(\".\", \"_\"))\n  end\nend\n"
         );
         let Ok(mut methods) = crate::runtime_src::parse_methods(&src) else { continue };
         for m in &mut methods {

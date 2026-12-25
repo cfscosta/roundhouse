@@ -98,9 +98,46 @@ module Db
   # working set with room; a prepared stmt is ~KBs, so worst case is a
   # few MB per connection.
   STMT_CACHE_CAP = 4096
-  # Skip caching very large transient SQL strings (e.g., wide `IN (...)` lists)
-  # so one-off multi-kilobyte statements do not bloat per-connection C memory.
+  # Skip caching SQL strings with very large post-FROM tails (e.g., wide transient
+  # `IN (...)` lists) or non-SELECT statements past this byte threshold so one-off
+  # multi-kilobyte statements do not bloat per-connection C memory. Wide-table
+  # `SELECT` projections (many columns before `FROM`) remain cacheable up to
+  # `STMT_CACHE_MAX_TOTAL_SQL_BYTES` as long as the post-`FROM` tail stays within
+  # `STMT_CACHE_MAX_SQL_BYTES`, and total retained SQL text per connection is
+  # bounded by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
   STMT_CACHE_MAX_SQL_BYTES = 2048
+  STMT_CACHE_MAX_TOTAL_SQL_BYTES = 24_576
+  STMT_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+  STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
+
+  def self.stmt_cacheable_sql?(sql)
+    sz = sql.bytesize
+    return true if sz <= STMT_CACHE_MAX_SQL_BYTES
+    return false if sz > STMT_CACHE_MAX_TOTAL_SQL_BYTES
+    return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(sql.b)
+    from_idx = sql.byteindex(" FROM ")
+    return false if from_idx.nil?
+    (sz - from_idx) <= STMT_CACHE_MAX_SQL_BYTES
+  end
+
+  def self.dup_row_strings(row)
+    i = 0
+    n = row.length
+    while i < n
+      v = row[i]
+      if v.is_a?(String) && !v.frozen?
+        out = row.dup
+        while i < n
+          cell = out[i]
+          out[i] = cell.dup if cell.is_a?(String) && !cell.frozen?
+          i += 1
+        end
+        return out
+      end
+      i += 1
+    end
+    row
+  end
   # Query-log capture (issue #27). `nil` ⇒ not capturing; an Array ⇒
   # accumulate the SQL each prepare/exec issues. The funnel hook
   # `record_query` is near-free (one nil check) when not capturing, so
@@ -1440,7 +1477,9 @@ module Db
   # consumer wanting more rows promotes to a real re-executed
   # statement (rare). Enabled per-request by the dispatch; nil ⇒ off
   # (tests, scripts) with a single fiber-storage read of overhead.
-  QC_CAPTURE_ROWS = 16
+  QC_CAPTURE_ROWS = 4_096
+  QC_MAX_ENTRIES = 128
+  QC_MAX_CACHED_ROWS = 16_384
 
   def self.query_cache_begin
     # The partial replays stay registered: `uncached` and `exec_params`
@@ -1451,6 +1490,7 @@ module Db
     Fiber[:rh_qcache] = {}
     # Shared, not an integer in the slot: a child thread copies the slot, and its write must reach this fiber's captures.
     Fiber[:rh_qc_gen] = [Object.new]
+    Fiber[:rh_qc_rows] = [0]
   end
 
   # This fiber's query cache, or nil. Fiber storage is copied into a
@@ -1539,6 +1579,7 @@ module Db
     # Off even when a completion raised, as the Spinel shim's `qc_end`.
     Fiber[:rh_qcache] = nil
     Fiber[:rh_qc_gen] = nil
+    Fiber[:rh_qc_rows] = nil
   end
 
   def self.qc_generation
@@ -1553,6 +1594,8 @@ module Db
     gen[0] = Object.new unless gen.nil?
     qcache = Fiber[:rh_qcache]
     qcache.clear unless qcache.nil?
+    qc_rows = Fiber[:rh_qc_rows]
+    qc_rows[0] = 0 unless qc_rows.nil?
   end
 
   # A replay handle over a cached result. One whose result is partial (the
@@ -1645,7 +1688,7 @@ module Db
           row = stmt.step
         end
         while !row.nil? && rows.length < QC_COMPLETE_ROWS
-          rows << row
+          rows << dup_row_strings(row)
           row = stmt.step
         end
         keep = !row.nil?
@@ -1755,10 +1798,11 @@ module Db
       # least recently used first. A hit moves one pointer-keyed entry
       # instead of deleting and re-inserting the SQL text in `cache`.
       conn.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+      conn.instance_variable_set(:@rh_stmt_bytes, 0)
     end
     recent = conn.instance_variable_get(:@rh_stmt_recent)
     open = conn.instance_variable_get(:@rh_open) || open_statements(conn)
-    if sql.bytesize > STMT_CACHE_MAX_SQL_BYTES
+    if !stmt_cacheable_sql?(sql)
       begin
         stmt = conn.prepare(sql)
       rescue StandardError
@@ -1791,7 +1835,11 @@ module Db
           end
           raise
         end
-        if cache.size >= STMT_CACHE_CAP
+        sql_bytes = sql.bytesize
+        total_bytes = conn.instance_variable_get(:@rh_stmt_bytes).to_i
+        evict_for_cap = cache.size >= STMT_CACHE_CAP
+        while evict_for_cap || (!cache.empty? && total_bytes + sql_bytes > STMT_CACHE_MAX_TOTAL_BYTES)
+          evict_for_cap = false
           # Evict least-recently-used (`recent` is insertion-ordered and
           # hits below re-insert there, so its earliest key is the LRU). Skip
           # any statement still held by an open handle — closing it
@@ -1804,23 +1852,27 @@ module Db
             live = candidate
             break
           end
-          unless live.nil?
-            evicted = live
-            cache.delete(recent.delete(live))
-            begin
-              evicted.close
-            rescue StandardError
-              # The fresh prepare already succeeded. Own both resources
-              # before propagating the eviction error so lease cleanup can
-              # close the fresh statement and quarantine a failed evictee.
-              open[evicted] = { stmt: evicted, row: nil, cached: false, capture: nil, open: open } unless evicted.closed?
-              open[stmt] = { stmt: stmt, row: nil, cached: false, capture: nil, open: open } unless stmt.closed?
-              raise
-            end
+          break if live.nil?
+          evicted = live
+          evicted_sql = recent.delete(live)
+          cache.delete(evicted_sql)
+          total_bytes -= evicted_sql.bytesize if evicted_sql
+          total_bytes = 0 if total_bytes < 0
+          conn.instance_variable_set(:@rh_stmt_bytes, total_bytes)
+          begin
+            evicted.close
+          rescue StandardError
+            # The fresh prepare already succeeded. Own both resources
+            # before propagating the eviction error so lease cleanup can
+            # close the fresh statement and quarantine a failed evictee.
+            open[evicted] = { stmt: evicted, row: nil, cached: false, capture: nil, open: open } unless evicted.closed?
+            open[stmt] = { stmt: stmt, row: nil, cached: false, capture: nil, open: open } unless stmt.closed?
+            raise
           end
         end
         cache[sql] = stmt
         recent[stmt] = -sql
+        conn.instance_variable_set(:@rh_stmt_bytes, total_bytes + sql_bytes)
       else
         # Only a successful release makes a statement idle: it is already
         # reset and unbound. Re-insert to record recency (LRU discipline).
@@ -1912,7 +1964,7 @@ module Db
     entry = handle
     if (hit = entry[:replay])
       if entry[:pos] < hit[:rows].length
-        entry[:row] = hit[:rows][entry[:pos]]
+        entry[:row] = dup_row_strings(hit[:rows][entry[:pos]])
         entry[:pos] += 1
         return true
       end
@@ -1976,7 +2028,7 @@ module Db
         # re-execution rather than a replay.
         entry[:capture] = nil
       else
-        c[:rows] << row
+        c[:rows] << dup_row_strings(row)
       end
     end
     !row.nil?
@@ -2202,7 +2254,16 @@ module Db
         # Rails' cache never sees those (the write empties it after the
         # read), so it is not published.
         if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen].equal?(qc_generation)
+          c_rows = c[:rows].length
+          qc_rows = Fiber[:rh_qc_rows]
+          total_rows = qc_rows ? qc_rows[0] : 0
+          while !qcache.empty? && (qcache.size >= QC_MAX_ENTRIES || total_rows + c_rows > QC_MAX_CACHED_ROWS)
+            _, evicted = qcache.shift
+            total_rows -= evicted[:rows].length if evicted && evicted[:rows]
+            total_rows = 0 if total_rows < 0
+          end
           qcache[c[:sql]] = c
+          qc_rows[0] = total_rows + c_rows if qc_rows
         end
       end
     ensure
@@ -2228,9 +2289,17 @@ module Db
       if error
         conn ||= current_dbh
         cache = conn.instance_variable_get(:@rh_stmt_cache)
-        cache.delete_if { |_sql, cached| cached.equal?(stmt) } if cache
         recent = conn.instance_variable_get(:@rh_stmt_recent)
-        recent.delete(stmt) if recent
+        removed_sql = recent ? recent.delete(stmt) : nil
+        if cache
+          if removed_sql
+            cache.delete(removed_sql)
+            cur_bytes = conn.instance_variable_get(:@rh_stmt_bytes).to_i - removed_sql.bytesize
+            conn.instance_variable_set(:@rh_stmt_bytes, cur_bytes < 0 ? 0 : cur_bytes)
+          else
+            cache.delete_if { |_sql, cached| cached.equal?(stmt) }
+          end
+        end
         entry[:cached] = false
       end
     end

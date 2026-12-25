@@ -504,6 +504,13 @@ fn plain_text(view: &View, mut lc: LibraryClass) -> LibraryClass {
         e.node.for_each_child_mut(&mut |c| unescape(c));
         let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
         let helpers = matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"]));
+        if helpers && method.as_str() == "truncate_safe" {
+            let mut cut = view_helpers_call("truncate", args.clone());
+            cut.span = e.span;
+            cut.ty = Some(crate::ty::Ty::Str);
+            *e = cut;
+            return;
+        }
         if !helpers || method.as_str() != "html_escape" || args.len() != 1 {
             return;
         }
@@ -1237,7 +1244,10 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_params = closure;
     }
 
-    let reserved_io = collect_view_local_bindings(&rewritten);
+    let mut reserved_io = collect_view_local_bindings(&rewritten);
+    if let Some(binding) = form_binding {
+        reserved_io.insert(binding.form_local.clone());
+    }
     let mut accumulator = "io".to_string();
     while locals.iter().any(|l| l == &accumulator) || reserved_io.contains(&accumulator) {
         accumulator = format!("_{accumulator}");
@@ -1335,6 +1345,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // it).
     let mut rewritten = rewritten;
     let mut prelude: Vec<Expr> = Vec::new();
+    let mut bound_form_info: Option<(String, String, Symbol, bool, String)> = None;
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
@@ -1345,6 +1356,15 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             .and_then(|class| ctx.model_param_keys.get(class))
             .cloned()
             .unwrap_or_else(|| binding.model_name.clone());
+        if binding.builder.is_none() {
+            bound_form_info = Some((
+                binding.form_local.clone(),
+                model_name.clone(),
+                record_var.clone(),
+                binding.recordless,
+                binding.id_prefix.clone(),
+            ));
+        }
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
@@ -1452,7 +1472,63 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     }
     body_stmts.extend(prelude);
     stamp_view_string_locals(&mut rewritten, &ctx.locals);
-    body_stmts.extend(walk_counting(&rewritten, &ctx));
+    let walked_stmts = walk_counting(&rewritten, &ctx);
+    // If a stock bound form partial still forwards its builder local (`f`) to
+    // an unbound child partial or helper, materialize a matching FormBuilder
+    // instance so the local resolves instead of raising NameError. Custom
+    // builders already receive the caller's builder parameter and are left intact.
+    if let Some((form_local, model_name, record_var, recordless, id_prefix)) = bound_form_info
+        && walked_stmts.iter().any(|s| self::form_with::expr_references_form_param(s, &form_local))
+    {
+        let builder_const = Expr::new(
+            Span::synthetic(),
+            ExprNode::Const {
+                path: vec![
+                    Symbol::from("ActionView"),
+                    Symbol::from("Helpers"),
+                    Symbol::from("FormBuilder"),
+                ],
+            },
+        );
+        let record_arg = if recordless {
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+        } else {
+            var_ref(record_var)
+        };
+        let template_arg = send(
+            Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] },
+            )),
+            "new",
+            Vec::new(),
+            None,
+            true,
+        );
+        let mut opt_entries: Vec<(Expr, Expr)> = Vec::new();
+        if !id_prefix.is_empty() {
+            opt_entries.push((lit_sym(Symbol::from("namespace")), lit_str(id_prefix)));
+        }
+        opt_entries.push((
+            lit_sym(Symbol::from("allow_method_names_outside_object")),
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+        ));
+        let options_arg = Expr::new(Span::synthetic(), ExprNode::Hash { entries: opt_entries, kwargs: false });
+        body_stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from(form_local.as_str()) },
+                value: send(
+                    Some(builder_const),
+                    "new",
+                    vec![lit_str(model_name), record_arg, template_arg, options_arg],
+                    None,
+                    true,
+                ),
+            },
+        ));
+    }
+    body_stmts.extend(walked_stmts);
     body_stmts.push(accumulator_result_ref(&ctx.accumulator));
     if let Some((binding, name)) = form_binding.and_then(|b| b.name_local.as_ref().map(|n| (b, n))) {
         let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(name) });
@@ -2306,10 +2382,12 @@ pub(crate) fn insert_framework_stubs(
         "builder_text",
         "builder_attr",
         "truncate",
+        "truncate_safe",
         "word_wrap",
         "dom_id",
         "dom_class",
         "image_tag",
+        "favicon_link_tag",
         "stylesheet_link_tag",
         "javascript_include_tag",
         "javascript_importmap_tags",
@@ -2366,6 +2444,7 @@ pub(crate) fn insert_framework_stubs(
         ("button_to", &[("text", &untyped), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("button_to_raw", &[("text", &Ty::Str), ("href", &Ty::Str), ("opts", &any_hash)]),
         ("stylesheet_link_tag", &[("name", &Ty::Str), ("opts", &any_hash)]),
+        ("favicon_link_tag", &[("source", &Ty::Str), ("opts", &any_hash)]),
         ("tag", &[("name", &untyped), ("opts", &any_hash), ("open", &Ty::Bool)]),
         ("content_tag_html", &[("name", &Ty::Sym), ("html", &Ty::Str), ("opts", &any_hash)]),
         ("simple_format", &[("text", &Ty::Str), ("wrapper_tag", &Ty::Sym), ("opts", &any_hash)]),
@@ -2718,6 +2797,18 @@ pub(crate) fn insert_framework_stubs(
                 (Symbol::from("action"), Ty::Str),
                 (Symbol::from("target"), Ty::Str),
                 (Symbol::from("html"), Ty::Str),
+            ],
+            Ty::Str,
+        ),
+    );
+    bc.class_methods.insert(
+        Symbol::from("turbo_stream_fragment_with"),
+        crate::lower::typing::fn_sig(
+            vec![
+                (Symbol::from("action"), Ty::Str),
+                (Symbol::from("target"), Ty::Str),
+                (Symbol::from("html"), Ty::Str),
+                (Symbol::from("attributes"), Ty::Str),
             ],
             Ty::Str,
         ),
@@ -3362,8 +3453,9 @@ fn partial_form_bindings_and_conflicts(
                     if let (Some(p), Some(form_local), Some(record_local)) =
                         (partial, form_local, record_local)
                     {
-                        // `ingest::form_partial_record`'s local is no model's name: the form's record names it.
-                        let model_name = if record_local.starts_with("__") { form.model_name.clone() } else { Some(record_local.clone()) };
+                        // `ingest::form_partial_record`'s local is no model's name, and an explicit
+                        // `scope:` on `form_with` governs the parameter prefix over the record local's name.
+                        let model_name = if record_local.starts_with("__") || form.scoped { form.model_name.clone() } else { Some(record_local.clone()) };
                         if let Some(key) = partial_name_to_key_from(&p, own_dir, stems)
                             && let Some(model_name) = model_name
                         {
@@ -4276,25 +4368,98 @@ fn strict_local_default<'v>(view: &'v View, name: &str) -> Option<&'v Expr> {
     })
 }
 
-/// Whether `expr` is settled by literals and `locals`. Not an instance variable, a helper, `local_assigns` or a render:
+/// Whether `expr` is settled by literals, constants, folded `I18n` expressions
+/// (which introduce local temps, `case`, `begin`, and `raw(...)`), and `locals`.
+/// Not an instance variable, a helper, `local_assigns` or a render:
 /// what a view needs from its controller is collected from its body, where a default does not stand.
 fn reads_only_locals(expr: &Expr, locals: &[Param]) -> bool {
-    let local = |name: &Symbol| locals.iter().any(|p| p.name == *name);
-    let settled = match &*expr.node {
-        ExprNode::Var { name, .. } => local(name),
-        ExprNode::Send { recv: None, method, args, block: None, .. } => args.is_empty() && local(method),
+    let mut assigned: crate::det::HashSet<Symbol> = Default::default();
+    reads_only_locals_inner(expr, locals, &mut assigned)
+}
+
+fn reads_only_locals_inner(
+    expr: &Expr,
+    locals: &[Param],
+    assigned: &mut crate::det::HashSet<Symbol>,
+) -> bool {
+    let is_known = |name: &Symbol| locals.iter().any(|p| p.name == *name) || assigned.contains(name);
+    match &*expr.node {
+        ExprNode::Var { name, .. } => is_known(name),
+        ExprNode::Send { recv: None, method, args, block: None, .. } => {
+            if args.is_empty() && is_known(method) {
+                true
+            } else if method.as_str() == "raw" && args.len() == 1 {
+                reads_only_locals_inner(&args[0], locals, assigned)
+            } else {
+                false
+            }
+        }
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+            if !reads_only_locals_inner(value, locals, assigned) {
+                return false;
+            }
+            assigned.insert(name.clone());
+            true
+        }
+        ExprNode::Seq { exprs } => {
+            exprs.iter().all(|e| reads_only_locals_inner(e, locals, assigned))
+        }
+        ExprNode::BeginRescue { body, rescues, else_branch, ensure, .. }
+            if rescues.is_empty() && else_branch.is_none() && ensure.is_none() =>
+        {
+            reads_only_locals_inner(body, locals, assigned)
+        }
+        ExprNode::Case { scrutinee, arms } => {
+            reads_only_locals_inner(scrutinee, locals, assigned)
+                && arms.iter().all(|arm| {
+                    pattern_reads_only_locals(&arm.pattern, locals, assigned)
+                        && arm.guard.as_ref().is_none_or(|g| reads_only_locals_inner(g, locals, assigned))
+                        && reads_only_locals_inner(&arm.body, locals, assigned)
+                })
+        }
         ExprNode::Send { recv: Some(_), block: None, .. }
+        | ExprNode::Const { .. }
         | ExprNode::Lit { .. }
         | ExprNode::StringInterp { .. }
         | ExprNode::Array { .. }
         | ExprNode::Hash { .. }
         | ExprNode::BoolOp { .. }
-        | ExprNode::If { .. } => true,
+        | ExprNode::If { .. } => {
+            let mut all = true;
+            expr.node.for_each_child(&mut |c| {
+                all = all && reads_only_locals_inner(c, locals, assigned);
+            });
+            all
+        }
         _ => false,
-    };
-    let mut all = settled;
-    expr.node.for_each_child(&mut |c| all = all && reads_only_locals(c, locals));
-    all
+    }
+}
+
+fn pattern_reads_only_locals(
+    pattern: &crate::expr::Pattern,
+    locals: &[Param],
+    assigned: &mut crate::det::HashSet<Symbol>,
+) -> bool {
+    match pattern {
+        crate::expr::Pattern::Wildcard | crate::expr::Pattern::Lit { .. } => true,
+        crate::expr::Pattern::Bind { name } => {
+            assigned.insert(name.clone());
+            true
+        }
+        crate::expr::Pattern::Array { elems, rest } => {
+            if !elems.iter().all(|p| pattern_reads_only_locals(p, locals, assigned)) {
+                return false;
+            }
+            if let Some(r) = rest {
+                assigned.insert(r.clone());
+            }
+            true
+        }
+        crate::expr::Pattern::Record { fields, .. } => {
+            fields.iter().all(|(_, p)| pattern_reads_only_locals(p, locals, assigned))
+        }
+        crate::expr::Pattern::Expr { expr } => reads_only_locals_inner(expr, locals, assigned),
+    }
 }
 
 /// Reported, not dropped: an omitted local read nil where Rails shows the default.
@@ -4513,7 +4678,15 @@ fn action_template_locals_keys(
                     // Outer `locals:` is last-wins in Ruby kwargs / `.merge`:
                     // a later `locals:` replaces an earlier one completely.
                     keys.clear();
-                    if let ExprNode::Hash { entries: le, .. } = &*v.node {
+                    let target = match &*v.node {
+                        ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                            if method.as_str() == "compact" && args.is_empty() =>
+                        {
+                            inner
+                        }
+                        _ => v,
+                    };
+                    if let ExprNode::Hash { entries: le, .. } = &*target.node {
                         for (lk, _) in le {
                             match &*lk.node {
                                 ExprNode::Lit { value: Literal::Sym { value } } => {
@@ -7880,6 +8053,7 @@ pub(super) struct ViewCtx {
 pub(super) struct HtmlSafeMarks {
     classes: crate::det::HashMap<String, MarkClass>,
     marked: crate::det::HashSet<(String, String, bool)>,
+    whole: crate::det::HashSet<(String, String, bool)>,
 }
 
 #[derive(Default)]
@@ -8211,7 +8385,11 @@ impl HtmlSafeMarks {
                 }
             }
         }
-        HtmlSafeMarks { classes, marked: app.html_safe_method_defs.iter().cloned().collect() }
+        HtmlSafeMarks {
+            classes,
+            marked: app.html_safe_method_defs.iter().cloned().collect(),
+            whole: app.html_safe_whole_defs.iter().cloned().collect(),
+        }
     }
 
     /// Whether any definition of `method` is marked: the cheap test
@@ -8233,6 +8411,14 @@ impl HtmlSafeMarks {
     /// or extended module this app doesn't have could define. An
     /// extended module's own method isn't trusted either.
     pub(super) fn resolves_marked(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.resolves_in(&self.marked, class, method, singleton)
+    }
+
+    pub(super) fn resolves_whole(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.resolves_in(&self.whole, class, method, singleton)
+    }
+
+    fn resolves_in(&self, defs: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {
         let mut order = Vec::new();
         self.lookup_order(class, singleton, Via::Class, &mut order);
         for (c, via) in &order {
@@ -8254,7 +8440,7 @@ impl HtmlSafeMarks {
                 continue;
             }
             if k.defines.contains(&(method.to_string(), singleton)) {
-                return self.marked.contains(&(c.clone(), method.to_string(), singleton));
+                return defs.contains(&(c.clone(), method.to_string(), singleton));
             }
         }
         false

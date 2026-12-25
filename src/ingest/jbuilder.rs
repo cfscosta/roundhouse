@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::Symbol;
 use crate::dialect::View;
+use crate::span::Span;
 use crate::ty::Row;
 
 use super::IngestResult;
@@ -25,7 +26,11 @@ pub fn ingest_jbuilder(source: &str, rel_path: &Path, file: &str) -> IngestResul
         None => (no_jbuilder.to_string(), "json".to_string()),
     };
 
-    let body = ingest_ruby_program(source, file)?;
+    let mut body = ingest_ruby_program(source, file)?;
+    // Not left synthetic, as a leading `return if …` makes it: the template's diagnostics are found by this span's file.
+    if body.span.is_synthetic() {
+        body.span = Span { file: super::sources::register(file, source), start: 0, end: source.len() as u32 };
+    }
 
     Ok(View {
         name: Symbol::from(name),

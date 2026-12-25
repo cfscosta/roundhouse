@@ -284,7 +284,8 @@ impl<'a> BodyTyper<'a> {
     /// walking the same refiners (`having`, `distinct`, `select`, …) —
     /// so the type this reports and the method the lowering actually
     /// emits cannot disagree. `average` switches to a grouped Hash in
-    /// Rails too, but no runtime method answers it.
+    /// Rails too, but no runtime method answers it, so
+    /// `analyze::diagnostics` refuses it.
     ///
     /// The key type is the grouped COLUMN's, read off the schema the
     /// same way `column_projection` does — `group(:feed_id).count.keys`
@@ -1928,6 +1929,76 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// What an `include Comparable` instance answers `method` as against
+    /// `operand`: a Bool, when the instance answers it through Comparable
+    /// ([`Self::comparable_owner`]) and the operand is one the app's `<=>`
+    /// can read: of the receiver's class hierarchy, or not known. Any
+    /// other operand stays unknown: the `<=>` would read a method the
+    /// operand lacks.
+    pub(super) fn comparable_view(&self, recv_ty: Option<&Ty>, method: &Symbol, operand: Option<&Ty>) -> Option<Ty> {
+        let Some(Ty::Class { id, .. }) = recv_ty else { return None };
+        if !self.comparable_owner(recv_ty, method) {
+            return None;
+        }
+        let related = |from: &ClassId, to: &ClassId| {
+            let mut current = Some(from);
+            for _ in 0..32 {
+                let Some(cid) = current else { return false };
+                if cid == to {
+                    return true;
+                }
+                current = self.classes().get(cid).and_then(|c| c.parent.as_ref());
+            }
+            false
+        };
+        let accepted = crate::emit::shared::operand::is_gradual_operand(operand)
+            || matches!(operand, Some(Ty::Class { id: other, .. }) if related(other, id) || related(id, other));
+        accepted.then_some(Ty::Bool)
+    }
+
+    /// Whether an `include Comparable` instance answers `method` through
+    /// Comparable: nothing nearer the instance defines `method`, and the
+    /// app defines the instance `<=>` Comparable reads, on the class, an
+    /// ancestor or a module either includes. Without that `<=>`, Ruby's
+    /// comparison raises. Only the methods Spinel's Comparable answers as
+    /// CRuby's does on such a class. The strict targets refuse the class's
+    /// `def <=>` itself.
+    pub(super) fn comparable_owner(&self, recv_ty: Option<&Ty>, method: &Symbol) -> bool {
+        let Some(Ty::Class { id, .. }) = recv_ty else { return false };
+        if !COMPARABLE_VIEW_METHODS.contains(&method.as_str()) {
+            return false;
+        }
+        let classes = self.classes();
+        let spaceship = Symbol::from("<=>");
+        let defines = |c: &ClassInfo, name: &Symbol| c.instance_methods.contains_key(name);
+        let mut comparable = false;
+        let mut has_spaceship = false;
+        let mut current = Some(id.clone());
+        let mut seen = 0;
+        while let Some(cid) = current {
+            seen += 1;
+            let Some(info) = classes.get(&cid) else { return false };
+            if seen > 64 || (info.open && !(comparable && has_spaceship)) {
+                return false;
+            }
+            if !comparable && defines(info, method) {
+                return false;
+            }
+            has_spaceship |= defines(info, &spaceship);
+            for module in &info.includes {
+                if !comparable && module_has_comparable(classes, module) {
+                    comparable = true;
+                } else if !comparable && classes.get(module).is_some_and(|m| defines(m, method)) {
+                    return false;
+                }
+                // An instance method: a module's `self.<=>` is not the instance's.
+                has_spaceship |= module.0.as_str() != "Comparable" && self.instance_method_in_module(module, &spaceship).is_some();
+            }
+            current = info.parent.clone();
+        }
+        comparable && has_spaceship
+    }
+
     /// What an `include Enumerable` instance answers `method` as: the
     /// Array its `each` iterates, when the class's own `each` hands its
     /// block to that collection's (`ClassInfo::each_forwards_block`) and
@@ -2075,6 +2146,13 @@ impl<'a> BodyTyper<'a> {
                 };
                 return self.dispatch(Some(&as_array), method, block_ret, args);
             }
+        }
+        // Not on a class object: `Clock < Base` there is Module#<, the subclass relation.
+        if instance_receiver
+            && let [operand] = args
+            && let Some(ty) = self.comparable_view(recv_ty, method, operand.ty.as_ref())
+        {
+            return ty;
         }
         if let Some(view) = self.enumerable_view(recv_ty, method) {
             return self.dispatch(Some(&view), method, block_ret, args);
@@ -2801,6 +2879,14 @@ impl<'a> BodyTyper<'a> {
                     };
                     return answer.unwrap_or_else(unknown);
                 }
+                // Not the catalog's `untyped`: a Symbol read of a filtered indifferent Hash is lowered to its String key by this type.
+                if instance_receiver && id.0.as_str() == "ActiveSupport::ParameterFilter" && method.as_str() == "filter"
+                    && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
+                    && let [given] = call_args
+                    && given.ty.as_ref().and_then(crate::analyze::indifferent::value_of).is_some()
+                {
+                    return crate::analyze::indifferent::of(Ty::Untyped);
+                }
                 // Not Rails' numeric or TZInfo lookups: only a zone NAME reaches the runtime port's `lookup`.
                 if id.0.as_str() == "ActiveSupport::TimeZone" && method.as_str() == "[]" {
                     return match call_args {
@@ -3519,13 +3605,43 @@ impl<'a> BodyTyper<'a> {
                 }
                 // `[] + [h]` is an Array of `h`: when the receiver's
                 // element is empty or not yet known, `+`, `|` and
-                // `concat` take the argument's. A known receiver element
-                // keeps answering for the result, as before.
+                // `concat` take the argument's. When concatenating arrays of
+                // unrelated classes (`[ModelA] + [WrapperB]`), keep the union
+                // so downstream calls do not assume every element is `ModelA`.
                 if let ("+" | "|" | "concat", [other]) = (method.as_str(), args) {
-                    if let (Ty::Var { .. } | Ty::Bottom, Some(Ty::Array { elem: other })) =
-                        (elem, &other.ty)
-                    {
-                        return Ty::Array { elem: other.clone() };
+                    if let Some(Ty::Array { elem: other_elem }) = &other.ty {
+                        if matches!(elem, Ty::Var { .. } | Ty::Bottom) {
+                            return Ty::Array { elem: other_elem.clone() };
+                        }
+                        if let (
+                            Ty::Class { id: left_id, .. },
+                            Ty::Class { id: right_id, .. },
+                        ) = (elem, other_elem.as_ref())
+                            && left_id != right_id
+                        {
+                            let mut cur = self.classes().get(right_id).and_then(|c| c.parent.as_ref());
+                            let mut right_inherits_left = false;
+                            let mut depth = 0;
+                            while let Some(pid) = cur {
+                                if pid == left_id {
+                                    right_inherits_left = true;
+                                    break;
+                                }
+                                depth += 1;
+                                if depth > 16 {
+                                    break;
+                                }
+                                cur = self.classes().get(pid).and_then(|c| c.parent.as_ref());
+                            }
+                            if !right_inherits_left {
+                                return Ty::Array {
+                                    elem: std::sync::Arc::new(union_of(
+                                        elem.clone(),
+                                        other_elem.as_ref().clone(),
+                                    )),
+                                };
+                            }
+                        }
                     }
                 }
                 // `Model.where(..).friendly` (friendly_id): only on a
@@ -5653,6 +5769,30 @@ fn module_has_enumerable(classes: &crate::det::HashMap<ClassId, ClassInfo>, modu
         || (depth < 16
             && classes.get(module).is_some_and(|m| m.includes.iter().any(|inner| module_has_enumerable(classes, inner, depth + 1))))
 }
+
+/// `Comparable` itself, or a module that includes it, up to 16 includes
+/// deep. Each module is read once, so includes shared by several modules
+/// cost no more than one visit.
+fn module_has_comparable(classes: &crate::det::HashMap<ClassId, ClassInfo>, module: &ClassId) -> bool {
+    let mut stack = vec![(module.clone(), 0usize)];
+    let mut seen = crate::det::HashSet::default();
+    while let Some((id, depth)) = stack.pop() {
+        if id.0.as_str() == "Comparable" {
+            return true;
+        }
+        if depth >= 16 || !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(m) = classes.get(&id) {
+            stack.extend(m.includes.iter().map(|inner| (inner.clone(), depth + 1)));
+        }
+    }
+    false
+}
+
+/// Comparable's methods that Spinel answers on an app class including it exactly as CRuby does
+/// (`tests/stdlib_constant_execution.rs`).
+pub(crate) const COMPARABLE_VIEW_METHODS: &[&str] = &["<", "<=", ">", ">="];
 
 /// Enumerable's methods that Spinel answers on an app class including it exactly as CRuby does.
 pub(crate) const ENUMERABLE_METHODS: &[&str] = &[

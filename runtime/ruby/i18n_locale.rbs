@@ -66,10 +66,10 @@ module I18n
   end
 
   def self.translate_runtime: (untyped key, Hash[Symbol, untyped] options, String lazy_scope, bool in_view, bool raises) -> String
-  def self.translate_any: (untyped key, Hash[Symbol, untyped] options, String lazy_scope, bool in_view, bool raises) -> (String | Array[String | Symbol] | Integer | Float | bool | Hash[Symbol, untyped])
+  def self.translate_any: (untyped key, Hash[Symbol, untyped] options, String lazy_scope, bool in_view, bool raises) -> (String | Array[(String | Symbol)?] | Array[Hash[Symbol, untyped]] | Integer | Float | bool | Hash[Symbol, untyped])
   def self.scope_text: (untyped scope) -> String
   def self.html_safe_key?: (String key) -> bool
-  def self.runtime_lookup: (String loc, String full, untyped count) -> String?
+  def self.runtime_lookup: (String loc, String full, untyped count, ?String fallback) -> String?
   def self.plural_form: (Hash[String, String] leaves, String loc, String node, untyped count) -> String
   def self.plural_rule: (String loc) -> Array[String]?
   def self.plural_category: (Array[String] rule, untyped count) -> String
@@ -81,11 +81,16 @@ module I18n
   def self.runtime_opaque: () -> Hash[String, Array[String]]
   def self.opaque_fields: (String full, Hash[Symbol, untyped] options) -> Array[String]
   def self.translate_items: (String full, Hash[Symbol, untyped] options) -> Array[String | Symbol]
+  def self.translate_nullable_items: (String full, Hash[Symbol, untyped] options) -> Array[(String | Symbol)?]
   def self.translate_strings: (String full, Hash[Symbol, untyped] options) -> Array[String]
   def self.translate_symbols: (String full, Hash[Symbol, untyped] options) -> Array[Symbol]
   def self.translate_integer: (String full, Hash[Symbol, untyped] options) -> Integer
   def self.translate_float: (String full, Hash[Symbol, untyped] options) -> Float
   def self.translate_boolean: (String full, Hash[Symbol, untyped] options) -> bool
+  def self.translate_hashes: (String full, Hash[Symbol, untyped] options) -> Array[Hash[Symbol, untyped]]
+  def self.decode_opaque_map: (Array[String] fields, Array[Integer] cursor, Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
+  def self.decode_opaque_array: (Array[String] fields, Array[Integer] cursor, Hash[Symbol, untyped] options) -> Array[(String | Symbol | Integer | Float | bool | Array[untyped] | Hash[Symbol, untyped])?]
+  def self.decode_opaque_value: (Array[String] fields, Array[Integer] cursor, Hash[Symbol, untyped] options) -> (String | Symbol | Integer | Float | bool | Array[untyped] | Hash[Symbol, untyped])?
   def self.translate_tree: (String full, Hash[Symbol, untyped] options) -> Hash[Symbol, untyped]
   def self.insert_tree: (Hash[Symbol, untyped] tree, Array[String] path, String value) -> nil
   def self.runtime_chain: (String loc) -> Array[String]
