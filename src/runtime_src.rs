@@ -664,6 +664,11 @@ pub fn parse_library_with_rbs(
 
         class_sigs.check(&class_name)?;
     }
+    for (owner, sigs) in &sigs_by_full_path {
+        if !library_classes.iter().any(|lc| lc.name.0.as_str() == owner) {
+            sigs.check(owner)?;
+        }
+    }
 
     // Step 2: build a class registry from the now-typed methods. The
     // body-typer dispatches `Send { recv: SelfRef, method: m }` against
@@ -895,7 +900,8 @@ fn seed_well_known_classes(
 /// Private typing view: re-attach this file's full `Ty::Fn` for methods
 /// that declare a block. Shared registries are often return-only
 /// (`ret` stripped); `block_params_for` needs the Fn. Non-block entries
-/// already present in `classes` still win (registry-seeded returns).
+/// already present in `classes` still win unless the name occurs on
+/// both receivers. A name-only registry loses one side of such a pair.
 ///
 /// Non-block local signatures fill in with `or_insert` for every
 /// enclosing class, not only one that declares a block: a sparse
@@ -903,11 +909,14 @@ fn seed_well_known_classes(
 /// `Nil` instead of `Untyped`, and a module function's call to a
 /// sibling (`erb_url_encode` reading `erb_url_byte`) types unknown
 /// without it. Never mutates `classes`.
-fn typing_classes_with_local_block_contracts(
+fn typing_classes_with_local_contracts(
     classes: &crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo>,
     methods: &[MethodDef],
 ) -> crate::det::HashMap<crate::ident::ClassId, crate::analyze::ClassInfo> {
     let mut typing_classes = classes.clone();
+    let local: crate::det::HashSet<_> = methods.iter()
+        .map(|m| (&m.enclosing_class, &m.name, m.receiver))
+        .collect();
     for m in methods {
         let (Some(enclosing), Some(sig)) = (&m.enclosing_class, &m.signature) else {
             continue;
@@ -915,11 +924,13 @@ fn typing_classes_with_local_block_contracts(
         let info = typing_classes
             .entry(crate::ident::ClassId(enclosing.clone()))
             .or_default();
-        let table = match m.receiver {
-            MethodReceiver::Instance => &mut info.instance_methods,
-            MethodReceiver::Class => &mut info.class_methods,
+        let (table, other) = match m.receiver {
+            MethodReceiver::Instance => (&mut info.instance_methods, MethodReceiver::Class),
+            MethodReceiver::Class => (&mut info.class_methods, MethodReceiver::Instance),
         };
-        if matches!(sig, Ty::Fn(fn_ty) if fn_ty.block.is_some()) {
+        if local.contains(&(&m.enclosing_class, &m.name, other))
+            || matches!(sig, Ty::Fn(fn_ty) if fn_ty.block.is_some())
+        {
             table.insert(m.name.clone(), sig.clone());
         } else {
             table.entry(m.name.clone()).or_insert_with(|| sig.clone());
@@ -1024,7 +1035,7 @@ pub fn parse_methods_with_rbs_in_ctx(
     // Reads now resolve cleanly even when they lexically precede
     // the assignment (e.g. `@cache ||= compute` lowers to a `BoolOp`
     // whose left arm reads the unset ivar).
-    let typing_classes = typing_classes_with_local_block_contracts(classes, &methods);
+    let typing_classes = typing_classes_with_local_contracts(classes, &methods);
     let typer = crate::analyze::BodyTyper::for_runtime(&typing_classes);
 
     // Extract module-level constants from the .rb so dispatch on

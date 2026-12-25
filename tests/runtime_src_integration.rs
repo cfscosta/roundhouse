@@ -86,7 +86,14 @@ end
     for rbs in [format!("class Entry\n{instance}{singleton}end\n"), format!("class Entry\n{singleton}{instance}end\n")] {
         let flat = parse_methods_with_rbs(ruby, &rbs).unwrap();
         let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap();
-        for methods in [&flat, &classes[0].methods] {
+        // The shared registry merges both receivers by name. Its last
+        // declaration must not win over the local receiver's signature.
+        let mut registry = roundhouse::det::HashMap::<ClassId, ClassInfo>::default();
+        for (owner, methods) in parse_app_signatures(&rbs).unwrap() {
+            registry.entry(owner).or_default().instance_methods.extend(methods);
+        }
+        let seeded = parse_methods_with_rbs_in_ctx(ruby, &rbs, &registry).unwrap();
+        for methods in [&flat, &seeded, &classes[0].methods] {
             assert_eq!(methods.len(), 6);
             for m in methods {
                 let ty = if m.receiver == MethodReceiver::Class { Ty::Int } else { Ty::Str };
@@ -136,6 +143,18 @@ fn runtime_signatures_keep_same_named_classes_in_separate_namespaces() {
         assert!(methods.iter().all(|m| m.enclosing_class.as_ref().unwrap().as_str() == "Item"));
         assert!(parse_methods_with_rbs(body, &swapped).unwrap_err().contains("no matching RBS signature"));
     }
+}
+
+#[test]
+fn runtime_library_checks_required_methods_of_missing_owners() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = b"class Entry\nend\n";
+    let rbs = "class Other\n  def value: () -> Integer\nend\n";
+    let err = parse_library_with_rbs(ruby, rbs, "entry.rb").unwrap_err();
+    assert!(err.contains("Other") && err.contains("value"), "{err}");
+    let abstract_rbs = rbs.replace("def value", "%a{abstract}\n  def value");
+    parse_library_with_rbs(ruby, &abstract_rbs, "entry.rb").unwrap();
 }
 
 #[test]
