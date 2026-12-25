@@ -1547,6 +1547,22 @@ impl Analyzer {
                 classes.entry(id.clone()).or_default().constructor_calls_super = expr_calls_super(&method.body);
             }
         }
+        // A model alias or generated reader can replace a factory
+        // without contributing a second MethodDef.
+        for model in &app.models {
+            let Some(info) = classes.get_mut(&model.name) else { continue };
+            if info.fresh_set_factories.is_empty() { continue; }
+            let mut readers = HashMap::default();
+            register_attr_accessors(&model.body, &mut readers);
+            for item in &model.body {
+                if let ModelBodyItem::Alias { new, .. } = item {
+                    readers.insert(new.clone(), Ty::Untyped);
+                }
+            }
+            info.fresh_set_factories.retain(|(side, name)| {
+                *side == crate::dialect::MethodReceiver::Class || !readers.contains_key(name)
+            });
+        }
         use crate::dialect::ControllerBodyItem;
         // Visibility is positional: a bare `private` makes what follows
         // private. Any other visibility call (`protected`, `public`,

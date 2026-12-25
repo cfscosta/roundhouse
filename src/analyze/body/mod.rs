@@ -337,7 +337,7 @@ pub struct ClassInfo {
     /// Instance methods a model, library class or controller defines in
     /// source, known before the first harvest registers their returns.
     pub source_instance_methods: crate::det::HashSet<Symbol>,
-    /// Methods whose entire body constructs a Set from an array literal.
+    /// Methods whose entire body constructs a fresh Set from literals.
     pub fresh_set_factories: crate::det::HashSet<(crate::dialect::MethodReceiver, Symbol)>,
     /// The `private` / `protected` ones among `source_instance_methods`:
     /// what `respond_to?` (public only, by default) answers `false` for
@@ -5726,7 +5726,7 @@ impl<'a> BodyTyper<'a> {
                         propagate_expected_to_empty_container(value, &expected);
                     }
                 }
-                let value_ty = self.analyze_expr(value, ctx);
+                let value_ty = self.stored_value_type(value, ctx);
                 if let LValue::Attr { recv, .. } = target {
                     self.analyze_receiver(recv, ctx);
                 }
@@ -5744,7 +5744,7 @@ impl<'a> BodyTyper<'a> {
                 // the target is already non-Option) is a follow-on;
                 // for now the analyzer treats the result as the value
                 // expression's type, which matches naive desugar.
-                let value_ty = self.analyze_expr(value, ctx);
+                let value_ty = self.stored_value_type(value, ctx);
                 // `@x ||= {}` answers `@x` whenever it is set, so it is the
                 // slot's container, as `x || {}` is (the BoolOp arm): a
                 // memoizing reader `def _kinds = @kinds ||= {}` reads the

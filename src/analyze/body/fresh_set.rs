@@ -17,7 +17,8 @@ fn literal_source(expr: &Expr) -> Option<&Expr> {
     let source = match (method.as_str(), args.as_slice()) {
         ("new", [input])
             if matches!(&*recv.node, ExprNode::Const { path }
-            if path.len() == 1 && path[0].as_str() == "Set") =>
+            if path.last().is_some_and(|s| s.as_str() == "Set")
+                && (path.len() == 1 || (path.len() == 2 && path[0].as_str().is_empty()))) =>
         {
             input
         }
@@ -27,10 +28,34 @@ fn literal_source(expr: &Expr) -> Option<&Expr> {
     matches!(&*source.node, ExprNode::Array { .. }).then_some(source)
 }
 
+// A union is fresh only if both operands are fresh. Element compatibility
+// is checked by fresh_set_type once the expressions are typed.
+fn constructs_set(expr: &Expr) -> bool {
+    if let ExprNode::Send {
+        recv: Some(left),
+        method,
+        args,
+        block: None,
+        ..
+    } = &*expr.node
+        && matches!(method.as_str(), "+" | "|" | "union")
+        && let [right] = args.as_slice()
+    {
+        return constructs_set(left) && constructs_set(right);
+    }
+    literal_source(expr).is_some()
+}
+
 impl ClassInfo {
     pub(crate) fn record_set_factory(&mut self, method: &MethodDef) {
         let key = (method.receiver, method.name.clone());
-        if literal_source(&method.body).is_some() {
+        // The registry visits models and library reopenings in groups,
+        // not load order. Never choose between competing definitions.
+        let seen = match method.receiver {
+            MethodReceiver::Class => self.source_class_methods.contains(&method.name),
+            MethodReceiver::Instance => self.source_instance_methods.contains(&method.name),
+        };
+        if !seen && constructs_set(&method.body) {
             self.fresh_set_factories.insert(key);
         } else {
             self.fresh_set_factories.remove(&key);
@@ -39,6 +64,20 @@ impl ClassInfo {
 }
 
 impl BodyTyper<'_> {
+    // A caller can mutate a stored Set through any alias. Erase the
+    // inferred type on the value too, since ivar harvesting reads it.
+    pub(super) fn stored_value_type(&self, value: &mut Expr, ctx: &Ctx) -> Ty {
+        let mut ty = self.analyze_expr(value, ctx);
+        if let Ty::Class { id, args } = &mut ty
+            && id.0.as_str() == "Set"
+            && !args.is_empty()
+        {
+            *args = vec![].into();
+            value.ty = Some(ty.clone());
+        }
+        ty
+    }
+
     pub(super) fn fresh_set_type(&self, expr: &Expr, ctx: &Ctx) -> Option<Ty> {
         let Ty::Class { id, args: params } = expr.ty.as_ref()? else {
             return None;
@@ -121,6 +160,18 @@ impl BodyTyper<'_> {
                 .get(id)?
                 .fresh_set_factories
                 .contains(&(side, method.clone()))
+                || self.strict_descendants(id).iter().any(|child| {
+                    self.classes.get(child).is_some_and(|info| match side {
+                        MethodReceiver::Class => {
+                            info.source_class_methods.contains(method)
+                                || info.class_methods.contains_key(method)
+                        }
+                        MethodReceiver::Instance => {
+                            info.source_instance_methods.contains(method)
+                                || info.instance_methods.contains_key(method)
+                        }
+                    })
+                })
             {
                 return None;
             }
