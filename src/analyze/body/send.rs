@@ -4445,6 +4445,8 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         | "at_beginning_of_day" | "at_end_of_day" | "noon" | "at_noon" | "middle_of_day"
         | "at_middle_of_day" if zero => time(),
         "in_time_zone" if args.len() <= 1 && zone_arg(args.first()) => time(),
+        // Midnight and the seconds or Duration given (`lower::duration::ground_ago_and_since`).
+        "ago" | "since" | "in" if args.len() == 1 => time(),
         // `all_day` is a Time range (day edges); month/week/year stay Date.
         "all_day" if zero => Ty::Class {
             id: ClassId(Symbol::from("Range")),

@@ -689,7 +689,7 @@ fn option_slots(args: &[Expr], keys: &[&str]) -> Option<Vec<Expr>> {
     )
 }
 
-fn active_support_call(method: &str, args: Vec<Expr>) -> ExprNode {
+pub(super) fn active_support_call(method: &str, args: Vec<Expr>) -> ExprNode {
     let mut recv = Expr::new(
         Span::synthetic(),
         ExprNode::Const {
