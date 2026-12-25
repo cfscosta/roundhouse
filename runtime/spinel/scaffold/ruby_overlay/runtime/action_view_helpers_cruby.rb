@@ -31,6 +31,18 @@ module ActionView
       s.match?(URL_ESCAPE_PATTERN)
     end
 
+    # Skip redundant `include?("\"")` after `CGI.escapeHTML` for ordinary
+    # (non-html_safe) strings since `CGI.escapeHTML` already encodes `"`.
+    def self.attr_escape(s)
+      s = s.to_s unless s.is_a?(String)
+      return CGI.escapeHTML(s) if s.instance_of?(String)
+      if s.respond_to?(:html_safe?) && s.html_safe?
+        return s unless s.include?("\"")
+        return s.gsub("\"", "&quot;")
+      end
+      CGI.escapeHTML(s)
+    end
+
     # The shared `xml_name_escape`'s rule, with anchored regexps the
     # shared body cannot use (its patterns are the shared constants): a
     # valid name answers after one `match?` and no new String.
@@ -935,13 +947,25 @@ module ActionView
       if block_given?
         href = url_for(text_or_href).to_s
         given = href_or_opts.is_a?(Hash) ? href_or_opts : EMPTY_HTML_OPTS
-        attrs = render_attrs(given)
-        attrs = "#{attrs} href=\"#{attr_escape(href)}\"" unless given.key?(:href) || given.key?("href")
-        body = yield.to_s
-        "<a#{attrs}>#{html_escape(body)}</a>".html_safe
-      else
-        _rh_shared_link_to(text_or_href, href_or_opts, opts)
+        out = +"<a"
+        out << render_attrs(given) unless given.empty?
+        unless given.key?(:href) || given.key?("href")
+          out << " href=\"" << attr_escape(href) << "\""
+        end
+        out << ">" << html_escape(yield.to_s) << "</a>"
+        return SafeString.new(out)
       end
+      given = opts.is_a?(Hash) ? opts : opts.to_h
+      if given.empty?
+        return "<a href=\"#{html_escape(href_or_opts)}\">#{html_escape(text_or_href)}</a>"
+      end
+      out = +"<a"
+      out << render_attrs(given)
+      unless given.key?(:href) || given.key?("href")
+        out << " href=\"" << html_escape(href_or_opts) << "\""
+      end
+      out << ">" << html_escape(text_or_href) << "</a>"
+      out
     end
   end
 

@@ -130,16 +130,24 @@ module ActiveRecord
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
 
-    # Rails' FROZEN_EMPTY_ARRAY: what a relation answers for a list nothing was added to.
+    # Rails' FROZEN_EMPTY_ARRAY / FROZEN_EMPTY_HASH: what a relation answers
+    # for a list or scope-attributes hash nothing was added to.
     NO_LIST = [].freeze
+    NO_HASH = {}.freeze
 
     # A page builds about ten relations, and most of a relation's twelve lists are never written. All start from
     # one empty list, marked shared as `spawn` marks a fork's, so the first write to a list copies it (`own_wheres`,
-    # `own_orders`, …). `@annotations` and `@hash_columns` have no mark: a new list takes their place before each write.
+    # `own_orders`, …). `@annotations`, `@hash_columns`, and `@scope_attributes` are replaced on write, never mutated.
     def _start_lists
       @wheres = @where_cols = @where_null = @joins = @orders = @groups = NO_LIST
       @havings = @ctes = @includes = @references = @annotations = @hash_columns = NO_LIST
+      @scope_attributes = NO_HASH
       share_lists
+    end
+
+    def copy_scope_attributes(attrs)
+      return NO_HASH if attrs.nil? || attrs.empty?
+      attrs.dup
     end
 
     # Rails' 2-argument `from(sql_string, subquery_name)`: delegate Relation
@@ -666,30 +674,58 @@ module ActiveRecord
       rel
     end
 
+    def unscope_where!
+      @wheres = NO_LIST
+      @where_cols = NO_LIST
+      @where_null = NO_LIST
+      @shared_wheres = true
+      @opaque_wheres = false
+      @scope_attributes = NO_HASH
+      @null = @none
+      push_where_cols("(1 = 0)", [], true) if @none
+      unload_records
+      self
+    end
+
     def unscope_cruby_part!(part)
       case part
-      when :where, :order, :limit, :offset
+      when :where
+        unscope_where!
+      when :order
+        @orders = NO_LIST
+        @shared_orders = true
+        @reordering = false
+        unload_records
+      when :limit, :offset
         unscope_part!(part)
       when :group
-        own_lists
-        @groups = []
+        @groups = NO_LIST
+        @shared_groups = true
+        unload_records
       when :having
-        own_lists
-        @havings = []
+        @havings = NO_LIST
+        @shared_havings = true
+        unload_records
       when :select
         @select_sql = nil
+        unload_records
       when :distinct
         @distinct = false
+        unload_records
       when :joins
-        own_lists
-        @joins = []
+        @joins = NO_LIST
+        @shared_joins = true
+        unload_records
       when :includes, :preload, :eager_load
-        own_lists
-        @includes = []
+        @includes = NO_LIST
+        @shared_includes = true
+        unload_records
       when :from
         @from = nil
+        @from_name = nil
+        unload_records
       when :lock, :readonly
-        nil
+        unscope_part!(part)
       else
         raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{part}'"
       end

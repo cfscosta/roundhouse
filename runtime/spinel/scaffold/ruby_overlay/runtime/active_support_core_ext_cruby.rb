@@ -221,6 +221,59 @@ module ActiveSupport
   # Not the shared one, which the strict targets compile: it loses a Hash's class and default, and copies a named class.
   singleton_class.send(:remove_method, :deep_dup)
   def self.deep_dup(value) = value.deep_dup
+
+  # Fast-path non-empty ASCII-compatible Strings whose first byte is printable
+  # ASCII (33..126), bypassing the regexp engine on the common non-blank case.
+  singleton_class.send(:remove_method, :blank?) if respond_to?(:blank?)
+  def self.blank?(value)
+    case value
+    when NilClass, FalseClass then true
+    when TrueClass, Numeric, Time then false
+    when String
+      return true if value.empty?
+      enc = value.encoding
+      if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
+        b = value.getbyte(0)
+        return false if b >= 33 && b <= 126
+      end
+      begin
+        /\A[[:space:]]*\z/.match?(value)
+      rescue Encoding::CompatibilityError
+        Regexp.new("\\A[[:space:]]*\\z".encode(enc), Regexp::FIXEDENCODING).match?(value)
+      end
+    else
+      value.respond_to?(:empty?) ? !!value.empty? : false
+    end
+  end
+
+  # Lock-free RCU cache for `ActiveSupport.find_zone!` when `ENV["TZDIR"]` is
+  # unset (production default). Avoids repeated `File.file?` + `2x File.binread`
+  # + TZif binary parsing on every zone lookup while honoring custom `TZDIR`
+  # overrides in tests without staleness.
+  ZONE_CACHE_CAP = 128
+
+  if respond_to?(:find_zone!)
+    class << self
+      alias_method :_rh_shared_find_zone!, :find_zone! unless method_defined?(:_rh_shared_find_zone!)
+
+      def find_zone!(zone)
+        if ENV["TZDIR"].nil?
+          raw = zone.to_s
+          cache = @_rh_zone_cache
+          if cache
+            hit = cache[raw]
+            return hit unless hit.nil?
+          end
+          resolved = _rh_shared_find_zone!(raw)
+          next_cache = (cache && cache.size < ZONE_CACHE_CAP) ? cache.dup : {}
+          next_cache[-raw] = resolved
+          @_rh_zone_cache = next_cache.freeze
+          return resolved
+        end
+        _rh_shared_find_zone!(zone)
+      end
+    end
+  end
 end
 
 class LoadError
