@@ -2722,6 +2722,9 @@ impl<'a> BodyTyper<'a> {
                 if id.0.as_str() == "ActiveSupport" && method.as_str() == "db_now" {
                     return Ty::Str;
                 }
+                if id.0.as_str() == "ActiveSupport" && method.as_str() == "zone_parse" {
+                    return Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() };
+                }
                 // `ActiveSupport.format_db_time(value)` — the write-side
                 // normalize sibling: `Time` → the same storage text
                 // `db_now` produces, propagating the argument's

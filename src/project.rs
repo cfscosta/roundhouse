@@ -1237,7 +1237,8 @@ fn report_replayed_class_bodies(app: &App, target: BuildTarget) {
 ///   `self.mode ||= :live` through an accessor an app ancestor defines),
 ///   on a target outside the Ruby library emit. Spinel, Roda and
 ///   Futamura ledger such a write as a dropped class-body call
-///   (`emit::ruby::library`); the rest have no class body at all.
+///   (`emit::ruby::library`); the rest have no class body at all;
+/// * `singleton_class.prepend M`, as such a write is.
 ///
 /// Other body statements, `delegate` among them, reach those targets
 /// through their own lowering.
@@ -1265,7 +1266,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
     let refused = |call: &&crate::expr::Expr| {
         call.decisions & crate::expr::BODY_STATEMENT != 0
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
-                || (!ruby_library_emit && class_side_write(call)))
+                || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
     for lc in &app.library_classes {
         for call in lc.unknown_calls.iter().filter(refused) {
@@ -11610,6 +11611,8 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // The deprecator's stderr line, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "deprecation_line"),
     ("ActiveSupport", "cast_integer"),
+    ("ActiveSupport", "cast_bigint"),
+    ("ActiveSupport", "cast_db_time"),
     ("ActiveSupport", "cast_float"),
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),

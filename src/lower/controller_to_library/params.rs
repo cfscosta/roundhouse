@@ -761,6 +761,7 @@ pub(crate) fn lower_value_reads(app: &mut crate::app::App, strict_dynamic_expect
     specs.mark_file_fields(&app.models);
     for controller in &mut app.controllers {
         let helpers: Vec<_> = controller.actions().cloned().collect();
+        let json_helpers = json_helper_classes(&helpers, &specs);
         for action in controller.actions_mut() {
             // `as_json` only on a list a lookup already gives its value
             // map (these specs carry no JSON demand, so that is what
@@ -768,7 +769,7 @@ pub(crate) fn lower_value_reads(app: &mut crate::app::App, strict_dynamic_expect
             // `as_json` on the params class. `to_json` waits for the
             // controller lowering, whose helper set leaves out a helper
             // a subclass overrides.
-            action.body = rewrite_nested_lookups_with(&action.body, &helpers, &helpers, &specs, false);
+            action.body = rewrite_nested_lookups_with(&action.body, &helpers, &json_helpers, &specs, false);
         }
     }
 }
@@ -891,7 +892,7 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
         let actions: Vec<_> = controller.actions().cloned().collect();
         let helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(&actions, specs).into_iter()
             .map(|(name, spec)| (name, spec.class_id.clone())).collect();
-        let json_helpers = json_helpers_of(controller, controllers, &actions, specs);
+        let json_helpers = json_helpers_of(controller, controllers, specs);
         // The write lowering reads the `<x>_params` helpers the controller
         // inherits as well as its own: a write into an inherited helper's
         // value keeps that list a record, which has the writers.
@@ -1241,7 +1242,7 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
         // exactly the one that has to be counted.
         let helper_classes: BTreeMap<Symbol, ClassId> =
             helpers.iter().map(|(n, s)| (n.clone(), s.class_id.clone())).collect();
-        let json_helpers = json_helpers_of(c, controllers, &actions, specs_ro);
+        let json_helpers = json_helpers_of(c, controllers, specs_ro);
         for action in &actions {
             let sources = super::params_sources::ParamsSources::new(
                 &action.body, helper_classes.clone(), specs_ro,
@@ -1742,6 +1743,10 @@ fn returned_permits(
     body: &Expr,
     strict_dynamic_expect: bool,
 ) -> Option<Vec<(Symbol, Vec<Symbol>, Vec<String>)>> {
+    // Not the walk for `return` first: every method a controller inherits is asked, and most end in no permit.
+    if !collect_returned_permits(body, body, &mut Vec::new(), &mut Vec::new(), strict_dynamic_expect) {
+        return None;
+    }
     let mut returned = Vec::new();
     for_each_outside_lambdas(body, &mut |e| {
         if let ExprNode::Return { value } = &*e.node {
@@ -2110,25 +2115,19 @@ where
 }
 
 /// [`json_helper_classes`] over the helpers `controller`'s call sites are
-/// rewritten with: its own, and the `<x>_params` helpers it inherits and
-/// does not define itself. An override that returns no permit list is
-/// no params class here, whatever its parent's helper returns, and a
-/// helper a subclass overrides is none either: the subclass's version
-/// answers the call in an inherited action, and its own body may build
-/// the record with its writers.
-fn json_helpers_of(
+/// rewritten with: its own, and the ones it inherits and does not define
+/// itself, each by its nearest definition, under any name. An override
+/// that returns no permit list is no params class here, whatever its
+/// parent's helper returns, and a helper a subclass overrides is none
+/// either: the subclass's version answers the call in an inherited
+/// action, and its own body may build the record with its writers.
+pub(super) fn json_helpers_of(
     controller: &Controller,
     all: &[Controller],
-    actions: &[crate::dialect::Action],
     specs: &ParamsSpecs,
 ) -> BTreeMap<Symbol, ClassId> {
-    let inherited: Vec<_> =
-        super::inherited_params_helpers(controller, all, specs.strict_dynamic_expect)
-            .into_iter()
-        .filter(|a| !actions.iter().any(|own| own.name == a.name))
-        .collect();
-    let mut out = json_helper_classes(&inherited, specs);
-    out.extend(json_helper_classes(actions, specs));
+    let mut out = json_helper_classes(super::inherited_definitions(controller, all), specs);
+    out.extend(json_helper_classes(controller.actions(), specs));
     let overridden = super::descendant_method_names(controller, all);
     out.retain(|name, _| !overridden.contains(name));
     out
@@ -2147,12 +2146,11 @@ fn json_receiver_class(
 }
 
 /// `json_helpers` are the helpers an `as_json` / `to_json` receiver
-/// resolves through: `helpers` without an inherited helper the
-/// controller overrides (see [`json_helpers_of`]).
+/// resolves through (see [`json_helpers_of`]).
 pub(super) fn rewrite_nested_lookups(
     body: &Expr,
     helpers: &[crate::dialect::Action],
-    json_helpers: &[crate::dialect::Action],
+    json_helpers: &BTreeMap<Symbol, ClassId>,
     specs: &ParamsSpecs,
 ) -> Expr {
     rewrite_nested_lookups_with(body, helpers, json_helpers, specs, true)
@@ -2161,15 +2159,14 @@ pub(super) fn rewrite_nested_lookups(
 fn rewrite_nested_lookups_with(
     body: &Expr,
     helpers: &[crate::dialect::Action],
-    json_helpers: &[crate::dialect::Action],
+    json_helpers: &BTreeMap<Symbol, ClassId>,
     specs: &ParamsSpecs,
     json: bool,
 ) -> Expr {
-    let json_helpers = json_helper_classes(json_helpers, specs);
     let helpers = helper_spec_map(helpers, specs).into_iter()
         .map(|(name, spec)| (name, spec.class_id.clone())).collect();
     let sources = super::params_sources::ParamsSources::new(body, helpers, specs);
-    let json_sources = super::params_sources::ParamsSources::new(body, json_helpers, specs);
+    let json_sources = super::params_sources::ParamsSources::new(body, json_helpers.clone(), specs);
     map_expr(body, &|expr| {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
             return None;

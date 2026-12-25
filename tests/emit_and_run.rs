@@ -335,6 +335,18 @@ mod human_attribute_name_dynamic;
 mod params_symbol_key_nul;
 #[path = "emit_and_run/boot_with_options.rs"]
 mod boot_with_options;
+#[path = "support/params_inherited_json_app.rs"]
+mod params_inherited_json_app;
+#[path = "emit_and_run/params_inherited_json.rs"]
+mod params_inherited_json;
+#[path = "support/params_splat_lists_app.rs"]
+mod params_splat_lists_app;
+#[path = "emit_and_run/params_splat_lists.rs"]
+mod params_splat_lists;
+#[path = "support/controller_build_hash_var_app.rs"]
+mod controller_build_hash_var_app;
+#[path = "emit_and_run/controller_build_hash_var.rs"]
+mod controller_build_hash_var;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "emit_and_run/class_param_or_assign.rs"]
@@ -840,6 +852,26 @@ mod format_js;
 mod format_js_app;
 #[path = "emit_and_run/string_in_time_zone.rs"]
 mod string_in_time_zone;
+#[path = "support/zoned_datetime_input_app.rs"]
+mod zoned_datetime_input_app;
+#[path = "emit_and_run/zoned_datetime_input.rs"]
+mod zoned_datetime_input;
+#[path = "support/bigint_string_app.rs"]
+mod bigint_string_app;
+#[path = "emit_and_run/bigint_string.rs"]
+mod bigint_string;
+#[path = "support/inline_batch_walks_app.rs"]
+mod inline_batch_walks_app;
+#[path = "emit_and_run/inline_batch_walks.rs"]
+mod inline_batch_walks;
+#[path = "support/has_many_find_or_create_bang_app.rs"]
+mod has_many_find_or_create_bang_app;
+#[path = "emit_and_run/has_many_find_or_create_bang.rs"]
+mod has_many_find_or_create_bang;
+#[path = "support/rich_text_markup_app.rs"]
+mod rich_text_markup_app;
+#[path = "emit_and_run/rich_text_markup.rs"]
+mod rich_text_markup;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]
@@ -24835,3 +24867,19 @@ mod temporal_bounds;
 mod base_helpers_app;
 #[path = "emit_and_run/base_helpers.rs"]
 mod base_helpers;
+#[path = "support/literal_hash_labels_app.rs"]
+mod literal_hash_labels_app;
+#[path = "emit_and_run/literal_hash_labels.rs"]
+mod literal_hash_labels;
+#[path = "support/repeated_model_macro_app.rs"]
+mod repeated_model_macro_app;
+#[path = "emit_and_run/repeated_model_macro.rs"]
+mod repeated_model_macro;
+#[path = "support/splat_constants_app.rs"]
+mod splat_constants_app;
+#[path = "emit_and_run/splat_constants.rs"]
+mod splat_constants;
+#[path = "support/singleton_mixins_app.rs"]
+mod singleton_mixins_app;
+#[path = "emit_and_run/singleton_mixins.rs"]
+mod singleton_mixins;

@@ -1,8 +1,12 @@
 //! `A, B = x, y` with constant targets in a class or module body.
 
-use crate::det::HashMap;
-use crate::expr::{Expr, ExprNode, LValue};
-use crate::ident::{ClassId, Symbol};
+use std::rc::Rc;
+
+use crate::det::{HashMap, HashSet};
+use crate::expr::{Expr, ExprNode, LValue, Literal};
+use crate::ident::{ClassId, Symbol, VarId};
+use crate::ingest::prism_api::PrismLocation;
+use crate::span::Span;
 
 use super::util::constant_id_str;
 use super::{ingest_expr, IngestResult};
@@ -16,6 +20,7 @@ pub(super) struct ClassSide {
     owner: String,
     methods: HashMap<String, Mentions>,
     constants: HashMap<String, Mentions>,
+    arrays: HashSet<String>,
 }
 
 /// `Kernel` methods that run nothing of the app's but the block they are given, which is read with them.
@@ -199,6 +204,221 @@ pub(super) fn pairs_to_fold<'a>(stmt: &ruby_prism::Node<'a>) -> Option<Vec<(Stri
     })
 }
 
+struct Targets<'a> {
+    lefts: Vec<ruby_prism::Node<'a>>,
+    rest: Option<ruby_prism::Node<'a>>,
+    rights: Vec<ruby_prism::Node<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Left { at: usize },
+    Rest { lefts: usize, rights: usize },
+    Right { lefts: usize, rights: usize, at: usize },
+}
+
+enum Held<'a> {
+    Element(ruby_prism::Node<'a>),
+    List(Vec<Held<'a>>),
+    Nil,
+    Part(Rc<ruby_prism::Node<'a>>, Vec<Slot>),
+}
+
+fn array_elements<'a>(node: &ruby_prism::Node<'a>) -> Option<Vec<ruby_prism::Node<'a>>> {
+    let elements: Vec<_> = node.as_array_node()?.elements().iter().collect();
+    (!elements.iter().any(|element| element.as_splat_node().is_some())).then_some(elements)
+}
+
+// Not a call: what one answers may convert by `to_ary`.
+fn is_scalar(node: &ruby_prism::Node<'_>) -> bool {
+    node.as_integer_node().is_some()
+        || node.as_float_node().is_some()
+        || node.as_string_node().is_some()
+        || node.as_symbol_node().is_some()
+        || node.as_true_node().is_some()
+        || node.as_false_node().is_some()
+        || node.as_nil_node().is_some()
+        || node.as_hash_node().is_some()
+}
+
+impl<'a> Targets<'a> {
+    fn of_write(write: &ruby_prism::MultiWriteNode<'a>) -> Self {
+        Self { lefts: write.lefts().iter().collect(), rest: write.rest(), rights: write.rights().iter().collect() }
+    }
+
+    fn of_group(group: &ruby_prism::MultiTargetNode<'a>) -> Self {
+        Self { lefts: group.lefts().iter().collect(), rest: group.rest(), rights: group.rights().iter().collect() }
+    }
+
+    fn bind(self, value: Held<'a>, out: &mut Vec<(ruby_prism::Node<'a>, Held<'a>)>, dropped: &mut Vec<Held<'a>>) -> Option<()> {
+        let (lefts, rights) = (self.lefts.len(), self.rights.len());
+        let elements = match value {
+            Held::List(items) => Ok(items),
+            Held::Nil => Ok(vec![Held::Nil]),
+            Held::Element(node) => match array_elements(&node) {
+                Some(elements) => Ok(elements.into_iter().map(Held::Element).collect()),
+                None if is_scalar(&node) => Ok(vec![Held::Element(node)]),
+                None => Err((Rc::new(node), Vec::new())),
+            },
+            Held::Part(node, slots) => Err((node, slots)),
+        };
+        let (mut elements, part) = match elements {
+            Ok(items) => (items.into_iter(), None),
+            Err(part) => (Vec::new().into_iter(), Some(part)),
+        };
+        let gathered = elements.len().saturating_sub(lefts + rights);
+        let slot = |slot: Slot| part.as_ref().map(|(node, slots)| Held::Part(node.clone(), slots.iter().copied().chain([slot]).collect()));
+        for (at, target) in self.lefts.into_iter().enumerate() {
+            let held = slot(Slot::Left { at }).unwrap_or_else(|| elements.next().unwrap_or(Held::Nil));
+            bind_one(target, held, out, dropped)?;
+        }
+        if let Some(splat) = self.rest.as_ref().and_then(|rest| rest.as_splat_node()) {
+            let held = slot(Slot::Rest { lefts, rights }).unwrap_or_else(|| Held::List(elements.by_ref().take(gathered).collect()));
+            match splat.expression() {
+                Some(target) => bind_one(target, held, out, dropped)?,
+                None => dropped.push(held),
+            }
+        }
+        for (at, target) in self.rights.into_iter().enumerate() {
+            let held = slot(Slot::Right { lefts, rights, at }).unwrap_or_else(|| elements.next().unwrap_or(Held::Nil));
+            bind_one(target, held, out, dropped)?;
+        }
+        dropped.extend(elements);
+        Some(())
+    }
+}
+
+fn bind_one<'a>(
+    target: ruby_prism::Node<'a>,
+    held: Held<'a>,
+    out: &mut Vec<(ruby_prism::Node<'a>, Held<'a>)>,
+    dropped: &mut Vec<Held<'a>>,
+) -> Option<()> {
+    if let Some(group) = target.as_multi_target_node() {
+        return Targets::of_group(&group).bind(held, out, dropped);
+    }
+    target.as_constant_target_node()?;
+    out.push((target, held));
+    Some(())
+}
+
+pub(super) fn names_constant(write: &ruby_prism::MultiWriteNode<'_>) -> bool {
+    fn any(targets: Targets<'_>) -> bool {
+        let rest = targets.rest.and_then(|rest| rest.as_splat_node()).and_then(|splat| splat.expression());
+        targets.lefts.into_iter().chain(rest).chain(targets.rights).any(|target| {
+            target.as_constant_target_node().is_some()
+                || target.as_constant_path_target_node().is_some()
+                || target.as_multi_target_node().is_some_and(|group| any(Targets::of_group(&group)))
+        })
+    }
+    any(Targets::of_write(write))
+}
+
+fn forget_arrays(targets: Targets<'_>, arrays: &mut HashSet<String>) {
+    let rest = targets.rest.and_then(|rest| rest.as_splat_node()).and_then(|splat| splat.expression());
+    for target in targets.lefts.into_iter().chain(rest).chain(targets.rights) {
+        if let Some(constant) = target.as_constant_target_node() {
+            arrays.remove(constant_id_str(&constant.name()));
+        } else if let Some(group) = target.as_multi_target_node() {
+            forget_arrays(Targets::of_group(&group), arrays);
+        }
+    }
+}
+
+// Not the parenthesis: the ingested value's span starts inside `(2..3)`.
+fn value_starts(node: &ruby_prism::Node<'_>, out: &mut Vec<u32>) {
+    out.push(node.location().start_offset() as u32);
+    if let Some(body) = node.as_parentheses_node().and_then(|parens| parens.body()).and_then(|body| body.as_statements_node())
+        && let [inner] = body.body().iter().collect::<Vec<_>>().as_slice()
+    {
+        value_starts(inner, out);
+    }
+}
+
+fn takes_apart(write: &ruby_prism::MultiWriteNode<'_>) -> bool {
+    write.rest().is_some() || write.lefts().iter().any(|left| left.as_multi_target_node().is_some())
+}
+
+pub(crate) fn element_targets(write: &ruby_prism::MultiWriteNode<'_>) -> Vec<(u32, u32)> {
+    let mut bound = Vec::new();
+    if !takes_apart(write) || Targets::of_write(write).bind(Held::Element(write.value()), &mut bound, &mut Vec::new()).is_none() {
+        return Vec::new();
+    }
+    bound
+        .iter()
+        .flat_map(|(target, held)| {
+            let mut starts = Vec::new();
+            if let Held::Element(node) = held {
+                value_starts(node, &mut starts);
+            }
+            let end = target.location().end_offset() as u32;
+            starts.into_iter().map(move |start| (start, end))
+        })
+        .collect()
+}
+
+// Not the source as written: Rubydex v0.4.2 declares only the targets ahead of a splat and outside a group (`visit_multi_write_node`).
+pub(crate) fn flat_targets(text: &str) -> Option<String> {
+    let may_have = text.lines().any(|line| {
+        let ahead = line.split('=').next().unwrap_or_default();
+        (ahead.len() < line.len() || ahead.trim_end().ends_with(',')) && ahead.contains(['*', '(', ')']) && ahead.contains(|c: char| c.is_ascii_uppercase())
+    });
+    if !may_have {
+        return None;
+    }
+    struct Blanks<'t> {
+        text: &'t [u8],
+        at: Vec<usize>,
+    }
+    impl Blanks<'_> {
+        fn comma_after(&mut self, from: usize) {
+            let next = (from..self.text.len()).find(|&i| !self.text[i].is_ascii_whitespace() && self.text[i] != b')');
+            self.at.extend(next.filter(|&i| self.text[i] == b','));
+        }
+        fn targets(&mut self, targets: Targets<'_>) {
+            if let Some(rest) = &targets.rest {
+                let (start, end) = (rest.location().start_offset(), rest.location().end_offset());
+                match rest.as_splat_node().map(|splat| splat.expression()) {
+                    Some(Some(_)) => self.at.push(start),
+                    Some(None) => {
+                        self.at.push(start);
+                        self.comma_after(end);
+                    }
+                    None => self.comma_after(end),
+                }
+            }
+            let rest = targets.rest.and_then(|rest| rest.as_splat_node()).and_then(|splat| splat.expression());
+            for target in targets.lefts.into_iter().chain(rest).chain(targets.rights) {
+                if let Some(group) = target.as_multi_target_node() {
+                    let parens = group.lparen_loc().into_iter().chain(group.rparen_loc());
+                    self.at.extend(parens.map(|paren| paren.start_offset()));
+                    self.targets(Targets::of_group(&group));
+                }
+            }
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Blanks<'_> {
+        fn visit_multi_write_node(&mut self, node: &ruby_prism::MultiWriteNode<'pr>) {
+            if takes_apart(node) && names_constant(node) {
+                self.targets(Targets::of_write(node));
+            }
+            ruby_prism::visit_multi_write_node(self, node);
+        }
+    }
+    let parsed = ruby_prism::parse(text.as_bytes());
+    if parsed.errors().next().is_some() {
+        return None;
+    }
+    let mut blanks = Blanks { text: text.as_bytes(), at: Vec::new() };
+    ruby_prism::Visit::visit(&mut blanks, &parsed.node());
+    if blanks.at.is_empty() {
+        return None;
+    }
+    let mut flat = text.as_bytes().to_vec();
+    blanks.at.iter().for_each(|&at| flat[at] = b' ');
+    String::from_utf8(flat).ok()
+}
+
 impl ClassSide {
     pub(super) fn of(owner: &ClassId, statements: &[ruby_prism::Node<'_>]) -> Self {
         // Only a body with a multiple write asks.
@@ -225,10 +445,21 @@ impl ClassSide {
                 }
             }
             if let Some(write) = statement.as_constant_write_node() {
-                define(&mut side.constants, constant_id_str(&write.name()), &write.value());
+                let name = constant_id_str(&write.name());
+                let value = write.value();
+                let unfrozen = value.as_call_node().filter(|call| call.name().as_slice() == b"freeze" && call.arguments().is_none()).and_then(|call| call.receiver());
+                if unfrozen.unwrap_or(value).as_array_node().is_some() && !side.constants.contains_key(name) {
+                    side.arrays.insert(name.to_string());
+                } else {
+                    side.arrays.remove(name);
+                }
+                define(&mut side.constants, name, &write.value());
             }
             for (name, value) in pairs(statement).unwrap_or_default() {
                 define(&mut side.constants, &name, &value);
+            }
+            if let Some(write) = statement.as_multi_write_node() {
+                forget_arrays(Targets::of_write(&write), &mut side.arrays);
             }
             // A class of its own can read a target by its bare name.
             let nested = statement.as_class_node().map(|class| class.name()).or_else(|| statement.as_module_node().map(|module| module.name()));
@@ -359,17 +590,134 @@ impl ClassSide {
             .is_none_or(|name| self.is_own(path_parent(path).as_deref()) && targets.iter().any(|target| target == constant_id_str(&name)))
     }
 
-    /// [`Self::constant_multi_write`] as one constant write per target, for
+    pub(super) fn destructured_constants(&self, stmt: &ruby_prism::Node<'_>, file: &str) -> IngestResult<Option<Vec<(Symbol, Expr)>>> {
+        let Some(write) = stmt.as_multi_write_node().filter(|write| takes_apart(write) && names_constant(write)) else { return Ok(None) };
+        let (mut bound, mut dropped) = (Vec::new(), Vec::new());
+        let refuse = |why: &str| {
+            super::prism::push(crate::diagnostic::Diagnostic::unsupported(super::util::node_span(stmt, file), None, "multiple assignment", why));
+            Ok(Some(Vec::new()))
+        };
+        if Targets::of_write(&write).bind(Held::Element(write.value()), &mut bound, &mut dropped).is_none() {
+            return refuse("it writes a constant beside a target that is not a bare constant, so none of its constants is written");
+        }
+        let names: Vec<String> =
+            bound.iter().filter_map(|(target, _)| target.as_constant_target_node()).map(|target| constant_id_str(&target.name()).to_string()).collect();
+        if !bound.iter().all(|(_, held)| self.settled(held, &names)) || !dropped.iter().all(|held| self.inert(held, &names, &bound)) {
+            return refuse("its value may read the constants it writes, or runs code no constant holds the answer of, so none of them is written");
+        }
+        let mut out = Vec::with_capacity(bound.len());
+        for (name, (target, held)) in names.iter().zip(&bound) {
+            // Not the value's span: a constant's declaration is the last name written before its value's start.
+            let end = target.location().end_offset() as u32;
+            let span = Span { start: end, end, ..super::util::node_span(target, file) };
+            out.push((Symbol::from(name.as_str()), self.written(held, span, file)?));
+        }
+        Ok(Some(out))
+    }
+
+    fn settled(&self, held: &Held<'_>, names: &[String]) -> bool {
+        match held {
+            Held::Element(node) => self.inert_value(node, names) || !self.may_observe(node, names),
+            Held::Part(node, _) => self.inert_value(node, names) || !self.may_observe(node, names),
+            Held::List(items) => items.iter().all(|item| self.settled(item, names)),
+            Held::Nil => true,
+        }
+    }
+
+    // Not `settled`: Ruby evaluates an element no target takes all the same.
+    fn inert(&self, held: &Held<'_>, names: &[String], bound: &[(ruby_prism::Node<'_>, Held<'_>)]) -> bool {
+        fn reads(held: &Held<'_>, value: &Rc<ruby_prism::Node<'_>>) -> bool {
+            match held {
+                Held::Part(node, _) => std::ptr::eq(Rc::as_ptr(node).cast::<u8>(), Rc::as_ptr(value).cast::<u8>()),
+                Held::List(items) => items.iter().any(|item| reads(item, value)),
+                Held::Element(_) | Held::Nil => false,
+            }
+        }
+        match held {
+            Held::Element(node) => self.inert_value(node, names),
+            Held::List(items) => items.iter().all(|item| self.inert(item, names, bound)),
+            Held::Part(node, _) => self.inert_value(node, names) || bound.iter().any(|(_, held)| reads(held, node)),
+            Held::Nil => true,
+        }
+    }
+
+    fn written(&self, held: &Held<'_>, span: Span, file: &str) -> IngestResult<Expr> {
+        let new = |node: ExprNode| Expr::new(span, node);
+        let (node, slots) = match held {
+            Held::Element(node) => return ingest_expr(node, file),
+            Held::Nil => return Ok(new(ExprNode::Lit { value: Literal::Nil })),
+            Held::List(items) => {
+                let elements = items.iter().map(|item| self.written(item, span, file)).collect::<IngestResult<Vec<Expr>>>()?;
+                return Ok(new(ExprNode::Array { elements, style: Default::default() }));
+            }
+            Held::Part(node, slots) => (node, slots),
+        };
+        let value = ingest_expr(node, file)?;
+        let send = |recv: Expr, method: &str, args: Vec<Expr>| {
+            let parenthesized = !args.is_empty() && !matches!(method, "<" | "-");
+            new(ExprNode::Send { recv: Some(recv), method: Symbol::from(method), args, block: None, parenthesized })
+        };
+        let int = |value: i64| new(ExprNode::Lit { value: Literal::Int { value } });
+        let mut exprs = Vec::new();
+        let is_array = node.as_constant_read_node().is_some_and(|read| self.arrays.contains(constant_id_str(&read.name())));
+        let mut at = value;
+        for (level, slot) in slots.iter().enumerate() {
+            if level > 0 || !is_array {
+                let local = |stem: &str| Symbol::from(format!("__rh_{stem}_{level}"));
+                let read = |name: &Symbol| new(ExprNode::Var { id: VarId(0), name: name.clone() });
+                let (whole, converted, array) = (local("multi"), local("converted"), local("array"));
+                let mut assign = |name: &Symbol, value: Expr| {
+                    exprs.push(new(ExprNode::Assign { target: LValue::Var { id: VarId(0), name: name.clone() }, value }));
+                };
+                assign(&whole, at);
+                // Not an indexed constant read: the source did not write this `Array`.
+                let array_class = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Array")] });
+                assign(&converted, send(array_class, "try_convert", vec![read(&whole)]));
+                assign(&array, new(ExprNode::If {
+                    cond: send(read(&converted), "nil?", Vec::new()),
+                    then_branch: new(ExprNode::Array { elements: vec![read(&whole)], style: Default::default() }),
+                    else_branch: read(&converted),
+                }));
+                at = read(&array);
+            }
+            let short = |lefts: usize, rights: usize| send(send(at.clone(), "length", Vec::new()), "<", vec![int((lefts + rights) as i64)]);
+            at = match *slot {
+                Slot::Left { at: index } => send(at, "[]", vec![int(index as i64)]),
+                Slot::Rest { lefts, rights: 0 } => send(at, "drop", vec![int(lefts as i64)]),
+                Slot::Rest { lefts, rights } => {
+                    let count = new(ExprNode::If {
+                        cond: short(lefts, rights),
+                        then_branch: int(0),
+                        else_branch: send(send(at.clone(), "length", Vec::new()), "-", vec![int((lefts + rights) as i64)]),
+                    });
+                    send(send(at, "drop", vec![int(lefts as i64)]), "take", vec![count])
+                }
+                Slot::Right { lefts: 0, rights: 1, .. } => send(at, "[]", vec![int(-1)]),
+                Slot::Right { lefts, rights, at: index } => new(ExprNode::If {
+                    cond: short(lefts, rights),
+                    then_branch: send(at.clone(), "[]", vec![int((lefts + index) as i64)]),
+                    else_branch: send(at, "[]", vec![int(index as i64 - rights as i64)]),
+                }),
+            };
+        }
+        if exprs.is_empty() {
+            return Ok(Expr::new(span, *at.node));
+        }
+        exprs.push(at);
+        Ok(new(ExprNode::Seq { exprs }))
+    }
+
+    /// The constants of a multiple assignment as one constant write per target, for
     /// a body kept as expressions (a model's, a controller's).
     pub(super) fn constant_writes(&self, stmt: &ruby_prism::Node<'_>, file: &str) -> IngestResult<Option<Vec<Expr>>> {
-        let Some(writes) = self.constant_multi_write(stmt) else { return Ok(None) };
-        writes
-            .into_iter()
-            .map(|(name, value)| {
-                let value = ingest_expr(&value, file)?;
-                Ok(Expr::new(value.span, ExprNode::Assign { target: LValue::Const { path: vec![name] }, value }))
-            })
-            .collect::<IngestResult<Vec<Expr>>>()
-            .map(Some)
+        let writes = match self.constant_multi_write(stmt) {
+            Some(writes) => writes.into_iter().map(|(name, value)| Ok((name, ingest_expr(&value, file)?))).collect::<IngestResult<Vec<_>>>()?,
+            None => match self.destructured_constants(stmt, file)? {
+                Some(writes) => writes,
+                None => return Ok(None),
+            },
+        };
+        let assign = |(name, value): (Symbol, Expr)| Expr::new(value.span, ExprNode::Assign { target: LValue::Const { path: vec![name] }, value });
+        Ok(Some(writes.into_iter().map(assign).collect()))
     }
 }
