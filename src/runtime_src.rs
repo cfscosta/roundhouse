@@ -555,6 +555,21 @@ pub fn parse_library_with_rbs(
             .get(&class_name)
             .cloned()
             .unwrap_or_default();
+        // A name defined on both sides (`Policy.iana_special_use` and `#iana_special_use`): the table above keeps one type for it.
+        let mut two_sided: crate::det::HashMap<(Symbol, bool), Ty> = crate::det::HashMap::default();
+        let on_class = |m: &MethodDef| m.receiver == MethodReceiver::Class;
+        for m in lc.methods.iter().filter(|m| on_class(m)) {
+            if !lc.methods.iter().any(|other| other.name == m.name && !on_class(other)) {
+                continue;
+            }
+            class_sigs.remove(&m.name);
+            for side in [MethodReceiver::Class, MethodReceiver::Instance] {
+                let sigs = crate::rbs::parse_signatures_on(rbs_src, Some(side))?;
+                if let Some(ty) = sigs.get(&lc.name).and_then(|sigs| sigs.get(&m.name)) {
+                    two_sided.insert((m.name.clone(), side == MethodReceiver::Class), ty.clone());
+                }
+            }
+        }
 
         for m in &mut lc.methods {
             if m.params.iter().any(|p| p.forwarding) {
@@ -564,7 +579,7 @@ pub fn parse_library_with_rbs(
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 project_runtime_keywords(default);
             }
-            let sig = class_sigs.remove(&m.name).ok_or_else(|| {
+            let sig = two_sided.remove(&(m.name.clone(), on_class(m))).or_else(|| class_sigs.remove(&m.name)).ok_or_else(|| {
                 format!(
                     "class `{}` method `{}` has no matching RBS signature",
                     class_name, m.name
@@ -2057,6 +2072,25 @@ mod tests {
             err.contains("foo") && err.contains("no matching RBS"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn a_name_on_both_sides_of_a_class_takes_each_side_s_signature() {
+        let ruby = b"class Policy\n  def self.strict\n    new\n  end\n\n  def strict(on)\n    on\n  end\nend\n";
+        let rbs = "class Policy\n  def self.strict: () -> Policy\n  def strict: (bool on) -> bool\nend\n";
+        let classes = parse_library_with_rbs(ruby, rbs, "policy.rb").expect("both signatures match");
+        let returned = |receiver: MethodReceiver| {
+            let m = classes[0].methods.iter().find(|m| m.receiver == receiver).expect("defined");
+            match m.signature.as_ref() {
+                Some(Ty::Fn(f)) => f.ret.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(matches!(returned(MethodReceiver::Class), Ty::Class { .. }));
+        assert_eq!(returned(MethodReceiver::Instance), Ty::Bool);
+        let one_side = "class Policy\n  def self.strict: () -> Policy\nend\n";
+        let err = parse_library_with_rbs(ruby, one_side, "policy.rb").unwrap_err();
+        assert!(err.contains("method `strict` has no matching RBS signature"), "{err}");
     }
 
     #[test]
