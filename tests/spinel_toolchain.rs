@@ -1579,3 +1579,7 @@ mod singleton_object;
 mod loop_hook_alias_app;
 #[path = "spinel_toolchain/loop_hook_alias.rs"]
 mod loop_hook_alias;
+#[path = "support/loop_alias_reader_splat_app.rs"]
+mod loop_alias_reader_splat_app;
+#[path = "spinel_toolchain/loop_alias_reader_splat.rs"]
+mod loop_alias_reader_splat;

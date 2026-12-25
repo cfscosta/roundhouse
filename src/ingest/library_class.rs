@@ -6046,7 +6046,7 @@ fn walk_decl_body_hosted<'pr>(
         // concern's hook (#2278): the wrapper extends it as well, and its body is walked with this body's own `def`
         // names (`walk_decl_body_hosted`), so the hoist keeps a colliding hook def in the block, as it does for
         // this body's own `included do`. The wrapper's `extend` is not the string's.
-        let (wrapped, (includes, string_include_spans, string_statements, mut unknown_calls, mut methods)) = match &concern_direct_defs {
+        let (wrapped, (includes, string_include_spans, string_statements, mut unknown_calls, mut methods, constants)) = match &concern_direct_defs {
             Some(direct) => {
                 let prefix = "class RoundhouseClassEval\nextend ActiveSupport::Concern\n";
                 let wrapped = format!("{prefix}{source}\nend\n");
@@ -6064,14 +6064,14 @@ fn walk_decl_body_hosted<'pr>(
                 // As a class body's are: its `@x = …` statements are not class-body calls.
                 take_class_ivar_initializers(&mut walked.unknown_calls);
                 walked.unknown_calls.retain(|call| call.span.is_synthetic() || call.span.start >= prefix.len() as u32);
-                (wrapped, (walked.includes, walked.include_spans, walked.include_statements, walked.unknown_calls, walked.methods))
+                (wrapped, (walked.includes, walked.include_spans, walked.include_statements, walked.unknown_calls, walked.methods, walked.constants))
             }
             None => {
                 let wrapped = format!("class RoundhouseClassEval\n{source}\nend\n");
                 let (parsed, _) = super::prism::scope(|| super::ingest_library_classes(wrapped.as_bytes(), file));
                 let mut classes = parsed?;
                 let Some(class) = classes.pop() else { continue };
-                (wrapped, (class.includes, class.include_spans, class.include_statements, class.unknown_calls, class.methods))
+                (wrapped, (class.includes, class.include_spans, class.include_statements, class.unknown_calls, class.methods, class.constants))
             }
         };
         // The string's `included` blocks, at their offsets in it, and a span inside the loop's own for them and the
@@ -6158,7 +6158,7 @@ fn walk_decl_body_hosted<'pr>(
         // the alias in Ruby. One the body defined before the loop is replaced by the copy.
         let receiver = if mode.is_class_side() { MethodReceiver::Class } else { MethodReceiver::Instance };
         let top_level = string_top_level_starts(&wrapped);
-        let definers = string_top_level_definers(&wrapped);
+        let definers = string_top_level_definers(&wrapped, &constants, &unknown_calls);
         // This string's copies, by method index, with their `alias_method`'s offset in it: a `def` the string
         // writes before the alias doesn't replace the copy (#2410).
         let mut aliased_here: Vec<(usize, u32)> = Vec::new();
@@ -6400,7 +6400,10 @@ fn string_top_level_starts(wrapped: &str) -> Vec<u32> {
 /// name. Only the forms read here count as defining nothing else: a `def`, `alias`, accessor, `alias_method`
 /// or `define_method` with names it can read, a constant write, and a visibility call on symbols. Any other
 /// statement (`mattr_reader`, `delegate`, a block, a splat) is `None`, so a copy gives way to it, as on main.
-fn string_top_level_definers(wrapped: &str) -> Vec<(Option<String>, u32)> {
+///
+/// A splat of a constant the string assigns (`attr_reader *READERS`) names what the walk read it as: the walk keeps
+/// one it could not read among `unknown_calls` (#2426).
+fn string_top_level_definers(wrapped: &str, constants: &[(Symbol, Expr)], unknown_calls: &[Expr]) -> Vec<(Option<String>, u32)> {
     super::prism::scope(|| {
         let parsed = super::prism::parse_silent(wrapped.as_bytes());
         let root = parsed.node();
@@ -6431,10 +6434,22 @@ fn string_top_level_definers(wrapped: &str) -> Vec<(Option<String>, u32)> {
                         };
                         // A name this can't read (`attr_reader *READERS`) may be any of them: the walk's
                         // method replaces the copy, as on main.
-                        if args.iter().any(|arg| symbol_value(arg).is_none()) {
+                        let read = !unknown_calls.iter().any(|call| call.span.start == at);
+                        let splatted = |arg: &ruby_prism::Node<'_>| {
+                            let constant = arg.as_splat_node()?.expression()?.as_constant_read_node()?;
+                            let name = constant_id_str(&constant.name()).to_string();
+                            // The value it has at this statement, not one the string assigns below.
+                            let held = constants.iter().rev().find(|(n, value)| n.as_str() == name && value.span.start < at)?;
+                            literal_symbols(&held.1).filter(|_| read)
+                        };
+                        if args.iter().any(|arg| symbol_value(arg).is_none() && splatted(arg).is_none()) {
                             out.push((None, at));
                         }
-                        for name in args.iter().filter_map(symbol_value) {
+                        let names = args.iter().flat_map(|arg| match symbol_value(arg) {
+                            Some(name) => vec![name],
+                            None => splatted(arg).unwrap_or_default().iter().map(|n| n.to_string()).collect(),
+                        });
+                        for name in names {
                             if reader {
                                 out.push((Some(name.clone()), at));
                             }

@@ -1566,6 +1566,14 @@ fn a_loop_strings_included_alias_method_copies_the_def_standing_at_its_line() {
     single_case(&[("hook_alias_loop_twice", source)], "  include HookAliasLoopTwice\n", "label", "early");
 }
 
+/// A string's `attr_reader` splat of a constant that names only `other`
+/// leaves its alias of `label` standing (#2426).
+#[test]
+fn a_loop_strings_reader_splat_of_another_name_keeps_its_alias() {
+    let source = "module LoopAliasSplat\n  extend ActiveSupport::Concern\n\n  def seed\n    \"seed\"\n  end\n\n  %w[x].each { |m| class_eval \"READERS = [:other]\\ndef label\\n  \\\"before\\\"\\nend\\nalias_method :label, :seed\\nattr_reader *READERS\" }\nend\n";
+    single_case(&[("loop_alias_splat", source)], "  include LoopAliasSplat\n", "label", "seed");
+}
+
 /// A hook's `alias_method` of a method nobody defines: Ruby raises
 /// NameError when the module is included. The includer has no `label`,
 /// as before (#2349).
