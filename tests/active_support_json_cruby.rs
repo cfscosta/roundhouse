@@ -96,10 +96,16 @@ fn a_document_with_nothing_to_escape_is_not_copied() {
 require "json"
 require_relative "runtime/ruby/json_builder"
 require_relative "runtime/ruby/active_support_ext"
+SHARED_ESCAPE = JsonBuilder.method(:escape_html_entities)
+module Rails
+  APPLICATION = Struct.new(:active_support_escape_html_entities_in_json, :active_support_escape_js_separators_in_json).new(true, false)
+  def self.application = APPLICATION
+end
 require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_json_cruby"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/action_controller_json_render_cruby"
 J = ActiveSupport::JSON
 # The answer as it was written: the generated document through the escaping pass, every time.
-reference = ->(v) { JsonBuilder.escape_html_entities(J.encode_without_escape(v)) }
+reference = ->(v) { SHARED_ESCAPE.call(J.encode_without_escape(v)) }
 plain = [nil, true, false, 0, -7, 2**70, 1.5, "", "plain", "é ü 日本", "quote \" and \\ backslash", "line\nbreak", :sym, [], {},
          [1, "two", nil, [3.5, { "k" => "v" }]], { "id" => 7, "name" => "Ada", "tags" => %w[a b] }, { a: :b },
          [Time.utc(2026, 10, 22, 1, 2, 3)], [Float::NAN], "   "]
@@ -168,9 +174,15 @@ fn the_overlay_encoder_finds_the_characters_to_escape_without_a_regexp() {
 require "json"
 require_relative "runtime/ruby/json_builder"
 require_relative "runtime/ruby/active_support_ext"
+SHARED_ESCAPE = JsonBuilder.method(:escape_html_entities)
+module Rails
+  APPLICATION = Struct.new(:active_support_escape_html_entities_in_json, :active_support_escape_js_separators_in_json).new(true, false)
+  def self.application = APPLICATION
+end
 require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_json_cruby"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/action_controller_json_render_cruby"
 J = ActiveSupport::JSON
-reference = ->(v) { JsonBuilder.escape_html_entities(J.encode_without_escape(v)) }
+reference = ->(v) { SHARED_ESCAPE.call(J.encode_without_escape(v)) }
 count = 0
 values = []
 ["<", ">", "&"].each do |c|
@@ -231,9 +243,15 @@ fn a_document_to_escape_is_split_at_each_character_it_holds() {
 require "json"
 require_relative "runtime/ruby/json_builder"
 require_relative "runtime/ruby/active_support_ext"
+SHARED_ESCAPE = JsonBuilder.method(:escape_html_entities)
+module Rails
+  APPLICATION = Struct.new(:active_support_escape_html_entities_in_json, :active_support_escape_js_separators_in_json).new(true, false)
+  def self.application = APPLICATION
+end
 require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_json_cruby"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/action_controller_json_render_cruby"
 J = ActiveSupport::JSON
-reference = ->(v) { JsonBuilder.escape_html_entities(J.encode_without_escape(v)) }
+reference = ->(v) { SHARED_ESCAPE.call(J.encode_without_escape(v)) }
 count = 0
 values = ["<", ">", "&", "<<", ">>", "&&", "<>&", "&><", "a<b", "a>b", "a&b", "<b>&</b>", "x & y", "é<ü>日&本",
           { "<k>" => "&" }, { "k" => "<div>x &amp; y</div>", "id" => 7 }, [1, ["<x>"], { "&" => [">"] }],
