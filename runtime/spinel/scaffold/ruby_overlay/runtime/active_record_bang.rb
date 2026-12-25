@@ -1110,12 +1110,9 @@ module ActiveRecord
           lines << "  @__selected_aliases = aliases\n"
         end
         unless declared_ops.empty?
+          lines << "  __coerced = true\n" if cow_dirty
           declared_ops.each_with_index do |dop, k|
-            if cow_dirty
-              lines << "  __v = raw[#{dop[0].to_i}]; __d = ::Db._row_value(__v, declared_types[#{k}]); __coerced = true if __d.is_a?(::String) && !__d.equal?(__v); send(:#{dop[1].name}, __d)\n"
-            else
-              lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
-            end
+            lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
           end
         end
         lines << "  if track_dirty\n"
@@ -1233,14 +1230,12 @@ module ActiveRecord
         rec.instance_variable_set(:@__selected_aliases, aliases)
       end
       if declared_ops
+        coerced = true
         k = 0
         dn = declared_ops.length
         while k < dn
           dop = declared_ops[k]
-          rv = raw[dop[0]]
-          dv = ::Db._row_value(rv, dop[2])
-          coerced = true if dv.is_a?(::String) && !dv.equal?(rv)
-          rec.send(dop[1], dv)
+          rec.send(dop[1], ::Db._row_value(raw[dop[0]], dop[2]))
           k += 1
         end
       end

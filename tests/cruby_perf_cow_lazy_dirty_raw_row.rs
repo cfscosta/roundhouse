@@ -287,6 +287,12 @@ class PerfCowLazyDirtyTest < ActiveSupport::TestCase
     assert decl_blob_rec.changed?
     assert_equal ["BlobLabel", "BlobLabel!"], decl_blob_rec.changes["tag_label"]
 
+    decl_int_rec = Task.select("id, 42 AS tag_label").find(task.id)
+    assert_instance_of Array, decl_int_rec.instance_variable_get(:@__rh_raw_row)
+    decl_int_rec.tag_label << "!"
+    assert decl_int_rec.changed?
+    assert_equal ["42", "42!"], decl_int_rec.changes["tag_label"]
+
     # 11. `reload` resets cleanly; non-column memoization ivar_set does not disqualify CoW
     assert_equal "note:Orig", loaded.cached_note
     loaded.clear_cached_note
