@@ -744,6 +744,10 @@ mod routing_redirect_host;
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
 mod time_zone_missing_zonefile;
+#[path = "support/fields_for_partial_app.rs"]
+mod fields_for_partial_app;
+#[path = "emit_and_run/fields_for_partial.rs"]
+mod fields_for_partial;
 #[path = "emit_and_run/param_collections.rs"]
 mod param_collections;
 #[path = "support/param_collections_app.rs"]
