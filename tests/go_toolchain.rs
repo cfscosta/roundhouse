@@ -45,6 +45,9 @@ mod condition_assign;
 #[path = "support/format_constraint.rs"]
 #[allow(dead_code)]
 mod format_constraint;
+#[path = "support/class_lists.rs"]
+#[allow(dead_code)]
+mod class_lists;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -1467,6 +1470,13 @@ func TestComputedDefaults(t *testing.T) {
 #[ignore]
 fn condition_assignments_render() {
     assert_content_tag_test_passes(condition_assign::app(condition_assign::RECORD_VIEW, condition_assign::RECORD_RENDERS));
+}
+
+/// #1792: a `class:` Array with pieces known only at render time renders as Rails 8.1.4 does (`class_lists`).
+#[test]
+#[ignore]
+fn class_lists_render() {
+    assert_content_tag_test_passes(class_lists::app());
 }
 
 /// #1702: the server hands the router the whole path and the route table its constraints (`format_constraint::ANSWERS`).

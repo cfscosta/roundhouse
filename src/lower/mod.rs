@@ -117,6 +117,7 @@ pub mod errors_index;
 pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
+mod class_lists;
 mod condition_assign;
 pub mod counter_cache_target;
 pub mod job_payload;
@@ -552,6 +553,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // fusing with mid would skip mid rewrites on those new children.
     // Must not move after `kwsplat` (would change kwsplat's view of
     // argument lists).
+    // Before `tag_builder`, which takes a `tag.div` call apart.
+    ("class_lists", &[]),
     ("view_helper_proxy", &[]),
     ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
@@ -1090,6 +1093,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("controller_class_render");
     ran!("sum_symbol");
     ran!("uploaded_copy_stream");
+    diags.extend(class_lists::apply(app, target));
+    ran!("class_lists");
     diags.extend(view_helper_proxy::apply_view_helper_proxy_lowering(app, target));
     ran!("view_helper_proxy");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));

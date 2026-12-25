@@ -47,6 +47,9 @@ mod record_if_condition;
 #[path = "support/condition_assign.rs"]
 #[allow(dead_code)]
 mod condition_assign;
+#[path = "support/class_lists.rs"]
+#[allow(dead_code)]
+mod class_lists;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -1091,4 +1094,11 @@ fn assert_page_test_passes(app: emit_and_run::Overlay) {
 fn condition_assignments_render() {
     let view = [condition_assign::RECORD_VIEW, condition_assign::NILABLE_VIEW].concat();
     assert_page_test_passes(condition_assign::app(&view, &[condition_assign::RECORD_RENDERS, condition_assign::NILABLE_RENDERS].concat()));
+}
+
+/// #1792: a `class:` Array with pieces known only at render time renders as Rails 8.1.4 does (`class_lists`).
+#[test]
+#[ignore]
+fn class_lists_render() {
+    assert_page_test_passes(class_lists::app());
 }
