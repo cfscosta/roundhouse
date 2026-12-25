@@ -5824,7 +5824,7 @@ pub(super) fn implicit_self_dispatch<T>(on_self: bool, f: impl FnOnce() -> T) ->
     out
 }
 
-fn unwrap_fn_ret(ty: &Ty) -> Ty {
+pub(super) fn unwrap_fn_ret(ty: &Ty) -> Ty {
     match ty {
         Ty::Fn(fn_ty) => (*fn_ty.ret).clone(),
         other => other.clone(),

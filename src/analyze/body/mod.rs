@@ -2853,6 +2853,12 @@ impl<'a> BodyTyper<'a> {
                 ctx.super_method
                     .as_ref()
                     .and_then(|(owner, name, class_side)| self.super_return(owner, name, *class_side))
+                    // Not the entry as stored: a declared method's is its whole signature, `^(Integer) -> Integer`.
+                    .map(|ty| {
+                        let ret = send::unwrap_fn_ret(&ty);
+                        ctx.self_ty.as_ref().map_or(ret.clone(), |own| ret.subst_self(own))
+                    })
+                    .filter(|ty| !ty.is_open())
                     .unwrap_or(Ty::Untyped)
             }
 
