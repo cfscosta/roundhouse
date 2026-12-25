@@ -111,7 +111,7 @@ pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::bo
         return lc;
     }
     let holds = |method: &str, param: Option<&str>| {
-        held.iter().find(|(m, p, _)| (*m == method || (*m == "*" && method != "==")) && *p == param).map(|(_, _, ty)| ty.clone())
+        held.iter().find(|(m, p, _)| *m == method && *p == param).map(|(_, _, ty)| ty.clone())
     };
     let mut out = lc.into_owned();
     for method in out.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {

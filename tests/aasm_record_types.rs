@@ -75,6 +75,26 @@ fn a_module_that_includes_aasm_leaves_the_record_untyped() {
     assert_eq!(initialize(&[ARTICLE, concern]), "def initialize: (untyped instance, ?untyped name) -> untyped");
 }
 
+/// Spinel trusts a declaration, so an include this does not read must leave the record untyped.
+#[test]
+fn an_include_written_another_way_leaves_the_record_untyped() {
+    let untyped = "def initialize: (untyped instance, ?untyped name) -> untyped";
+    let controller = ("app/controllers/orders_controller.rb", "class OrdersController < ApplicationController\n  include AASM\nend\n");
+    assert_eq!(initialize(&[ARTICLE, controller]), untyped);
+    let included = ("app/models/concerns/stateful.rb", "module Stateful\n  extend ActiveSupport::Concern\n\n  included do\n    include AASM\n  end\nend\n");
+    assert_eq!(initialize(&[ARTICLE, included]), untyped);
+    let sent = ("app/models/order.rb", "class Order < ApplicationRecord\nend\nOrder.include(AASM)\n");
+    assert_eq!(initialize(&[ARTICLE, sent]), untyped);
+    let named = ("app/models/order.rb", "class Order < ApplicationRecord\n  STATES = AASM\n  include STATES\nend\n");
+    assert_eq!(initialize(&[ARTICLE, named]), untyped);
+}
+
+#[test]
+fn naming_a_constant_of_aasm_is_no_include() {
+    let rescues = ("app/models/order.rb", "class Order < ApplicationRecord\n  # Not one of AASM's.\n  def close\n    save!\n  rescue AASM::InvalidTransition\n    false\n  end\nend\n");
+    assert_eq!(initialize(&[ARTICLE, rescues]), "def initialize: (Article instance, ?untyped name) -> untyped");
+}
+
 #[test]
 fn classes_that_share_no_class_of_the_app_leave_the_record_untyped() {
     let job = ("app/models/ticket.rb", "class Ticket\n  include AASM\nend\n");
