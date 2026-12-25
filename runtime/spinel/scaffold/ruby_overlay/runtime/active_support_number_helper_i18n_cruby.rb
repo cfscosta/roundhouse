@@ -102,11 +102,22 @@ module ActiveSupport
       opaque = ::I18n.respond_to?(:runtime_opaque) ? ::I18n.runtime_opaque : EMPTY_OPTIONS
       chains = ::I18n.respond_to?(:runtime_chains) ? ::I18n.runtime_chains : EMPTY_OPTIONS
       env = defined?(::I18nHost) && ::I18nHost.respond_to?(:env_name) ? ::I18nHost.env_name : ""
+      cfg = defined?(::I18nHost) && ::I18nHost.respond_to?(:config_name) ? ::I18nHost.config_name : ""
       enforce = ::I18n.respond_to?(:enforce_available_locales) ? ::I18n.enforce_available_locales : true
-      [locale, env, enforce, leaves.object_id, leaves.size, opaque.object_id, opaque.size, chains.object_id, chains.size]
+      [locale, env, cfg, enforce, leaves.object_id, leaves.size, opaque.object_id, opaque.size, chains.object_id, chains.size]
     end
 
     def self._i18n_profile_for(locale)
+      # Enforce active I18n.config locale availability before touching the cache
+      # so a restricted config (e.g. English-only) neither poisons the cache with
+      # a miss nor bypasses rejection via an entry cached under another config.
+      if defined?(::I18n) && ::I18n.respond_to?(:locale_name)
+        begin
+          ::I18n.locale_name(locale)
+        rescue StandardError
+          return nil
+        end
+      end
       cache_key = _i18n_catalog_cache_key(locale)
       if cache_key
         cache = @_rh_i18n_profile_cache

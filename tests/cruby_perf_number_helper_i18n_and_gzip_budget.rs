@@ -53,6 +53,21 @@ end
             "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
         )
         .write("app/models/item.rb", "class Item < ApplicationRecord\nend\n")
+        .write(
+            "app/models/english_only_config.rb",
+            r#"class EnglishOnlyConfig < ::I18n::Config
+  LOCALES = [:en]
+
+  def available_locales
+    LOCALES
+  end
+
+  def default_locale
+    :en
+  end
+end
+"#,
+        )
         .run_ruby(
             r##"
 def assert_eq(expected, actual, msg = nil)
@@ -92,6 +107,22 @@ begin
   assert_eq(0, profile_calls, "small integer fast path should skip locale_profile")
   assert_eq(0, lookup_calls, "small integer fast path should skip _i18n_lookup")
 
+  # Swapping I18n.config to EnglishOnlyConfig before caching does not poison the cache
+  # and swapping back after caching still enforces locale availability.
+  prev_cfg = I18n.config
+  begin
+    I18n.config = EnglishOnlyConfig.new
+    rejected_before = false
+    begin
+      ActiveSupport::NumberHelper.number_to_delimited(1234, locale: :"pt-BR")
+    rescue ArgumentError
+      rejected_before = true
+    end
+    raise "expected pt-BR rejection under EnglishOnlyConfig before caching" unless rejected_before
+  ensure
+    I18n.config = prev_cfg
+  end
+
   # Large integers format with cached pt-BR delimiter "."
   assert_eq("1.000", ActiveSupport::NumberHelper.number_to_delimited(1000))
   assert_eq("-1.234.567", ActiveSupport::NumberHelper.number_to_delimited(-1234567))
@@ -103,10 +134,30 @@ begin
   assert_eq("R$ 1.234,50", ActiveSupport::NumberHelper.number_to_currency(1234.5))
   assert_eq(first_lookups, lookup_calls, "expected 0 extra _i18n_lookup calls on cached locale")
 
-  # Switching locale via I18n.with_locale resolves :en profile cleanly
-  I18n.with_locale(:en) do
+  # Swapping I18n.config to EnglishOnlyConfig AFTER caching still rejects pt-BR
+  prev_cfg = I18n.config
+  begin
+    I18n.config = EnglishOnlyConfig.new
+    rejected_after = false
+    begin
+      ActiveSupport::NumberHelper.number_to_delimited(1234, locale: :"pt-BR")
+    rescue ArgumentError
+      rejected_after = true
+    end
+    raise "expected pt-BR rejection under EnglishOnlyConfig after caching" unless rejected_after
+  ensure
+    I18n.config = prev_cfg
+  end
+  assert_eq("1.234", ActiveSupport::NumberHelper.number_to_delimited(1234, locale: :"pt-BR"))
+
+  # Switching locale resolves :en profile cleanly
+  prev_locale = I18n.locale
+  begin
+    I18n.locale = :en
     assert_eq("1,234,567", ActiveSupport::NumberHelper.number_to_delimited(1234567))
     assert_eq("$1,234.50", ActiveSupport::NumberHelper.number_to_currency(1234.5))
+  ensure
+    I18n.locale = prev_locale
   end
 
   # Explicit invalid locale still raises even on small integers
@@ -131,7 +182,8 @@ ensure
 end
 puts "OK"
 "##,
-        );
+        )
+        .assert_passes();
 }
 
 #[test]
