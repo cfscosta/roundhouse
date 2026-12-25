@@ -337,7 +337,7 @@ pub struct ClassInfo {
     /// Instance methods a model, library class or controller defines in
     /// source, known before the first harvest registers their returns.
     pub source_instance_methods: crate::det::HashSet<Symbol>,
-    /// Methods whose entire body constructs a fresh Set from literals.
+    /// Fresh Set factories and their direct, independently mapped arrays.
     pub fresh_set_factories: HashMap<(crate::dialect::MethodReceiver, Symbol), Option<Ty>>,
     /// The `private` / `protected` ones among `source_instance_methods`:
     /// what `respond_to?` (public only, by default) answers `false` for
@@ -3412,7 +3412,14 @@ impl<'a> BodyTyper<'a> {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
-                if let (Some(r), Some(ty)) = (recv.as_mut(), recv_ty.as_ref())
+                if args.is_empty() && block.is_none()
+                    && let Some(r) = recv.as_mut()
+                    && let Some(mapped) = self.mapped_array_read(r, ctx)
+                    && self.scalar_array_read(method)
+                {
+                    r.ty = Some(mapped.clone());
+                    recv_ty = Some(mapped);
+                } else if let (Some(r), Some(ty)) = (recv.as_mut(), recv_ty.as_ref())
                     && let Some(open) = fresh_set::stored_set_array(self.classes, r, ty, false)
                     && !self.reads_array(method, args, block.as_ref())
                 {
@@ -3566,10 +3573,15 @@ impl<'a> BodyTyper<'a> {
                 // Rails' Set, typed only as `presence_in`'s list, which `lower::presence_in` answers whole
                 // (`I18n.available_presence`): read anywhere else, the Set has no runtime and stays a failed dispatch.
                 if method.as_str() == "presence_in" && block.is_none() && recv.is_some()
-                    && let [set] = args.as_mut_slice()
-                    && crate::lower::presence_in::is_available_locales_set(set)
+                    && let [list] = args.as_mut_slice()
                 {
-                    set.ty = Some(Ty::Class { id: ClassId(Symbol::from("Set")), args: vec![].into() });
+                    if crate::lower::presence_in::is_available_locales_set(list) {
+                        list.ty = Some(Ty::Class { id: ClassId(Symbol::from("Set")), args: vec![].into() });
+                    } else if let Some(mapped) = self.mapped_array_read(list, ctx)
+                        && self.reads_membership()
+                    {
+                        list.ty = Some(mapped);
+                    }
                 }
                 if let Some(params) = self.relation_params {
                     for (i, a) in args.iter_mut().enumerate() {

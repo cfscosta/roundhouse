@@ -6348,7 +6348,7 @@ impl Analyzer {
             model.scopes().map(|s| s.name.clone()).collect();
         for method in model.methods() {
             let ret = self.method_return_ty(class_id, method);
-            self.classes.entry(class_id.clone()).or_default().harvest_set_factory(method);
+            self.harvest_set_factory(class_id, method);
             let target = match method.receiver {
                 crate::dialect::MethodReceiver::Instance => {
                     &mut self.classes.entry(class_id.clone()).or_default().instance_methods
@@ -6504,7 +6504,7 @@ impl Analyzer {
         for (lc, rets) in app.library_classes.iter().zip(returns) {
             let class_id = &lc.name;
             for (method, ret) in lc.methods.iter().zip(rets) {
-                self.classes.entry(class_id.clone()).or_default().harvest_set_factory(method);
+                self.harvest_set_factory(class_id, method);
                 let target = match method.receiver {
                     crate::dialect::MethodReceiver::Instance => {
                         &mut self.classes.entry(class_id.clone()).or_default().instance_methods

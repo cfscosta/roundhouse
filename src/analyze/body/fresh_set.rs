@@ -55,21 +55,37 @@ impl ClassInfo {
             MethodReceiver::Class => self.source_class_methods.contains(&method.name),
             MethodReceiver::Instance => self.source_instance_methods.contains(&method.name),
         };
-        if !seen && constructs_set(&method.body) {
+        let mapped = independent_map(&method.body).is_some_and(|(array, _)| {
+            matches!(&*array.node, ExprNode::Send { recv: Some(set), method, args, block: None, .. }
+                if method.as_str() == "to_a" && args.is_empty() && constructs_set(set))
+        });
+        if !seen && (constructs_set(&method.body) || mapped) {
             self.fresh_set_factories.insert(key, None);
         } else {
             self.fresh_set_factories.remove(&key);
         }
     }
+}
 
-    // Retain the element only for proven sibling conversions. Ordinary
-    // calls, including ones passed to other methods, get an open Set.
-    pub(in crate::analyze) fn harvest_set_factory(&mut self, method: &MethodDef) {
-        if !self.fresh_set_factories.is_empty()
-            && let Some(slot) = self.fresh_set_factories.get_mut(&(method.receiver, method.name.clone()))
-        {
-            *slot = method.body.ty.clone();
+impl super::super::Analyzer {
+    // Keep fresh results separate from the ordinary (escapable) return.
+    pub(in crate::analyze) fn harvest_set_factory(&mut self, id: &ClassId, method: &MethodDef) {
+        let Some(info) = self.classes.get(id) else { return };
+        if info.fresh_set_factories.is_empty() {
+            return;
         }
+        let key = (method.receiver, method.name.clone());
+        if !info.fresh_set_factories.contains_key(&key) {
+            return;
+        }
+        if let Some((_, operation)) = independent_map(&method.body)
+            && (method.signature.is_some()
+                || self.declared_signatures.contains(&(id.clone(), method.name.clone()))
+                || BodyTyper::new(&self.classes).chain_defines(&ClassId("Array".into()), operation))
+        {
+            return;
+        }
+        self.classes.entry(id.clone()).or_default().fresh_set_factories.insert(key, method.body.ty.clone());
     }
 }
 
@@ -126,17 +142,32 @@ fn has_array(ty: &Ty) -> bool {
 
 // A literal or a universal result such as `n.to_s` keeps its type even
 // if the yielded element is untyped. A read of `n` (or an alias) does not.
-fn independent_result(body: &Expr) -> bool {
+fn independent_scalar(body: &Expr) -> bool {
     match &*body.node {
         ExprNode::Lit { .. } => true,
-        ExprNode::Array { elements, .. } => elements.iter().all(independent_result),
         ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
             if matches!(&*recv.node, ExprNode::Var { .. }) && args.is_empty() =>
         {
-            super::send::universal_method(method).is_some_and(|ty| !ty.is_unknown())
+            matches!(super::send::universal_method(method), Some(Ty::Str | Ty::Int | Ty::Bool))
         }
         _ => false,
     }
+}
+
+// A read such as `first` can leak a nested array and let a caller
+// change its element type. Only flat_map consumes one layer itself.
+fn independent_map(value: &Expr) -> Option<(&Expr, &Symbol)> {
+    let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*value.node else {
+        return None;
+    };
+    let ExprNode::Lambda { body, .. } = &*block.node else { return None };
+    let splice = matches!(method.as_str(), "flat_map" | "collect_concat");
+    if !args.is_empty() || !(splice || matches!(method.as_str(), "map" | "collect" | "filter_map")) {
+        return None;
+    }
+    let scalar = independent_scalar(body) || (splice && matches!(&*body.node,
+        ExprNode::Array { elements, .. } if elements.iter().all(independent_scalar)));
+    scalar.then_some((recv, method))
 }
 
 fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option<Ty> {
@@ -197,26 +228,30 @@ impl BodyTyper<'_> {
     // Prove the new array stays local. A bare read can alias it, pass
     // it to another method, or return it, so admit only known consumers.
     pub(super) fn read_only_map(&self, value: &Expr, name: &Symbol, scope: &Expr) -> bool {
-        let ExprNode::Send { recv: Some(_), method, args, block: Some(block), .. } = &*value.node else {
-            return false;
-        };
-        matches!(method.as_str(), "map" | "collect" | "filter_map" | "flat_map" | "collect_concat")
-            && args.is_empty()
-            && matches!(&*block.node, ExprNode::Lambda { body, .. } if independent_result(body))
+        independent_map(value).is_some_and(|(_, method)| {
+            !self.chain_defines(&ClassId("Array".into()), method)
+                && self.only_array_reads(scope, name)
+        })
+    }
+
+    pub(super) fn scalar_array_read(&self, method: &Symbol) -> bool {
+        matches!(method.as_str(), "first" | "last" | "length" | "size" | "empty?")
             && !self.chain_defines(&ClassId("Array".into()), method)
-            && self.only_array_reads(scope, name)
+    }
+
+    pub(super) fn reads_membership(&self) -> bool {
+        !self.chain_defines(&ClassId("Array".into()), &"include?".into())
     }
 
     fn only_array_reads(&self, expr: &Expr, name: &Symbol) -> bool {
         let local = |e: &Expr| matches!(&*e.node, ExprNode::Var { name: n, .. } if n == name);
         if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node {
             if method.as_str() == "presence_in" && matches!(args.as_slice(), [list] if local(list)) {
-                return self.only_array_reads(recv, name);
+                // Rails delegates membership to the list's include?.
+                return self.reads_membership() && self.only_array_reads(recv, name);
             }
-            if local(recv) && args.is_empty()
-                && matches!(method.as_str(), "first" | "last" | "length" | "size" | "empty?")
-            {
-                return !self.chain_defines(&ClassId("Array".into()), method);
+            if local(recv) && args.is_empty() {
+                return self.scalar_array_read(method);
             }
         }
         let mut safe = !local(expr);
@@ -248,8 +283,7 @@ impl BodyTyper<'_> {
             && matches!(&*r.node, ExprNode::Var { name, .. } if name == param)
             && args.is_empty()
         {
-            return matches!(method.as_str(), "first" | "last" | "length" | "size" | "empty?")
-                && !self.chain_defines(&array, method);
+            return self.scalar_array_read(method);
         }
         false
     }
@@ -312,60 +346,71 @@ impl BodyTyper<'_> {
         })
     }
 
-    pub(super) fn fresh_set_element(&self, expr: &Expr, ctx: &Ctx) -> Option<Ty> {
-        let mut fresh = self.fresh_set_type(expr, ctx);
-        if fresh.is_none() {
-            // A sibling call is safe only when its body constructs a new
-            // Set each time. In particular, a memoized reader can alias.
-            let ExprNode::Send {
-                recv,
-                method,
-                block: None,
-                ..
-            } = &*expr.node
-            else {
-                return None;
-            };
-            if recv
-                .as_ref()
-                .is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef))
-            {
-                return None;
-            }
-            let Ty::Class { id, .. } = ctx.self_ty.as_ref()? else {
-                return None;
-            };
-            let side = if ctx.class_side {
-                MethodReceiver::Class
-            } else {
-                MethodReceiver::Instance
-            };
-            let factory = self
-                .classes
-                .get(id)?
-                .fresh_set_factories
-                .get(&(side, method.clone()))?;
-            if !matches!(&expr.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Set")
-                || self.strict_descendants(id).iter().any(|child| {
-                    self.classes.get(child).is_some_and(|info| match side {
-                        MethodReceiver::Class => {
-                            info.source_class_methods.contains(method)
-                                || info.class_methods.contains_key(method)
-                        }
-                        MethodReceiver::Instance => {
-                            info.source_instance_methods.contains(method)
-                                || info.instance_methods.contains_key(method)
-                        }
-                    })
-                })
-            {
-                return None;
-            }
-            fresh = match &expr.ty {
-                Some(Ty::Class { args, .. }) if !args.is_empty() => expr.ty.clone(),
-                _ => factory.clone(),
-            };
+    // A sibling call is fresh only if no competing implementation can
+    // replace the body that supplied the evidence.
+    fn sibling_factory(&self, expr: &Expr, ctx: &Ctx) -> Option<Ty> {
+        let ExprNode::Send {
+            recv,
+            method,
+            block: None,
+            ..
+        } = &*expr.node
+        else {
+            return None;
+        };
+        if recv
+            .as_ref()
+            .is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef))
+        {
+            return None;
         }
+        let Ty::Class { id, .. } = ctx.self_ty.as_ref()? else {
+            return None;
+        };
+        let side = if ctx.class_side {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
+        let factory = self
+            .classes
+            .get(id)?
+            .fresh_set_factories
+            .get(&(side, method.clone()))?;
+        if self.strict_descendants(id).iter().any(|child| {
+            self.classes.get(child).is_some_and(|info| match side {
+                MethodReceiver::Class => {
+                    info.source_class_methods.contains(method)
+                        || info.class_methods.contains_key(method)
+                }
+                MethodReceiver::Instance => {
+                    info.source_instance_methods.contains(method)
+                        || info.instance_methods.contains_key(method)
+                }
+            })
+        }) {
+            return None;
+        }
+        match &expr.ty {
+            Some(Ty::Class { args, .. }) if !args.is_empty() => expr.ty.clone(),
+            _ => factory.clone(),
+        }
+    }
+
+    // Only the immediate read sees this type. A local or another caller
+    // still gets the open array from method_return_ty.
+    pub(super) fn mapped_array_read(&self, expr: &Expr, ctx: &Ctx) -> Option<Ty> {
+        if !matches!(&expr.ty, Some(Ty::Array { elem }) if **elem == Ty::Untyped) {
+            return None;
+        }
+        self.sibling_factory(expr, ctx).filter(|ty| matches!(ty, Ty::Array { .. }))
+    }
+
+    pub(super) fn fresh_set_element(&self, expr: &Expr, ctx: &Ctx) -> Option<Ty> {
+        if !matches!(&expr.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Set") {
+            return None;
+        }
+        let fresh = self.fresh_set_type(expr, ctx).or_else(|| self.sibling_factory(expr, ctx));
         let Ty::Class { id, args } = fresh.as_ref()? else {
             return None;
         };

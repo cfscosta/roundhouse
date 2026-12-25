@@ -60,6 +60,9 @@ const ELEMENT_ITERATORS: &[&str] = &[
 pub(super) struct ScopeBindings {
     counts: HashMap<Symbol, u32>,
     dynamic: bool,
+    // Selector proofs can resolve a computed name later in the walk.
+    // The up-front proof that an array cannot escape has no such context.
+    opaque_reflection: bool,
     pub(super) read_only_maps: Vec<Symbol>,
 }
 
@@ -67,7 +70,7 @@ impl ScopeBindings {
     pub(super) fn of(expr: &Expr, typer: &BodyTyper<'_>) -> Self {
         let mut out = Self::default();
         out.visit(expr);
-        if !out.dynamic && let ExprNode::Seq { exprs } = &*expr.node {
+        if !out.dynamic && !out.opaque_reflection && let ExprNode::Seq { exprs } = &*expr.node {
             for stmt in exprs.iter().rev().skip(1) {
                 if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &*stmt.node
                     && out.counts.get(name) == Some(&1)
@@ -93,7 +96,20 @@ impl ScopeBindings {
             }
             // `binding` and string evaluation can rebind any local.
             ExprNode::Send { method, args, .. } => {
-                self.dynamic |= match method.as_str() {
+                let mut name = method.as_str();
+                let mut rest = args.as_slice();
+                while REFLECTION.contains(&name) {
+                    name = match rest.first().map(|selector| &*selector.node) {
+                        Some(ExprNode::Lit { value: Literal::Sym { value } }) => value.as_str(),
+                        Some(ExprNode::Lit { value: Literal::Str { value } }) => value.as_str(),
+                        _ => {
+                            self.opaque_reflection = true;
+                            break;
+                        }
+                    };
+                    rest = &rest[1..];
+                }
+                self.dynamic |= match name {
                     "binding" | "eval" | "local_variable_set" => true,
                     "instance_eval" | "class_eval" | "module_eval" => !args.is_empty(),
                     _ => false,

@@ -43,6 +43,8 @@ class UniqueValues
   def difference(value) = value.presence_in(Set.new(["a"]).to_a - ["b"])
   def intersection(value) = value.presence_in(Set.new(["a"]).to_a & ["a"])
   def as_text(value) = value.presence_in(Set.new([1]).to_a.flat_map { |n| n.to_s })
+  def mapped_words = Set.new([1]).to_a.map { |n| n.to_s }
+  def mapped_member(value) = value.presence_in(mapped_words)
   def stored_text(value)
     items = Set.new([1]).to_a.map { |n| n.to_s }
     value.presence_in(items)
@@ -154,6 +156,7 @@ raise unless values.member("b").nil?
 raise unless values.difference("a") == "a" && values.difference("b").nil?
 raise unless values.intersection("a") == "a" && values.intersection("b").nil?
 raise unless values.as_text("1") == "1" && values.as_text("2").nil?
+raise unless values.mapped_member("1") == "1" && values.mapped_member("2").nil?
 raise unless values.stored_text("1") == "1" && values.stored_text("2").nil?
 raise unless values.enumerated("a") == "a" && values.enumerated("b").nil?
 raise unless values.as_symbols(:one) == :one && values.as_symbols(:two).nil?
@@ -434,6 +437,96 @@ end
 "#
         ));
     }
+}
+
+#[test]
+fn reflective_access_can_mutate_an_otherwise_read_only_map() {
+    for call in [
+        "send(:eval, 'items << 7')",
+        "__send__('binding').local_variable_get(:items) << 7",
+        "send(selector, 'items << 7')",
+        "send(:__send__, :eval, 'items << 7')",
+        "method(:send).call(:eval, 'items << 7')",
+    ] {
+        assert_presence_in_unsupported(&format!(r#"
+class Values
+  def member(value, selector)
+    items = Set.new([1]).to_a.map {{ |n| n.to_s }}
+    {call}
+    value.presence_in(items)
+  end
+end
+"#));
+    }
+}
+
+#[test]
+fn presence_in_can_mutate_a_stored_map_through_array_include() {
+    assert_presence_in_unsupported(r#"
+class Array
+  def include?(value)
+    self << 7
+    super
+  end
+end
+class Values
+  def member(value)
+    items = Set.new([1]).to_a.map { |n| n.to_s }
+    "1".presence_in(items)
+    value.presence_in(items)
+  end
+end
+"#);
+}
+
+#[test]
+fn reading_a_nested_array_can_alias_its_contents() {
+    for reader in ["first", "last"] {
+        let ty = inferred(&format!(r#"
+class Values
+  def changed
+    items = Set.new([1]).to_a.map {{ |n| [n.to_s] }}
+    other = items.{reader} || []
+    other << 7
+    (items.{reader} || []).last
+  end
+end
+"#), "changed");
+        assert!(matches!(&ty, Ty::Untyped) || matches!(&ty, Ty::Union { variants }
+            if variants.contains(&Ty::Untyped) && !variants.contains(&Ty::Str)), "{reader}: {ty:?}");
+    }
+}
+
+#[test]
+fn immediate_reads_keep_an_independent_map_returned_by_a_helper() {
+    let app = analyzed(FRESH);
+    let member = app.library_classes.iter().flat_map(|c| &c.methods)
+        .find(|m| m.name.as_str() == "mapped_member").unwrap();
+    let roundhouse::ExprNode::Send { args, .. } = &*member.body.node else {
+        panic!("expected a membership check");
+    };
+    assert_eq!(args[0].ty, Some(Ty::Array { elem: Ty::Str.into() }));
+}
+
+#[test]
+fn direct_map_readers_respect_declared_array_elements() {
+    let app = analyzed_with_signature(r#"
+class Values
+  def words = Set.new([1]).to_a.map { |n| n.to_s }
+  def declared = Set.new([1]).to_a.map { |n| n.to_s }
+  def first_word = words.first
+  def last_declared = declared.last
+end
+"#, r#"
+class Values
+  def declared: () -> Array[untyped]
+end
+"#);
+    let first = body_type(&app, "first_word");
+    assert!(matches!(&first, Ty::Union { variants } if variants.contains(&Ty::Str)), "{first:?}");
+    let last = body_type(&app, "last_declared");
+    assert!(matches!(&last, Ty::Untyped) || matches!(&last, Ty::Union { variants }
+        if variants.contains(&Ty::Untyped) && !variants.contains(&Ty::Str)), "{last:?}");
 }
 
 #[test]
