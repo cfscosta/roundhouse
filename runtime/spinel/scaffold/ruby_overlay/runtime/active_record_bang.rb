@@ -2114,8 +2114,24 @@ if defined?(ActiveSupport)
       present_in_zone(Time.at(epoch, nsec, :nsec), zone)
     end
 
+    class TimeZoneData
+      def _rh_is_utc?
+        @_rh_is_utc = ActiveSupport::JSON.utc_zone_name?(@name) if @_rh_is_utc.nil?
+        @_rh_is_utc
+      end
+
+      def _rh_offset_at(epoch)
+        if @rule.empty?
+          return @initial_offset if @transitions.empty?
+          return @offsets[-1] if epoch >= @transitions[-1]
+        end
+        offset_at(epoch)
+      end
+    end
+
     def self.present_in_zone(t, zone)
-      if ActiveSupport::JSON.utc_zone_name?(zone.name)
+      is_utc = zone.respond_to?(:_rh_is_utc?) ? zone._rh_is_utc? : ActiveSupport::JSON.utc_zone_name?(zone.name)
+      if is_utc
         if t.utc? &&
            t.instance_variable_defined?(:@__rh_zone) &&
            t.instance_variable_get(:@__rh_zone).equal?(zone) &&
@@ -2125,7 +2141,8 @@ if defined?(ActiveSupport)
         end
         res = t.getutc
       else
-        res = t.getlocal(zone.offset_at(t.to_i))
+        off = zone.respond_to?(:_rh_offset_at) ? zone._rh_offset_at(t.to_i) : zone.offset_at(t.to_i)
+        res = t.getlocal(off)
       end
       res.instance_variable_set(:@__rh_zone, zone) unless res.frozen?
       res
@@ -2133,9 +2150,10 @@ if defined?(ActiveSupport)
 
     def self.present_db(t)
       return nil if t.nil?
-      zone = current_zone
+      zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
-      if ActiveSupport::JSON.utc_zone_name?(zone.name) && t.utc? &&
+      is_utc = zone.respond_to?(:_rh_is_utc?) ? zone._rh_is_utc? : ActiveSupport::JSON.utc_zone_name?(zone.name)
+      if is_utc && t.utc? &&
          t.instance_variable_defined?(:@__rh_zone) &&
          t.instance_variable_get(:@__rh_zone).equal?(zone) &&
          t.instance_variable_defined?(:@__rh_time_zone_name) &&
@@ -2143,6 +2161,11 @@ if defined?(ActiveSupport)
         return t
       end
       present_in_zone(t, zone)
+    end
+
+    def self.present(t)
+      zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
+      zone.nil? ? t.getlocal : present_in_zone(t, zone)
     end
 
     def self.in_time_zone(t, zone)

@@ -60,6 +60,8 @@ pub(super) fn apply(
             compare_a_symbol_by_its_name(method);
             compare_a_symbol_by_its_name_in_decode_plucked(method);
             rewrite_loaded_predicate(method);
+            inline_unloaded_column_guard(&mut method.body);
+            short_circuit_nil_temporal_reader(&mut method.body);
             if keeps_the_row && method.receiver == MethodReceiver::Class && matches!(method.name.as_str(), "from_row" | "from_stmt") {
                 keep_the_row_attributes_built(&mut method.body);
             }
@@ -1463,4 +1465,95 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
         m.enclosing_class = Some(lc.name.0.clone());
     }
     lc.methods.extend(meta_methods);
+}
+
+/// On CRuby, narrow synthesized `if @__unloaded_columns; _missing_attribute(:col); end`
+/// (and `_note_loaded(:col)`) guards to `if @__unloaded_columns && @__unloaded_columns.include?(:col)`
+/// so loaded columns on partial `select(...)` rows skip the method call entirely
+/// (and hit O(1) `Hash#include?` when `@__unloaded_columns` is a frozen Hash).
+fn inline_unloaded_column_guard(expr: &mut Expr) {
+    let col_sym = if let ExprNode::If { cond, then_branch, else_branch } = &*expr.node
+        && matches!(&*cond.node, ExprNode::Ivar { name } if name.as_str() == "__unloaded_columns")
+        && matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+        && let ExprNode::Send { recv: None, method, args, block: None, .. } = &*then_branch.node
+        && matches!(method.as_str(), "_missing_attribute" | "_note_loaded")
+        && args.len() == 1
+        && let ExprNode::Lit { value: Literal::Sym { value } } = &*args[0].node
+    {
+        Some(value.clone())
+    } else {
+        None
+    };
+    if let Some(col) = col_sym {
+        let s = Span::synthetic();
+        if let ExprNode::If { cond, .. } = expr.node.as_mut() {
+            let check = Expr::new(
+                s,
+                ExprNode::Send {
+                    recv: Some(Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") })),
+                    method: Symbol::from("include?"),
+                    args: vec![Expr::new(s, ExprNode::Lit { value: Literal::Sym { value: col } })],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            *cond = Expr::new(
+                s,
+                ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::And,
+                    surface: crate::expr::BoolOpSurface::Symbol,
+                    left: Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") }),
+                    right: check,
+                },
+            );
+        }
+        return;
+    }
+    expr.node.for_each_child_mut(&mut inline_unloaded_column_guard);
+}
+
+/// On CRuby, short-circuit `ActiveSupport.present_db(@__t_<col> ||= ActiveSupport.parse_db_time(@<col>_raw))`
+/// when `@<col>_raw.nil?`, avoiding both `parse_db_time(nil)` and `present_db(nil)` on NULL timestamps
+/// while preserving any preceding `_missing_attribute` guard.
+fn short_circuit_nil_temporal_reader(expr: &mut Expr) {
+    let raw_ivar = if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+        && method.as_str() == "present_db"
+        && args.len() == 1
+        && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+        && let ExprNode::OpAssign { target: LValue::Ivar { name: memo_iv }, op: crate::expr::OpAssignOp::OrOr, value } = &*args[0].node
+        && memo_iv.as_str().starts_with("__t_")
+        && let ExprNode::Send { recv: Some(pr), method: pm, args: pargs, block: None, .. } = &*value.node
+        && pm.as_str() == "parse_db_time"
+        && pargs.len() == 1
+        && matches!(&*pr.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+        && let ExprNode::Ivar { name: raw_iv } = &*pargs[0].node
+    {
+        Some(raw_iv.clone())
+    } else {
+        None
+    };
+    if let Some(raw_iv) = raw_ivar {
+        let s = Span::synthetic();
+        let orig = expr.clone();
+        let nil_check = Expr::new(
+            s,
+            ExprNode::Send {
+                recv: Some(Expr::new(s, ExprNode::Ivar { name: raw_iv })),
+                method: Symbol::from("nil?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        *expr = Expr::new(
+            s,
+            ExprNode::If {
+                cond: nil_check,
+                then_branch: Expr::new(s, ExprNode::Lit { value: Literal::Nil }),
+                else_branch: orig,
+            },
+        );
+        return;
+    }
+    expr.node.for_each_child_mut(&mut short_circuit_nil_temporal_reader);
 }
