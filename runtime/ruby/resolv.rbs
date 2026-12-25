@@ -2,6 +2,9 @@ class Resolv
   class ResolvError < StandardError
   end
 
+  class ResolvTimeout < StandardError
+  end
+
   def self.getaddresses: (String host) -> Array[String]
   def self.resolve: (String host) -> Array[String]
 

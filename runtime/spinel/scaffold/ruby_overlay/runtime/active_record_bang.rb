@@ -1887,14 +1887,17 @@ module ActiveRecord
     def has_attribute?(name)
       return true if super
       selected = @__selected_aliases
-      !selected.nil? && selected.key?(name.to_s)
+      return false if selected.nil?
+      selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)
     end
 
     def respond_to?(name, include_all = false)
-      if self.class.respond_to?(:_rh_selected_alias_reader?) &&
-         self.class._rh_selected_alias_reader?(name.to_s)
-        selected = @__selected_aliases
-        return !selected.nil? && selected.key?(name.to_s)
+      if self.class.respond_to?(:_rh_selected_alias_reader?)
+        key = name.is_a?(Symbol) ? name.name : name.to_s
+        if self.class._rh_selected_alias_reader?(key)
+          selected = @__selected_aliases
+          return !selected.nil? && selected.key?(key)
+        end
       end
       super
     end
@@ -1902,14 +1905,17 @@ module ActiveRecord
     def method_missing(name, *args, &block)
       if args.empty? && block.nil?
         selected = @__selected_aliases
-        return selected[name.to_s] if !selected.nil? && selected.key?(name.to_s)
+        unless selected.nil?
+          key = name.is_a?(Symbol) ? name.name : name.to_s
+          return selected[key] if selected.key?(key)
+        end
       end
       super
     end
 
     def respond_to_missing?(name, include_private = false)
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(name.to_s)) || super
+      (!selected.nil? && selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)) || super
     end
   end
   Base.prepend(DynamicSelectedAliases)
@@ -2316,6 +2322,30 @@ if defined?(ActiveSupport)
       present_in_zone(Time.at(epoch, nsec, :nsec), zone)
     end
 
+    class TimeZoneData
+      def _rh_zname
+        @_rh_zname ||= ActiveSupport.retain_time_zone_name(@name)
+      end
+
+      def _rh_is_utc?
+        @_rh_is_utc = ActiveSupport::JSON.utc_zone_name?(@name) if @_rh_is_utc.nil?
+        @_rh_is_utc
+      end
+
+      def _rh_canonical_utc?
+        @_rh_canon_utc = (@name == "UTC") if @_rh_canon_utc.nil?
+        @_rh_canon_utc
+      end
+
+      def _rh_offset_at(epoch)
+        if @rule.empty?
+          return @initial_offset if @transitions.empty?
+          return @offsets[-1] if epoch >= @transitions[-1]
+        end
+        offset_at(epoch)
+      end
+    end
+
     def self.time_zone_name_match?(existing, zname)
       return false if existing.nil?
       return true if existing.equal?(zname)
@@ -2324,37 +2354,55 @@ if defined?(ActiveSupport)
     private_class_method :time_zone_name_match?
 
     def self.present_in_zone(t, zone)
-      zname = retain_time_zone_name(zone.name)
-      if ActiveSupport::JSON.utc_zone_name?(zname)
-        existing = RH_TIME_ZONES[t]
+      zname = zone.respond_to?(:_rh_zname) ? zone._rh_zname : retain_time_zone_name(zone.name)
+      is_utc = zone.respond_to?(:_rh_is_utc?) ? zone._rh_is_utc? : ActiveSupport::JSON.utc_zone_name?(zname)
+      if is_utc
         if zname == "UTC"
+          return t.getutc if t.utc? && t.frozen?
+          existing = RH_TIME_ZONES[t]
           return t if t.utc? && !t.frozen? && existing.nil?
           res = t.getutc
           RH_TIME_ZONES.delete(res) unless existing.nil?
           return res
         else
+          existing = RH_TIME_ZONES[t]
           return t if t.utc? && !t.frozen? && time_zone_name_match?(existing, zname)
           res = t.getutc
           RH_TIME_ZONES[res] = zname
           return res
         end
       end
+      off = zone.respond_to?(:_rh_offset_at) ? zone._rh_offset_at(t.to_i) : zone.offset_at(t.to_i)
       existing = RH_TIME_ZONES[t]
-      if time_zone_name_match?(existing, zname) && t.utc_offset == zone.offset_at(t.to_i)
+      if time_zone_name_match?(existing, zname) && t.utc_offset == off
         return t unless t.frozen?
         res = t.dup
         RH_TIME_ZONES[res] = zname
         return res
       end
-      res = t.getlocal(zone.offset_at(t.to_i))
+      res = t.getlocal(off)
       RH_TIME_ZONES[res] = zname
       res
     end
 
     def self.present_db(t)
       return nil if t.nil?
-      zone = current_zone
+      zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
+      if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
+        return t.getutc if t.frozen?
+        return t if RH_TIME_ZONES[t].nil?
+      end
+      present_in_zone(t, zone)
+    end
+
+    def self.present(t)
+      zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
+      return t.getlocal if zone.nil?
+      if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
+        return t.getutc if t.frozen?
+        return t if RH_TIME_ZONES[t].nil?
+      end
       present_in_zone(t, zone)
     end
 

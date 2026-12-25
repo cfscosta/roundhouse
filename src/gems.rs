@@ -95,6 +95,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "nokogiri",
     "parslet",
     "typeid",
+    "surfguard",
     "rqrcode",
     "rqrcode_core",
     "SVG/Graph/TimeSeries",
@@ -138,6 +139,7 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     ("commonmarker", "Commonmarker", "commonmarker"),
     ("parslet", "Parslet", "parslet"),
     ("typeid", "TypeID", "typeid"),
+    ("surfguard", "Surfguard", "surfguard"),
     ("rqrcode", "RQRCode", "rqrcode"),
     ("rqrcode_core", "RQRCodeCore", "rqrcode_core"),
     ("SVG/Graph/TimeSeries", "SVG", "svg-graph"),
@@ -188,7 +190,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 35] = [
+    const RUNTIME_GEMS: [(Marker, &str); 36] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -199,6 +201,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         (Marker::Constant("Nokogiri"), "nokogiri"),
         (Marker::Constant("Parslet"), "parslet"),
         (Marker::Constant("TypeID"), "typeid"),
+        (Marker::Constant("Surfguard"), "surfguard"),
         (Marker::Constant("RQRCode"), "rqrcode"),
         (Marker::Constant("RQRCodeCore"), "rqrcode_core"),
         // campfire's web push builds one `Net::HTTP::Persistent` pool

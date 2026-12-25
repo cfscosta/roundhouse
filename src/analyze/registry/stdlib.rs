@@ -1008,16 +1008,25 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ("octets", Ty::Array { elem: std::sync::Arc::new(Ty::Int) }),
     ]);
     // `Surfguard` — basecamp/surfguard's SSRF address policy, ported
-    // into `runtime/ruby/surfguard.rb`. Class methods only: the module
-    // has no instances. Registered to the same rule as IPAddr and
-    // Zlib — ONLY the surface the port implements, so a call to one of
-    // the three URL-taking entry points the port declines
-    // (`enforce_public_ip` and friends) stays an honest gap instead of
-    // typing clean and resolving to nothing.
+    // into `runtime/ruby/surfguard.rb`: the gem's five entry points and
+    // the policy an app derives and passes as `policy:`.
     register_stdlib_class(classes, "Surfguard", &[
         ("resolve_public_ips", Ty::Array { elem: std::sync::Arc::new(Ty::Str) }),
         ("blocked_address?", Ty::Bool),
+        ("resolve_public_ip", Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() }),
+        ("enforce_public_ip", Ty::Nil),
+        ("resolvable_public_ip?", Ty::Bool),
     ], &[]);
+    let surfguard_policy = || Ty::Class { id: ClassId(Symbol::from("Surfguard::Policy")), args: vec![].into() };
+    register_stdlib_class(classes, "Surfguard::Policy", &[
+        ("default", surfguard_policy()),
+        ("iana_special_use", surfguard_policy()),
+    ], &[
+        ("iana_special_use", surfguard_policy()),
+        ("deny", surfguard_policy()),
+        ("iana_special_use?", Ty::Bool),
+        ("denied?", Ty::Bool),
+    ]);
     // `Concurrent` — concurrent-ruby's thread pools, barrier and Map, ported
     // into `runtime/spinel/concurrent.rb` (the ruby family runs the gem).
     // ONLY the surface the port implements, the IPAddr rule: campfire's

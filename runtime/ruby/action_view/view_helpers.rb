@@ -1920,7 +1920,13 @@ module ActionView
     # A form builder's name in its fields' ids, by `Tags::Base#sanitized_object_name`: a `]` alone is a `_` there,
     # where `sanitize_to_id` drops it. `object_name_part` is a piece from the middle of one, whose last `_` stays.
     def self.object_name_part(name)
-      name.gsub("][", "_").bytes.map { |b| b == 93 ? "_" : sanitize_id_byte(b) }.join("")
+      name.gsub("][", "_").bytes.map { |b| object_name_byte(b) }.join("")
+    end
+
+    # Not a condition in the block above: Go has none that answers a value there.
+    def self.object_name_byte(b)
+      return "_" if b == 93
+      sanitize_id_byte(b)
     end
 
     def self.object_name_id(name)
