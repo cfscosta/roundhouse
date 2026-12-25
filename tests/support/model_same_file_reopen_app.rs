@@ -45,7 +45,7 @@ end
 "##;
 
 pub const ASSERTIONS: &str = r##"article = Article.create!(title: "one", body: "a body long enough")
-comment = article.comments.create!(commenter: "bob", body: "hi")
+comment = Comment.create!(article_id: article.id, commenter: "bob", body: "hi")
 got = [article.label, article.twice, article.extra, article.third, Article.kind, Article.titled("one").count]
 raise got.inspect unless got == ["label-one", "second-first", "extra-one-3-ex-hidden", "third", "article", 1]
 raise "all" unless Article.all.map(&:extra) == ["extra-one-3-ex-hidden"]
