@@ -243,7 +243,7 @@ pub use library_class::{
     ingest_nested_library_classes, ClassKind,
 };
 pub use model::ingest_model;
-pub(crate) use model::scope_tail_to_relation;
+pub(crate) use model::{scope_tail_to_relation, NUMERIC_BOUNDS};
 pub use roda_app::{ingest_roda_app_with_vfs, is_roda_app};
 pub use routes::ingest_routes;
 pub use schema::{

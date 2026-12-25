@@ -1144,8 +1144,8 @@ fn validation_rule_to_calls(
             *allow_blank,
             runtime_relation,
         ),
-        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range } => skip_nil_or_blank(
-            inline_numericality_check(msgs, attr, *only_integer, *gt, *lt, *gte, *lte, *eq, *other_than, in_range.as_ref()),
+        ValidationRule::Numericality { only_integer, gt, lt, gte, lte, eq, other_than, allow_nil, allow_blank, in_range, read_bounds } => skip_nil_or_blank(
+            inline_numericality_check(msgs, attr, *only_integer, [*gt, *gte, *eq, *lt, *lte, *other_than], in_range.as_ref(), read_bounds),
             attr,
             attr_ty,
             *allow_nil,
@@ -2571,7 +2571,6 @@ fn inline_set_call_check(msgs: Messages, attr: &Symbol, set: &Expr, exclusion: b
 /// otherwise each bound is read on the record and the value compared with it, an error of the option's kind whose
 /// `%{count}` is the bound as I18n interpolates it (`to_s`).
 fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Expr)]) -> Expr {
-    const COUNT: &str = "\u{1}comparison-count\u{1}";
     const RAISED: &str = "\u{1}comparison-raised\u{1}";
     let var = |name: &str| Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(name) });
     let assign = |name: &str, value: Expr| {
@@ -2603,7 +2602,6 @@ fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Exp
             Span::synthetic(),
             ExprNode::Send { recv: Some(holds), method: Symbol::from("!"), args: vec![], block: None, parenthesized: false },
         );
-        let count = send(var(&name), "to_s", vec![]);
         let build_comparison_error = |err_kind: &str| -> Expr {
             // Not a Float: `format_float` drops the `.0` that Ruby's `to_s` keeps in the message.
             let literal_count = match &*bound.node {
@@ -2614,30 +2612,7 @@ fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Exp
                 let msg = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(lit));
                 return errors_push(attr.as_str(), msg);
             }
-            let mut other_msg = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(COUNT));
-            fill_count(&mut other_msg.full, COUNT, &count);
-            fill_count(&mut other_msg.bare, COUNT, &count);
-            // If the locale defines distinct `.one` vs `.other` forms (e.g. via a Symbol `message:` key),
-            // branch on `bound == 1` so dynamic bounds select the matching plural template at runtime.
-            let one_probe = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(1));
-            let two_probe = msgs.error(attr.as_str(), err_kind, &ErrorOpts::count(2));
-            if one_probe.bare != two_probe.bare {
-                let mut one_msg = one_probe;
-                // Preserve runtime `bound.to_s` in case `.one` contains `%{count}` (e.g. `1` vs `1.0`).
-                let one_eq = send(var(&name), "==", vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 1 } })]);
-                // Keep exact `.one` message when bound == 1, `.other` otherwise.
-                let _ = &mut one_msg;
-                Expr::new(
-                    Span::synthetic(),
-                    ExprNode::If {
-                        cond: one_eq,
-                        then_branch: errors_push(attr.as_str(), one_msg),
-                        else_branch: errors_push(attr.as_str(), other_msg),
-                    },
-                )
-            } else {
-                errors_push(attr.as_str(), other_msg)
-            }
+            read_bound_error(msgs, attr, err_kind, &var(&name))
         };
         let compare = if_with_nil_else(fails, build_comparison_error(option.as_str()));
         // Rails resolves the first bound before it asks whether the value is blank, and a blank value ends the
@@ -2682,6 +2657,43 @@ fn inline_comparison_check(msgs: Messages, attr: &Symbol, checks: &[(Symbol, Exp
         exprs.push(if_with_nil_else(not_blank, Expr::new(Span::synthetic(), ExprNode::Seq { exprs: later })));
     }
     Expr::new(Span::synthetic(), ExprNode::Seq { exprs })
+}
+
+/// The error of `kind` whose `%{count}` is a bound known as the record validates, as I18n interpolates it (`to_s`).
+fn read_bound_error(msgs: Messages, attr: &Symbol, kind: &str, bound: &Expr) -> Expr {
+    const COUNT: &str = "\u{1}bound-count\u{1}";
+    let count = send(bound.clone(), "to_s", vec![]);
+    let mut other_msg = msgs.error(attr.as_str(), kind, &ErrorOpts::count(COUNT));
+    fill_count(&mut other_msg.full, COUNT, &count);
+    fill_count(&mut other_msg.bare, COUNT, &count);
+    // If the locale defines distinct `.one` vs `.other` forms (e.g. via a Symbol `message:` key),
+    // branch on `bound == 1` so dynamic bounds select the matching plural template at runtime.
+    let one_msg = msgs.error(attr.as_str(), kind, &ErrorOpts::count(1));
+    let mut other_as_one = msgs.error(attr.as_str(), kind, &ErrorOpts::count(COUNT)).bare;
+    write_count(&mut other_as_one, COUNT, "1");
+    if one_msg.bare == other_as_one {
+        return errors_push(attr.as_str(), other_msg);
+    }
+    let one = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value: 1 } });
+    Expr::new(
+        Span::synthetic(),
+        ExprNode::If {
+            cond: send(bound.clone(), "==", vec![one]),
+            then_branch: errors_push(attr.as_str(), one_msg),
+            else_branch: errors_push(attr.as_str(), other_msg),
+        },
+    )
+}
+
+fn write_count(e: &mut Expr, marker: &str, count: &str) {
+    match &mut *e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => *value = value.replace(marker, count),
+        ExprNode::StringInterp { parts } => parts.iter_mut().for_each(|part| match part {
+            crate::expr::InterpPart::Text { value } => *value = value.replace(marker, count),
+            crate::expr::InterpPart::Expr { .. } => {}
+        }),
+        _ => e.node.for_each_child_mut(&mut |c| write_count(c, marker, count)),
+    }
 }
 
 /// A message built with `marker` for its `%{count}`, the marker read as `count` where it stands.
@@ -3140,13 +3152,9 @@ fn length_error_push(msgs: &Messages, attr: &Symbol, kind: &str, n: usize, messa
 ///   if @attr.nil? || !@attr.is_a?(Numeric)
 ///     errors << "attr is not a number"
 ///   else
-///     errors << "attr must be greater than G" if @attr <= G      # if gt set
-///     errors << "attr must be less than L"    if @attr >= L      # if lt set
-///     errors << "attr must be greater than or equal to G" if @attr < G  # if gte set
-///     errors << "attr must be less than or equal to L"    if @attr > L  # if lte set
-///     errors << "attr must be equal to E"   if @attr != E     # if eq set
-///     errors << "attr must be other than O"  if @attr == O     # if other_than set
-///     errors << "attr must be an integer"     if !@attr.is_a?(Integer)  # if only_integer
+///     errors << "attr must be an integer" if !@attr.is_a?(Integer)  # if only_integer, the bounds in its else
+///     errors << "attr must be greater than G" if @attr <= G      # one per bound, in Rails' order
+///     __numericality_bound_2 = ActiveSupport.numericality_bound(self.limit)  # a bound the record answers
 ///   end
 /// The if/else form keeps subsequent rules on other attrs running:
 /// no early `return` from within `def validate`.
@@ -3154,13 +3162,9 @@ fn inline_numericality_check(
     msgs: Messages,
     attr: &Symbol,
     only_integer: bool,
-    gt: Option<f64>,
-    lt: Option<f64>,
-    gte: Option<f64>,
-    lte: Option<f64>,
-    eq: Option<f64>,
-    other_than: Option<f64>,
+    fixed_bounds: [Option<f64>; 6],
     in_range: Option<&crate::dialect::InclusionRange>,
+    read_bounds: &[(Symbol, Expr)],
 ) -> Vec<Expr> {
     let attr_ivar = ivar(attr);
     // `@attr.nil? || !@attr.is_a?(Numeric)` — the "not a number" guard.
@@ -3179,73 +3183,40 @@ fn inline_numericality_check(
     let bad_cond = bool_op(BoolOpKind::Or, nil_check, not_numeric);
     let nan_msg = errors_push(attr.as_str(), msgs.error(attr.as_str(), "not_a_number", &Default::default()));
 
-    // Build the else-branch Seq of per-option checks.
+    // Build the else-branch Seq of per-option checks, in the order Rails runs them.
     let mut else_stmts: Vec<Expr> = Vec::new();
-    if let Some(n) = gt {
-        let le = send(
-            attr_ivar.clone(),
-            "<=",
-            vec![Expr::new(
+    let float = |n: f64| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: n } });
+    for (slot, (option, failing_op)) in crate::ingest::NUMERIC_BOUNDS.iter().zip(["<=", "<", "!=", ">=", ">", "=="]).enumerate() {
+        let read = read_bounds.iter().find(|(o, _)| o.as_str() == *option).map(|(_, bound)| bound);
+        let fixed = match read.map(|bound| &*bound.node) {
+            Some(ExprNode::Lit { value: Literal::Float { value } }) => {
+                let count = if *value == value.trunc() { format!("{value:.1}") } else { value.to_string() };
+                Some((*value, count))
+            }
+            Some(_) => None,
+            None => fixed_bounds[slot].map(|n| (n, format_float(n))),
+        };
+        if let Some((n, count)) = fixed {
+            let msg = msgs.error(attr.as_str(), option, &ErrorOpts::count(count));
+            else_stmts.push(if_with_nil_else(send(attr_ivar.clone(), failing_op, vec![float(n)]), errors_push(attr.as_str(), msg)));
+        } else if let Some(bound) = read {
+            let name = format!("__numericality_bound_{slot}");
+            let var = Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from(name.as_str()) });
+            let support = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] });
+            else_stmts.push(Expr::new(
                 Span::synthetic(),
-                ExprNode::Lit { value: Literal::Float { value: n } },
-            )],
-        );
-        let msg = msgs.error(attr.as_str(), "greater_than", &ErrorOpts::count(format_float(n)));
-        else_stmts.push(if_with_nil_else(le, errors_push(attr.as_str(), msg)));
-    }
-    if let Some(n) = lt {
-        let ge = send(
-            attr_ivar.clone(),
-            ">=",
-            vec![Expr::new(
-                Span::synthetic(),
-                ExprNode::Lit { value: Literal::Float { value: n } },
-            )],
-        );
-        let msg = msgs.error(attr.as_str(), "less_than", &ErrorOpts::count(format_float(n)));
-        else_stmts.push(if_with_nil_else(ge, errors_push(attr.as_str(), msg)));
-    }
-    if let Some(n) = gte {
-        let below = send(
-            attr_ivar.clone(),
-            "<",
-            vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: n } })],
-        );
-        let msg = msgs.error(
-            attr.as_str(),
-            "greater_than_or_equal_to",
-            &ErrorOpts::count(format_float(n)),
-        );
-        else_stmts.push(if_with_nil_else(below, errors_push(attr.as_str(), msg)));
-    }
-    if let Some(n) = lte {
-        let above = send(
-            attr_ivar.clone(),
-            ">",
-            vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: n } })],
-        );
-        let msg = msgs.error(
-            attr.as_str(),
-            "less_than_or_equal_to",
-            &ErrorOpts::count(format_float(n)),
-        );
-        else_stmts.push(if_with_nil_else(above, errors_push(attr.as_str(), msg)));
-    }
-    // `equal_to:` fails when `@attr != n`, `other_than:` when `@attr == n`.
-    for (bound, failing_op, key) in [(eq, "!=", "equal_to"), (other_than, "==", "other_than")] {
-        let Some(n) = bound else { continue };
-        let fails = send(
-            attr_ivar.clone(),
-            failing_op,
-            vec![Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: n } })],
-        );
-        let msg = msgs.error(attr.as_str(), key, &ErrorOpts::count(format_float(n)));
-        else_stmts.push(if_with_nil_else(fails, errors_push(attr.as_str(), msg)));
+                ExprNode::Assign {
+                    target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: Symbol::from(name.as_str()) },
+                    value: send(support, "numericality_bound", vec![bound.clone()]),
+                },
+            ));
+            let fails = send(attr_ivar.clone(), failing_op, vec![var.clone()]);
+            else_stmts.push(if_with_nil_else(fails, read_bound_error(msgs, attr, option, &var)));
+        }
     }
     // `in: a..b`: `@attr < a || @attr > b` (`>= b` for `a...b`), and
     // Rails' message names the range as `Range#inspect` prints it.
     if let Some(range) = in_range {
-        let float = |n: f64| Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Float { value: n } });
         let below = send(attr_ivar.clone(), "<", vec![float(range.begin)]);
         let above = send(attr_ivar.clone(), if range.exclusive { ">=" } else { ">" }, vec![float(range.end)]);
         let dots = if range.exclusive { "..." } else { ".." };
@@ -3268,8 +3239,13 @@ fn inline_numericality_check(
                 parenthesized: false,
             },
         );
-        let msg = msgs.error(attr.as_str(), "not_an_integer", &Default::default());
-        else_stmts.push(if_with_nil_else(not_int, errors_push(attr.as_str(), msg)));
+        let msg = errors_push(attr.as_str(), msgs.error(attr.as_str(), "not_an_integer", &Default::default()));
+        // Rails returns there: a value that is not an integer is not compared with a bound.
+        else_stmts = vec![if else_stmts.is_empty() {
+            if_with_nil_else(not_int, msg)
+        } else {
+            Expr::new(Span::synthetic(), ExprNode::If { cond: not_int, then_branch: msg, else_branch: seq(else_stmts) })
+        }];
     }
     // If the else has no stmts, just use the if-form (the rule has
     // only the implicit "is a number" check). Otherwise wrap in
@@ -3818,24 +3794,24 @@ mod tests {
 
     #[test]
     fn numericality_bare_emits_nan_only() {
-        let exprs = inline_numericality_check(Messages::default(), &attr(), false, None, None, None, None, None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), false, [None; 6], None, &[]);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         assert_eq!(msgs, vec!["Title is not a number"]);
     }
 
     #[test]
     fn numericality_with_gt_lt_and_only_integer_emits_all_messages() {
-        let exprs = inline_numericality_check(Messages::default(), &attr(), true, Some(0.0), Some(100.0), None, None, None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), true, [Some(0.0), None, None, Some(100.0), None, None], None, &[]);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         // Order matches the source order in inline_numericality_check:
-        // nan-msg (then-branch), then gt → lt → only_integer in else.
+        // nan-msg (then-branch), then only_integer, whose else holds the bounds.
         assert_eq!(
             msgs,
             vec![
                 "Title is not a number",
+                "Title must be an integer",
                 "Title must be greater than 0",
                 "Title must be less than 100",
-                "Title must be an integer",
             ],
         );
     }
@@ -3845,7 +3821,7 @@ mod tests {
         // `format_float` matches Ruby's default `to_s` shape for whole
         // numbers: 5.0 → "5", 0.5 → "0.5". Lock the contract so error
         // messages stay byte-stable across cruby and transpiled targets.
-        let exprs = inline_numericality_check(Messages::default(), &attr(), false, Some(0.5), None, None, None, None, None, None);
+        let exprs = inline_numericality_check(Messages::default(), &attr(), false, [Some(0.5), None, None, None, None, None], None, &[]);
         let msgs: Vec<String> = exprs.iter().flat_map(collect_error_messages).collect();
         assert!(
             msgs.iter().any(|m| m == "Title must be greater than 0.5"),

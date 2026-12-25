@@ -4900,6 +4900,33 @@ pub(crate) fn refuse_numericality_allow_on_untyped(app: &mut App, target: &str) 
     )
 }
 
+/// A `numericality:` bound the record answers as it validates (`equal_to: :limit`, `other_than: ->(r) { … }`) is the
+/// reported gap where the bound cannot be parsed as Rails parses it (`ActiveSupport.numericality_bound`): only that rule
+/// is dropped, and the warnings are returned.
+pub(crate) fn refuse_read_numericality_bounds(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    use crate::dialect::{ModelBodyItem, ValidationRule};
+    use crate::expr::ExprNode;
+    let mut gaps: Vec<(crate::span::Span, String)> = Vec::new();
+    for model in &mut app.models {
+        model.body.retain_mut(|item| {
+            let span = item.span();
+            let ModelBodyItem::Validation { validation, .. } = item else { return true };
+            let mut dropped = false;
+            validation.rules.retain(|rule| {
+                let ValidationRule::Numericality { read_bounds, .. } = rule else { return true };
+                let before = gaps.len();
+                gaps.extend(read_bounds.iter().filter(|(_, bound)| !matches!(&*bound.node, ExprNode::Lit { value: crate::expr::Literal::Float { .. } })).map(|(option, _)| {
+                    (span, format!("validates :{}, numericality: {}:", validation.attribute.as_str(), option.as_str()))
+                }));
+                dropped |= gaps.len() > before;
+                gaps.len() == before
+            });
+            !(dropped && validation.rules.is_empty())
+        });
+    }
+    validates_gap_diagnostics(app, target, gaps, "validation option not lowered; Rails rejects records this build saves")
+}
+
 /// `acceptance:` on an attribute the model does not declare as a column,
 /// an `attr_*` or a method: Rails' `AcceptanceValidator` defines a plain,
 /// uncast reader and writer for it on first use, so the model gains the

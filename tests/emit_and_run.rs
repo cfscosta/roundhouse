@@ -24903,3 +24903,7 @@ mod alias_after_private;
 mod prepended_own_def_app;
 #[path = "emit_and_run/prepended_own_def.rs"]
 mod prepended_own_def;
+#[path = "support/numericality_read_bounds_app.rs"]
+mod numericality_read_bounds_app;
+#[path = "emit_and_run/numericality_read_bounds.rs"]
+mod numericality_read_bounds;

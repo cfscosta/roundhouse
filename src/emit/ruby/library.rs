@@ -20059,7 +20059,8 @@ fn collect_numericality_checks(e: &Expr, out: &mut BTreeSet<Symbol>) {
 /// as given (`ActiveSupport.numericality_number(nil, @attr)`): `"12"` and
 /// `" 12 "` are numbers, `"12abc"` is not, and `only_integer` reads the raw
 /// text, so `"7.0"` is not an integer. The attribute keeps the String. A
-/// column's check is `apply_typed_writer_cast_lowering`'s.
+/// number column's check is `apply_typed_writer_cast_lowering`'s; a text
+/// column holds the String as an untyped attribute does.
 pub(crate) fn parse_untyped_numericality_input(lcs: &mut [LibraryClass], app: &App) {
     use crate::dialect::{ModelBodyItem, ValidationRule};
     for model in &app.models {
@@ -20067,7 +20068,14 @@ pub(crate) fn parse_untyped_numericality_input(lcs: &mut [LibraryClass], app: &A
             .schema
             .tables
             .get(&model.table.0)
-            .map(|table| table.columns.iter().map(|c| c.name.clone()).collect())
+            .map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .filter(|c| !matches!(c.col_type, crate::schema::ColumnType::String { .. } | crate::schema::ColumnType::Text))
+                    .map(|c| c.name.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         let untyped: BTreeSet<Symbol> = model
             .body
