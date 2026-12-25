@@ -1571,3 +1571,7 @@ mod enum_input_type;
 mod model_same_file_reopen_app;
 #[path = "spinel_toolchain/model_same_file_reopen.rs"]
 mod model_same_file_reopen;
+#[path = "support/singleton_object_app.rs"]
+mod singleton_object_app;
+#[path = "spinel_toolchain/singleton_object.rs"]
+mod singleton_object;

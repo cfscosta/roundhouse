@@ -24936,3 +24936,7 @@ mod enum_input_type;
 mod model_same_file_reopen_app;
 #[path = "emit_and_run/model_same_file_reopen.rs"]
 mod model_same_file_reopen;
+#[path = "support/singleton_object_app.rs"]
+mod singleton_object_app;
+#[path = "emit_and_run/singleton_object.rs"]
+mod singleton_object;

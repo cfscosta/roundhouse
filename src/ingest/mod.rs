@@ -196,6 +196,7 @@ pub mod roda_app;
 pub mod routes;
 pub mod singleton_class;
 pub(crate) mod singleton_mixins;
+mod singleton_object;
 pub mod schema;
 pub mod sequel_migration;
 pub mod sequel_model;
