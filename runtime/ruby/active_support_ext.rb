@@ -2512,6 +2512,28 @@ module ActiveSupport
     present_in_zone(Time.at(epoch, nsec, :nsec), zone)
   end
 
+  # Not in `format_db_time`: a `t.time` column's text goes through that and is not read in `Time.zone`.
+  def self.cast_db_time(value)
+    value.is_a?(String) ? ActiveSupport.db_time_from_text(value) : ActiveSupport.format_db_time(value)
+  end
+
+  def self.db_time_from_text(text)
+    # Not converted: the runtime writes a column's own text back through `[]=` (`self[:updated_at] = now`), already UTC.
+    return text if ActiveSupport.stored_db_time?(text)
+    begin
+      ActiveSupport.format_db_time(ActiveSupport.zone_parse(text))
+    rescue ArgumentError => e
+      # Not nil for a form this tree cannot read: Rails may read a time there.
+      raise if e.message.start_with?("unsupported time format")
+      nil
+    end
+  end
+
+  # Not a form a browser sends: only `db_now` and `format_db_time` write a space and six digits of fraction.
+  def self.stored_db_time?(text)
+    text.length == 26 && text[10, 1] == " " && text[19, 1] == "." && text.match?(/\A[-0-9 :.]+\z/)
+  end
+
   # Not `number.to_s` with commas everywhere: only an all-digit integer part takes them, so `1.0e+20` and `Infinity` pass through.
   def self.number_delimited(number, delimiter = ",", separator = ".")
     text = number.to_s

@@ -844,6 +844,10 @@ mod format_js;
 mod format_js_app;
 #[path = "emit_and_run/string_in_time_zone.rs"]
 mod string_in_time_zone;
+#[path = "support/zoned_datetime_input_app.rs"]
+mod zoned_datetime_input_app;
+#[path = "emit_and_run/zoned_datetime_input.rs"]
+mod zoned_datetime_input;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]

@@ -607,6 +607,10 @@ mod param_collections;
 mod rails_nilable_receivers_app;
 #[path = "spinel_toolchain/rails_nilable_receivers.rs"]
 mod rails_nilable_receivers;
+#[path = "support/zoned_datetime_input_app.rs"]
+mod zoned_datetime_input_app;
+#[path = "spinel_toolchain/zoned_datetime_input.rs"]
+mod zoned_datetime_input;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "spinel_toolchain/string_in_time_zone.rs"]
