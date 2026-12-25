@@ -995,6 +995,14 @@ impl<'a> BodyTyper<'a> {
         }
     }
 
+    pub(super) fn with_dynamically_loaded_constants(
+        self,
+        names: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.dynamically_loaded_constants.borrow_mut().extend(names);
+        self
+    }
+
     /// The classes whose parent chain reaches `of`, in `classes`' iteration order.
     pub(super) fn strict_descendants(&self, of: &ClassId) -> std::sync::Arc<[ClassId]> {
         if let Some(found) = self.strict_descendants.borrow().get(of) {
@@ -2558,8 +2566,9 @@ impl<'a> BodyTyper<'a> {
                         // path (`FactoryModel::Result`) just because the
                         // leaf name also exists locally — that collision
                         // is a different constant (`data_factory_constants`).
-                        let leaf = path.last();
+                        let leaf = path.last().cloned();
                         let locally_owned = leaf
+                            .as_ref()
                             .is_some_and(|n| ctx.constants.get_own(n).is_some());
                         let enclosing = match &ctx.self_ty {
                             Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
@@ -2580,6 +2589,22 @@ impl<'a> BodyTyper<'a> {
                         let value = self.typed_constants
                             .and_then(|values| values.get(declaration))
                             .cloned()
+                            .or_else(|| {
+                                // Constants declared earlier on the enclosing class or test module
+                                // (such as `Struct.new(...)` aliases lowered to inner classes) live
+                                // in `ctx.constants` own scope rather than `self.typed_constants`.
+                                if path.len() == 1
+                                    || enclosing
+                                        .zip(decl_owner)
+                                        .is_some_and(|(enc, owner)| enc == owner)
+                                {
+                                    leaf.as_ref()
+                                        .and_then(|l| ctx.constants.get_own(l).cloned())
+                                        .filter(|t| !matches!(t, Ty::Var { .. }))
+                                } else {
+                                    None
+                                }
+                            })
                             .or_else(|| runtime.as_ref().map(|ty| (**ty).clone()));
                         let id: crate::ident::ClassId = (**name).clone();
                         match value {
@@ -2748,10 +2773,14 @@ impl<'a> BodyTyper<'a> {
                 let ty = match ty {
                     Ty::Var { .. } if platform_guarded => const_resolution::platform_constant_type(written_class_id(path).0.as_str()).unwrap_or(ty),
                     Ty::Var { .. }
-                        if self
-                            .dynamically_loaded_constants
-                            .borrow()
-                            .contains(written_class_id(path).0.as_str()) =>
+                        if {
+                            let dyn_consts = self.dynamically_loaded_constants.borrow();
+                            dyn_consts.contains(written_class_id(path).0.as_str())
+                                || path
+                                    .iter()
+                                    .find(|seg| !seg.as_str().is_empty())
+                                    .is_some_and(|head| dyn_consts.contains(head.as_str()))
+                        } =>
                     {
                         Ty::Untyped
                     }

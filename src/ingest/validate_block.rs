@@ -74,7 +74,15 @@ fn expansion(
     if !matches!(method.as_str(), "validate" | "validates_each") {
         return None;
     }
-    let src = generated_source(source_text(sources, expr.span)?, owner, counter)?;
+    let emitted;
+    let text = match source_text(sources, expr.span) {
+        Some(s) => s,
+        None => {
+            emitted = crate::emit::ruby::expr::emit_expr(expr);
+            emitted.as_str()
+        }
+    };
+    let src = generated_source(text, owner, counter)?;
     super::validates_with::ingest_source_with_constants(&src, model, &super::validates_with::constants_at(sources, expr.span))
 }
 

@@ -143,94 +143,45 @@ module ActiveRecord
       alias_method :sanitize_sql_array, :sanitize_sql
     end
 
+    POSITIONAL_SQL_TOKEN_RE = /'(?:''|[^'])*(?:'|\z)|"(?:""|[^"])*(?:"|\z)|\?/.freeze
+    NAMED_SQL_TOKEN_RE = /'(?:''|[^'])*(?:'|\z)|"(?:""|[^"])*(?:"|\z)|--[^\n]*|\/\*[\s\S]*?(?:\*\/|\z)|::+|:[A-Za-z_][A-Za-z0-9_]*/.freeze
+
     def self._sanitize_sql_positional_unicode(sql, statement)
-      out = +""
+      return sql.empty? ? "" : sql.dup unless sql.include?("?")
       bind = 1
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i]
-        if ch == "'" || ch == "\""
-          quote = ch
-          out << ch
-          i += 1
-          while i < n
-            c = sql[i]
-            out << c
-            i += 1
-            if c == quote
-              if i < n && sql[i] == quote
-                out << sql[i]
-                i += 1
-              else
-                break
-              end
-            end
-          end
-        elsif ch == "?"
-          if bind < statement.length
-            out << _escape_sql_bind(statement[bind])
+      len = statement.length
+      sql.gsub(POSITIONAL_SQL_TOKEN_RE) do |tok|
+        if tok == "?"
+          if bind < len
+            val = _escape_sql_bind(statement[bind])
             bind += 1
+            val
+          else
+            ""
           end
-          i += 1
         else
-          out << ch
-          i += 1
+          tok
         end
       end
-      out.empty? ? "" : out
     end
 
     def self._sanitize_sql_named(sql, values)
-      out = +""
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i]
-        if ch == "'" || ch == "\""
-          quote = ch
-          out << ch
-          i += 1
-          while i < n
-            c = sql[i]
-            out << c
-            i += 1
-            if c == quote
-              if i < n && sql[i] == quote
-                out << sql[i]
-                i += 1
-              else
-                break
-              end
-            end
-          end
-        elsif ch == ":"
-          if i + 1 < n && sql[i + 1] == ":"
-            out << "::"
-            i += 2
-          elsif (i == 0 || sql[i - 1] != ":") && i + 1 < n && sql[i + 1].match?(/[A-Za-z_]/)
-            j = i + 1
-            j += 1 while j < n && sql[j].match?(/[A-Za-z0-9_]/)
-            key_str = sql[i + 1, j - i - 1]
-            key_sym = key_str.to_sym
-            if values.key?(key_sym)
-              out << _escape_sql_bind(values[key_sym])
-            elsif values.key?(key_str)
-              out << _escape_sql_bind(values[key_str])
-            else
-              raise ActiveRecord::StatementInvalid, "missing value for :#{key_str} in #{sql}"
-            end
-            i = j
+      return sql.empty? ? "" : sql.dup unless sql.include?(":")
+      sql.gsub(NAMED_SQL_TOKEN_RE) do |tok|
+        if tok.getbyte(0) == 58 && tok.getbyte(1) != 58
+          key_str = tok.byteslice(1, tok.bytesize - 1)
+          key_sym = key_str.to_sym
+          if values.key?(key_sym)
+            _escape_sql_bind(values[key_sym])
+          elsif values.key?(key_str)
+            _escape_sql_bind(values[key_str])
           else
-            out << ch
-            i += 1
+            raise ActiveRecord::StatementInvalid, "missing value for :#{key_str} in #{sql}"
           end
         else
-          out << ch
-          i += 1
+          tok
         end
       end
-      out.empty? ? "" : out
     end
 
     # Rails record equality: same class + same persisted id (AR core's
@@ -1060,15 +1011,19 @@ module ActiveRecord
     end
 
     def self._hydrate_selected_all(sql)
-      prev_qname = Thread.current[:__rh_sql_query_name]
-      Thread.current[:__rh_sql_query_name] = "#{name} Load"
-      prev = Thread.current[:__rh_instantiation_batched]
-      listening = !prev &&
-                  defined?(ActiveSupport::Notifications) &&
-                  ActiveSupport::Notifications.respond_to?(:listening?) &&
-                  ActiveSupport::Notifications.listening?("instantiation.active_record")
-      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
-      Thread.current[:__rh_instantiation_batched] = true
+      sql_listen = defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.sql_listening?
+      if sql_listen
+        prev_qname = Thread.current[:__rh_sql_query_name]
+        Thread.current[:__rh_sql_query_name] = _rh_load_name
+      end
+      listening = defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.instantiation_listening? &&
+                  !Thread.current[:__rh_instantiation_batched]
+      if listening
+        prev = Thread.current[:__rh_instantiation_batched]
+        Thread.current[:__rh_instantiation_batched] = true
+        start = ActiveSupport::Notifications.monotonic_now
+      end
       records = []
       begin
         stmt = (defined?(SqliteAdapter::DML_QUERY) && sql.match?(SqliteAdapter::DML_QUERY)) ?
@@ -1096,8 +1051,8 @@ module ActiveRecord
           Db.finalize(stmt) unless stmt.nil?
         end
       ensure
-        Thread.current[:__rh_instantiation_batched] = prev
-        Thread.current[:__rh_sql_query_name] = prev_qname
+        Thread.current[:__rh_instantiation_batched] = prev if listening
+        Thread.current[:__rh_sql_query_name] = prev_qname if sql_listen
       end
       if listening && !records.empty?
         ActiveSupport::Notifications.publish(
@@ -1884,20 +1839,27 @@ module ActiveRecord
   if const_defined?(:Relation)
     module RelationSqlLoadName
       def load_records
+        return super unless defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.sql_listening?
+        scoped = true
         prev_name = Thread.current[:__rh_sql_query_name]
         prev_cols = Thread.current[:__rh_sql_wildcard_cols]
         prev_tbl = Thread.current[:__rh_sql_wildcard_table]
-        Thread.current[:__rh_sql_query_name] = "#{@model.name} Load" if @model && @model.respond_to?(:name)
-        if @select_sql.nil? && @from.nil? && @model && @model.respond_to?(:_columns_sql) &&
-           !(@model.respond_to?(:ignored_columns) && !@model.ignored_columns.empty?)
-          Thread.current[:__rh_sql_wildcard_cols] = @model._columns_sql
-          Thread.current[:__rh_sql_wildcard_table] = @table
+        if @model
+          qname = @model.respond_to?(:_rh_load_name) ? @model._rh_load_name : (@model.respond_to?(:name) && @model.name ? "#{@model.name} Load" : nil)
+          Thread.current[:__rh_sql_query_name] = qname if qname
+          if @select_sql.nil? && @from.nil? && @model.respond_to?(:_columns_sql) &&
+             !(@model.respond_to?(:ignored_columns) && !@model.ignored_columns.empty?)
+            Thread.current[:__rh_sql_wildcard_cols] = @model._columns_sql
+            Thread.current[:__rh_sql_wildcard_table] = @table
+          end
         end
         super
       ensure
-        Thread.current[:__rh_sql_query_name] = prev_name
-        Thread.current[:__rh_sql_wildcard_cols] = prev_cols
-        Thread.current[:__rh_sql_wildcard_table] = prev_tbl
+        if scoped
+          Thread.current[:__rh_sql_query_name] = prev_name
+          Thread.current[:__rh_sql_wildcard_cols] = prev_cols
+          Thread.current[:__rh_sql_wildcard_table] = prev_tbl
+        end
       end
     end
     Relation.prepend(RelationSqlLoadName)
@@ -1929,65 +1891,169 @@ end
 # so SQL assertions and log subscribers see the same shape Rails emits.
 if defined?(ActiveSupport::Notifications)
   module ActiveSupportNotificationsSqlName
+    NORM_IDENT_RE = /\A[a-z_][a-z0-9_]*\z/.freeze
+    NORM_COUNT_RE = /\ASELECT COUNT\(\*\) AS n FROM "?([a-z_][a-z0-9_]*)"?(\s|\z)/.freeze
+    NORM_WHERE_IN_RE = /("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s+IN\s*\()(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)(\))/i.freeze
+    NORM_WHERE_EQ_RE = /("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s*=\s*)-?\d+(?=\s|\)|;|\z)/i.freeze
+    NORM_SQL_CACHE_CAP = 1024
+    NORM_HEAD_CACHE_CAP = 256
+    NORM_CACHE_MUTEX = Mutex.new
+    NORM_SQL_CACHE = {}
+    NORM_HEAD_CACHE = {}
+    NORM_TBL_DOT_RES = {}
+    NORM_COL_TAIL_RES = {}
+
+    def _rh_table_has_ignored_columns?(tbl)
+      defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:_cruby_models_for_table) &&
+        ActiveRecord::Base._cruby_models_for_table(tbl).any? { |m| m.respond_to?(:ignored_columns) && !m.ignored_columns.empty? }
+    end
+
+    def _rh_select_head_table(head)
+      hit = NORM_CACHE_MUTEX.synchronize { NORM_HEAD_CACHE[head] }
+      return hit == :none ? nil : hit unless hit.nil?
+      tbl = nil
+      if head.start_with?('SELECT "')
+        q2 = head.byteindex('"."id" AS id, "', 8)
+        if q2
+          cand = head.byteslice(8, q2 - 8)
+          if NORM_IDENT_RE.match?(cand)
+            col_re = NORM_CACHE_MUTEX.synchronize do
+              NORM_COL_TAIL_RES[cand] ||= /\A(?:, "#{Regexp.escape(cand)}"\."[a-z_][a-z0-9_]*" AS [a-z_][a-z0-9_]*)+\z/
+            end
+            tail_cols = head.byteslice(q2 + 12, head.bytesize - (q2 + 12))
+            tbl = -cand if col_re.match?(tail_cols)
+          end
+        end
+      end
+      NORM_CACHE_MUTEX.synchronize do
+        NORM_HEAD_CACHE.clear if NORM_HEAD_CACHE.size >= NORM_HEAD_CACHE_CAP
+        NORM_HEAD_CACHE[-head] = tbl.nil? ? :none : tbl
+      end
+      tbl
+    end
+
     def _rh_normalize_notification_sql(sql, cols = Thread.current[:__rh_sql_wildcard_cols], tbl = Thread.current[:__rh_sql_wildcard_table])
       return sql unless sql.is_a?(String)
+      cacheable = sql.bytesize <= 24_576
+      if cacheable
+        cache_key = cols ? (tbl ? "#{cols}\0#{tbl}\0#{sql}" : sql) : sql
+        cached = NORM_CACHE_MUTEX.synchronize { NORM_SQL_CACHE[cache_key] }
+        if cached
+          dep_tbl = cached[1]
+          if dep_tbl.nil? || (_rh_table_has_ignored_columns?(dep_tbl) != cached[2])
+            return cached[0]
+          end
+        end
+      end
       out = sql
+      dep_tbl = nil
+      was_collapsed = false
       if cols && tbl
         prefix = "SELECT #{cols} FROM "
         if out.start_with?(prefix)
           rest = out.byteslice(prefix.bytesize, out.bytesize - prefix.bytesize)
-          rest = rest.sub(/\A#{Regexp.escape(tbl)}(?=\s|\z)/, %("#{tbl}")) if rest
-          out = %(SELECT "#{tbl}".* FROM #{rest})
+          if rest
+            tlen = tbl.bytesize
+            if rest.start_with?(tbl) && (rest.bytesize == tlen || rest.getbyte(tlen) <= 32)
+              rest = %("#{tbl}"#{rest.byteslice(tlen, rest.bytesize - tlen)})
+            end
+            out = %(SELECT "#{tbl}".* FROM #{rest})
+          end
         end
       end
       # Adapter-emitted find_by_ids / preload SQL (`SELECT "t"."c" AS c, ... FROM t WHERE t.id ...`):
       # collapse full-table `"t"."col" AS col` projections and quote unquoted `FROM t` / `t.col`.
-      if out.equal?(sql) && out =~ /\ASELECT "([a-z_][a-z0-9_]*)"\."id" AS id(?:, "\1"\."[a-z_][a-z0-9_]*" AS [a-z_][a-z0-9_]*)+ FROM "?(\1)"?(\s|\z)/
-        t = $1
-        after_from = $3 + $'
-        has_ignored = defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:_cruby_models_for_table) &&
-          ActiveRecord::Base._cruby_models_for_table(t).any? { |m| m.respond_to?(:ignored_columns) && !m.ignored_columns.empty? }
-        unless has_ignored
-          after_from = after_from.gsub(/\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/, %("#{t}"."\\1"))
-          out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
+      if out.equal?(sql) && out.start_with?('SELECT "')
+        from_idx = out.byteindex(" FROM ")
+        if from_idx
+          head = out.byteslice(0, from_idx)
+          t = _rh_select_head_table(head)
+          if t
+            after_raw = out.byteslice(from_idx + 6, out.bytesize - (from_idx + 6))
+            tlen = t.bytesize
+            after_from = if after_raw.start_with?(t) && (after_raw.bytesize == tlen || ((b = after_raw.getbyte(tlen)) == 32 || (b >= 9 && b <= 13)))
+              after_raw.byteslice(tlen, after_raw.bytesize - tlen)
+            elsif after_raw.start_with?(%("#{t}")) && (after_raw.bytesize == tlen + 2 || ((b = after_raw.getbyte(tlen + 2)) == 32 || (b >= 9 && b <= 13)))
+              after_raw.byteslice(tlen + 2, after_raw.bytesize - (tlen + 2))
+            end
+            if after_from
+              dep_tbl = t
+              unless _rh_table_has_ignored_columns?(t)
+                dot_re = NORM_CACHE_MUTEX.synchronize do
+                  NORM_TBL_DOT_RES[t] ||= /\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/
+                end
+                after_from = after_from.gsub(dot_re, %("#{t}"."\\1")) if after_from.include?("#{t}.")
+                out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
+                was_collapsed = true
+              end
+            end
+          end
         end
       end
       # Normalize compiled `SELECT COUNT(*) AS n FROM t` to Rails' `SELECT COUNT(*) FROM "t"`.
-      if out =~ /\ASELECT COUNT\(\*\) AS n FROM "?([a-z_][a-z0-9_]*)"?(\s|\z)/
+      if out.start_with?("SELECT COUNT(*) AS n FROM ") && out =~ NORM_COUNT_RE
         out = %(SELECT COUNT(*) FROM "#{$1}"#{$2}#{$'})
       end
       # Normalize inlined integer literals in quoted-column `WHERE` predicates
       # (`"t"."c" IN (1, 2)` -> `"t"."c" IN (?, ?)`, `"t"."c" = 1` -> `"t"."c" = ?`)
       # to match Rails' bound-parameter SQL shape in `sql.active_record` notifications.
-      if out.include?(" WHERE ")
-        head, tail = out.split(" WHERE ", 2)
-        norm_tail = tail
-          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s+IN\s*\()(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)(\))/i) do
-            prefix_in, nums, suffix_in = $1, $2, $3
-            count = nums.split(",").length
-            "#{prefix_in}#{Array.new(count, "?").join(", ")}#{suffix_in}"
+      if (w_idx = out.byteindex(" WHERE "))
+        tail = out.byteslice(w_idx + 7, out.bytesize - (w_idx + 7))
+        if tail.include?('"."')
+          norm_tail = tail
+          if norm_tail.include?("(")
+            norm_tail = norm_tail.gsub(NORM_WHERE_IN_RE) do
+              prefix_in = $1
+              nums = $2
+              suffix_in = $3
+              count = nums.count(",") + 1
+              count == 1 ? "#{prefix_in}?#{suffix_in}" : "#{prefix_in}?#{", ?" * (count - 1)}#{suffix_in}"
+            end
           end
-          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s*=\s*)-?\d+(?=\s|\)|;|\z)/i, '\1?')
-        out = "#{head} WHERE #{norm_tail}" unless norm_tail == tail
+          if norm_tail.include?("=")
+            norm_tail = norm_tail.gsub(NORM_WHERE_EQ_RE, '\1?')
+          end
+          out = "#{out.byteslice(0, w_idx)} WHERE #{norm_tail}" unless norm_tail.equal?(tail) || norm_tail == tail
+        end
+      end
+      if cacheable
+        frozen_out = out.frozen? ? out : out.dup.freeze
+        NORM_CACHE_MUTEX.synchronize do
+          NORM_SQL_CACHE.clear if NORM_SQL_CACHE.size >= NORM_SQL_CACHE_CAP
+          NORM_SQL_CACHE[cache_key] = [frozen_out, dep_tbl, was_collapsed].freeze
+        end
+        out = frozen_out
       end
       out
     end
 
     def publish(name, started, finished, payload)
       if name == "sql.active_record" && payload.is_a?(Hash)
-        new_name = if payload[:name].nil? || payload[:name] == "SQL"
-          qn = Thread.current[:__rh_sql_query_name]
-          qn && qn != "SQL" ? qn : nil
-        end
-        orig_sql = payload[:sql]
-        norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
-        if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
-          payload = payload.dup
-          if !payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && !payload.key?(:binds) && orig_sql && respond_to?(:sql_binds_for)
-            payload[:binds] = sql_binds_for(orig_sql)
+        unless payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && payload.__rh_sql_normalized?
+          new_name = if payload[:name].nil? || payload[:name] == "SQL"
+            qn = Thread.current[:__rh_sql_query_name]
+            qn && qn != "SQL" ? qn : nil
           end
-          payload[:name] = new_name if new_name
-          payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+          orig_sql = payload[:sql]
+          norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
+          if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
+            if !payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && !payload.key?(:binds)
+              was_frozen = payload.frozen?
+              lazy = ActiveSupport::Notifications::LazySqlPayload.from_hash(was_frozen ? payload.dup : payload, orig_sql)
+              lazy[:name] = new_name if new_name
+              lazy[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+              lazy.__rh_mark_sql_normalized!
+              lazy.freeze if was_frozen
+              payload = lazy
+            else
+              was_frozen = payload.frozen?
+              payload = payload.dup
+              payload[:name] = new_name if new_name
+              payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+              payload.__rh_mark_sql_normalized! if payload.is_a?(ActiveSupport::Notifications::LazySqlPayload)
+              payload.freeze if was_frozen
+            end
+          end
         end
       end
       super(name, started, finished, payload)
@@ -2393,19 +2459,23 @@ module ActiveRecord
   # allocation when no listener is subscribed to `"instantiation.active_record"`.
   module HydrateAllInstrumentation
     def _hydrate_all(sql)
-      prev_qname = Thread.current[:__rh_sql_query_name]
-      Thread.current[:__rh_sql_query_name] = "#{name} Load"
+      sql_listen = defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.sql_listening?
+      if sql_listen
+        prev_qname = Thread.current[:__rh_sql_query_name]
+        Thread.current[:__rh_sql_query_name] = _rh_load_name
+      end
       listening = defined?(ActiveSupport::Notifications) &&
-                  ActiveSupport::Notifications.respond_to?(:listening?) &&
-                  ActiveSupport::Notifications.listening?("instantiation.active_record")
-      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
-      prev = Thread.current[:__rh_instantiation_batched]
-      Thread.current[:__rh_instantiation_batched] = true
+                  ActiveSupport::Notifications.instantiation_listening?
+      if listening
+        start = ActiveSupport::Notifications.monotonic_now
+        prev = Thread.current[:__rh_instantiation_batched]
+        Thread.current[:__rh_instantiation_batched] = true
+      end
       begin
         results = super
       ensure
-        Thread.current[:__rh_instantiation_batched] = prev
-        Thread.current[:__rh_sql_query_name] = prev_qname
+        Thread.current[:__rh_instantiation_batched] = prev if listening
+        Thread.current[:__rh_sql_query_name] = prev_qname if sql_listen
       end
       if listening && results.is_a?(Array) && !results.empty?
         ActiveSupport::Notifications.publish(
@@ -2421,10 +2491,9 @@ module ActiveRecord
 
   module FromStmtInstrumentation
     def from_stmt(stmt)
-      listening = !Thread.current[:__rh_instantiation_batched] &&
-                  defined?(ActiveSupport::Notifications) &&
-                  ActiveSupport::Notifications.respond_to?(:listening?) &&
-                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      listening = defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.instantiation_listening? &&
+                  !Thread.current[:__rh_instantiation_batched]
       start = listening ? ActiveSupport::Notifications.monotonic_now : nil
       rec = super
       if listening && !rec.nil?
@@ -2440,10 +2509,19 @@ module ActiveRecord
   end
 
   class Base
+    EMPTY_MODELS = [].freeze
     @cruby_subclasses = []
+    @__rh_models_by_table = nil
+    @__rh_models_by_table_mutex = Mutex.new
     @__rh_prepend_epoch = 0
 
     class << self
+      def _rh_load_name
+        n = name
+        return nil if n.nil?
+        @_rh_load_name ||= "#{n} Load".freeze
+      end
+
       def _rh_prepend_epoch
         ActiveRecord::Base.instance_variable_get(:@__rh_prepend_epoch)
       end
@@ -2464,22 +2542,42 @@ module ActiveRecord
         ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
       end
 
+      def _cruby_invalidate_table_cache!
+        ActiveRecord::Base.instance_variable_get(:@__rh_models_by_table_mutex).synchronize do
+          ActiveRecord::Base.instance_variable_set(:@__rh_models_by_table, nil)
+        end
+        nil
+      end
+
       def _cruby_models_for_table(table)
         t = table.to_s
-        _cruby_subclasses.select do |klass|
-          next false unless klass.respond_to?(:table_name)
-          begin
-            klass.table_name.to_s == t
-          rescue NotImplementedError
-            false
+        mutex = ActiveRecord::Base.instance_variable_get(:@__rh_models_by_table_mutex)
+        by_table = mutex.synchronize do
+          map = ActiveRecord::Base.instance_variable_get(:@__rh_models_by_table)
+          if map.nil?
+            map = {}
+            _cruby_subclasses.each do |klass|
+              next unless klass.respond_to?(:table_name)
+              begin
+                kt = klass.table_name.to_s
+                (map[kt] ||= []) << klass unless kt.empty?
+              rescue NotImplementedError
+                nil
+              end
+            end
+            map.each_value(&:freeze)
+            ActiveRecord::Base.instance_variable_set(:@__rh_models_by_table, map)
           end
+          map
         end
+        by_table[t] || EMPTY_MODELS
       end
 
       def inherited(subclass)
         super
         subs = ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
         subs << subclass unless subs.include?(subclass)
+        _cruby_invalidate_table_cache!
       end
 
       def singleton_method_added(method_name)
@@ -2490,6 +2588,8 @@ module ActiveRecord
         elsif method_name == :from_stmt && !@_cruby_from_stmt_hooked
           @_cruby_from_stmt_hooked = true
           singleton_class.prepend(ActiveRecord::FromStmtInstrumentation)
+        elsif method_name == :table_name
+          _cruby_invalidate_table_cache!
         end
       end
     end

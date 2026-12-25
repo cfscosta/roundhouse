@@ -25,6 +25,10 @@ object Broadcasts {
             "<turbo-stream$attributes action=\"$action\" target=\"$target\"><template>$html</template></turbo-stream>"
         }
 
+    @JvmStatic
+    fun turbo_stream_fragment_with(action: String, target: String, html: String, attributes: String): String =
+        turbo_stream_fragment(action, target, html, attributes)
+
     fun append(opts: MutableMap<String, Any?>) = record("append", opts)
     fun prepend(opts: MutableMap<String, Any?>) = record("prepend", opts)
     fun replace(opts: MutableMap<String, Any?>) = record("replace", opts)

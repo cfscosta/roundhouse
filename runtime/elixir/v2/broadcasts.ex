@@ -41,6 +41,10 @@ defmodule Broadcasts do
     end
   end
 
+  def turbo_stream_fragment_with(action, target, html, attributes) do
+    turbo_stream_fragment(action, target, html, attributes)
+  end
+
   @moduledoc false
 
   def append(attrs), do: record(:append, attrs)
