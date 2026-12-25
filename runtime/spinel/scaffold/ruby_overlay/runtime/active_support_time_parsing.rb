@@ -66,7 +66,67 @@ module ActiveSupport
   # thread (a Hash per thread variable, cleared past DB_TIMES_CAP strings);
   # the presentation in the app's zone (`present`) runs on every call, and
   # it answers a new Time, so no caller ever holds the kept one.
-  DB_TIMES_CAP = 4096
+  DB_TIMES_CAP = 8192
+
+  # Zero-Regexp ASCII byte parser for canonical SQLite UTC storage timestamps:
+  # `YYYY-MM-DD[ T]HH:MM:SS[.f+]`. Returns a frozen UTC `Time` or `nil` when
+  # the input is non-canonical or an invalid calendar date (falling back to
+  # `Time.parse`).
+  def self._rh_parse_canonical_db_utc(str)
+    return nil unless str.is_a?(String) && str.ascii_only?
+    n = str.bytesize
+    return nil if n < 19 || (n != 19 && (n < 21 || str.getbyte(19) != 46))
+    return nil unless str.getbyte(4) == 45 && str.getbyte(7) == 45 &&
+                      str.getbyte(13) == 58 && str.getbyte(16) == 58
+    sep = str.getbyte(10)
+    return nil unless sep == 32 || sep == 84
+
+    y0 = str.getbyte(0) - 48
+    y1 = str.getbyte(1) - 48
+    y2 = str.getbyte(2) - 48
+    y3 = str.getbyte(3) - 48
+    mo0 = str.getbyte(5) - 48
+    mo1 = str.getbyte(6) - 48
+    d0 = str.getbyte(8) - 48
+    d1 = str.getbyte(9) - 48
+    h0 = str.getbyte(11) - 48
+    h1 = str.getbyte(12) - 48
+    mi0 = str.getbyte(14) - 48
+    mi1 = str.getbyte(15) - 48
+    s0 = str.getbyte(17) - 48
+    s1 = str.getbyte(18) - 48
+    return nil if y0 < 0 || y0 > 9 || y1 < 0 || y1 > 9 || y2 < 0 || y2 > 9 || y3 < 0 || y3 > 9 ||
+                  mo0 < 0 || mo0 > 9 || mo1 < 0 || mo1 > 9 || d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 ||
+                  h0 < 0 || h0 > 9 || h1 < 0 || h1 > 9 || mi0 < 0 || mi0 > 9 || mi1 < 0 || mi1 > 9 ||
+                  s0 < 0 || s0 > 9 || s1 < 0 || s1 > 9
+
+    usec = 0
+    if n > 19
+      scale = 100_000
+      i = 20
+      while i < n
+        dig = str.getbyte(i) - 48
+        return nil if dig < 0 || dig > 9
+        if scale > 0
+          usec += dig * scale
+          scale /= 10
+        end
+        i += 1
+      end
+    end
+
+    Time.utc(
+      y0 * 1000 + y1 * 100 + y2 * 10 + y3,
+      mo0 * 10 + mo1,
+      d0 * 10 + d1,
+      h0 * 10 + h1,
+      mi0 * 10 + mi1,
+      s0 * 10 + s1,
+      usec
+    ).freeze
+  rescue ArgumentError
+    nil
+  end
 
   def self.parse_db_time(str)
     return nil if str.nil? || str.empty?
@@ -79,17 +139,10 @@ module ActiveSupport
     return ActiveSupport.present(kept) unless kept.nil?
     # Fast path for the sqlite3 adapter's own storage form — bare
     # "YYYY-MM-DD HH:MM:SS[.ffffff]", no zone marker, implicitly UTC —
-    # which is what every hydrated column carries. `Time.parse`'s
-    # `Date._parse` regex machinery dominates timestamp-heavy renders
-    # (≈9% of /comments wall); a fixed-format `Time.utc` extraction is
-    # the same instant at a fraction of the cost, matching what Rails'
-    # own adapter does. `Time.parse` stays the fallback for the rare
-    # zone-carrying string (API-supplied, or a pre-`db_now` build's "Z").
-    if (m = /\A(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(?:\.(\d+))?\z/.match(str))
-      usec = m[7] ? "#{m[7]}000000"[0, 6].to_i : 0
-      utc = Time.utc(m[1].to_i, m[2].to_i, m[3].to_i, m[4].to_i, m[5].to_i, m[6].to_i, usec).freeze
+    # parsed directly from ASCII bytes without Regexp/MatchData allocations.
+    if (utc = _rh_parse_canonical_db_utc(str))
       times.clear if times.size >= DB_TIMES_CAP
-      times[str] = utc
+      times[-str] = utc
       return ActiveSupport.present(utc)
     end
     t = str =~ /(Z|[+-]\d\d:?\d\d)\z/ ? Time.parse(str) : Time.parse("#{str} UTC")
