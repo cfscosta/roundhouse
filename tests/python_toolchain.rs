@@ -434,6 +434,18 @@ fn python_map_statements_are_refused() {
     assert!(errors.iter().any(|e| e.contains("map-block not supported (python)")), "{errors:?}");
 }
 
+/// An assignment in a comprehension's list, at any depth, is refused: Python takes no `:=` there.
+#[test]
+fn python_map_over_an_assignment_is_refused() {
+    let app = emit_and_run::real_blog().edit(
+        "app/models/article.rb",
+        "class Article < ApplicationRecord\n",
+        "class Article < ApplicationRecord\n  def nested = [[1].map { |i| x = 2 }].map { |a| a }\n\n  def own = [1].map { |i| [2].map { |j| i = j } }\n\n",
+    );
+    let (_emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.iter().filter(|e| e.contains("map-block not supported (python)")).count() >= 2, "{errors:?}");
+}
+
 /// #1910: a block whose only parameter is a rest (`|*args|`) is refused,
 /// as before, not emitted as a loop or comprehension over `_`
 /// (`each_no_param::REST_VIEW`).

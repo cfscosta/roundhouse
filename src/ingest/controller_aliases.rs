@@ -94,6 +94,12 @@ pub(super) fn make_actions(app: &mut App, routed: &HashMap<ClassId, HashSet<Symb
     }
 }
 
+fn reads_method_name(e: &crate::expr::Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if args.is_empty() && method.as_str() == "__method__");
+    e.node.for_each_child(&mut |c| found |= reads_method_name(c));
+    found
+}
+
 fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(Symbol, bool)>) {
     let defined: HashSet<Symbol> = controller.actions().map(|a| a.name.clone()).collect();
     let from_concern: HashMap<Symbol, bool> = spliced.into_iter().filter(|(name, _)| defined.contains(name)).collect();
@@ -128,6 +134,7 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
                 let [to, from] = args.as_slice() else { continue };
                 let (Some(to), Some(from)) = (name_of(to), name_of(from)) else { continue };
                 *times.entry(to.clone()).or_default() += 1;
+                refused.retain(|(name, _)| *name != to);
                 let Some(mut copy) = methods.get(&from).cloned() else {
                     methods.remove(&to);
                     continue;
@@ -136,14 +143,21 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
                 copy.name_span = crate::span::Span::synthetic();
                 methods.insert(to.clone(), copy.clone());
                 if routed.contains(&to) && !defined.contains(&to) {
-                    if super::app::calls_super(&copy.body) || super::app::defaults_call_super(&copy) {
+                    let by_name = if super::app::calls_super(&copy.body) || super::app::defaults_call_super(&copy) {
+                        Some("`super` Ruby looks up")
+                    } else if reads_method_name(&copy.body) {
+                        Some("`__method__` Ruby answers")
+                    } else {
+                        None
+                    };
+                    if let Some(by_name) = by_name {
                         refused.push((
                             to.clone(),
                             crate::diagnostic::Diagnostic::unsupported(
                                 expr.span,
                                 None,
                                 "alias",
-                                format!("the action `{}` is an alias of `{}`, whose `super` Ruby looks up as `{}`, which the copy cannot", to.as_str(), from.as_str(), from.as_str()),
+                                format!("the action `{}` is an alias of `{}`, whose {by_name} as `{}`, which the copy cannot", to.as_str(), from.as_str(), from.as_str()),
                             ),
                         ));
                         continue;

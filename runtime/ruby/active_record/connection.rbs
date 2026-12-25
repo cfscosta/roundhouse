@@ -131,6 +131,8 @@ module ActiveRecord
     def self.lock: (?(bool | String)? locking) -> Relation
     def readonly?: () -> bool
     def readonly!: () -> Base
+    def _eager_row?: () -> bool
+    def _eager_row!: () -> Base
     def _raise_readonly_record_error: () -> nil
     def _save_in_list: (Symbol name, Base record, bool bang) -> bool
     def assign_attributes: (Hash[String | Symbol, untyped] attributes) -> nil
@@ -317,6 +319,7 @@ module ActiveRecord
     def self.first: () -> Base?
     def self.take: () -> Base?
     def self._hydrate_all: (String sql) -> Array[Base]
+    def self.preload_associations: (Array[untyped] _records, Array[untyped] _specs, ?Relation? _query) -> void
     def self._adapter_all: () -> Array[Base]
     def self._adapter_find_by_id: (Integer id) -> Base?
     def self.decode_plucked: (String | Symbol column, untyped value) -> untyped

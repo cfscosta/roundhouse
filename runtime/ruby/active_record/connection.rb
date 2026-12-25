@@ -805,6 +805,16 @@ module ActiveRecord
       self
     end
 
+    # A row `Relation#eager_rows` kept: its owner's list may lack others.
+    def _eager_row?
+      @eager_row == true
+    end
+
+    def _eager_row!
+      @eager_row = true
+      self
+    end
+
     def _raise_readonly_record_error
       raise ReadOnlyRecord.new("#{self.class.name} is marked as readonly")
     end
@@ -2535,6 +2545,11 @@ module ActiveRecord
       adapter = ActiveRecord.adapter
       adapter.each_row(sql) { |row| records << instantiate(row) }
       records
+    end
+
+    # base.rb's hook as a relation calls it: `_query` is that relation,
+    # which an eager load among the specs asks for its rows.
+    def self.preload_associations(_records, _specs, _query = nil)
     end
 
     # base.rb's `_adapter_all` / `_adapter_find_by_id` defaults, for the
