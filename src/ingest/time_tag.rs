@@ -71,6 +71,14 @@ fn given_format(call: &Expr) -> Option<Literal> {
     }
 }
 
+// Told by the span: only the entry `lowering` wrote gives its key and value the whole call's.
+pub(crate) fn is_named_time(key: &Expr, value: &Expr) -> bool {
+    key.span == value.span
+        && !key.span.is_synthetic()
+        && matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "datetime")
+        && matches!(&*value.node, ExprNode::Send { recv: Some(_), args, .. } if args.is_empty())
+}
+
 const NOT_MODELED: &str = "its arguments are not a time, an optional text and a literal options hash";
 const NO_TEXT: &str = "with no text argument and no block, Rails' text is `I18n.l(t, format: …)`, which is not modeled; pass the text (`time_tag t, \"…\"`) or a block";
 

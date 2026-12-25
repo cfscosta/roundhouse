@@ -24875,3 +24875,8 @@ mod splat_constants;
 mod singleton_mixins_app;
 #[path = "emit_and_run/singleton_mixins.rs"]
 mod singleton_mixins;
+
+#[path = "support/tag_argument_order_app.rs"]
+mod tag_argument_order_app;
+#[path = "emit_and_run/tag_argument_order.rs"]
+mod tag_argument_order;

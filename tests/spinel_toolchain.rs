@@ -1519,3 +1519,8 @@ mod splat_constants;
 mod singleton_mixins_app;
 #[path = "spinel_toolchain/singleton_mixins.rs"]
 mod singleton_mixins;
+
+#[path = "support/tag_argument_order_app.rs"]
+mod tag_argument_order_app;
+#[path = "spinel_toolchain/tag_argument_order.rs"]
+mod tag_argument_order;

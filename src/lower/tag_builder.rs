@@ -175,7 +175,8 @@ pub(crate) fn lower_view_tag_builders_in_method(
         return;
     }
     let mut diags = Vec::new();
-    let mut cap_counter = Captures { count: 0, escapes: keep_html_safe };
+    let locals = method.params.iter().map(|p| p.name.clone()).collect();
+    let mut cap_counter = Captures { count: 0, escapes: keep_html_safe, locals };
     rewrite_view_tag_expr(&mut method.body, keep_html_safe, false, &mut cap_counter, &mut diags);
 }
 
@@ -183,6 +184,105 @@ pub(crate) fn lower_view_tag_builders_in_method(
 struct Captures {
     count: usize,
     escapes: bool,
+    locals: HashSet<Symbol>,
+}
+
+fn order_matters(content: &Expr, attrs: &[(Expr, Expr)], is_local: &dyn Fn(&Expr) -> bool) -> bool {
+    let (settled, writes, reads) = (settled(content, is_local), writes(content), reads(content, is_local));
+    attrs.iter().flat_map(|(k, v)| [k, v]).any(|attr| {
+        (!settled && !self::settled(attr, is_local))
+            || (writes && self::reads(attr, is_local))
+            || (reads && self::writes(attr))
+    })
+}
+
+fn settled(e: &Expr, is_local: &dyn Fn(&Expr) -> bool) -> bool {
+    match &*e.node {
+        ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef => true,
+        ExprNode::StringInterp { .. }
+        | ExprNode::Array { .. }
+        | ExprNode::Hash { .. }
+        | ExprNode::KeywordSplat { .. }
+        | ExprNode::If { .. }
+        | ExprNode::BoolOp { .. } => {
+            let mut all = true;
+            e.node.for_each_child(&mut |c| all = all && settled(c, is_local));
+            all
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if args.is_empty() && matches!(method.as_str(), "html_safe" | "to_s" | "nil?") =>
+        {
+            settled(recv, is_local)
+        }
+        _ => is_local(e),
+    }
+}
+
+fn reads(e: &Expr, is_local: &dyn Fn(&Expr) -> bool) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Var { .. } | ExprNode::Ivar { .. }) || is_local(e);
+    e.node.for_each_child(&mut |c| found = found || reads(c, is_local));
+    found
+}
+
+fn writes(e: &Expr) -> bool {
+    let mut found = match &*e.node {
+        ExprNode::Assign { .. } | ExprNode::OpAssign { .. } | ExprNode::MultiAssign { .. } => true,
+        ExprNode::Send { recv: Some(_), method, .. } => {
+            matches!(method.as_str(), "<<" | "[]=" | "push" | "append" | "prepend" | "concat" | "insert" | "replace" | "clear" | "delete" | "pop" | "shift" | "unshift")
+                || method.as_str().ends_with('!') && method.as_str().len() > 1
+        }
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || writes(c));
+    found
+}
+
+pub(crate) fn content_ahead(content: &Expr, attrs: &mut [(Expr, Expr)], is_local: &dyn Fn(&Expr) -> bool, name: &str) -> Option<Option<Expr>> {
+    if !order_matters(content, attrs, is_local) {
+        return None;
+    }
+    let Some(at) = attrs.iter().position(|(k, v)| crate::ingest::time_tag::is_named_time(k, v) && !settled_time(v, is_local)) else {
+        return Some(None);
+    };
+    let span = attrs[at].1.span;
+    let name = Symbol::from(name);
+    let read = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
+    let time = std::mem::replace(&mut attrs[at].1, read);
+    if !order_matters(content, attrs, is_local) {
+        attrs[at].1 = time;
+        return None;
+    }
+    Some(Some(Expr::new(span, ExprNode::Assign { target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name }, value: time })))
+}
+
+fn settled_time(iso8601: &Expr, is_local: &dyn Fn(&Expr) -> bool) -> bool {
+    matches!(&*iso8601.node, ExprNode::Send { recv: Some(time), .. } if settled(time, is_local))
+}
+
+pub(crate) fn content_first_call(name: &str, ahead: Option<Expr>, content: Expr, attrs: Vec<(Expr, Expr)>, span: crate::span::Span) -> Expr {
+    // Inside the argument, not ahead of the call: a sequence hides the mark that keeps the tag from being escaped.
+    let content = match ahead {
+        Some(ahead) => Expr::new(span, ExprNode::Seq { exprs: vec![ahead, content] }),
+        None => content,
+    };
+    let mut sym = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
+    sym.ty = Some(crate::ty::Ty::Sym);
+    let opts = match <[(Expr, Expr); 1]>::try_from(attrs) {
+        Ok([(k, _)]) if matches!(&*k.node, ExprNode::KeywordSplat { .. }) => {
+            let ExprNode::KeywordSplat { mut value } = *k.node else { unreachable!() };
+            value.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+            value
+        }
+        Ok(one) => Expr::new(span, ExprNode::Hash { entries: one.into(), kwargs: false }),
+        Err(entries) => Expr::new(span, ExprNode::Hash { entries, kwargs: false }),
+    };
+    view_helpers_call("content_tag_html", vec![sym, content, opts])
+}
+
+fn content_first(name: &str, content: &Expr, attrs: &[(Expr, Expr)], is_local: &dyn Fn(&Expr) -> bool, span: crate::span::Span) -> Option<Expr> {
+    let mut attrs = attrs.to_vec();
+    let time = content_ahead(content, &mut attrs, is_local, &format!("__tag_time_{}", span.start))?;
+    Some(content_first_call(name, time, escaped_content(content.clone()), attrs, span))
 }
 
 fn rewrite_view_tag_expr(
@@ -746,6 +846,17 @@ fn rewrite_tag_send(
 
     let opts = opts.unwrap_or_default();
     let span = expr.span;
+    if let (None, Some(content), false) = (&block, &content, is_void_element(&name)) {
+        let is_local = |e: &Expr| {
+            matches!(&*e.node, ExprNode::Send { recv: None, method, args, block: None, parenthesized: false }
+                if args.is_empty() && cap_counter.as_ref().is_some_and(|c| c.locals.contains(method)))
+        };
+        if let Some(mut built) = content_first(&name, content, &opts, &is_local, span) {
+            qualify_view_helpers(&mut built);
+            *expr = if mark_html_safe { html_safe(built, span) } else { built };
+            return;
+        }
+    }
     let mut parts: Vec<InterpPart> = vec![InterpPart::Text { value: format!("<{name}") }];
     append_attr_parts(&mut parts, &opts);
     parts.push(InterpPart::Text { value: ">".to_string() });
@@ -1268,6 +1379,13 @@ fn rewrite_content_tag(expr: &mut Expr, diags: &mut Vec<Diagnostic>) -> bool {
             return true;
         }
     };
+    if let (None, Some(content)) = (&block, &content)
+        && let Some(mut built) = content_first(&name, content, &entries, &|_| false, span)
+    {
+        qualify_view_helpers(&mut built);
+        *expr = html_safe(built, span);
+        return true;
+    }
     let mut parts: Vec<InterpPart> = vec![InterpPart::Text { value: format!("<{name}") }];
     append_attr_parts(&mut parts, &entries);
     parts.push(InterpPart::Text { value: ">".to_string() });
