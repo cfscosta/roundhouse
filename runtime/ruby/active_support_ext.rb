@@ -1753,6 +1753,16 @@ module ActiveSupport
     text.to_f
   end
 
+  # A `numericality:` bound a method or a lambda answered, parsed as the
+  # validated value is (`option_as_number`). One that is not a number
+  # raises, as `Kernel.Float` does for Rails.
+  def self.numericality_bound(value)
+    raise TypeError, "can't convert nil into Float" if value.nil?
+    number = ActiveSupport.numericality_number(nil, value)
+    raise ArgumentError, "invalid value for Float(): " + value.inspect if number.nil?
+    number
+  end
+
   # The String half of `cast_float`: the blank scan `integer_from_string`
   # makes, then Rails' three named values, then `to_f`. The named values
   # are divisions rather than `Float::INFINITY`/`NAN`, which not every

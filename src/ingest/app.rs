@@ -1455,6 +1455,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         unwrap_or_record(super::library_class::ingest_app_library_classes(&source, &path_str))?
                     {
                         append_marker_concerns(&mut classes, &source, &path_str);
+                        let declarers: Vec<crate::ident::ClassId> = classes.iter().map(|lc| lc.name.clone()).collect();
                         app.library_classes.extend(classes);
                         // After the file is registered, so the spans name it.
                         sti_validations.extend(super::sti_validations::harvest(&source, &path_str));
@@ -1471,8 +1472,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                             app.concern_included_redefs.entry(id).or_default().push(name);
                         }
                         concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
-                        app.view_visible_controller_methods
-                            .extend(ingest_helper_method_names(&source));
+                        app.declare_helper_methods(ingest_helper_method_names(&source), &declarers);
                     }
                 }
             }
@@ -2798,8 +2798,7 @@ end
                     // `helper_method :platform` written directly in a
                     // controller class body — the concern spelling is
                     // picked up at the module branch below.
-                    app.view_visible_controller_methods
-                        .extend(ingest_helper_method_names(&source));
+                    let mut declarers = vec![controller.name.clone()];
                     let outer = controller.name.clone();
                     app.controllers.push(controller);
                     // Same as the models above: a class nested in the
@@ -2808,8 +2807,11 @@ end
                     if let Some(classes) =
                         unwrap_or_record(ingest_library_classes(&source, &path_str))?
                     {
-                        app.library_classes.extend(nested_under(&source, &outer, classes));
+                        let nested: Vec<_> = nested_under(&source, &outer, classes).into_iter().collect();
+                        declarers.extend(nested.iter().map(|lc| lc.name.clone()));
+                        app.library_classes.extend(nested);
                     }
+                    app.declare_helper_methods(ingest_helper_method_names(&source), &declarers);
                     // A concern nested in the controller, here or in a
                     // `cache_controller/versioning.rb` opening, declares
                     // its `included do` filters as one in the concerns
@@ -2834,6 +2836,7 @@ end
                         unwrap_or_record(ingest_library_classes(&source, &path_str))?
                     {
                         append_marker_concerns(&mut classes, &source, &path_str);
+                        let declarers: Vec<crate::ident::ClassId> = classes.iter().map(|lc| lc.name.clone()).collect();
                         app.library_classes.extend(classes);
                         record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
                         let scan =
@@ -2844,8 +2847,7 @@ end
                             app.concern_included_redefs.entry(id).or_default().push(name);
                         }
                         concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
-                        app.view_visible_controller_methods
-                            .extend(ingest_helper_method_names(&source));
+                        app.declare_helper_methods(ingest_helper_method_names(&source), &declarers);
                     }
                 }
             }
@@ -4269,6 +4271,10 @@ end
     drop_modelled_included_hooks(&mut app);
     let splice_resolver = const_resolver.for_sources(&app.sources);
     splice_concerns_into_controllers(&mut app, &splice_resolver);
+    if app.controllers.iter().any(|c| crate::lower::controller_to_library::alias_methods(c).next().is_some()) {
+        let routed = routed_actions_with_descendants(&app);
+        super::controller_aliases::make_actions(&mut app, &routed);
+    }
     // After the splice: each controller's copy of a concern's body names that controller's model.
     super::controller_name_constants::fold(&mut app);
     // After the splice: a concern's filter list, named by its constant, reads as the list.
@@ -4412,7 +4418,9 @@ end
     // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
     super::time_tag::lower_time_tags(&mut app);
     // After the concern splice, which carries an `included do`'s declarations into each includer; before analysis,
-    // which types the accessors and the alias's methods as the model's own.
+    // which types the accessors and the alias's methods as the model's own. The inherited ones before the alias, which
+    // reads the column past an accessor the model has.
+    super::inherited_accessors::expand(&mut app);
     super::store_accessor::expand(&mut app);
     super::alias_attribute::expand(&mut app);
     // Before analysis too, so `check` types the recount the emit writes (`Origin.reset_counters(id, :stories)`), rather than reporting a method the lowering answers.
@@ -4446,6 +4454,7 @@ end
     super::queue_adapter_reader::synthesize(&mut app);
     super::container_specialize::specialize(&mut app);
     super::unreachable_views::mark(&mut app);
+    super::helper_method_scope::report(&app);
     mime_extension_lookups(&mut app);
     super::option_merger::expand(&mut app);
     for d in crate::controller_layout::diagnostics(&app.controllers, &app.views) {
@@ -4891,6 +4900,33 @@ pub(crate) fn refuse_numericality_allow_on_untyped(app: &mut App, target: &str) 
         gaps,
         "an untyped attribute's String input is not parsed as a number (#1158); emitting the check would reject input Rails accepts",
     )
+}
+
+/// A `numericality:` bound the record answers as it validates (`equal_to: :limit`, `other_than: ->(r) { … }`) is the
+/// reported gap where the bound cannot be parsed as Rails parses it (`ActiveSupport.numericality_bound`): only that rule
+/// is dropped, and the warnings are returned.
+pub(crate) fn refuse_read_numericality_bounds(app: &mut App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    use crate::dialect::{ModelBodyItem, ValidationRule};
+    use crate::expr::ExprNode;
+    let mut gaps: Vec<(crate::span::Span, String)> = Vec::new();
+    for model in &mut app.models {
+        model.body.retain_mut(|item| {
+            let span = item.span();
+            let ModelBodyItem::Validation { validation, .. } = item else { return true };
+            let mut dropped = false;
+            validation.rules.retain(|rule| {
+                let ValidationRule::Numericality { read_bounds, .. } = rule else { return true };
+                let before = gaps.len();
+                gaps.extend(read_bounds.iter().filter(|(_, bound)| !matches!(&*bound.node, ExprNode::Lit { value: crate::expr::Literal::Float { .. } })).map(|(option, _)| {
+                    (span, format!("validates :{}, numericality: {}:", validation.attribute.as_str(), option.as_str()))
+                }));
+                dropped |= gaps.len() > before;
+                gaps.len() == before
+            });
+            !(dropped && validation.rules.is_empty())
+        });
+    }
+    validates_gap_diagnostics(app, target, gaps, "validation option not lowered; Rails rejects records this build saves")
 }
 
 /// `acceptance:` on an attribute the model does not declare as a column,
@@ -7665,6 +7701,53 @@ fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<
     out
 }
 
+fn bind_super(winner: &mut crate::dialect::Action, name: &Symbol, defined: &mut crate::det::HashSet<Symbol>) -> Option<Symbol> {
+    // Not a winner that forwards anonymously (`def f(...)`, `def f(**)`): its `super` passes what no name holds.
+    // Nor one that calls it in a parameter's default, which is not rewritten.
+    if winner.anonymous_formal.is_some() || defaults_call_super(winner) {
+        return None;
+    }
+    // A distinct name per level, so each shadowed definition keeps its own `super`.
+    let target = (1..64)
+        .map(|depth| Symbol::from(format!("__super{}_{}", if depth == 1 { String::new() } else { depth.to_string() }, name.as_str())))
+        .find(|t| !defined.contains(t))?;
+    defined.insert(target.clone());
+    let span = winner.body.span;
+    let var = |n: &Symbol| crate::expr::Expr::new(span, crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() });
+    // Every channel a bare `super` passes on, as Ruby's does: positional, rest, keywords and keyword rest.
+    let mut forwarded: Vec<crate::expr::Expr> = winner.params.fields.keys().chain(winner.opt_params.iter().map(|(n, _)| n)).map(var).collect();
+    if let Some(rest) = &winner.rest_param {
+        forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Splat { value: var(rest) }));
+    }
+    let keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = winner
+        .kw_params
+        .iter()
+        .map(|(n, _)| (crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: n.clone() } }), var(n)))
+        .collect();
+    let rest = winner.kwrest_param.as_ref().map(var);
+    let named = (!keywords.is_empty()).then(|| crate::expr::Expr::new(span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: rest.is_none() }));
+    // Not a `**o` entry in the Hash, which the emit writes `**o => nil`.
+    let splat = |mut e: crate::expr::Expr| {
+        e.decisions |= crate::expr::ERASED_KEYWORD_SPLAT;
+        e
+    };
+    forwarded.extend(match (named, rest) {
+        (Some(named), Some(rest)) => Some(splat(crate::expr::Expr::new(
+            span,
+            crate::expr::ExprNode::Send { recv: Some(named), method: Symbol::from("merge"), args: vec![rest], block: None, parenthesized: true },
+        ))),
+        (None, Some(rest)) => Some(splat(rest)),
+        (named, None) => named,
+    });
+    let block = winner.block_param.as_ref().map(var);
+    redirect_super(&mut winner.body, &target, &forwarded, block.as_ref());
+    Some(target)
+}
+
+fn names_level_of(candidate: &Symbol, name: &Symbol) -> bool {
+    candidate == name || candidate.as_str().strip_prefix("__super").is_some_and(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix('_') == Some(name.as_str()))
+}
+
 /// Whether a controller's body item is a `prepend` statement.
 fn is_prepend(item: &crate::dialect::ControllerBodyItem) -> bool {
     matches!(item, crate::dialect::ControllerBodyItem::Unknown { expr, .. }
@@ -8273,7 +8356,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             }
         }
 
-        let mut defined: crate::det::HashSet<crate::ident::Symbol> = controller
+        let own_defs: crate::det::HashSet<crate::ident::Symbol> = controller
             .body
             .iter()
             .filter_map(|item| match item {
@@ -8281,6 +8364,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 _ => None,
             })
             .collect();
+
+        let mut defined = own_defs.clone();
+        let mut hook_copies: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
 
         // Each spliced filter with the body index of its `include`.
         let mut filters: Vec<(usize, crate::ident::ClassId, ControllerBodyItem)> = Vec::new();
@@ -8613,6 +8699,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     }
                 };
                 defined.insert(to.clone());
+                hook_copies.insert(to.clone());
                 if let Some(at) = include_at(module) {
                     for (index, item) in controller.body[..at].iter().enumerate() {
                         let replaced = match item {
@@ -8731,7 +8818,84 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             in_place(&queue[..ahead], &carried).into_iter().map(|(m, p)| (m, p, false)).collect();
         passes.extend(hook_order.iter().rev().map(|module| (*module, Pick::Hooked, true)));
         passes.extend(in_place(&queue[ahead..], &carried).into_iter().map(|(m, p)| (m, p, true)));
-        for (module, pick, after_controller) in passes {
+        // Not counted as defined up front: the controller's own definition stands below what it prepends (#2249).
+        let mut passes: Vec<Option<(&crate::ident::ClassId, Pick, bool)>> = passes.into_iter().map(Some).collect();
+        let first_prepend = statements.iter().map(|(at, _)| *at).find(|at| is_prepend(&controller.body[*at]));
+        if let Some(at) = passes.iter().position(|pass| pass.is_some_and(|(_, _, after_controller)| after_controller)).or(Some(passes.len()))
+            && at > 0
+        {
+            passes.insert(at, None);
+            defined.retain(|name| !own_defs.contains(name) || hook_copies.contains(name));
+        }
+        let mut own_below: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for pass in passes {
+            let Some((module, pick, after_controller)) = pass else {
+                let from = first_prepend.unwrap_or(0);
+                let prepended: crate::det::HashSet<Symbol> = methods
+                    .iter()
+                    .chain(&actions)
+                    .filter_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } if !hook_copies.contains(&action.name) => Some(action.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut below: Vec<(Symbol, Option<Action>)> = Vec::new();
+                for (index, item) in controller.body.iter().enumerate() {
+                    match item {
+                        ControllerBodyItem::Action { action, .. } if prepended.contains(&action.name) => {
+                            superseded.entry(index).or_insert(from);
+                            below.retain(|(name, _)| *name != action.name);
+                            below.push((action.name.clone(), Some(action.clone())));
+                        }
+                        ControllerBodyItem::Unknown { expr, .. } => {
+                            let read = attr_names(expr);
+                            for name in prepended.iter().filter(|name| read.contains(name) || call_defines(expr, name)) {
+                                below.retain(|(n, _)| n != name);
+                                below.push((name.clone(), None));
+                                if read.contains(name) {
+                                    replaced_readers.entry(index).or_default().push(name.clone());
+                                } else if alias_symbols(expr).is_some() {
+                                    superseded.entry(index).or_insert(from);
+                                } else {
+                                    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                                        expr.span,
+                                        None,
+                                        "prepend",
+                                        format!("`{}` prepends a module that defines `{}`, which this statement defines too: Ruby calls the module's, and the emitted controller this one", controller.name.0.as_str(), name.as_str()),
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (name, own) in below {
+                    let winner = methods.iter_mut().chain(actions.iter_mut()).find_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } if names_level_of(&action.name, &name) && calls_super(&action.body) => Some(action),
+                        _ => None,
+                    });
+                    let Some(winner) = winner else { continue };
+                    let at = winner.name_span;
+                    match own.and_then(|own| Some((bind_super(winner, &name, &mut defined)?, own))) {
+                        Some((target, own)) => {
+                            own_below.insert(target.clone());
+                            methods.push(ControllerBodyItem::Action {
+                                action: Action { name: target, ..own },
+                                leading_comments: Vec::new(),
+                                leading_blank_line: false,
+                            });
+                        }
+                        None => super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                            at,
+                            None,
+                            "prepend",
+                            format!("the `super` of `{}`, prepended to `{}`, can't be pointed at the controller's own: it forwards anonymous arguments or is written in a parameter's default, or the controller's isn't a `def`", name.as_str(), controller.name.0.as_str()),
+                        )),
+                    }
+                }
+                defined.extend(own_defs.iter().cloned());
+                continue;
+            };
             let own = module_methods.get(module).into_iter().flatten();
             let by_hook = hook_methods.get(module).into_iter().flatten();
             let picked: Vec<&&crate::dialect::MethodDef> = match pick {
@@ -8762,9 +8926,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // over `SignInOut`'s, or a controller overriding its own included concern's method with `super`):
                     // Ruby runs this one there, which the flattened controller keeps under its own name.
                     // The chain's end: the definition of the name, or a shadowed one kept under its own, that still calls `super`.
-                    let chained = |name: &crate::ident::Symbol| {
-                        *name == method.name || name.as_str().strip_prefix("__super").is_some_and(|rest| rest.ends_with(&format!("_{}", method.name.as_str())))
-                    };
+                    let chained = |name: &crate::ident::Symbol| names_level_of(name, &method.name);
                     let body_candidates = if after_controller {
                         controller.body.as_mut_slice()
                     } else {
@@ -8781,37 +8943,19 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     else {
                         continue;
                     };
-                    // Not a winner that forwards anonymously (`def f(...)`, `def f(**)`): its `super` passes what no name holds.
-                    if winner.anonymous_formal.is_some() {
-                        continue;
-                    }
-                    // A distinct name per level, so each shadowed definition keeps its own `super`.
-                    let Some(target) = (1..64)
-                        .map(|depth| crate::ident::Symbol::from(format!("__super{}_{}", if depth == 1 { String::new() } else { depth.to_string() }, method.name.as_str())))
-                        .find(|t| !defined.contains(t))
-                    else {
+                    let at = winner.name_span;
+                    let anonymous = winner.anonymous_formal.is_some();
+                    let Some(target) = bind_super(winner, &method.name, &mut defined) else {
+                        if !anonymous {
+                            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                                at,
+                                None,
+                                "include",
+                                format!("the `super` in a parameter's default of `{}` can't be pointed at the included `{}`'s", method.name.as_str(), module.0.as_str()),
+                            ));
+                        }
                         continue;
                     };
-                    defined.insert(target.clone());
-                    let var = |n: &crate::ident::Symbol| crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() });
-                    // Every channel a bare `super` passes on, as Ruby's does: positional, rest, keywords and keyword rest.
-                    let mut forwarded: Vec<crate::expr::Expr> = winner.params.fields.keys().chain(winner.opt_params.iter().map(|(n, _)| n)).map(var).collect();
-                    if let Some(rest) = &winner.rest_param {
-                        forwarded.push(crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Splat { value: var(rest) }));
-                    }
-                    let mut keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = winner
-                        .kw_params
-                        .iter()
-                        .map(|(n, _)| (crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: n.clone() } }), var(n)))
-                        .collect();
-                    if let Some(kwrest) = &winner.kwrest_param {
-                        keywords.push((crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::KeywordSplat { value: var(kwrest) }), crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil })));
-                    }
-                    if !keywords.is_empty() {
-                        forwarded.push(crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: true }));
-                    }
-                    let block = winner.block_param.as_ref().map(var);
-                    redirect_super(&mut winner.body, &target, &forwarded, block.as_ref());
                     renamed = crate::dialect::MethodDef { name: target, ..(*method).clone() };
                     &renamed
                 };
@@ -8850,6 +8994,19 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 });
             }
         }
+        for item in &methods {
+            if let ControllerBodyItem::Action { action, .. } = item
+                && own_below.contains(&action.name)
+                && calls_super(&action.body)
+            {
+                super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                    action.name_span,
+                    None,
+                    "prepend",
+                    format!("a module prepended to `{}` calls this method with `super`, and its own `super` leaves the controller: the name it is kept under has no superclass method", controller.name.0.as_str()),
+                ));
+            }
+        }
         if filters.is_empty() && methods.is_empty() && actions.is_empty() {
             continue;
         }
@@ -8871,9 +9028,17 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         let mut rebound: crate::det::HashMap<Symbol, (Symbol, usize)> = crate::det::HashMap::default();
         // An alias that is itself dropped carries the def on under its own name (`alias temp label`, then `alias saved temp` once `label` is the hook's), until its own replacement.
         let mut replaced_defs: crate::det::HashMap<Symbol, (Action, usize)> = crate::det::HashMap::default();
+        // Not where the alias stands: it is as public as the def was when it ran (#2651).
+        let mut visibility = super::controller_aliases::Visibility::default();
+        let mut visibility_known = true;
+        let mut after_marker = false;
+        let mut public_copies: Vec<ControllerBodyItem> = Vec::new();
+        let mut moved: crate::det::HashSet<usize> = crate::det::HashSet::default();
         for (index, item) in controller.body.iter_mut().enumerate() {
             rebound.retain(|_, (_, replaced_at)| *replaced_at > index);
             replaced_defs.retain(|_, (_, replaced_at)| *replaced_at > index);
+            visibility_known = visibility_known && visibility.run(item).is_some();
+            after_marker |= matches!(item, ControllerBodyItem::PrivateMarker { .. });
             match item {
                 ControllerBodyItem::Unknown { expr, leading_comments, leading_blank_line } => {
                     let Some((to, written_from)) = alias_symbols(expr) else { continue };
@@ -8891,13 +9056,20 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     replaced_defs.remove(&to);
                     if let Some((def, _)) = captured {
                         let mut copy = def;
+                        let public = visibility_known && visibility.is_public(&to);
                         copy.name = to;
                         copy.name_span = crate::span::Span::synthetic();
-                        *item = ControllerBodyItem::Action {
+                        let copy = ControllerBodyItem::Action {
                             action: copy,
                             leading_comments: std::mem::take(leading_comments),
                             leading_blank_line: *leading_blank_line,
                         };
+                        if public && after_marker {
+                            moved.insert(index);
+                            public_copies.push(copy);
+                        } else {
+                            *item = copy;
+                        }
                         continue;
                     }
                     if let crate::expr::ExprNode::Send { args, .. } = &mut *expr.node {
@@ -8938,8 +9110,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             }
             if matches!(item, ControllerBodyItem::PrivateMarker { .. }) {
                 body.extend(actions.take().into_iter().flatten());
+                body.append(&mut public_copies);
             }
-            if superseded.contains_key(&index) {
+            if superseded.contains_key(&index) || moved.contains(&index) {
                 continue;
             }
             if let Some(names) = replaced_readers.get(&index) {
@@ -9195,6 +9368,10 @@ pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
     found
 }
 
+pub(super) fn defaults_call_super(action: &crate::dialect::Action) -> bool {
+    action.opt_params.iter().map(|(_, default)| default).chain(action.kw_params.iter().filter_map(|(_, default)| default.as_ref())).any(calls_super)
+}
+
 fn calls_bare_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { args: None, .. });
     e.node.for_each_child(&mut |c| found |= calls_bare_super(c));
@@ -9233,10 +9410,15 @@ fn redirect_class_super(
 /// Each `super` of a spliced method, as the call to the shadowed definition kept under `target`; a bare one passes
 /// the method's own arguments, as Ruby's does.
 fn redirect_super(e: &mut crate::expr::Expr, target: &crate::ident::Symbol, forwarded: &[crate::expr::Expr], block: Option<&crate::expr::Expr>) {
-    if let crate::expr::ExprNode::Super { args, .. } = &*e.node {
+    if let crate::expr::ExprNode::Super { args, block: written } = &mut *e.node {
+        // `super(super())`: what is written in it may hold another.
+        for part in args.iter_mut().flatten().chain(written.iter_mut()) {
+            redirect_super(part, target, forwarded, block);
+        }
         let args = args.clone().unwrap_or_else(|| forwarded.to_vec());
-        // The method's own block, which `super` hands on as Ruby's does.
-        *e.node = crate::expr::ExprNode::Send { recv: None, method: target.clone(), args, block: block.cloned(), parenthesized: true };
+        // The method's own block, which a `super` that writes none hands on as Ruby's does.
+        let block = written.clone().or_else(|| block.cloned());
+        *e.node = crate::expr::ExprNode::Send { recv: None, method: target.clone(), args, block, parenthesized: true };
         return;
     }
     e.node.for_each_child_mut(&mut |c| redirect_super(c, target, forwarded, block));

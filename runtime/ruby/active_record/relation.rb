@@ -42,6 +42,38 @@ module ActiveRecord
     result
   end
 
+  # A value assigned to an Integer enum, cast as Rails' enum type casts one
+  # (activerecord 8.1.4), by its own type: a String or Symbol names a label
+  # only, a number a stored value only. nil for one no entry names.
+  def self.enum_stored_int(value, labels, values)
+    result = nil
+    i = 0
+    if value.is_a?(Symbol) || value.is_a?(String)
+      text = value.to_s
+      while result.nil? && i < labels.length
+        result = values[i] if labels[i] == text
+        i += 1
+      end
+    elsif value.is_a?(Integer) || value.is_a?(Float)
+      while result.nil? && i < values.length
+        result = values[i] if values[i] == value
+        i += 1
+      end
+    end
+    result
+  end
+
+  # The enum writer's cast: nil for a blank, whatever the column allows (the
+  # INSERT is what a NOT NULL column refuses it at).
+  def self.enum_cast_int(value, labels, values, attr)
+    result = ActiveRecord.enum_stored_int(value, labels, values)
+    text = value.to_s
+    if result.nil? && value != false && text.match?(/[^[:space:]]/)
+      raise ArgumentError, "'" + text + "' is not a valid " + attr
+    end
+    result
+  end
+
   # `enum_where_int` for a String-valued mapping: a label is its stored
   # value, and anything else binds as Rails' String column type
   # serializes it: a Symbol or a number is its text, `true`/`false` are

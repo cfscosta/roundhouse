@@ -1,5 +1,7 @@
 module ActiveRecord
   # `where` casts of an enum column; see `relation.rb`.
+  def self.enum_stored_int: (Integer | Float | bool | Symbol | String | nil value, Array[String] labels, Array[Integer] values) -> Integer?
+  def self.enum_cast_int: (Integer | Float | bool | Symbol | String | nil value, Array[String] labels, Array[Integer] values, String attr) -> Integer?
   def self.enum_where_int: (Integer | Float | bool | Symbol | String | nil value, Array[String] labels, Array[Integer] values, String nil_label) -> Integer?
   def self.enum_where_str: (Integer | Float | bool | Symbol | String | nil value, Array[String] labels, Array[String] values, String nil_label) -> String?
 

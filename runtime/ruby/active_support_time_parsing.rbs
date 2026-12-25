@@ -23,7 +23,7 @@
 module ActiveSupport
   def self.parse_db_date: (String? str) -> Date?
 
-  def self.format_db_date: (Date | String | nil value) -> String?
+  def self.format_db_date: (Date | Time | String | nil value) -> String?
 
   # Date calendar helpers (`date_*`) are declared on the
   # date-gated package (`active_support_date_parsing.rbs`), not here.

@@ -992,8 +992,9 @@ module Cable
 
     jar = ActionController::CookieJar.new(CgiIo.parse_cookies(env["HTTP_COOKIE"]))
     connection = ActionCable::Connection.build(jar)
-    params = {}
-    CgiIo.parse_form_into(env.fetch("QUERY_STRING", ""), params)
+    # Match request.query_parameters and the native Cable handshake.
+    # A malformed query supplies no parameters to connect.
+    params = ParamBuilder.from_query_string(env["QUERY_STRING"] || "") || {}
     connection.request = ActionDispatch::Request.for(env, params)
     connection.connect
     connection

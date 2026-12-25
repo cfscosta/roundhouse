@@ -5311,8 +5311,9 @@ fn enum_label_cast(model: &Model, col: &Column, raw: Expr) -> Option<Expr> {
 /// mapping's value goes in as assigned, so it is cast once, as Rails
 /// casts an assigned value once: cast here as well, a stored value that
 /// is also a label (`{ queued: "sent", sent: "done" }`) was read again
-/// as that label. An Integer mapping keeps the cast ahead of the writer,
-/// whose own cast passes a stored Integer through.
+/// as that label. So does an Integer mapping's where the writer casts the
+/// input itself (`casts_enum_input`); elsewhere it keeps the cast ahead of
+/// the writer, whose own cast passes a stored Integer through.
 ///
 /// The Ruby-family writer takes the value untyped (`synth_attr_writer`'s
 /// `raw_inputs`) and keeps it for `<col>_before_type_cast`, so it is
@@ -5320,6 +5321,7 @@ fn enum_label_cast(model: &Model, col: &Column, raw: Expr) -> Option<Expr> {
 /// `Cast` bridges the untyped attrs value.
 fn enum_writer_input(model: &Model, col: &Column, raw: Expr, runtime_relation: super::RuntimeRelation) -> Option<Expr> {
     match enum_arrays(model, col) {
+        Some((_, _, Ty::Int)) if casts_enum_input(model, col) => Some(raw),
         Some((_, _, Ty::Str)) if runtime_relation == super::RuntimeRelation::Present => Some(raw),
         Some((_, _, Ty::Str)) => Some(Expr::new(
             Span::synthetic(),
@@ -5331,6 +5333,9 @@ fn enum_writer_input(model: &Model, col: &Column, raw: Expr, runtime_relation: s
 
 /// The setter's twin of [`enum_label_cast`]: `record.status = "archived"` reaches the column through `status=`.
 fn enum_setter_value(model: &Model, col: &Column, value: Expr) -> Option<Expr> {
+    if casts_enum_input(model, col) {
+        return enum_input_cast(model, col, value);
+    }
     let text = Expr::new(
         Span::synthetic(),
         ExprNode::Send {
@@ -5343,6 +5348,49 @@ fn enum_setter_value(model: &Model, col: &Column, value: Expr) -> Option<Expr> {
     );
     let call = enum_int_call(model, col, with_ty(text, Ty::Str))?;
     Some(nil_guarded(col, value, call))
+}
+
+/// Whether an Integer enum's write keeps the input's own type, as Rails' enum type compares it (`1` is a stored value,
+/// `"1"` a label): where `Column::nil_until_saved` leaves the slot room for the nil a blank is.
+fn casts_enum_input(model: &Model, col: &Column) -> bool {
+    col.nil_until_saved && !col.primary_key && matches!(enum_arrays(model, col), Some((_, _, Ty::Int)))
+}
+
+/// `ActiveRecord.enum_cast_int(value, LABELS, VALUES, "status")`, or, under `validate: true`, the cast that answers nil
+/// for a value no entry names, which the enum's inclusion validation rejects.
+fn enum_input_cast(model: &Model, col: &Column, value: Expr) -> Option<Expr> {
+    let (labels, values, _) = enum_array_refs(model, col, &Ty::Int);
+    let kept = model.enum_validated.contains(&col.name);
+    let mut args = vec![value.clone(), labels, values];
+    if !kept {
+        args.push(with_ty(lit_str(col.name.as_str().to_string()), Ty::Str));
+    }
+    let ty = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+    let call = with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveRecord")] })),
+                method: Symbol::from(if kept { "enum_stored_int" } else { "enum_cast_int" }),
+                args,
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        ty.clone(),
+    );
+    let Some(label) = enum_nil_label(model, col) else { return Some(call) };
+    let number = value.clone();
+    let text = with_ty(
+        Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(value), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false }),
+        Ty::Str,
+    );
+    let is_label = bool_send(text, "==", lit_str(label));
+    // Not an Integer spelled like the label: it names a stored value.
+    let integer = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Integer")] });
+    let is_integer = bool_send(number, "is_a?", integer);
+    let labelled = Expr::new(Span::synthetic(), ExprNode::If { cond: is_label, then_branch: with_ty(nil_lit(), Ty::Nil), else_branch: call.clone() });
+    Some(with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_integer, then_branch: call, else_branch: with_ty(labelled, ty.clone()) }), ty))
 }
 
 /// The stored value of a normalized enum write, and the local binding it
@@ -5371,7 +5419,12 @@ fn push_enum_condition_methods(methods: &mut Vec<MethodDef>, model: &Model, tabl
         }
         let value = Symbol::from("value");
         let call = crate::lower::normalizes::call_normalizer(&model.name, &col.name, with_ty(var_ref(value.clone()), Ty::Untyped));
-        let Some((bind, stored)) = normalized_enum_store(model, col, call) else { continue };
+        let Some((bind, mut stored)) = normalized_enum_store(model, col, call) else { continue };
+        if casts_enum_input(model, col) {
+            // Not the writer's cast: a condition raises on no value.
+            let read = with_ty(var_ref(Symbol::from(crate::lower::normalizes::NORMALIZED_LOCAL)), Ty::Untyped);
+            stored = enum_where_int_call(model, col, read);
+        }
         let guarded = if matches!(super::ty_of_column_slot(col), Ty::Union { .. }) {
             stored
         } else {
@@ -5811,12 +5864,16 @@ fn enum_normalizer_input(model: &Model, col: &Column, value: Expr, stored: &Symb
     let text = with_ty(
         Expr::new(
             Span::synthetic(),
-            ExprNode::Send { recv: Some(value), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
+            ExprNode::Send { recv: Some(value.clone()), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
         ),
         Ty::Str,
     );
     // The `_or_nil` cast on a NOT NULL column too: a blank is nil here, not the zero `enum_int` answers.
-    let cast = enum_int_call_as(model, col, text.clone(), true)?;
+    let cast = if casts_enum_input(model, col) {
+        enum_input_cast(model, col, value)?
+    } else {
+        enum_int_call_as(model, col, text.clone(), true)?
+    };
     let read_stored = || with_ty(Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: stored.clone() }), value_ty.clone());
     let is_nil = with_ty(
         Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(read_stored()), method: Symbol::from("nil?"), args: vec![], block: None, parenthesized: false }),
@@ -6021,7 +6078,8 @@ pub(super) fn enum_constants(model: &Model, table: &Table) -> Vec<(Symbol, Expr)
             continue;
         }
         let Some((labels, values, value_ty)) = enum_arrays(model, col) else { continue };
-        let texts = if value_ty == Ty::Int {
+        // Only the text cast reads them (`enum_int`).
+        let texts = if value_ty == Ty::Int && !casts_enum_input(model, col) {
             match enum_texts(&values) {
                 Some(texts) => Some(texts),
                 None => continue,
@@ -6036,6 +6094,23 @@ pub(super) fn enum_constants(model: &Model, table: &Table) -> Vec<(Symbol, Expr)
         }
     }
     out
+}
+
+fn enum_where_int_call(model: &Model, col: &Column, value: Expr) -> Expr {
+    let (labels, values, _) = enum_array_refs(model, col, &Ty::Int);
+    with_ty(
+        Expr::new(
+            Span::synthetic(),
+            ExprNode::Send {
+                recv: Some(Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("ActiveRecord")] })),
+                method: Symbol::from("enum_where_int"),
+                args: vec![value, labels, values, with_ty(lit_str(enum_nil_label(model, col).unwrap_or_default()), Ty::Str)],
+                block: None,
+                parenthesized: true,
+            },
+        ),
+        Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() },
+    )
 }
 
 fn enum_int_call(model: &Model, col: &Column, text: Expr) -> Option<Expr> {
@@ -7741,6 +7816,29 @@ fn synth_update_hash(
             mutates_self: false,
             block_param: None,
     }
+}
+
+/// An Integer enum a label of which spells another entry's value (`{ other: 1, "1" => 0 }`): Rails tells the Integer 1
+/// from the String "1", and a target that casts the input as text cannot.
+pub(crate) fn enum_label_spells_value_diagnostics(app: &crate::App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let mut out = Vec::new();
+    for model in &app.models {
+        for (column, mapping) in &model.enums {
+            let clash = mapping.iter().find(|(label, own)| {
+                mapping.iter().any(|(_, value)| value != own && matches!(value, Literal::Int { value } if value.to_string() == *label))
+            });
+            let Some((label, _)) = clash else { continue };
+            let mut diagnostic = crate::diagnostic::Diagnostic::unsupported(
+                model.span,
+                Some(Symbol::from(target)),
+                format!("enum :{column}"),
+                format!("the label {label:?} spells another label's value; an Integer assigned is read as that label, where Rails reads the value"),
+            );
+            diagnostic.severity = crate::diagnostic::Severity::Warning;
+            out.push(diagnostic);
+        }
+    }
+    out
 }
 
 /// `attribute :col, default:` over a temporal column is lowered by the

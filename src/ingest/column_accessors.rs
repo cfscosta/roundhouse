@@ -7,16 +7,30 @@
 //! define). Written before the lowerings: a bare `super` in a writer
 //! passes the parameter's value at that point, and `lower::param_rebind`
 //! renames a reassigned parameter's later reads, this one among them.
+//!
+//! An `attribute :mood, :string` no column backs has the same generated
+//! pair, on a tableless `ActiveModel::Attributes` model too.
 
 use crate::App;
 use crate::dialect::{MethodDef, MethodReceiver, ModelBodyItem, Param};
 use crate::expr::{Expr, ExprNode};
 use crate::ident::{Symbol, VarId};
+use crate::lower::model_to_library::markers::{attribute_api_decls, is_abstract_class, parent_accessor_attributes};
 
 pub(super) fn rewrite_super(app: &mut App) {
     for model in &mut app.models {
-        let Some(table) = app.schema.tables.get(&model.table.0) else { continue };
-        let columns: Vec<String> = table.columns.iter().map(|c| c.name.as_str().to_string()).collect();
+        let table = app.schema.tables.get(&model.table.0);
+        let mut columns: Vec<String> = table.iter().flat_map(|t| &t.columns).map(|c| c.name.as_str().to_string()).collect();
+        // Not one whose accessors the parent defines (`PARENT_ACCESSORS`): its `super` is the parent's method. Nor an
+        // abstract class's: Rails generates none there, and the `super` raises NoMethodError.
+        let parents = parent_accessor_attributes(&model.body);
+        columns.extend(
+            attribute_api_decls(&model.body)
+                .into_iter()
+                .filter(|_| !is_abstract_class(model))
+                .filter(|(name, _)| !parents.iter().any(|(parent, _, _)| parent == name))
+                .map(|(name, _)| name.as_str().to_string()),
+        );
         for item in &mut model.body {
             let ModelBodyItem::Method { method, .. } = item else { continue };
             if method.receiver != MethodReceiver::Instance || method.name_span.is_synthetic() {

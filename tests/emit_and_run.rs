@@ -24925,3 +24925,39 @@ mod splat_constants;
 mod singleton_mixins_app;
 #[path = "emit_and_run/singleton_mixins.rs"]
 mod singleton_mixins;
+
+#[path = "support/tag_argument_order_app.rs"]
+mod tag_argument_order_app;
+#[path = "emit_and_run/tag_argument_order.rs"]
+mod tag_argument_order;
+
+#[path = "support/helper_method_scope_app.rs"]
+mod helper_method_scope_app;
+#[path = "emit_and_run/helper_method_scope.rs"]
+mod helper_method_scope;
+
+#[path = "support/alias_after_private_app.rs"]
+mod alias_after_private_app;
+#[path = "emit_and_run/alias_after_private.rs"]
+mod alias_after_private;
+
+#[path = "support/prepended_own_def_app.rs"]
+mod prepended_own_def_app;
+#[path = "emit_and_run/prepended_own_def.rs"]
+mod prepended_own_def;
+#[path = "support/numericality_read_bounds_app.rs"]
+mod numericality_read_bounds_app;
+#[path = "emit_and_run/numericality_read_bounds.rs"]
+mod numericality_read_bounds;
+#[path = "support/inherited_column_reader_app.rs"]
+mod inherited_column_reader_app;
+#[path = "emit_and_run/inherited_column_reader.rs"]
+mod inherited_column_reader;
+#[path = "support/attribute_api_super_app.rs"]
+mod attribute_api_super_app;
+#[path = "emit_and_run/attribute_api_super.rs"]
+mod attribute_api_super;
+#[path = "support/enum_input_type_app.rs"]
+mod enum_input_type_app;
+#[path = "emit_and_run/enum_input_type.rs"]
+mod enum_input_type;

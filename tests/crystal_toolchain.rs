@@ -48,6 +48,12 @@ mod ivar_named_local;
 #[path = "support/record_if_condition.rs"]
 #[allow(dead_code)]
 mod record_if_condition;
+#[path = "support/condition_assign.rs"]
+#[allow(dead_code)]
+mod condition_assign;
+#[path = "support/class_lists.rs"]
+#[allow(dead_code)]
+mod class_lists;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -737,5 +743,28 @@ fn join_nil_renders() {
     assert!(ok, "{stdout}\n{stderr}");
     for want in &renders {
         assert!(stdout.contains(want), "expected {want:?} in\n{stdout}");
+    }
+}
+
+/// #1935: a local assigned in a condition is kept, tested as Ruby does and read after the `if` (`condition_assign`).
+#[test]
+#[ignore]
+fn condition_assignments_render() {
+    let view = [condition_assign::RECORD_VIEW, condition_assign::NILABLE_VIEW].concat();
+    let (ok, stdout, stderr) = render_probe(condition_assign::app(&view, &[]));
+    assert!(ok, "{stdout}\n{stderr}");
+    for want in condition_assign::RECORD_RENDERS.iter().chain(condition_assign::NILABLE_RENDERS) {
+        assert!(stdout.contains(want), "expected {want} in\n{stdout}");
+    }
+}
+
+/// #1792: a `class:` Array with pieces known only at render time renders as Rails 8.1.4 does (`class_lists`).
+#[test]
+#[ignore]
+fn class_lists_render() {
+    let (ok, stdout, stderr) = render_probe(class_lists::app());
+    assert!(ok, "{stdout}\n{stderr}");
+    for want in class_lists::RENDERS {
+        assert!(stdout.contains(want), "expected {want} in\n{stdout}");
     }
 }

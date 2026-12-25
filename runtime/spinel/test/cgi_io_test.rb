@@ -196,4 +196,90 @@ class CgiIoTest < Minitest::Test
     assert_equal body, req[:raw_body]
     assert_equal "hello", req[:params]["message"]["body"]
   end
+
+  def test_mixed_literal_and_escaped_utf8_in_query_and_form
+    ["q=é%C3%A9", "q=%C3%A9é", "q=é%C3%A9".b].each do |input|
+      query = CgiIo.parse_request({ "QUERY_STRING" => input }, StringIO.new)
+      refute query[:bad_request]
+      assert_equal "éé", query[:params]["q"]
+      env = { "REQUEST_METHOD" => "POST", "CONTENT_TYPE" => "application/x-www-form-urlencoded",
+              "CONTENT_LENGTH" => input.bytesize.to_s }
+      form = CgiIo.parse_request(env, StringIO.new(input))
+      refute form[:bad_request]
+      assert_equal "éé", form[:body_params]["q"]
+    end
+    nested = CgiIo.parse_request({ "QUERY_STRING" => "item[é%C3%A9]=ok" }, StringIO.new)
+    assert_equal "ok", nested[:params]["item"]["éé"]
+    assert CgiIo.parse_request({ "QUERY_STRING" => "q=a%FFé" }, StringIO.new)[:bad_request]
+  end
+
+  def test_array_of_hashes_validates_each_child_key_in_queries_and_forms
+    ["a[][x]=1&a[][y]=2", "a[][x]=1&a[][%FF]=2"].each do |input|
+      env = { "REQUEST_METHOD" => "POST", "CONTENT_TYPE" => "application/x-www-form-urlencoded",
+              "CONTENT_LENGTH" => input.bytesize.to_s }
+      query = CgiIo.parse_request({ "QUERY_STRING" => input }, StringIO.new)
+      form = CgiIo.parse_request(env, StringIO.new(input))
+      [query, form].each do |request|
+        if input.include?("%FF")
+          assert request[:bad_request]
+        else
+          refute request[:bad_request]
+          assert_equal [{ "x" => "1", "y" => "2" }], request[:params]["a"]
+        end
+      end
+    end
+  end
+
+  def test_json_requires_an_exact_media_type
+    parse = lambda do |type, body|
+      env = { "REQUEST_METHOD" => "POST", "CONTENT_TYPE" => type, "CONTENT_LENGTH" => body.bytesize.to_s }
+      CgiIo.parse_request(env, StringIO.new(body))
+    end
+    body = '{"x":1}'
+    assert_equal({ "x" => 1 }, parse.call("Application/JSON; charset=utf-8", body)[:body_params])
+    assert_empty parse.call("application/json-extra", body)[:body_params]
+    refute parse.call("application/jsonfoo", "{")[:bad_request]
+  end
+
+  def test_parse_request_rejects_conflicting_form_shapes
+    body = "ids=1&ids[]=2"
+    env = { "REQUEST_METHOD" => "PATCH", "PATH_INFO" => "/articles",
+            "CONTENT_TYPE" => "application/x-www-form-urlencoded", "CONTENT_LENGTH" => body.bytesize.to_s }
+    assert CgiIo.parse_request(env, StringIO.new(body))[:bad_request]
+  end
+
+  def test_query_keys_override_body_without_changing_request_parameters
+    body = "ids[]=1&ids[]=2&article[title]=one"
+    env = { "REQUEST_METHOD" => "POST", "PATH_INFO" => "/articles", "QUERY_STRING" => "ids&article[title]=two",
+            "CONTENT_TYPE" => "application/x-www-form-urlencoded", "CONTENT_LENGTH" => body.bytesize.to_s }
+    req = CgiIo.parse_request(env, StringIO.new(body))
+    refute req[:bad_request]
+    assert_equal({ "ids" => nil, "article" => { "title" => "two" } }, req[:params])
+    assert_equal({ "ids" => ["1", "2"], "article" => { "title" => "one" } }, req[:body_params])
+  end
+
+  def test_only_a_post_form_body_can_override_the_verb
+    parse = lambda do |method, query, body, type = "application/x-www-form-urlencoded"|
+      env = { "REQUEST_METHOD" => method, "QUERY_STRING" => query,
+              "CONTENT_TYPE" => type, "CONTENT_LENGTH" => body.bytesize.to_s }
+      CgiIo.parse_request(env, StringIO.new(body))
+    end
+
+    conflict = parse.call("POST", "_method=delete", "_method=patch")
+    assert_equal "PATCH", conflict[:method]
+    assert_equal "patch", conflict[:body_params]["_method"]
+    assert_equal "delete", conflict[:params]["_method"]
+    assert_equal "POST", parse.call("POST", "_method=delete", "")[:method]
+    assert_equal "PUT", parse.call("POST", "", "_method=put")[:method]
+    assert_equal "PATCH", parse.call("POST", "", "_method=patch", "APPLICATION/X-WWW-FORM-URLENCODED; charset=utf-8")[:method]
+    assert_equal "POST", parse.call("POST", "", "_method=patch", "application/x-www-form-urlencoded-extra")[:method]
+    multipart = "--part\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\ndelete\r\n--part--\r\n"
+    assert_equal "DELETE", parse.call("POST", "_method=put", multipart, "multipart/form-data; boundary=part")[:method]
+    assert_equal "GET", parse.call("GET", "_method=delete", "")[:method]
+    assert_equal "PATCH", parse.call("PATCH", "", "_method=delete")[:method]
+    json = parse.call("POST", "", '{"_method":"DELETE"}', "application/json")
+    assert_equal "POST", json[:method]
+    assert_equal "DELETE", json[:params]["_method"]
+    assert parse.call("POST", "bad=%zz", "_method=put")[:bad_request]
+  end
 end

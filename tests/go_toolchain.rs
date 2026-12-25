@@ -39,6 +39,15 @@ mod ivar_named_local;
 #[path = "support/record_if_condition.rs"]
 #[allow(dead_code)]
 mod record_if_condition;
+#[path = "support/condition_assign.rs"]
+#[allow(dead_code)]
+mod condition_assign;
+#[path = "support/format_constraint.rs"]
+#[allow(dead_code)]
+mod format_constraint;
+#[path = "support/class_lists.rs"]
+#[allow(dead_code)]
+mod class_lists;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -1454,4 +1463,38 @@ func TestComputedDefaults(t *testing.T) {
 	}
 }
 "#);
+}
+
+/// #1935: a local assigned in a condition is kept, tested as Ruby does and read after the `if` (`condition_assign`).
+#[test]
+#[ignore]
+fn condition_assignments_render() {
+    assert_content_tag_test_passes(condition_assign::app(condition_assign::RECORD_VIEW, condition_assign::RECORD_RENDERS));
+}
+
+/// #1792: a `class:` Array with pieces known only at render time renders as Rails 8.1.4 does (`class_lists`).
+#[test]
+#[ignore]
+fn class_lists_render() {
+    assert_content_tag_test_passes(class_lists::app());
+}
+
+/// #1702: the server hands the router the whole path and the route table its constraints (`format_constraint::ANSWERS`).
+#[test]
+#[ignore]
+fn a_format_constraint_refuses_json() {
+    let (emitted, errors) = format_constraint::app().emit(roundhouse::project::BuildTarget::Go);
+    assert!(errors.is_empty(), "{errors:?}");
+    let cases: String = format_constraint::ANSWERS.iter().map(|(path, status, body)| format!("\t\t{{{path:?}, {status}, {body:?}}},\n")).collect();
+    std::fs::write(
+        emitted.join("app/v2/format_constraint_test.go"),
+        format!(
+            "package v2\n\nimport (\n\t\"net/http/httptest\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestFormatConstraint(t *testing.T) {{\n\tSetupTestDB(CreateTables)\n\tfor _, c := range []struct {{\n\t\tpath   string\n\t\tstatus int\n\t\tbody   string\n\t}}{{\n{cases}\t}} {{\n\t\tw := httptest.NewRecorder()\n\t\tRouter().ServeHTTP(w, httptest.NewRequest(\"GET\", c.path, nil))\n\t\tif w.Code != c.status || !strings.Contains(w.Body.String(), c.body) {{\n\t\t\tt.Errorf(\"%s: %d %s\", c.path, w.Code, w.Body.String())\n\t\t}}\n\t}}\n}}\n"
+        ),
+    )
+    .expect("write probe");
+    go_mod_tidy(&emitted);
+    let output = Command::new("go").args(["test", "-count=1", "-v", "-run", "TestFormatConstraint", "./app/v2/"]).current_dir(&*emitted).output().expect("run go test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("--- PASS: TestFormatConstraint"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }

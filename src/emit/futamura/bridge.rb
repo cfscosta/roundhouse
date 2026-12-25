@@ -136,7 +136,8 @@ module Futamura
         end
         WholeRoute.stats["lowered"] += 1
         write_back(session, before, lowered)
-        flash_out(session, flash, lowered["roundhouse.flash.out"])
+        # Only a controller that ran can sweep the incoming flash.
+        flash_out(session, flash, lowered["roundhouse.flash.out"]) if lowered.key?("roundhouse.flash.out")
         [status, headers, body]
       end
 

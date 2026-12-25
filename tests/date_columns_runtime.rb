@@ -75,7 +75,7 @@ else
   equal(nil, ActiveSupport.parse_db_date(""))
   date_value("2024-02-29", ActiveSupport.parse_db_date("2024-02-29"))
   equal(nil, ActiveSupport.parse_db_date("2023-02-29")) # Rails' date reader returns nil.
-  [17, Time.utc(2024, 1, 31)].each do |invalid|
+  [17, Object.new].each do |invalid|
     begin
       ActiveSupport.format_db_date(invalid)
       raise "non-date value was silently accepted"
@@ -133,6 +133,14 @@ equal("2025-02-28T00:47:19+05:30", (datetime >> 12).iso8601)
 entry.update!(due_on: datetime)
 date_value("2024-02-29", entry.reload.due_on)
 equal("2024-02-29", stored_date(entry.id)) # date column drops clock/offset, not UTC-converted
+# Both instants fall on a different day in UTC. Rails keeps the local date.
+[Time.new(2024, 2, 29, 0, 15, 0, "+14:00"), Time.new(2024, 2, 29, 23, 45, 0, "-12:00")].each do |time|
+  entry.update!(due_on: nil)
+  entry.update!(due_on: time)
+  date_value("2024-02-29", entry.reload.due_on)
+  equal("2024-02-29", stored_date(entry.id))
+  equal({"due_on" => "2024-02-29"}, entry.as_json(only: [:due_on]))
+end
 date_value("2024-02-29", Date.civil(2024, 2, 29))
 date_value("2024-02-29", Date.parse("2024-02-29", false))
 date_value("2024-02-29", Date.strptime("2024-02-29", "%Y-%m-%d"))

@@ -135,80 +135,10 @@ pub(in crate::analyze) fn register(
     // resolves through `str_method`. (Route helpers `*_path`/`*_url`,
     // flash `notice`/`alert`, and jbuilder `json` are registered
     // elsewhere.)
-    for helper in [
-        // links / urls
-        "link_to", "button_to", "link_to_if", "link_to_unless",
-        "link_to_unless_current", "mail_to", "url_for",
-        // tags / assets / meta
-        "content_tag", "image_tag", "image_url", "image_path",
-        "video_tag", "audio_tag", "asset_path", "asset_url",
-        "favicon_link_tag", "stylesheet_link_tag", "stylesheet_path",
-        "javascript_include_tag", "javascript_path",
-        "javascript_importmap_tags", "javascript_tag",
-        "stylesheet_pack_tag", "javascript_pack_tag", "csrf_meta_tags",
-        "csrf_meta_tag", "csp_meta_tag", "auto_discovery_link_tag",
-        "turbo_refresh_method_tag", "turbo_refresh_scroll_tag",
-        "preload_link_tag", "action_cable_meta_tag",
-        "content_security_policy_nonce",
-        // text / number formatting
-        "pluralize", "truncate", "simple_format", "highlight", "excerpt",
-        "word_wrap", "sanitize", "sanitize_css", "strip_tags",
-        "strip_links", "raw", "h", "html_escape", "concat", "safe_join",
-        // A `.builder` template's text / attribute escapes (`crate::builder`).
-        "builder_text", "builder_attr",
-        "cycle", "current_cycle", "number_to_currency", "number_to_human",
-        "number_to_human_size", "number_to_percentage", "number_to_phone",
-        "number_with_delimiter", "number_with_precision",
-        // dates
-        "time_ago_in_words", "distance_of_time_in_words",
-        "distance_of_time_in_words_to_now",
-        // i18n — the view-side translate/localize helpers (delegate
-        // to I18n; lazy-lookup `t(".key")` included). Str like the
-        // rest of the SafeBuffer-rendering surface.
-        "t", "translate", "l", "localize",
-        // Our own HAML lowering's dynamic-attribute helper
-        // (`%div{opengraph_tags}` → `render_attrs(…)`, see
-        // src/haml.rs) — renders an attribute string.
-        "render_attrs",
-        // Our own HAML lowering's shortcut-class merge helper
-        // (`.g{ class: k }` → `render_attrs({ class: haml_class("g", k)
-        // })`, see src/haml.rs) — renders the merged class string.
-        "haml_class",
-        // dom / rendering / capture
-        "dom_id", "dom_class", "render", "render_to_string", "capture",
-        "content_for", "provide", "escape_javascript", "j",
-        // fragment caching: `cache @product do … end` renders the block
-        // (or the cached fragment) — a String either way.
-        "cache", "cache_if", "cache_unless", "uncached",
-        // turbo / hotwire
-        "turbo_frame_tag", "turbo_stream_from", "turbo_refreshes_with",
-        "turbo_include_tags", "turbo_page_requires_reload",
-        // The rest of Turbo::DriveHelper, beside the two members that
-        // were already here. All four deposit into `:head` and render
-        // nothing; `src/lower/view_to_library/turbo_drive.rs` expands
-        // them away before emit, so what they are typed as never
-        // reaches a target — they are listed to be RESOLVED.
-        "turbo_exempts_page_from_preview", "turbo_exempts_page_from_cache",
-        // form option builders + FormTagHelper (all render to SafeBuffer
-        // strings, like the tag helpers above).
-        "options_for_select", "options_from_collection_for_select",
-        "option_groups_from_collection_for_select", "grouped_options_for_select",
-        "time_zone_options_for_select", "collection_select",
-        "form_tag", "label_tag", "text_field_tag", "password_field_tag",
-        "hidden_field_tag", "text_area_tag", "check_box_tag",
-        "radio_button_tag", "select_tag", "submit_tag", "button_tag",
-        "field_set_tag", "file_field_tag", "email_field_tag",
-        "number_field_tag", "search_field_tag", "telephone_field_tag", "tel_field_tag",
-        "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
-        "month_field_tag", "week_field_tag", "color_field_tag", "range_field_tag",
-        "fields_for", "token_list", "class_names",
-        // controller/request context exposed to views (and controllers,
-        // registered there too) — both return the current name as Str.
-        "action_name", "controller_name", "controller_path",
-    ] {
+    for helper in VIEW_HELPERS {
         action_view
             .instance_methods
-            .entry(Symbol::from(helper))
+            .entry(Symbol::from(*helper))
             .or_insert(Ty::Str);
     }
     // `tag` is the dynamic TagBuilder — `tag.div`/`tag.details` build an
@@ -461,3 +391,76 @@ fn collector_format_names() -> Vec<String> {
     names.dedup();
     names
 }
+
+/// Action View's helpers whose answer is text, by the name a template calls.
+pub(crate) const VIEW_HELPERS: &[&str] = &[
+    // links / urls
+    "link_to", "button_to", "link_to_if", "link_to_unless",
+    "link_to_unless_current", "mail_to", "url_for",
+    // tags / assets / meta
+    "content_tag", "image_tag", "image_url", "image_path",
+    "video_tag", "audio_tag", "asset_path", "asset_url",
+    "favicon_link_tag", "stylesheet_link_tag", "stylesheet_path",
+    "javascript_include_tag", "javascript_path",
+    "javascript_importmap_tags", "javascript_tag",
+    "stylesheet_pack_tag", "javascript_pack_tag", "csrf_meta_tags",
+    "csrf_meta_tag", "csp_meta_tag", "auto_discovery_link_tag",
+    "turbo_refresh_method_tag", "turbo_refresh_scroll_tag",
+    "preload_link_tag", "action_cable_meta_tag",
+    "content_security_policy_nonce",
+    // text / number formatting
+    "pluralize", "truncate", "simple_format", "highlight", "excerpt",
+    "word_wrap", "sanitize", "sanitize_css", "strip_tags",
+    "strip_links", "raw", "h", "html_escape", "concat", "safe_join",
+    // A `.builder` template's text / attribute escapes (`crate::builder`).
+    "builder_text", "builder_attr",
+    "cycle", "current_cycle", "number_to_currency", "number_to_human",
+    "number_to_human_size", "number_to_percentage", "number_to_phone",
+    "number_with_delimiter", "number_with_precision",
+    // dates
+    "time_ago_in_words", "distance_of_time_in_words",
+    "distance_of_time_in_words_to_now",
+    // i18n — the view-side translate/localize helpers (delegate
+    // to I18n; lazy-lookup `t(".key")` included). Str like the
+    // rest of the SafeBuffer-rendering surface.
+    "t", "translate", "l", "localize",
+    // Our own HAML lowering's dynamic-attribute helper
+    // (`%div{opengraph_tags}` → `render_attrs(…)`, see
+    // src/haml.rs) — renders an attribute string.
+    "render_attrs",
+    // Our own HAML lowering's shortcut-class merge helper
+    // (`.g{ class: k }` → `render_attrs({ class: haml_class("g", k)
+    // })`, see src/haml.rs) — renders the merged class string.
+    "haml_class",
+    // dom / rendering / capture
+    "dom_id", "dom_class", "render", "render_to_string", "capture",
+    "content_for", "provide", "escape_javascript", "j",
+    // fragment caching: `cache @product do … end` renders the block
+    // (or the cached fragment) — a String either way.
+    "cache", "cache_if", "cache_unless", "uncached",
+    // turbo / hotwire
+    "turbo_frame_tag", "turbo_stream_from", "turbo_refreshes_with",
+    "turbo_include_tags", "turbo_page_requires_reload",
+    // The rest of Turbo::DriveHelper, beside the two members that
+    // were already here. All four deposit into `:head` and render
+    // nothing; `src/lower/view_to_library/turbo_drive.rs` expands
+    // them away before emit, so what they are typed as never
+    // reaches a target — they are listed to be RESOLVED.
+    "turbo_exempts_page_from_preview", "turbo_exempts_page_from_cache",
+    // form option builders + FormTagHelper (all render to SafeBuffer
+    // strings, like the tag helpers above).
+    "options_for_select", "options_from_collection_for_select",
+    "option_groups_from_collection_for_select", "grouped_options_for_select",
+    "time_zone_options_for_select", "collection_select",
+    "form_tag", "label_tag", "text_field_tag", "password_field_tag",
+    "hidden_field_tag", "text_area_tag", "check_box_tag",
+    "radio_button_tag", "select_tag", "submit_tag", "button_tag",
+    "field_set_tag", "file_field_tag", "email_field_tag",
+    "number_field_tag", "search_field_tag", "telephone_field_tag", "tel_field_tag",
+    "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
+    "month_field_tag", "week_field_tag", "color_field_tag", "range_field_tag",
+    "fields_for", "token_list", "class_names",
+    // controller/request context exposed to views (and controllers,
+    // registered there too) — both return the current name as Str.
+    "action_name", "controller_name", "controller_path",
+];

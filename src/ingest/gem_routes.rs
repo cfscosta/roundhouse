@@ -185,7 +185,7 @@ fn write_mapping_helpers(app: &mut App) {
         for m in lc.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "define_helpers") {
             m.body = Expr::new(m.body.span, ExprNode::Lit { value: Literal::Nil });
         }
-        app.view_visible_controller_methods.extend(names.into_iter().map(|n| crate::ident::Symbol::from(n.as_str())));
+        app.declare_helper_methods(names.into_iter().map(|n| crate::ident::Symbol::from(n.as_str())), &[crate::ident::ClassId(crate::ident::Symbol::from(super::helper_method_scope::EVERY_CONTROLLER))]);
     }
 }
 

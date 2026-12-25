@@ -129,6 +129,10 @@ begin
   raise "invalid date was accepted"
 rescue Date::Error
 end
+entry.update!(due_on: Time.utc(2024, 2, 29, 23, 45, 0))
+entry.reload
+raise entry.due_on_raw.inspect unless entry.due_on_raw == "2024-02-29"
+raise entry.as_json.inspect unless entry.as_json(only: [:due_on]) == {"due_on" => "2024-02-29"}
 entry.update!(due_on: nil)
 entry.reload
 raise entry.due_on.inspect unless entry.due_on.nil?

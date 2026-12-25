@@ -58,34 +58,63 @@ module Rails
     # Depth cap for zero-copy immutable / plain-graph copy fast-paths; deeper or
     # cyclic/custom graphs fall back cleanly to Marshal.
     FAST_PATH_MAX_DEPTH = 32
+    # Default 32 MiB process-local cache budget (matching ActiveSupport::Cache::MemoryStore),
+    # overridable via `MemoryStore.new(size: bytes)` or `ENV["ROUNDHOUSE_CACHE_BYTES"]`.
+    DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 
-    # Wrapper for deeply-immutable values (primitives, frozen Strings/Times/Dates,
-    # deeply frozen plain Arrays/Hashes/Data) returned zero-copy on read.
+    # Wrapper for deeply-immutable values (primitives, frozen Strings/SafeStrings/
+    # Times/Dates, deeply frozen plain Arrays/Hashes) returned zero-copy on read.
     class ImmutableBox
-      attr_reader :value
-      def initialize(value)
+      attr_reader :value, :bytes
+      def initialize(value, bytes = 64)
         @value = value
+        @bytes = bytes
       end
     end
 
-    # Wrapper for acyclic plain mutable Ruby graphs (Array/Hash/String/Time/Date/primitives)
-    # duplicated directly without Marshal.dump/Marshal.load overhead.
+    # Wrapper for acyclic plain mutable Ruby graphs (Array/Hash/String/SafeString/
+    # Time/Date/primitives) duplicated directly without Marshal overhead.
+    # `immutable_nodes` records maximal deeply-immutable container subtrees discovered
+    # on write so reads return those subtrees zero-copy without re-traversing them.
     class CopyBox
-      attr_reader :value
-      def initialize(value)
+      attr_reader :value, :immutable_nodes, :bytes
+      def initialize(value, immutable_nodes = nil, bytes = 64)
         @value = value
+        @immutable_nodes = immutable_nodes
+        @bytes = bytes
       end
     end
 
-    def initialize
+    def initialize(options = nil)
+      raw_size = if options.is_a?(Hash)
+        options.key?(:size) ? options[:size] : options["size"]
+      end
+      raw_size = ENV["ROUNDHOUSE_CACHE_BYTES"] if raw_size.nil?
+      parsed = raw_size.nil? ? DEFAULT_MAX_BYTES : raw_size.to_i
+      @max_bytes = parsed > 0 ? parsed : DEFAULT_MAX_BYTES
+      @max_bytes_per_shard = [@max_bytes / SHARD_COUNT, 1].max
       @shards = []
       @mutexes = []
+      @shard_bytes = Array.new(SHARD_COUNT, 0)
+      @oversized_mutex = Mutex.new
+      @oversized_active = false
+      @evict_cursor = 0
       i = 0
       while i < SHARD_COUNT
         @shards.push({})
         @mutexes.push(Mutex.new)
         i += 1
       end
+    end
+
+    def _rh_total_bytes
+      total = 0
+      s = 0
+      while s < SHARD_COUNT
+        @mutexes[s].synchronize { total += @shard_bytes[s] }
+        s += 1
+      end
+      total
     end
 
     def fetch(key, opts = nil)
@@ -169,8 +198,19 @@ module Rails
       expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
       k = key.to_s
       shard = shard_of(k)
-      @mutexes[shard].synchronize do
-        store_in_shard(@shards[shard], k, [s_val, expires_at])
+      entry_bytes = estimate_entry_bytes(k, s_val)
+      if @oversized_active || entry_bytes > @max_bytes_per_shard
+        store_coordinated_in_shard(shard, k, s_val, expires_at, nil, entry_bytes, false)
+      else
+        need_coordinated = false
+        @mutexes[shard].synchronize do
+          if @oversized_active
+            need_coordinated = true
+          else
+            store_in_shard(shard, k, s_val, expires_at, nil, entry_bytes)
+          end
+        end
+        store_coordinated_in_shard(shard, k, s_val, expires_at, nil, entry_bytes, false) if need_coordinated
       end
       s_val
     end
@@ -184,17 +224,40 @@ module Rails
     def increment_str(key, amount, ttl)
       k = key.to_s
       s = shard_of(k)
-      @mutexes[s].synchronize do
-        entry = @shards[s][k]
-        if entry && !expired?(entry)
-          n = decode(entry[0]).to_i + amount
-          @shards[s][k] = [ImmutableBox.new(n), entry[1], entry[2]]
-          n
+      return increment_coordinated(s, k, amount, ttl) if @oversized_active
+      need_coordinated = false
+      result = @mutexes[s].synchronize do
+        if @oversized_active
+          need_coordinated = true
+          nil
         else
-          store_in_shard(@shards[s], k, [ImmutableBox.new(amount), ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil])
-          amount
+          entry = @shards[s][k]
+          if entry && !expired?(entry)
+            n = decode(entry[0]).to_i + amount
+            box = ImmutableBox.new(n, n.is_a?(Integer) ? n.size : 8)
+            entry_bytes = estimate_entry_bytes(k, box)
+            if entry_bytes > @max_bytes_per_shard
+              need_coordinated = true
+              nil
+            else
+              store_in_shard(s, k, box, entry[1], entry[2], entry_bytes)
+              n
+            end
+          else
+            box = ImmutableBox.new(amount, amount.is_a?(Integer) ? amount.size : 8)
+            entry_bytes = estimate_entry_bytes(k, box)
+            if entry_bytes > @max_bytes_per_shard
+              need_coordinated = true
+              nil
+            else
+              expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
+              store_in_shard(s, k, box, expires_at, nil, entry_bytes)
+              amount
+            end
+          end
         end
       end
+      need_coordinated ? increment_coordinated(s, k, amount, ttl) : result
     end
 
     # Rails' `increment(name, amount = 1, expires_in:)`, the call
@@ -218,38 +281,250 @@ module Rails
         ttl = opts[:expires_in]
         expires_at = ttl ? monotonic_now + ttl.to_f : opts[:expires_at]&.to_f
       end
-      # Freeze plain Strings so `read_str` can hand them back without a copy
-      # while `read` still dups. Deeply immutable graphs avoid Marshal and
-      # read zero-copy; plain mutable graphs copy directly without Marshal;
-      # records and custom classes stay on Marshal for full fidelity.
+      # Freeze plain Strings and SafeStrings so `read_str` can hand them back
+      # without a copy while `read` still dups. Deeply immutable graphs avoid
+      # Marshal and read zero-copy; plain mutable Array/Hash graphs copy
+      # directly without Marshal; Data, Struct, records, and custom classes
+      # stay on Marshal (Marshal copies them in C faster than a Ruby walk).
       encoded = encode(value)
       k = entry_key(key, opts)
       version = entry_version(key, opts)
       s = shard_of(k)
-      if !opts.nil? && opts[:unless_exist]
-        stored = false
-        @mutexes[s].synchronize do
+      entry_bytes = estimate_entry_bytes(k, encoded)
+      unless_exist = !opts.nil? && !!opts[:unless_exist]
+      if @oversized_active || entry_bytes > @max_bytes_per_shard
+        return store_coordinated_in_shard(s, k, encoded, expires_at, version, entry_bytes, unless_exist)
+      end
+      need_coordinated = false
+      stored = false
+      @mutexes[s].synchronize do
+        if @oversized_active
+          need_coordinated = true
+        elsif unless_exist
           entry = @shards[s][k]
           if entry.nil? || expired?(entry)
-            store_in_shard(@shards[s], k, [encoded, expires_at, version])
-            stored = true
+            stored = store_in_shard(s, k, encoded, expires_at, version, entry_bytes)
           end
+        else
+          stored = store_in_shard(s, k, encoded, expires_at, version, entry_bytes)
         end
-        return stored
       end
-      @mutexes[s].synchronize { store_in_shard(@shards[s], k, [encoded, expires_at, version]) }
-      true
+      if need_coordinated
+        return store_coordinated_in_shard(s, k, encoded, expires_at, version, entry_bytes, unless_exist)
+      end
+      stored
     end
 
-    def store_in_shard(bucket, key, entry)
-      if !bucket.key?(key) && bucket.size >= MAX_ENTRIES_PER_SHARD
-        now = monotonic_now
-        bucket.delete_if { |_k, v| !v[1].nil? && now >= v[1] }
-        bucket.shift while bucket.size >= MAX_ENTRIES_PER_SHARD
+    def store_in_shard(shard, key, encoded, expires_at, version = nil, entry_bytes = nil)
+      bucket = @shards[shard]
+      entry_bytes = estimate_entry_bytes(key, encoded) if entry_bytes.nil?
+      if (old = bucket.delete(key))
+        @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max
       end
-      bucket[key] = entry
+      return false if entry_bytes > @max_bytes_per_shard
+      if bucket.size >= MAX_ENTRIES_PER_SHARD ||
+         (@shard_bytes[shard] + entry_bytes > @max_bytes_per_shard && !bucket.empty?)
+        now = monotonic_now
+        bucket.delete_if do |_k, v|
+          if !v[1].nil? && now >= v[1]
+            @shard_bytes[shard] -= v[3].to_i
+            true
+          else
+            false
+          end
+        end
+        while bucket.size >= MAX_ENTRIES_PER_SHARD ||
+              (@shard_bytes[shard] + entry_bytes > @max_bytes_per_shard && !bucket.empty?)
+          _ek, ev = bucket.shift
+          @shard_bytes[shard] -= ev[3].to_i
+        end
+        @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+      end
+      bucket[key] = [encoded, expires_at, version, entry_bytes]
+      @shard_bytes[shard] += entry_bytes
+      true
     end
     private :store_in_shard
+
+    # Coordinated global admission when an entry exceeds a single shard's share
+    # (`@max_bytes_per_shard`) or while any shard currently borrows beyond its
+    # share (`@oversized_active`). Acquires `@oversized_mutex` outside all shard
+    # mutexes (strict lock ordering: `@oversized_mutex` -> `@mutexes[s]`).
+    # Normal writes pay only an unlocked boolean check plus a recheck under
+    # their own shard lock when no oversized entry is active, staying lock-free
+    # across shards while preserving strict aggregate `@max_bytes`, atomic
+    # `unless_exist`, and atomic `increment_str` when oversized entries exist.
+    def store_coordinated_in_shard(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
+      @oversized_mutex.synchronize do
+        @oversized_active = true
+        admit_coordinated_locked(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
+      end
+    end
+    private :store_coordinated_in_shard
+
+    def increment_coordinated(shard, key, amount, ttl)
+      @oversized_mutex.synchronize do
+        @oversized_active = true
+        n = nil
+        box = nil
+        expires_at = nil
+        version = nil
+        entry_bytes = nil
+        @mutexes[shard].synchronize do
+          entry = @shards[shard][key]
+          if entry && !expired?(entry)
+            n = decode(entry[0]).to_i + amount
+            expires_at = entry[1]
+            version = entry[2]
+          else
+            n = amount
+            expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
+            version = nil
+          end
+          box = ImmutableBox.new(n, n.is_a?(Integer) ? n.size : 8)
+          entry_bytes = estimate_entry_bytes(key, box)
+        end
+        admit_coordinated_locked(shard, key, box, expires_at, version, entry_bytes, false)
+        n
+      end
+    end
+    private :increment_coordinated
+
+    def admit_coordinated_locked(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
+      if entry_bytes > @max_bytes
+        unless unless_exist
+          @mutexes[shard].synchronize do
+            if (old = @shards[shard].delete(key))
+              @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max
+            end
+          end
+        end
+        refresh_oversized_active_locked
+        return false
+      end
+      total = 0
+      already_live = false
+      s = 0
+      while s < SHARD_COUNT
+        @mutexes[s].synchronize do
+          if s == shard
+            if unless_exist
+              entry = @shards[s][key]
+              if !entry.nil? && !expired?(entry)
+                already_live = true
+              elsif entry
+                @shards[s].delete(key)
+                @shard_bytes[s] = [@shard_bytes[s] - entry[3].to_i, 0].max
+              end
+            elsif (old = @shards[s].delete(key))
+              @shard_bytes[s] = [@shard_bytes[s] - old[3].to_i, 0].max
+            end
+          end
+          total += @shard_bytes[s]
+        end
+        if already_live
+          refresh_oversized_active_locked
+          return false
+        end
+        s += 1
+      end
+      if total + entry_bytes > @max_bytes
+        now = monotonic_now
+        s = 0
+        while s < SHARD_COUNT && total + entry_bytes > @max_bytes
+          @mutexes[s].synchronize do
+            b = @shards[s]
+            b.delete_if do |_k, v|
+              if !v[1].nil? && now >= v[1]
+                @shard_bytes[s] -= v[3].to_i
+                total -= v[3].to_i
+                true
+              else
+                false
+              end
+            end
+            @shard_bytes[s] = 0 if @shard_bytes[s] < 0
+          end
+          s += 1
+        end
+        while total + entry_bytes > @max_bytes
+          evicted_any = false
+          i = 0
+          while i < SHARD_COUNT && total + entry_bytes > @max_bytes
+            s = (@evict_cursor + i) & (SHARD_COUNT - 1)
+            @mutexes[s].synchronize do
+              b = @shards[s]
+              unless b.empty?
+                _ek, ev = b.shift
+                @shard_bytes[s] = [@shard_bytes[s] - ev[3].to_i, 0].max
+                total -= ev[3].to_i
+                evicted_any = true
+              end
+            end
+            if total + entry_bytes <= @max_bytes
+              @evict_cursor = (s + 1) & (SHARD_COUNT - 1)
+              break
+            end
+            i += 1
+          end
+          break unless evicted_any
+        end
+      end
+      stored = true
+      shard_over = false
+      @mutexes[shard].synchronize do
+        b = @shards[shard]
+        if unless_exist
+          cur = b[key]
+          if !cur.nil? && !expired?(cur)
+            stored = false
+          elsif cur
+            b.delete(key)
+            @shard_bytes[shard] = [@shard_bytes[shard] - cur[3].to_i, 0].max
+          end
+        elsif (old = b.delete(key))
+          @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max
+        end
+        if stored
+          if b.size >= MAX_ENTRIES_PER_SHARD
+            now = monotonic_now
+            b.delete_if do |_k, v|
+              if !v[1].nil? && now >= v[1]
+                @shard_bytes[shard] -= v[3].to_i
+                true
+              else
+                false
+              end
+            end
+            while b.size >= MAX_ENTRIES_PER_SHARD
+              _ek, ev = b.shift
+              @shard_bytes[shard] -= ev[3].to_i
+            end
+            @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+          end
+          b[key] = [encoded, expires_at, version, entry_bytes]
+          @shard_bytes[shard] += entry_bytes
+        end
+        shard_over = @shard_bytes[shard] > @max_bytes_per_shard
+      end
+      refresh_oversized_active_locked unless shard_over
+      stored
+    end
+    private :admit_coordinated_locked
+
+    def refresh_oversized_active_locked
+      any_over = false
+      s = 0
+      while s < SHARD_COUNT
+        @mutexes[s].synchronize do
+          any_over = true if @shard_bytes[s] > @max_bytes_per_shard
+        end
+        break if any_over
+        s += 1
+      end
+      @oversized_active = any_over
+    end
+    private :refresh_oversized_active_locked
 
     def delete(key, opts = nil)
       delete_entry(entry_key(key, opts))
@@ -316,10 +591,16 @@ module Rails
     end
 
     def clear
-      s = 0
-      while s < SHARD_COUNT
-        @mutexes[s].synchronize { @shards[s].clear }
-        s += 1
+      @oversized_mutex.synchronize do
+        s = 0
+        while s < SHARD_COUNT
+          @mutexes[s].synchronize do
+            @shards[s].clear
+            @shard_bytes[s] = 0
+          end
+          s += 1
+        end
+        @oversized_active = false
       end
     end
 
@@ -359,16 +640,20 @@ module Rails
 
     def delete_entry(k)
       s = shard_of(k)
-      @mutexes[s].synchronize { !@shards[s].delete(k).nil? }
+      @mutexes[s].synchronize do
+        removed = @shards[s].delete(k)
+        return false if removed.nil?
+        @shard_bytes[s] = [@shard_bytes[s] - removed[3].to_i, 0].max
+        true
+      end
     end
 
-    # Same tail-byte mix as Spinel's `Rails::Cache#shard_of`: fragment
-    # keys share a long `views/…` prefix and differ in the id/timestamp
-    # at the end; hashing the head would pin a whole room on one shard.
+    # Hash all key bytes via Ruby's native `String#hash` so structured keys with
+    # shared prefixes AND shared suffixes (e.g. trailing `/` or common timestamps)
+    # distribute uniformly across all 32 shards instead of piling onto one shard
+    # and tripping its per-shard byte budget.
     def shard_of(k)
-      n = k.bytesize
-      return 0 if n == 0
-      ((k.getbyte(n - 1) * 31) + k.getbyte(n / 2)) % SHARD_COUNT
+      k.hash & (SHARD_COUNT - 1)
     end
 
     # Unlocked path already saw expiry. Re-check under the shard lock so
@@ -379,6 +664,7 @@ module Rails
         entry = @shards[s][k]
         if entry && expired?(entry)
           @shards[s].delete(k)
+          @shard_bytes[s] = [@shard_bytes[s] - entry[3].to_i, 0].max
         elsif entry && !(version && entry[2] && version != entry[2])
           encoded = entry[0]
         end
@@ -386,20 +672,59 @@ module Rails
       encoded
     end
 
-    FAST_PATH_MAX_NODES = 20_000
+    FAST_PATH_MAX_NODES = 250_000
 
-    # Entry = [encoded_value, expires_at_or_nil, version_or_nil].
-    # - Plain String: frozen String copy (shared zero-copy by `read_str`, dup'd by `read`).
+    # Entry = [encoded_value, expires_at_or_nil, version_or_nil, estimated_bytes].
+    # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
+    #   dup'd by `read`, preserving `SafeString#html_safe?` without Marshal).
     # - ImmutableBox: deeply frozen/primitive value returned zero-copy.
-    # - CopyBox: acyclic plain Ruby graph copied on write and on read (preserving
-    #   shared-reference identity within each copied graph).
-    # - 1-elem Array: Marshal'd payload for records, custom classes, ivar-bearing
-    #   objects, cycles, and oversized graphs.
+    # - CopyBox: acyclic plain Ruby graph (Array/Hash/String/SafeString/Time/
+    #   Date) copied on write and on read (preserving DAG identity).
+    # - 1-elem Array: Marshal'd payload for Data, Struct, records, custom
+    #   classes, ivar-bearing objects, cycles, and oversized graphs.
     def encode(value)
-      return value.dup.freeze if value.instance_of?(String) && value.instance_variables.empty?
-      return ImmutableBox.new(value) if deeply_immutable?(value, 0, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
-      if plain_copyable?(value, 0, {}.compare_by_identity, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
-        return CopyBox.new(deep_copy_plain(value, {}.compare_by_identity))
+      if value.nil? || value.equal?(true) || value.equal?(false) ||
+         value.instance_of?(Float) || value.instance_of?(Symbol)
+        return ImmutableBox.new(value, 8)
+      end
+      if value.instance_of?(Integer)
+        return ImmutableBox.new(value, value.size)
+      end
+      if value.instance_of?(String)
+        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods.empty?
+      elsif plain_safe_string?(value)
+        copy = ::SafeString.new(::String.new(value))
+        copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
+        return copy.freeze
+      elsif value.instance_of?(Time)
+        if plain_time?(value)
+          return ImmutableBox.new(value, 64) if value.frozen?
+          copy = value.dup
+          if defined?(ActiveSupport::RH_TIME_ZONES)
+            rz = ActiveSupport::RH_TIME_ZONES[value]
+            ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+          end
+          return CopyBox.new(copy, nil, 64)
+        end
+      elsif defined?(Date) && value.instance_of?(Date)
+        if value.instance_variables.empty? && value.singleton_methods.empty?
+          return value.frozen? ? ImmutableBox.new(value, 64) : CopyBox.new(value.dup, nil, 64)
+        end
+      elsif value.instance_of?(Array) || value.instance_of?(Hash)
+        states = {}.compare_by_identity
+        bytes_acc = [0]
+        state = classify_plain_graph(value, 0, {}.compare_by_identity, states, [FAST_PATH_MAX_NODES], bytes_acc)
+        return ImmutableBox.new(value, bytes_acc[0]) if state == 2
+        if state == 1
+          if states.value?(2)
+            used_imm = {}.compare_by_identity
+            copied = deep_copy_plain(value, {}.compare_by_identity, states, used_imm)
+            return CopyBox.new(copied, used_imm.empty? ? nil : used_imm, bytes_acc[0])
+          else
+            copied = deep_copy_plain(value, {}.compare_by_identity)
+            return CopyBox.new(copied, nil, bytes_acc[0])
+          end
+        end
       end
       [Marshal.dump(value)]
     end
@@ -408,7 +733,7 @@ module Rails
       if encoded.is_a?(ImmutableBox)
         encoded.value
       elsif encoded.is_a?(CopyBox)
-        deep_copy_plain(encoded.value, {}.compare_by_identity)
+        deep_copy_plain(encoded.value, {}.compare_by_identity, encoded.immutable_nodes)
       elsif encoded.is_a?(Array)
         Marshal.load(encoded[0])
       else
@@ -416,117 +741,156 @@ module Rails
       end
     end
 
+    def estimate_entry_bytes(key, encoded)
+      base = 64 + key.bytesize
+      if encoded.is_a?(String)
+        base + 40 + encoded.bytesize
+      elsif encoded.is_a?(Array)
+        base + 40 + encoded[0].bytesize
+      elsif encoded.is_a?(ImmutableBox) || encoded.is_a?(CopyBox)
+        base + encoded.bytes
+      else
+        base + 64
+      end
+    end
+
     def plain_time?(val)
-      return false unless val.instance_variables.empty?
+      return false unless val.instance_variables.empty? && val.singleton_methods.empty?
       z = val.zone
       z.nil? || (z.instance_of?(String) && z.instance_variables.empty?)
     end
 
-    def deeply_immutable?(val, depth, seen, budget)
-      return true if val.nil? || val.equal?(true) || val.equal?(false) ||
-                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      return true if seen.key?(val)
-      return false if depth >= FAST_PATH_MAX_DEPTH
-      return false unless val.frozen?
-      budget[0] -= 1
-      return false if budget[0] < 0
-      if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
-        return false unless val.instance_variables.empty?
-        seen[val] = true
-        return true
-      end
-      if val.instance_of?(Time)
-        return false unless plain_time?(val)
-        seen[val] = true
-        return true
-      end
-      if val.instance_of?(Array)
-        return false unless val.instance_variables.empty?
-        seen[val] = true
-        i = 0
-        n = val.length
-        while i < n
-          return false unless deeply_immutable?(val[i], depth + 1, seen, budget)
-          i += 1
-        end
-        return true
-      end
-      if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil? || !val.instance_variables.empty?
-        seen[val] = true
-        return false unless deeply_immutable?(val.default, depth + 1, seen, budget)
-        val.each do |k, v|
-          return false unless deeply_immutable?(k, depth + 1, seen, budget) && deeply_immutable?(v, depth + 1, seen, budget)
-        end
-        return true
-      end
-      if defined?(::Data) && val.is_a?(::Data)
-        return false unless val.instance_variables.empty?
-        seen[val] = true
-        val.to_h.each_value do |v|
-          return false unless deeply_immutable?(v, depth + 1, seen, budget)
-        end
-        return true
-      end
-      false
+    def plain_safe_string?(val)
+      return false unless defined?(::SafeString) && val.instance_of?(::SafeString)
+      ivars = val.instance_variables
+      (ivars.empty? || (ivars.length == 1 && ivars[0] == :@html_safe)) &&
+        val.singleton_methods.empty?
     end
 
-    def plain_copyable?(val, depth, visiting, verified, budget)
-      return true if val.nil? || val.equal?(true) || val.equal?(false) ||
-                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
-        return val.instance_variables.empty?
+    # Single-pass graph classifier and exact byte estimator:
+    # - 2: deeply immutable plain graph (returned zero-copy via ImmutableBox or
+    #      skipped inside CopyBox reads)
+    # - 1: acyclic plain graph containing at least one mutable node (CopyBox)
+    # - 0: cyclic, custom/Data/Struct/ivar-bearing, too deep, or over node budget (Marshal)
+    def classify_plain_graph(val, depth, visiting, states, budget, bytes_acc = nil)
+      if val.nil? || val.equal?(true) || val.equal?(false) ||
+         val.instance_of?(Float) || val.instance_of?(Symbol)
+        bytes_acc[0] += 8 if bytes_acc
+        return 2
+      end
+      if val.instance_of?(Integer)
+        bytes_acc[0] += val.size if bytes_acc
+        return 2
+      end
+      if val.instance_of?(String)
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
+        bytes_acc[0] += 40 + val.bytesize if bytes_acc
+        return val.frozen? ? 2 : 1
+      end
+      if defined?(Date) && val.instance_of?(Date)
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
+        bytes_acc[0] += 64 if bytes_acc
+        return val.frozen? ? 2 : 1
+      end
+      if plain_safe_string?(val)
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        bytes_acc[0] += 40 + val.bytesize if bytes_acc
+        return val.frozen? ? 2 : 1
       end
       if val.instance_of?(Time)
-        return plain_time?(val)
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        return 0 unless plain_time?(val)
+        bytes_acc[0] += 64 if bytes_acc
+        return val.frozen? ? 2 : 1
       end
-      return false if depth >= FAST_PATH_MAX_DEPTH
-      return false if visiting.key?(val)
-      return true if verified.key?(val)
+      return 0 if depth >= FAST_PATH_MAX_DEPTH
+      return 0 if visiting.key?(val)
+      cached = states[val]
+      unless cached.nil?
+        bytes_acc[0] += 8 if bytes_acc
+        return cached
+      end
       budget[0] -= 1
-      return false if budget[0] < 0
+      return 0 if budget[0] < 0
       if val.instance_of?(Array)
-        return false unless val.instance_variables.empty?
+        return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
         visiting[val] = true
+        all_imm = val.frozen?
         i = 0
         n = val.length
+        bytes_acc[0] += 40 + n * 8 if bytes_acc
         while i < n
-          unless plain_copyable?(val[i], depth + 1, visiting, verified, budget)
+          st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, bytes_acc)
+          if st == 0
             visiting.delete(val)
-            return false
+            return 0
           end
+          all_imm = false if st != 2
           i += 1
         end
         visiting.delete(val)
-        verified[val] = true
-        return true
+        state = all_imm ? 2 : 1
+        states[val] = state
+        return state
       end
       if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil? || !val.instance_variables.empty?
+        return 0 if val.compare_by_identity? || !val.default_proc.nil? ||
+                    !val.instance_variables.empty? || !val.singleton_methods.empty?
         visiting[val] = true
-        unless plain_copyable?(val.default, depth + 1, visiting, verified, budget)
+        all_imm = val.frozen?
+        bytes_acc[0] += 168 + val.size * 32 if bytes_acc
+        st_def = classify_plain_graph(val.default, depth + 1, visiting, states, budget, bytes_acc)
+        if st_def == 0
           visiting.delete(val)
-          return false
+          return 0
         end
+        all_imm = false if st_def != 2
         val.each do |k, v|
-          unless plain_copyable?(k, depth + 1, visiting, verified, budget) &&
-                 plain_copyable?(v, depth + 1, visiting, verified, budget)
+          sk = classify_plain_graph(k, depth + 1, visiting, states, budget, bytes_acc)
+          if sk == 0
             visiting.delete(val)
-            return false
+            return 0
           end
+          sv = classify_plain_graph(v, depth + 1, visiting, states, budget, bytes_acc)
+          if sv == 0
+            visiting.delete(val)
+            return 0
+          end
+          all_imm = false if sk != 2 || sv != 2
         end
         visiting.delete(val)
-        verified[val] = true
-        return true
+        state = all_imm ? 2 : 1
+        states[val] = state
+        return state
       end
-      false
+      0
     end
 
-    def deep_copy_plain(val, memo)
+    def deep_copy_plain(val, memo, immutable_nodes = nil, collect_imm = nil)
       return val if val.nil? || val.equal?(true) || val.equal?(false) ||
                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+      if immutable_nodes && immutable_nodes[val] == 2
+        collect_imm[val] = 2 if collect_imm
+        return val
+      end
       return memo[val] if memo.key?(val)
-      if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+      if val.instance_of?(Time)
+        copy = val.frozen? ? val : val.dup
+        if !copy.equal?(val) && defined?(ActiveSupport::RH_TIME_ZONES)
+          rz = ActiveSupport::RH_TIME_ZONES[val]
+          ActiveSupport::RH_TIME_ZONES[copy] = rz unless rz.nil?
+        end
+        memo[val] = copy
+        return copy
+      end
+      if val.instance_of?(String) || (defined?(::SafeString) && val.instance_of?(::SafeString)) ||
+         (defined?(Date) && val.instance_of?(Date))
         copy = val.frozen? ? val : val.dup
         memo[val] = copy
         return copy
@@ -537,15 +901,15 @@ module Rails
         i = 0
         n = val.length
         while i < n
-          out[i] = deep_copy_plain(val[i], memo)
+          out[i] = deep_copy_plain(val[i], memo, immutable_nodes, collect_imm)
           i += 1
         end
         return val.frozen? ? out.freeze : out
       end
       if val.instance_of?(Hash)
-        out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default, memo))
+        out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default, memo, immutable_nodes, collect_imm))
         memo[val] = out
-        val.each { |k, v| out[deep_copy_plain(k, memo)] = deep_copy_plain(v, memo) }
+        val.each { |k, v| out[deep_copy_plain(k, memo, immutable_nodes, collect_imm)] = deep_copy_plain(v, memo, immutable_nodes, collect_imm) }
         return val.frozen? ? out.freeze : out
       end
       val

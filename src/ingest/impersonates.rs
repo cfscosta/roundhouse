@@ -81,7 +81,8 @@ pub fn lower_impersonates(app: &mut crate::App) {
             // Source ingest registered helpers before this lower. Refresh
             // so views see `true_<scope>` (pretender's helper_method).
             let true_sym = Symbol::from(true_name.as_str());
-            app.view_visible_controller_methods.insert(true_sym.clone());
+            let declarer = app.controllers[ctrl_i].name.clone();
+            app.declare_helper_methods([true_sym.clone()], &[declarer]);
             let controller = &app.controllers[ctrl_i];
             for name in crate::lower::controller_to_library::controller_helper_method_names(
                 controller,

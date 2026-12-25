@@ -216,20 +216,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
   }
 
-  let request_format: string = "html";
-  let route_path = url.pathname;
-  if (route_path.endsWith(".json")) {
-    request_format = "json";
-    route_path = route_path.slice(0, -5);
-  }
-
-  const match = Router.match(method, route_path, dispatchTable);
+  // The path goes in whole: Router.match peels the extension, holds it to the route's format constraint and reports it.
+  const match = Router.match(method, url.pathname, dispatchTable);
   if (!match) {
     res.statusCode = 404;
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
     res.end(`Not Found: ${method} ${url.pathname}`);
     return;
   }
+
+  const request_format = match.path_params["format"] === "json" ? "json" : "html";
 
   const ctrlClass = controllerRegistry[match.controller];
   if (!ctrlClass) {

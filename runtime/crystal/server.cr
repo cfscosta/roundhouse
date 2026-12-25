@@ -120,21 +120,6 @@ module Roundhouse
         end
       end
 
-      # Per-request format inference. Strip a `.json` suffix from the
-      # request path before route matching so `/articles/1.json` and
-      # `/articles/1` share one route entry, and remember the format
-      # so the controller's respond_to-flattened branch can pick the
-      # right view + Content-Type. Mirrors `runtime/typescript/server.
-      # ts:149-161` and the Ruby scaffold's `main.rb:82-93` — every
-      # target needs this glue at its server entry point since route
-      # patterns are format-agnostic.
-      request_format = :html
-      route_path = path
-      if route_path.ends_with?(".json")
-        request_format = :json
-        route_path = route_path[0, route_path.size - 5]
-      end
-
       body_params = read_form_body(context.request)
       # `_method=delete|patch|put` from Rails' hidden form field is
       # always a top-level (non-nested) key, so it survives bracket-
@@ -149,7 +134,9 @@ module Roundhouse
         end
       end
 
-      matched = ActionDispatch::Router.match(method, route_path, @@routes)
+      # The path goes in whole: Router.match peels the extension, holds it to
+      # the route's format constraint and reports it.
+      matched = ActionDispatch::Router.match(method, path, @@routes)
       if matched.nil?
         context.response.status_code = 404
         context.response.content_type = "text/plain"
@@ -164,6 +151,7 @@ module Roundhouse
       ctrl_sym = matched.controller
       action = matched.action
       path_params = matched.path_params
+      request_format = path_params["format"]? == "json" ? :json : :html
       ctrl_class = @@controllers[ctrl_sym]?
       if ctrl_class.nil?
         context.response.status_code = 500

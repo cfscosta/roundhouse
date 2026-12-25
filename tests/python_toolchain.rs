@@ -37,6 +37,12 @@ mod ivar_named_local;
 #[path = "support/record_if_condition.rs"]
 #[allow(dead_code)]
 mod record_if_condition;
+#[path = "support/condition_assign.rs"]
+#[allow(dead_code)]
+mod condition_assign;
+#[path = "support/class_lists.rs"]
+#[allow(dead_code)]
+mod class_lists;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -426,6 +432,18 @@ fn each_no_param_map_statements_are_refused() {
 fn python_map_statements_are_refused() {
     let (_emitted, errors) = python_map_statements::strict_app().emit(roundhouse::project::BuildTarget::Python);
     assert!(errors.iter().any(|e| e.contains("map-block not supported (python)")), "{errors:?}");
+}
+
+/// An assignment in a comprehension's list, at any depth, is refused: Python takes no `:=` there.
+#[test]
+fn python_map_over_an_assignment_is_refused() {
+    let app = emit_and_run::real_blog().edit(
+        "app/models/article.rb",
+        "class Article < ApplicationRecord\n",
+        "class Article < ApplicationRecord\n  def nested = [[1].map { |i| x = 2 }].map { |a| a }\n\n  def own = [1].map { |i| [2].map { |j| i = j } }\n\n",
+    );
+    let (_emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.iter().filter(|e| e.contains("map-block not supported (python)")).count() >= 2, "{errors:?}");
 }
 
 /// #1910: a block whose only parameter is a rest (`|*args|`) is refused,
@@ -847,4 +865,77 @@ body = dispatch.handle("GET", "/articles").body
 if "<p>top admin 1</p>" not in body:
     raise AssertionError(body)
 "#);
+}
+
+/// #2675: a write is committed as it runs, so the next server process reads it, and explicit transactions still roll back.
+#[test]
+#[ignore]
+fn writes_survive_the_process() {
+    let (emitted, errors) = emit_and_run::real_blog().emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    run_probe(&emitted, r#"import os, sqlite3, subprocess, sys
+
+PATH = "storage/probe.sqlite3"
+CHILD = """
+import asyncio, sys
+from app import db
+from app.schema_sql import CREATE_TABLES
+from app.v2 import dispatch
+from app.v2.models import Article
+
+db.open_production_db(sys.argv[1], CREATE_TABLES)
+if sys.argv[2] == "write":
+    made = dispatch.handle("POST", "/articles", params={"article[title]": "kept", "article[body]": "a body long enough"})
+    assert made.status in (302, 303), made.status
+    db.Db.exec("BEGIN")
+    Article.create_bang({"title": "rolled back", "body": "a body long enough"})
+    db.Db.exec("ROLLBACK")
+    db.Db.exec("BEGIN")
+    Article.create_bang({"title": "outer", "body": "a body long enough"})
+    db.Db.exec("SAVEPOINT inner_one")
+    Article.create_bang({"title": "inner", "body": "a body long enough"})
+    db.Db.exec("ROLLBACK TO SAVEPOINT inner_one")
+    db.Db.exec("RELEASE SAVEPOINT inner_one")
+    db.Db.exec("COMMIT")
+    assert not db.conn().in_transaction
+print([a.title for a in Article.all()])
+"""
+
+def child(mode):
+    out = subprocess.run([sys.executable, "-c", CHILD, PATH, mode], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise AssertionError(out.stderr)
+    return out.stdout.strip()
+
+os.makedirs("storage", exist_ok=True)
+got = [child("write"), child("read"), [r[0] for r in sqlite3.connect(PATH).execute("SELECT title FROM articles ORDER BY id")]]
+want = ["['kept', 'outer']", "['kept', 'outer']", ["kept", "outer"]]
+if got != want:
+    raise AssertionError(f"{got!r}")
+"#);
+}
+
+fn assert_page_test_passes(app: emit_and_run::Overlay) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    let test = emitted.join("tests/test_probes_controller.py");
+    let source = std::fs::read_to_string(&test).expect("test_probes_controller.py");
+    std::fs::write(&test, source.replace(".include_p(", ".__contains__(")).expect("write probe");
+    let output = Command::new("python3").args(["-m", "unittest", "tests.test_probes_controller"]).current_dir(&*emitted).output().expect("run python unittest");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && stderr.contains("Ran 1 test"), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// #1935: a local assigned in a condition is kept, tested as Ruby does and read after the `if` (`condition_assign`).
+#[test]
+#[ignore]
+fn condition_assignments_render() {
+    assert_page_test_passes(condition_assign::dynamic_app());
+}
+
+/// #1792: a `class:` Array with pieces known only at render time renders as Rails 8.1.4 does (`class_lists`).
+#[test]
+#[ignore]
+fn class_lists_render() {
+    assert_page_test_passes(class_lists::app());
 }

@@ -1899,6 +1899,8 @@ fn emit_send(recv: Option<&Expr>, method: &str, args: &[Expr]) -> String {
             ("upcase", 0) => return format!("String.upcase({r_s})"),
             ("downcase", 0) => return format!("String.downcase({r_s})"),
             ("strip", 0) => return format!("String.trim({r_s})"),
+            ("lstrip", 0) => return format!("String.trim_leading({r_s})"),
+            ("rstrip", 0) => return format!("String.trim_trailing({r_s})"),
             ("split", 1) => return format!("String.split({r_s}, {})", emit_expr(&args[0])),
             ("start_with?", 1) => {
                 return format!("String.starts_with?({r_s}, {})", emit_expr(&args[0]))

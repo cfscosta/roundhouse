@@ -610,10 +610,10 @@ fn each_body(app: &mut App, f: &mut dyn FnMut(&mut Expr)) {
                     for rule in &mut validation.rules {
                         match rule {
                             ValidationRule::InclusionCall { set } | ValidationRule::ExclusionCall { set } => f(set),
-                            ValidationRule::Comparison { checks } => checks.iter_mut().for_each(|(_, bound)| f(bound)),
+                            ValidationRule::Comparison { checks } | ValidationRule::Numericality { read_bounds: checks, .. } => checks.iter_mut().for_each(|(_, bound)| f(bound)),
                             ValidationRule::Presence | ValidationRule::Absence | ValidationRule::Confirmation { .. }
                             | ValidationRule::Acceptance { .. } | ValidationRule::Uniqueness { .. } | ValidationRule::Length { .. }
-                            | ValidationRule::Format { .. } | ValidationRule::Numericality { .. } | ValidationRule::Inclusion { .. }
+                            | ValidationRule::Format { .. } | ValidationRule::Inclusion { .. }
                             | ValidationRule::Exclusion { .. } | ValidationRule::Custom { .. } => {}
                         }
                     }

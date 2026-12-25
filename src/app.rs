@@ -433,6 +433,9 @@ pub struct App {
     /// that live on the CONTROLLER.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub view_visible_controller_methods: BTreeSet<Symbol>,
+    /// Not derived from the controllers later: a macro's or gem's declaration leaves no statement on them (#1690).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub helper_method_declarers: BTreeMap<Symbol, BTreeSet<ClassId>>,
     /// Methods of a helper object the app builds at load time from a
     /// YAML table (`WebUrlHelpers = WebUrlHelpersFactory.create(
     /// YAML.load_file(…)["paths"])`), keyed by the constant. The names
@@ -1382,6 +1385,13 @@ pub struct ImportmapPin {
 }
 
 impl App {
+    pub(crate) fn declare_helper_methods(&mut self, names: impl IntoIterator<Item = Symbol>, declarers: &[ClassId]) {
+        for name in names {
+            self.helper_method_declarers.entry(name.clone()).or_default().extend(declarers.iter().cloned());
+            self.view_visible_controller_methods.insert(name);
+        }
+    }
+
     /// Whether a Concern's `included do` gave `class` what `span` names. Its
     /// offsets are another file's, not to be compared with the class's own.
     pub fn in_included_block(&self, class: &ClassId, span: Span) -> bool {
@@ -1784,6 +1794,7 @@ impl App {
             relation_params: Default::default(),
             helper_method_index: HashMap::default(),
             view_visible_controller_methods: BTreeSet::new(),
+            helper_method_declarers: BTreeMap::new(),
             generated_helper_methods: BTreeMap::new(),
             global_id_locate_models: BTreeSet::new(),
             global_id_locate_signed_models: BTreeSet::new(),

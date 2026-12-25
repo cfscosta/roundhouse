@@ -209,8 +209,15 @@ raise article.state.inspect unless article.state == "live"
 article.save!
 article.update_from_article_params!(form({"state" => "draft"}))
 raise article.state.inspect unless article.state == "draft"
-article.update_from_article_params!(form({"state" => "1"}))
-raise article.state.inspect unless article.state == "live"
+# (a stored value's text names no label: Rails 8.1.4 raises for it as well)
+refused = begin
+  article.update_from_article_params!(form({"state" => "1"}))
+  nil
+rescue ArgumentError => e
+  e.message
+end
+raise refused.inspect unless refused == "'1' is not a valid state"
+raise article.state.inspect unless article.state == "draft"
 article.update_from_article_params!(form({"state" => ""}))
 raise article.state.inspect unless article.state.nil?
 puts "PASS enum labels retain their mapping"

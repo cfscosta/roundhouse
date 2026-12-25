@@ -904,6 +904,10 @@ pub enum ValidationRule {
         /// `in: a..b` / `a...b`: Rails' "must be in a..b" check.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         in_range: Option<InclusionRange>,
+        /// The bounds no `f64` above holds, as `Comparison`'s checks: a Symbol's method, a lambda's body, a BigDecimal
+        /// or a whole Float (`5.0`, which Rails' message prints with its `.0`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        read_bounds: Vec<(Symbol, Expr)>,
     },
     Inclusion {
         values: Vec<Literal>,

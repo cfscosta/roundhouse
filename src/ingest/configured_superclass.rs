@@ -4015,6 +4015,7 @@ pub(super) fn expand_boot_base_mixins(app: &mut App) {
     let mut taken: Vec<usize> = Vec::new();
     let mut controller_mixins: Vec<String> = Vec::new();
     let mut view_helpers: Vec<String> = Vec::new();
+    let mut helper_methods: Vec<Symbol> = Vec::new();
     for (i, stmt) in app.boot_program.iter().enumerate() {
         let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*stmt.node else { continue };
         let ExprNode::Const { path } = &*recv.node else { continue };
@@ -4044,9 +4045,10 @@ pub(super) fn expand_boot_base_mixins(app: &mut App) {
                 into.push(module.clone());
             }
         }
-        app.view_visible_controller_methods.extend(eval.helper_methods.iter().map(|n| Symbol::from(n.as_str())));
+        helper_methods.extend(eval.helper_methods.iter().map(|n| Symbol::from(n.as_str())));
         taken.push(i);
     }
+    app.declare_helper_methods(helper_methods, &[ClassId(Symbol::from(super::helper_method_scope::EVERY_CONTROLLER))]);
     let mut expanded: Vec<(String, String)> = Vec::new();
     for i in taken.into_iter().rev() {
         let stmt = app.boot_program.remove(i);
