@@ -218,11 +218,10 @@ module Rails
         ttl = opts[:expires_in]
         expires_at = ttl ? monotonic_now + ttl.to_f : opts[:expires_at]&.to_f
       end
-      # Freeze plain Strings and SafeStrings so `read_str` can hand them back
-      # without a copy while `read` still dups. Deeply immutable graphs avoid
-      # Marshal and read zero-copy; plain mutable graphs (including Data and
-      # Struct) copy directly without Marshal; records and custom classes stay
-      # on Marshal for full fidelity.
+      # Freeze plain Strings so `read_str` can hand them back without a copy
+      # while `read` still dups. Deeply immutable graphs avoid Marshal and
+      # read zero-copy; plain mutable graphs copy directly without Marshal;
+      # records and custom classes stay on Marshal for full fidelity.
       encoded = encode(value)
       k = entry_key(key, opts)
       version = entry_version(key, opts)
