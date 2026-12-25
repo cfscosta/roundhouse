@@ -9,5 +9,5 @@ load File.expand_path("schema.rb", __dir__)
 class ApplicationRecord < ActiveRecord::Base
   self.abstract_class = true
 end
-%w[owner thing calls].each { |file| load File.expand_path("#{file}.rb", __dir__) }
+%w[owner thing note calls].each { |file| load File.expand_path("#{file}.rb", __dir__) }
 File.write(File.expand_path("rails.txt", __dir__), LINES.join("\n") + "\n")

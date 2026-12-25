@@ -1420,7 +1420,7 @@ module ActiveRecord
     end
 
     def _attach_association_owner(owner, assoc_name, fk_col = nil, type_col = nil, type_val = nil)
-      @list_key = fk_col.to_s
+      @list_seeds = @scope_attributes
       @__assoc_owner = owner
       @__assoc_name = assoc_name
       @__assoc_fk = fk_col

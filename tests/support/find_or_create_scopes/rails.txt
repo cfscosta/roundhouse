@@ -19,6 +19,9 @@ either: neither,1,0,0,,true neither,1,0,0,,true of 2
 either_kept: neither_kept,1,0,0,,true neither_kept,1,0,0,,true of 2
 either_as_the_owner: neither_as_the_owner,1,0,0,,true neither_as_the_owner,1,0,0,,true of 2
 either_unowned: neither_unowned,1,0,0,,true neither_unowned,1,0,0,,true of 2
+either_coded: neither_coded,1,0,0,,true neither_coded,1,0,0,,true of 2
+either_coded token: tk
+either on a polymorphic list: Owner 1 0 false
 merged: nmerged,1,41,2,,true nmerged,1,41,2,,true of 1
 list: nlist,1,0,0,,true nlist,1,0,0,,true of 2
 one_of_list: none_of_list,1,41,0,,true none_of_list,1,41,0,,true of 1

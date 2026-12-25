@@ -1,6 +1,6 @@
 LINES = []
 def show(r) = [r.name.to_s, r.owner_id.to_s, r.views.to_s, r.status.to_s, r.code.to_s, r.persisted?.to_s].join(",")
-o = Owner.create!(name: "o")
+o = Owner.create!(name: "o", token: "tk")
 LINES << "receiverless: " + begin; show(Thing.receiverless(o, "nreceiverless")) + " " + show(Thing.receiverless(o, "nreceiverless")) + " of " + Thing.where(name: "nreceiverless").count.to_s; rescue => e; e.class.name; end
 LINES << "called_values: " + begin; show(Thing.called_values(o, "ncalled_values")) + " " + show(Thing.called_values(o, "ncalled_values")) + " of " + Thing.where(name: "ncalled_values").count.to_s; rescue => e; e.class.name; end
 LINES << "called_key: " + begin; show(Thing.called_key(o, "ncalled_key")) + " " + show(Thing.called_key(o, "ncalled_key")) + " of " + Thing.where(name: "ncalled_key").count.to_s; rescue => e; e.class.name; end
@@ -22,6 +22,10 @@ LINES << "either: " + begin; show(Thing.either(o, "neither")) + " " + show(Thing
 LINES << "either_kept: " + begin; show(Thing.either_kept(o, "neither_kept")) + " " + show(Thing.either_kept(o, "neither_kept")) + " of " + Thing.where(name: "neither_kept").count.to_s; rescue => e; e.class.name; end
 LINES << "either_as_the_owner: " + begin; show(Thing.either_as_the_owner(o, "neither_as_the_owner")) + " " + show(Thing.either_as_the_owner(o, "neither_as_the_owner")) + " of " + Thing.where(name: "neither_as_the_owner").count.to_s; rescue => e; e.class.name; end
 LINES << "either_unowned: " + begin; show(Thing.either_unowned(o, "neither_unowned")) + " " + show(Thing.either_unowned(o, "neither_unowned")) + " of " + Thing.where(name: "neither_unowned").count.to_s; rescue => e; e.class.name; end
+LINES << "either_coded: " + begin; show(Thing.either_coded(o, "neither_coded")) + " " + show(Thing.either_coded(o, "neither_coded")) + " of " + Thing.where(name: "neither_coded").count.to_s; rescue => e; e.class.name; end
+LINES << "either_coded token: #{Thing.find_by(name: "neither_coded").owner_token}"
+note = o.either_note("b")
+LINES << "either on a polymorphic list: #{note.subject_type} #{note.subject_id} #{note.views} #{o.either_note("b").id == note.id}"
 LINES << "merged: " + begin; show(Thing.merged(o, "nmerged")) + " " + show(Thing.merged(o, "nmerged")) + " of " + Thing.where(name: "nmerged").count.to_s; rescue => e; e.class.name; end
 LINES << "list: " + begin; show(Thing.list(o, "nlist")) + " " + show(Thing.list(o, "nlist")) + " of " + Thing.where(name: "nlist").count.to_s; rescue => e; e.class.name; end
 LINES << "one_of_list: " + begin; show(Thing.one_of_list(o, "none_of_list")) + " " + show(Thing.one_of_list(o, "none_of_list")) + " of " + Thing.where(name: "none_of_list").count.to_s; rescue => e; e.class.name; end

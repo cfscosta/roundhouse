@@ -613,10 +613,10 @@ fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
     let id = match (recv.ty.as_ref(), &*recv.node) {
         (_, ExprNode::Const { path }) => ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::"))),
         (Some(Ty::Relation { of }), _) => of.clone(),
-        // Not any Array of records: one that is no association's reader has no such method.
-        (Some(Ty::Array { elem }), ExprNode::Send { recv: Some(owner), method, args, block: None, .. }) if args.is_empty() => {
-            let (Ty::Class { id, .. }, Some(Ty::Class { id: owner, .. })) = (&**elem, owner.ty.as_ref()) else { return false };
-            if !models.get(owner).is_some_and(|m| m.lists.contains(method)) {
+        // Not any Array of records: one that is no association's reader, nor a scope of one, has no such method.
+        (Some(Ty::Array { elem }), _) => {
+            let Ty::Class { id, .. } = &**elem else { return false };
+            if !reads_list(recv, models) {
                 return false;
             }
             id.clone()
@@ -662,6 +662,18 @@ pub(crate) fn needs_ruby_runtime(e: &Expr, is_model: &dyn Fn(&ClassId) -> bool) 
             (Some(Ty::Array { elem }), _) => matches!(&**elem, Ty::Class { id, .. } if is_model(id)),
             _ => false,
         }
+}
+
+fn reads_list(e: &Expr, models: &ModelColumns) -> bool {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return false };
+    let listed = args.is_empty()
+        && match recv.as_ref().map(|owner| (owner.ty.as_ref(), &*owner.node)) {
+            // `self` is a model only where the reader is one of its own.
+            None | Some((_, ExprNode::SelfRef)) => models.values().any(|m| m.lists.contains(method)),
+            Some((Some(Ty::Class { id, .. }), _)) => models.get(id).is_some_and(|m| m.lists.contains(method)),
+            _ => false,
+        };
+    listed || super::scope_chain::is_relation_chain_method(method.as_str()) && recv.as_ref().is_some_and(|r| reads_list(r, models))
 }
 
 fn chain_calls(e: &Expr, name: &str) -> bool {

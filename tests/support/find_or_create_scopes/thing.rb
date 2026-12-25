@@ -25,6 +25,7 @@ class Thing < ApplicationRecord
   def self.either_kept(o, n) = Thing.where(owner_id: o.id, views: 41).or(Thing.where(owner_id: o.id, views: 42)).find_or_create_by!(name: n)
   def self.either_as_the_owner(o, n) = o.things.where(views: 1).or(o.things.where(views: 2)).find_or_create_by!(name: n)
   def self.either_unowned(o, n) = o.things.where(views: 9).or(Thing.where(name: "x")).find_or_create_by!(name: n)
+  def self.either_coded(o, n) = o.either_coded(n)
   def self.merged(o, n) = Thing.where(views: 41).merge(Thing.where(status: 2)).find_or_create_by!(owner_id: o.id, name: n)
   def self.list(o, n) = Thing.where(views: [41, 42]).find_or_create_by!(owner_id: o.id, name: n)
   def self.one_of_list(o, n) = Thing.where(views: [41]).find_or_create_by!(owner_id: o.id, name: n)

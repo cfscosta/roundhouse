@@ -9,6 +9,7 @@ pub fn app() -> Overlay {
         .write("db/schema.rb", include_str!("find_or_create_scopes/schema.rb"))
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
         .write("app/models/owner.rb", include_str!("find_or_create_scopes/owner.rb"))
+        .write("app/models/note.rb", include_str!("find_or_create_scopes/note.rb"))
         .write("app/models/thing.rb", include_str!("find_or_create_scopes/thing.rb"))
 }
 

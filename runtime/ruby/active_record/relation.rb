@@ -211,9 +211,9 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
-      # The owner's own rows of it, when they were loaded, and the column that names the owner.
+      # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
       @list_target = nil
-      @list_key = ""
+      @list_seeds = @scope_attributes
       names = @model._sti_type_names
       where!(type: names) unless names.empty?
       @inherited_scope = false
@@ -859,11 +859,11 @@ module ActiveRecord
     end
 
     # What both sides of an `or` hold: Rails seeds a record from the conditions it factors out of the two, and from the
-    # list's owner whatever they say.
+    # list itself (its owner's key and type) whatever they say.
     def common_seeds(theirs)
       kept = {}
       @scope_attributes.each do |name, value|
-        kept[name] = value if name.to_s == @list_key || (theirs.key?(name) && theirs[name] == value)
+        kept[name] = value if @list_seeds.key?(name) || (theirs.key?(name) && theirs[name] == value)
       end
       kept
     end
@@ -2318,7 +2318,6 @@ module ActiveRecord
     # that is a call (`Cart.create!.items`) runs once. A key `where` did not
     # record says nothing of the owner.
     def _null_without(key)
-      @list_key = key.to_s
       return self unless @scope_attributes.fetch(key, true).nil?
       @unsaved_owner = true
       none!
@@ -2375,6 +2374,7 @@ module ActiveRecord
     def _inversed_from(owner, name)
       @inverse_owner = owner
       @inverse_name = name
+      @list_seeds = @scope_attributes
       self
     end
 

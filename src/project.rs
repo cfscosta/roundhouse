@@ -12471,9 +12471,11 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
             );
         }
         if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
-            // Nor a model's own method of the name.
+            // Nor a model's own class method of the name.
+            && let crate::expr::ExprNode::Send { method: called, .. } = &*expr.node
             && crate::lower::needs_ruby_runtime(expr, &|id| app.models.iter().any(|m| m.name == *id && !m.body.iter().any(|item| {
-                matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if method.name.as_str().starts_with("find_or_create_by"))
+                matches!(item, crate::dialect::ModelBodyItem::Method { method, .. }
+                    if method.name == *called && method.receiver == crate::dialect::MethodReceiver::Class)
             })))
         {
             emit::diagnostics::report_unsupported(

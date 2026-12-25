@@ -20,7 +20,6 @@ fn a_strict_target_still_reports_one() {
 #[test]
 fn a_polymorphic_key_keeps_its_type() {
     let run = app()
-        .edit("db/schema.rb", "  create_table(:owners)", "  create_table(:notes) { |t| t.string :subject_type; t.integer :subject_id }\n  create_table(:owners)")
         .write(
             "app/models/note.rb",
             "class Note < ApplicationRecord\n  belongs_to :subject, polymorphic: true\n\n  def self.about(id) = Note.find_or_initialize_by(subject: Owner.find(id))\nend\n",
@@ -43,7 +42,22 @@ fn an_ordinary_class_keeps_its_own_method_on_a_strict_target() {
     let own = app()
         .write("app/models/thing.rb", "class Thing < ApplicationRecord\nend\n")
         .write("app/models/owner.rb", "class Owner < ApplicationRecord\n  def self.ask = Registry.find_or_create_by!(\"key\")\nend\n")
+        .write("app/models/note.rb", "class Note < ApplicationRecord\nend\n")
         .write("app/models/registry.rb", "class Registry\n  def self.find_or_create_by!(name) = name.upcase\nend\n");
     let (_tree, errors) = own.emit(roundhouse::project::BuildTarget::Rust);
     assert!(!errors.iter().any(|e| e.contains("find-or-create")), "{errors:#?}");
+}
+
+/// Nor does another method that starts with the name, or one on the instance, stand for it.
+#[test]
+fn a_method_of_a_longer_name_does_not_take_the_report_off() {
+    let (_tree, errors) = app()
+        .write("app/models/owner.rb", "class Owner < ApplicationRecord\nend\n")
+        .write("app/models/note.rb", "class Note < ApplicationRecord\nend\n")
+        .write(
+            "app/models/thing.rb",
+            "class Thing < ApplicationRecord\n  def self.find_or_create_by_name(name) = [Thing.find_or_create_by!(name: name)]\n  def find_or_create_by!(name) = name\nend\n",
+        )
+        .emit(roundhouse::project::BuildTarget::Rust);
+    assert!(errors.iter().any(|e| e.contains("find-or-create")), "{errors:#?}");
 }
