@@ -96,12 +96,13 @@ end
 module ApplicationCable
   class Connection < ActionCable::Connection::Base
     include Authentication::SessionLookup
+    attr_reader :handshake_params
 
     def connect
       raise "missing listener" unless request.env["roundhouse.listener"] == "unix"
       raise "missing path" unless request.path == "/cable"
       raise "missing header" unless request.headers["X-Probe"] == "present"
-      raise "missing params" unless request.params["token"] == "probe"
+      @handshake_params = request.params
       raise "missing remote_ip" unless request.remote_ip == "192.0.2.7"
       self.current_user = find_verified_user
     end
@@ -142,9 +143,17 @@ def signed_cookie(token)
   "session_token=#{jar["session_token"]}"
 end
 
-identified = Cable.identify(env_with(signed_cookie("good-token")))
+handshake = env_with(signed_cookie("good-token"))
+identified = Cable.identify(handshake)
 check("a valid session identifies the user",
       identified && identified.current_user&.name, "Jason")
+
+check("connect sees the query", identified.handshake_params, { "token" => "probe" })
+nested = handshake.merge("QUERY_STRING" => "flag&items[][id]=1&items[][id]=2")
+check("connect sees bare keys and arrays of hashes", Cable.identify(nested).handshake_params,
+      { "flag" => nil, "items" => [{ "id" => "1" }, { "id" => "2" }] })
+malformed = handshake.merge("QUERY_STRING" => "token=probe&bad=%zz")
+check("connect sees no partial query", Cable.identify(malformed).handshake_params, {})
 
 # Every refusal below is a 401 at config.ru, NOT an anonymous socket.
 check("no cookie at all is refused", Cable.identify(env_with(nil)), nil)
