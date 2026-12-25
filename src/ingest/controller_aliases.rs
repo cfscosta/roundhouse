@@ -102,6 +102,8 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
     let mut visibility = Visibility { public: from_concern.clone(), ..Visibility::default() };
     let mut promoted: HashMap<usize, Action> = HashMap::default();
     let mut times: HashMap<Symbol, usize> = HashMap::default();
+    let mut refused: Vec<(Symbol, crate::diagnostic::Diagnostic)> = Vec::new();
+    let mut undefined: HashSet<Symbol> = HashSet::default();
     for (index, item) in controller.body.iter().enumerate() {
         if visibility.run(item).is_none() {
             return;
@@ -117,6 +119,9 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
             },
             ControllerBodyItem::Unknown { expr, .. } => {
                 let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
+                if method.as_str() == "undef_method" {
+                    undefined.extend(args.iter().filter_map(name_of));
+                }
                 if method.as_str() != "alias_method" {
                     continue;
                 }
@@ -132,14 +137,15 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
                 methods.insert(to.clone(), copy.clone());
                 if routed.contains(&to) && !defined.contains(&to) {
                     if super::app::calls_super(&copy.body) {
-                        if visibility.is_public(&to) {
-                            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                        refused.push((
+                            to.clone(),
+                            crate::diagnostic::Diagnostic::unsupported(
                                 expr.span,
                                 None,
                                 "alias",
                                 format!("the action `{}` is an alias of `{}`, whose `super` Ruby looks up as `{}`, which the copy cannot", to.as_str(), from.as_str(), from.as_str()),
-                            ));
-                        }
+                            ),
+                        ));
                         continue;
                     }
                     promoted.insert(index, copy);
@@ -149,7 +155,9 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
         }
     }
     // Not decided at the alias: a later `private :saved` or second alias of the name has the last word.
-    promoted.retain(|_, action| visibility.is_public(&action.name) && times.get(&action.name) == Some(&1));
+    let stays = |name: &Symbol| visibility.is_public(name) && !undefined.contains(name);
+    refused.into_iter().filter(|(name, _)| stays(name)).for_each(|(_, d)| super::prism::push(d));
+    promoted.retain(|_, action| stays(&action.name) && times.get(&action.name) == Some(&1));
     if promoted.is_empty() {
         return;
     }

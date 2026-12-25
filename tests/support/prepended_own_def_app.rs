@@ -11,6 +11,7 @@ const ROUTES: &str = r#"  root "articles#index"
   get "deep/show", to: "shop/deep#show"
   get "readers/show", to: "readers#show"
   get "kids/show", to: "kids#show"
+  get "blocks/show", to: "blocks#show"
 "#;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -39,6 +40,11 @@ pub fn app() -> emit_and_run::Overlay {
             "app/controllers/shop/deep_controller.rb",
             "module Shop\n  class DeepController < ApplicationController\n    prepend PrependDeep\n\n    def show\n      render plain: label(\"1\", k: \"2\", z: \"3\")\n    end\n\n    private\n\n    def label(x = \"d\", k: \"q\", **o) = \"#{x}#{k}#{o[:z]}\"\n  end\nend\n",
         )
+        .write("app/controllers/concerns/prepend_block.rb", "module PrependBlock\n  def label = super { \"block\" }\n  def long_label = \"long(\" + super + \")\"\nend\n")
+        .write(
+            "app/controllers/blocks_controller.rb",
+            "class BlocksController < ApplicationController\n  prepend PrependBlock\n\n  def show\n    render plain: label + long_label\n  end\n\n  private\n\n  def label = \"own \" + yield\n  def long_label = \"own\"\nend\n",
+        )
         .write(
             "app/controllers/readers_controller.rb",
             "class ReadersController < ApplicationController\n  prepend PrependPlain\n  attr_accessor :label\n\n  def show\n    self.label = \"set\"\n    render plain: label\n  end\nend\n",
@@ -50,7 +56,8 @@ pub fn app() -> emit_and_run::Overlay {
 class WidgetsControllerTest < ActionDispatch::IntegrationTest
   test "a prepended method wins" do
     { "/widgets/show" => "prepended|own", "/stacks/show" => "b(a(own))", "/acts/show" => "mod,own",
-      "/deep/show" => "d12(123)", "/readers/show" => "prepended", "/kids/show" => "kid(b(a(own)))" }.each do |path, body|
+      "/deep/show" => "d12(123)", "/readers/show" => "prepended", "/kids/show" => "kid(b(a(own)))",
+      "/blocks/show" => "own blocklong(own)" }.each do |path, body|
       get path
       assert_response :success
       assert_equal body, response.body.delete("\n")

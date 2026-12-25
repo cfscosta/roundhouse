@@ -383,7 +383,8 @@ fn out_of_reach(app: &App) -> Vec<Diagnostic> {
     let names: HashSet<&Symbol> = app
         .helper_method_declarers
         .keys()
-        .filter(|name| !ELSEWHERE.contains(&name.as_str()))
+        // Not Action View's own names: a template the controller's does not reach has those still.
+        .filter(|name| !ELSEWHERE.contains(&name.as_str()) && !crate::analyze::VIEW_HELPERS.contains(&name.as_str()))
         .filter(|name| app.helper_method_index.get(*name).is_none_or(|owner| app.controllers.iter().any(|c| c.name == *owner)))
         .filter(|name| !app.library_classes.iter().any(|lc| app.helper_modules.contains(&lc.name) && lc.methods.iter().any(|m| m.name == **name)))
         .collect();

@@ -70,6 +70,14 @@ const LINES: &[(&str, &str)] = &[
         r#"<%= true ? time_tag(Tracker.time(2026), Tracker.note("a"), class: Tracker.note("b")) : "" %>"#,
         r#"<time datetime="2026-01-02T00:00:00Z" class="b">a</time>|time,a,b"#,
     ),
+    (
+        r#"<%= true ? tag.p(Tracker.note("a"), **{ class: u(Tracker.note("b c")) }) : "" %>"#,
+        r#"<p class="b%20c">a</p>|a,b c"#,
+    ),
+    (
+        r#"<%= true ? tag.p(Tracker.note("a"), class: ["base", ["nested"]], id: Tracker.note("b")) : "" %>"#,
+        r#"<p class="base nested" id="b">a</p>|a,b"#,
+    ),
     ("<%= noted_tag %>", r#"<p class="b">a</p>|a,b"#),
     ("<%= noted_content_tag %>", r#"<p class="b">a</p>|a,b"#),
     ("<%= noted_nested %>", r#"<div class="c"><span class="b">a</span></div>|a,b,c"#),

@@ -66,5 +66,7 @@ w.save!
 check("a writer's super, saved", [Widget.find(w.id).level, Widget.find(w.id).tone, Widget.where(level: 1, tone: "soft").count], ["high", "soft", 1])
 w.update_columns(status: "1")
 check("update_columns casts as the column", Widget.find(w.id).status, "archived")
+w.update_column(:status, "0")
+check("update_column too", Widget.find(w.id).status, "draft")
 puts "enum input passed"
 "##;

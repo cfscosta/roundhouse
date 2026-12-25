@@ -113,12 +113,18 @@ fn whole(value: &Expr) -> Option<Expr> {
             Some(assemble(parts))
         }
         ExprNode::If { cond, then_branch, else_branch } => {
-            let arm = |e: &Expr| if needs_rewrite(e) { whole(e) } else { Some(e.clone()) };
-            Some(typed(
+            // Not only an arm that needs it: the other one, a literal Array, would be a list beside this one's text.
+            let arm = |e: &Expr| if needs_rewrite(e) || matches!(&*e.node, ExprNode::Array { .. }) { whole(e) } else { Some(e.clone()) };
+            let (then_branch, else_branch) = (arm(then_branch)?, arm(else_branch)?);
+            let is_text = |e: &Expr| e.ty == Some(Ty::Str) || matches!(&*e.node, ExprNode::StringInterp { .. } | ExprNode::Lit { value: Literal::Str { .. } });
+            let text = is_text(&then_branch) && is_text(&else_branch);
+            let chosen = typed(
                 value.span,
-                ExprNode::If { cond: cond.clone(), then_branch: arm(then_branch)?, else_branch: arm(else_branch)? },
+                ExprNode::If { cond: cond.clone(), then_branch, else_branch },
                 value.ty.clone().filter(|t| !holds_array(t)).unwrap_or(Ty::Str),
-            ))
+            );
+            // Not the bare conditional: Go has none that is an expression, but in an interpolation's part.
+            Some(if text { typed(value.span, ExprNode::StringInterp { parts: vec![InterpPart::Expr { expr: chosen }] }, Ty::Str) } else { chosen })
         }
         // Not a nilable Array: Rails writes no attribute for nil, and `""` for an empty one.
         _ if matches!(value.ty, Some(Ty::Array { .. })) => Some(assemble(vec![InterpPart::Expr { expr: joined(value)? }])),

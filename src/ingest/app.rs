@@ -7744,7 +7744,7 @@ fn bind_super(winner: &mut crate::dialect::Action, name: &Symbol, defined: &mut 
 }
 
 fn names_level_of(candidate: &Symbol, name: &Symbol) -> bool {
-    candidate == name || candidate.as_str().strip_prefix("__super").is_some_and(|rest| rest.ends_with(&format!("_{}", name.as_str())))
+    candidate == name || candidate.as_str().strip_prefix("__super").is_some_and(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix('_') == Some(name.as_str()))
 }
 
 /// Whether a controller's body item is a `prepend` statement.
@@ -9393,10 +9393,11 @@ fn redirect_class_super(
 /// Each `super` of a spliced method, as the call to the shadowed definition kept under `target`; a bare one passes
 /// the method's own arguments, as Ruby's does.
 fn redirect_super(e: &mut crate::expr::Expr, target: &crate::ident::Symbol, forwarded: &[crate::expr::Expr], block: Option<&crate::expr::Expr>) {
-    if let crate::expr::ExprNode::Super { args, .. } = &*e.node {
+    if let crate::expr::ExprNode::Super { args, block: written } = &*e.node {
         let args = args.clone().unwrap_or_else(|| forwarded.to_vec());
-        // The method's own block, which `super` hands on as Ruby's does.
-        *e.node = crate::expr::ExprNode::Send { recv: None, method: target.clone(), args, block: block.cloned(), parenthesized: true };
+        // The method's own block, which a `super` that writes none hands on as Ruby's does.
+        let block = written.clone().or_else(|| block.cloned());
+        *e.node = crate::expr::ExprNode::Send { recv: None, method: target.clone(), args, block, parenthesized: true };
         return;
     }
     e.node.for_each_child_mut(&mut |c| redirect_super(c, target, forwarded, block));

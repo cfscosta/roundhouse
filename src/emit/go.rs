@@ -978,7 +978,9 @@ fn emit_routes_table_file(app: &App) -> EmittedFile {
             String::new()
         } else {
             let format = r.format.as_ref().map_or("", |f| f.as_str());
-            format!(", {format:?}, {:?}, {seg_constraints:?}", r.int_params.join(" "))
+            // Not `{:?}`: Rust writes a constraint's non-ASCII character as `\u{...}`, which Go does not read.
+            let [format, ints, segments] = [format, &r.int_params.join(" "), &seg_constraints].map(expr::go_str_literal);
+            format!(", {format}, {ints}, {segments}")
         };
         s.push_str(&format!(
             "\tNewActionDispatchRouterRoute({verb:?}, {path:?}, {ctrl:?}, {action:?}{constraints}),\n",

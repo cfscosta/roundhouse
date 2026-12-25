@@ -267,9 +267,20 @@ pub(crate) fn content_first_call(name: &str, ahead: Option<Expr>, content: Expr,
     };
     let mut sym = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } });
     sym.ty = Some(crate::ty::Ty::Sym);
+    // Not left to the runtime: it joins one level of a `class:` Array.
+    let attrs: Vec<(Expr, Expr)> = attrs
+        .into_iter()
+        .map(|(k, v)| {
+            let class = matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "class");
+            let v = if class { super::view_to_library::simplify_class_array(&v) } else { v };
+            (k, v)
+        })
+        .collect();
     let opts = match <[(Expr, Expr); 1]>::try_from(attrs) {
-        Ok([(k, _)]) if matches!(&*k.node, ExprNode::KeywordSplat { .. }) => {
-            let ExprNode::KeywordSplat { mut value } = *k.node else { unreachable!() };
+        Ok([(k, rewritten)]) if matches!(&*k.node, ExprNode::KeywordSplat { .. }) => {
+            let ExprNode::KeywordSplat { value: written } = *k.node else { unreachable!() };
+            // Not the splat as written: the view's helpers in it are qualified in the entry's value.
+            let mut value = if matches!(&*rewritten.node, ExprNode::Lit { value: Literal::Nil }) { written } else { rewritten };
             value.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
             value
         }

@@ -18,6 +18,8 @@ pub const VIEW: &str = concat!(
     "<%= form_with(model: @article, url: \"/x\", class: [\"f\", @x]) do |f| %><%= f.text_field :title, class: [\"i\", @x] %><% end %>\n",
     "CC:<%= content_tag :div, \"b\", class: [\"btn\", @n] %>\n",
     "CD:<%= tag.div \"b\", class: [\"btn\", @x] %>\n",
+    "CE:<%= content_tag :div, \"b\", class: (@on ? [\"btn\", @x] : [\"off\"]) %>\n",
+    "CF:<%= content_tag :div, \"b\", class: (@off ? [\"btn\", @x] : [\"off\"]) %>\n",
 );
 
 pub const RENDERS: &[&str] = &[
@@ -37,6 +39,8 @@ pub const RENDERS: &[&str] = &[
     "<input class=\"i a\" type=\"text\"",
     "CC:<div class=\"btn 3\">b</div>",
     "CD:<div class=\"btn a\">b</div>",
+    "CE:<div class=\"btn a\">b</div>",
+    "CF:<div class=\"off\">b</div>",
 ];
 
 pub fn app() -> Overlay {

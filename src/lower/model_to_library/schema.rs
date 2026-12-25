@@ -5380,12 +5380,17 @@ fn enum_input_cast(model: &Model, col: &Column, value: Expr) -> Option<Expr> {
         ty.clone(),
     );
     let Some(label) = enum_nil_label(model, col) else { return Some(call) };
+    let number = value.clone();
     let text = with_ty(
         Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(value), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false }),
         Ty::Str,
     );
     let is_label = bool_send(text, "==", lit_str(label));
-    Some(with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_label, then_branch: with_ty(nil_lit(), Ty::Nil), else_branch: call }), ty))
+    // Not an Integer spelled like the label: it names a stored value.
+    let integer = Expr::new(Span::synthetic(), ExprNode::Const { path: vec![Symbol::from("Integer")] });
+    let is_integer = bool_send(number, "is_a?", integer);
+    let labelled = Expr::new(Span::synthetic(), ExprNode::If { cond: is_label, then_branch: with_ty(nil_lit(), Ty::Nil), else_branch: call.clone() });
+    Some(with_ty(Expr::new(Span::synthetic(), ExprNode::If { cond: is_integer, then_branch: call, else_branch: with_ty(labelled, ty.clone()) }), ty))
 }
 
 /// The stored value of a normalized enum write, and the local binding it

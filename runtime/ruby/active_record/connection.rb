@@ -1923,7 +1923,7 @@ module ActiveRecord
       _enlist_direct_write
       key = name.to_s
       _note_lock unless self.class._lock_column == ""
-      self[key.to_sym] = value
+      self[key.to_sym] = _direct_write_value(key, value)
       @__write_only = [key]
       begin
         _adapter_update
@@ -1978,6 +1978,13 @@ module ActiveRecord
       increment!(attribute, -by, touch: touch)
     end
 
+    # Not the writer's cast: Rails serializes the value here without checking it, so `"1"` is 1 and an unknown label NULL.
+    def _direct_write_value(name, value)
+      return value unless self.class.schema_enum_columns.include?(name.to_sym)
+      stored = self.class._enum_where_value(name, value)
+      stored.is_a?(String) ? value : stored
+    end
+
     # `record.update_columns(a: 1, b: 2)` — several attributes at once,
     # the same way: no validations, no callbacks, no timestamps unless
     # Rails 8's `touch:` option is passed (`touch: true`, `touch: :col`,
@@ -2003,12 +2010,7 @@ module ActiveRecord
           next
         end
         column = canonical.to_sym
-        # Not the writer's cast: Rails serializes the value here without checking it, so `"1"` is 1 and an unknown label NULL.
-        if self.class.schema_enum_columns.include?(column)
-          stored = self.class._enum_where_value(canonical, value)
-          value = stored unless stored.is_a?(String)
-        end
-        self[column] = value
+        self[column] = _direct_write_value(canonical, value)
         names.push(canonical)
       end
       if has_touch && touch_opt

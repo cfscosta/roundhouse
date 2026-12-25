@@ -88,7 +88,8 @@ fn inherited_method<'a>(app: &'a App, model: &Model, name: &Symbol) -> Option<&'
             ModelBodyItem::Method { method, .. } if method.name == *name && method.receiver == MethodReceiver::Instance => Some(method),
             _ => None,
         });
-        own.or_else(|| included(ancestor).iter().rev().find_map(|module| module_method(app, module, name, 0)))
+        let mixed = |how: &str| mixed_in(ancestor, how).iter().rev().find_map(|module| module_method(app, module, name, 0));
+        mixed("prepend").or(own).or_else(|| mixed("include"))
     })
 }
 
@@ -105,13 +106,13 @@ fn ancestors<'a>(app: &'a App, model: &Model) -> Vec<&'a Model> {
     out
 }
 
-fn included(model: &Model) -> Vec<String> {
+fn mixed_in(model: &Model, how: &str) -> Vec<String> {
     model
         .body
         .iter()
         .filter_map(|item| match item {
             ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
-                ExprNode::Send { recv: None, method, args, .. } if matches!(method.as_str(), "include" | "prepend") => Some(args),
+                ExprNode::Send { recv: None, method, args, .. } if method.as_str() == how => Some(args),
                 _ => None,
             },
             _ => None,

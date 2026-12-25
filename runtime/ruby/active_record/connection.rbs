@@ -211,6 +211,7 @@ module ActiveRecord
     def _run_update_callbacks: () ?{ () -> untyped } -> untyped
     def _run_destroy_callbacks: () ?{ () -> untyped } -> untyped
     def _run_validation_callbacks: () ?{ () -> untyped } -> untyped
+    def _direct_write_value: (String name, untyped value) -> untyped
     def update_columns: (Hash[Symbol | String, untyped] attributes) -> bool
     def mark_for_destruction: () -> bool
     def marked_for_destruction?: () -> bool
