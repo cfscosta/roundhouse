@@ -102,17 +102,23 @@ module ActiveSupport
     while i < n
       c = s[i].to_s
       prev = i > 0 ? s[i - 1].to_s : ""
-      inside = word_char?(prev) || (i > 1 && "'’`()".include?(prev) && word_char?(s[i - 2].to_s))
+      inside = word_char?(prev) || (i > 1 && "'’`()".include?(prev) && ascii_word_char?(s[i - 2].to_s))
       out << (inside || !word_char?(c) ? c : c.upcase)
       i = i + 1
     end
     out
   end
 
-  # Past ASCII, by block: Latin-1's signs and U+2000 to U+303F are punctuation and symbols, the rest nearly all letters.
+  # Ruby's `\w` inside a lookbehind, which is not the one outside it.
+  def self.ascii_word_char?(c)
+    (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_"
+  end
+
+  # Past ASCII, a letter with a case, or one in the blocks of scripts that have none. Not up to U+FFFF: where a String
+  # is UTF-16, half an emoji sorts before it.
   def self.word_char?(c)
-    return true if (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_"
-    c > "\u00bf" && !(c >= "\u2000" && c <= "\u303f")
+    return ascii_word_char?(c) if c <= "\u007f"
+    c.upcase != c.downcase || (c >= "\u0300" && c < "\u2000") || (c >= "\u3040" && c <= "\ud7a3")
   end
 
   # The String methods over the Inflector bodies below. A nil receiver

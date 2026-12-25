@@ -936,7 +936,7 @@ where
             if entry.rb_path == "runtime/ruby/active_support_inflections.rb" && !I18N_CATALOG_OUT.iter().any(|ext| entry.out_path.ends_with(ext)) {
                 classes.retain(|c| c.name.0.as_str() == "ActiveSupport");
                 for class in classes.iter_mut() {
-                    class.methods.retain(|m| matches!(m.name.as_str(), "underscore" | "humanize" | "titleize" | "titleize_words" | "word_char?"));
+                    class.methods.retain(|m| matches!(m.name.as_str(), "underscore" | "humanize" | "titleize" | "titleize_words" | "ascii_word_char?" | "word_char?"));
                 }
             }
             if entry.rb_path == "runtime/ruby/i18n_locale.rb" && !I18N_CATALOG_OUT.iter().any(|ext| entry.out_path.ends_with(ext)) {

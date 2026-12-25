@@ -383,7 +383,8 @@ fn rewrite_with_keywords(expr: &mut Expr) -> bool {
         _ => return false,
     };
     let [given] = args.as_slice() else { return false };
-    let ExprNode::Hash { entries, .. } = &*given.node else { return false };
+    // Not a Hash in braces, which these methods refuse.
+    let ExprNode::Hash { entries, kwargs: true } = &*given.node else { return false };
     // Two that are not literals: given in another order, they would be read in the runtime's.
     let reordered = entries.len() > 1 && !entries.iter().all(|(_, v)| matches!(&*v.node, ExprNode::Lit { .. }));
     if !ReceiverShape::String.matches(receiver.ty.as_ref()) || entries.is_empty() || reordered {
