@@ -285,7 +285,8 @@ class Time
   def self.zone
     data = ActiveSupport.current_zone
     return nil if data.nil?
-    name = data.equal?(ActiveSupport::DEFAULT_ZONE[0]) ? Rails.application.config_time_zone : data.name
+    label = Thread.current[:rh_time_zone_label]
+    name = data.equal?(ActiveSupport::DEFAULT_ZONE[0]) ? Rails.application.config_time_zone : (label.nil? ? data.name : label.to_s)
     ActiveSupport::TimeZone.new(name, data)
   end
 end

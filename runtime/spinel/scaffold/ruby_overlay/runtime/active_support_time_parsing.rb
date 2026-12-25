@@ -365,7 +365,8 @@ class Time
       elsif data.equal?(ActiveSupport::DEFAULT_ZONE[0])
         Rails.application.config_time_zone
       else
-        data.name
+        # As `use_zone` was given it.
+        Thread.current[:rh_time_zone_label] || data.name
       end
       ActiveSupport::TimeZone.new(name, data)
     end

@@ -297,6 +297,7 @@ module ActiveSupport
   def self.use_zone: (String? zone) { () -> untyped } -> untyped
   def self.present: (Time t) -> Time
   def self.present_in_zone: (Time t, TimeZoneData zone) -> Time
+  def self.zone_of: (Time t) -> TimeZoneData?
   def self.zone_abbreviation: (Time t) -> String
   def self.dst?: (Time t) -> bool
   def self.strftime_named: (Time t, String format) -> String

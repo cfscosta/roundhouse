@@ -161,7 +161,7 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
         Some(Ty::Class { id, .. }) => id.0.as_str() == "Time",
         ty => *ty == Some(Ty::Time),
     };
-    if is_time && !super::time_current::is_plain_time_receiver(r) {
+    if is_time && !is_root_time_const(r) && !super::time_current::is_plain_time_receiver(r) {
         let named = match (method.as_str(), args.as_slice()) {
             ("zone", []) => Some(("zone_abbreviation", Ty::Str)),
             ("dst?" | "isdst", []) => Some(("dst?", Ty::Bool)),

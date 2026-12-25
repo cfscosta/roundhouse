@@ -2516,11 +2516,14 @@ module ActiveSupport
 
   def self.use_zone(zone)
     previous = Thread.current[:rh_time_zone]
+    previous_label = Thread.current[:rh_time_zone_label]
     Thread.current[:rh_time_zone] = zone.nil? ? nil : find_zone!(zone)
+    Thread.current[:rh_time_zone_label] = zone.nil? ? nil : zone.to_s
     begin
       yield
     ensure
       Thread.current[:rh_time_zone] = previous
+      Thread.current[:rh_time_zone_label] = previous_label
     end
   end
 
@@ -2534,16 +2537,21 @@ module ActiveSupport
     t.getlocal(zone.offset_at(t.to_i))
   end
 
+  def self.zone_of(t)
+    current_zone
+  end
+
   # A presented time carries only its offset, so its clock's name is asked of the current zone, where the two agree.
   def self.zone_abbreviation(t)
-    zone = current_zone
+    zone = zone_of(t)
     return t.zone.to_s if zone.nil? || t.zone == "UTC" || zone.offset_at(t.to_i) != t.utc_offset
     zone.abbreviation_at(t.to_i)
   end
 
   def self.dst?(t)
-    zone = current_zone
-    !zone.nil? && zone.offset_at(t.to_i) == t.utc_offset && zone.dst_at?(t.to_i)
+    zone = zone_of(t)
+    return t.dst? if zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
+    zone.dst_at?(t.to_i)
   end
 
   # `strftime`, for a format with a `%Z` in it.
