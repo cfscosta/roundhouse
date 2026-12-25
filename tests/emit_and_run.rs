@@ -24798,6 +24798,8 @@ mod view_constant_duration;
 mod bang_statement;
 #[path = "emit_and_run/redirect_to_options_hash.rs"]
 mod redirect_to_options_hash;
+#[path = "emit_and_run/eager_load_sql_text.rs"]
+mod eager_load_sql_text;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 

@@ -1869,7 +1869,9 @@ module ActiveRecord
   # `IN (...)` batch per `(model, association)` and shares `bt_group` batches
   # across Hash branches with identical owners.
   module PreloaderBatch
-    def self.run(root_model, root_records, root_specs)
+    # `query` is the relation the root records come from, which an eager
+    # load among their specs asks for its rows.
+    def self.run(root_model, root_records, root_specs, query = nil)
       return nil if root_records.nil? || root_records.empty? || root_specs.nil? || root_specs.empty?
       frontier = [[root_model, root_records, root_specs]]
       until frontier.empty?
@@ -1904,7 +1906,7 @@ module ActiveRecord
           end
           if targets.nil?
             entries.each do |entry|
-              model.preload_associations(entry[1], entry[2]) if model.respond_to?(:preload_associations)
+              model.preload_associations(entry[1], entry[2], query) if model.respond_to?(:preload_associations)
             end
             next
           end
@@ -1925,7 +1927,7 @@ module ActiveRecord
           # Apply eager filters before ordinary batches so filtered caches are
           # retained and reused when collecting nested targets below.
           eager_calls.each do |call|
-            model._eager_dispatch(call[2], call[0], call[1]) if model.respond_to?(:_eager_dispatch)
+            model._eager_dispatch(call[2], call[0], call[1], query) if !query.nil? && model.respond_to?(:_eager_dispatch)
           end
 
           # Execute multi-association belongs_to groups sharing identical owners in one SQL query.
@@ -1985,6 +1987,7 @@ module ActiveRecord
           end
         end
         frontier = next_frontier
+        query = nil
       end
       nil
     end
@@ -3326,7 +3329,7 @@ module ActiveRecord
         end
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0
-        @model.preload_associations(records, @includes.dup)
+        @model.preload_associations(records, @includes.dup, self)
       end
       records.each { |record| record.readonly! } if @readonly
       owner = @inverse_owner

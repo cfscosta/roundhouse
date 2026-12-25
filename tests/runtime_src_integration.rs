@@ -1624,7 +1624,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1386 with `nested_attr_text`, its caller and `escaped_or_nil` (+6, view_helpers.rb): what a template shows is of any class.
     // MEASURED 1402 merging that with `compact_blank` and `pluck_param` on a request parameter (active_support_ext.rb): it
     // is an Array or a Hash of whatever the request held, as `pluck`'s list beside them is.
-    const CEILING: usize = 1402;
+    // MEASURED 1404 with the rows of an eager load asked of the relation that joins them (`Relation#eager_rows_loaded?`, +2 in
+    // active_record/relation.rb): the mark a row carries is connection.rb's, whose signatures relation.rb is typed without here.
+    const CEILING: usize = 1404;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

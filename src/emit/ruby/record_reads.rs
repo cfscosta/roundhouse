@@ -1553,14 +1553,14 @@ fn install_cruby_preload_tree(lc: &mut LibraryClass) {
         m.receiver == MethodReceiver::Class
             && m.name.as_str() == "preload_associations"
             && m.name_span.is_synthetic()
-            && m.params.len() == 2
+            && m.params.len() == 3
     }) else {
         return;
     };
 
     let owner_const = format!("::{}", lc.name.0.as_str());
     let guard_src = format!(
-        "def self._g(records, specs)\n  return nil if records.length == 0\n  return ActiveRecord::PreloaderBatch.run(self, records, specs) if equal?({owner_const}) && specs.any? {{ |s| s.is_a?(Hash) || s.is_a?(Array) }}\nend\n"
+        "def self._g(records, specs, query)\n  return nil if records.length == 0\n  return ActiveRecord::PreloaderBatch.run(self, records, specs, query) if equal?({owner_const}) && specs.any? {{ |s| s.is_a?(Hash) || s.is_a?(Array) }}\nend\n"
     );
     let mut parsed_guard = crate::runtime_src::parse_methods(&guard_src)
         .expect("record_reads: preload_associations tree guard parses");
