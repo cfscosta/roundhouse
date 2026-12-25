@@ -2212,3 +2212,54 @@ fn respan(e: &mut Expr, span: crate::span::Span) {
     }
     e.node.for_each_child_mut(&mut |c| respan(c, span));
 }
+
+/// The class every record aasm is handed is an instance of: the one class that includes `AASM`, or the nearest class
+/// all of them descend from. None where a module includes it, whose own includers are not all read here, or where
+/// they share no class of the program.
+fn aasm_record_class(app: &App) -> Option<String> {
+    let named = |id: &crate::ident::ClassId| id.0.as_str().trim_start_matches("::") == "AASM";
+    let models = app.models.iter().filter(|m| crate::analyze::model_includes(m).iter().any(named)).map(|m| m.name.0.as_str());
+    let mut includers: Vec<&str> = models.collect();
+    for lc in app.library_classes.iter().filter(|lc| lc.includes.iter().any(named)) {
+        if lc.is_module {
+            return None;
+        }
+        includers.push(lc.name.0.as_str());
+    }
+    let parents = app.class_parents();
+    let lineage = |class: &str| {
+        let mut out = vec![class.to_string()];
+        while let Some(Some(parent)) = parents.get(out[out.len() - 1].as_str()) {
+            if out.iter().any(|seen| seen == parent) {
+                break;
+            }
+            out.push(parent.to_string());
+        }
+        out
+    };
+    let (first, rest) = includers.split_first()?;
+    let rest: Vec<Vec<String>> = rest.iter().map(|class| lineage(class)).collect();
+    lineage(first).into_iter().find(|class| parents.contains_key(class.as_str()) && rest.iter().all(|line| line.contains(class)))
+}
+
+/// What aasm's `owner` holds that no call site types, as (method, parameter, type), the parameter `None` for what a
+/// reader answers and the method `*` for every one but `==`, which is given another of its own. aasm hands the record
+/// its machine belongs to from method to method (`event.fire(self)`, `Invoker.new(code, record, args)`) and sends it,
+/// and its configuration, names only the run knows: with the receiver unknown too, each such send may reach any class.
+pub(crate) fn aasm_held_types(app: &App, owner: &str) -> Vec<(&'static str, Option<&'static str>, crate::ty::Ty)> {
+    let Some(aasm) = owner.strip_prefix("AASM::") else { return Vec::new() };
+    let class = |name: &str| crate::ty::Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from(name)), args: vec![].into() };
+    let record: &[(&str, Option<&str>)] = match aasm {
+        "InstanceBase" => &[("initialize", Some("instance"))],
+        "Core::Event" | "Core::Transition" | "Core::State" => &[("*", Some("obj")), ("*", Some("record"))],
+        "Core::Invoker" | "Core::Invokers::BaseInvoker" => &[("initialize", Some("record")), ("record", None)],
+        "Base" => {
+            let machine = class("AASM::StateMachine");
+            return vec![("initialize", Some("state_machine"), machine.clone()), ("state_machine", None, machine)];
+        }
+        "StateMachine" => return vec![("config=", Some("value"), class("AASM::Configuration"))],
+        _ => return Vec::new(),
+    };
+    let Some(shared) = aasm_record_class(app) else { return Vec::new() };
+    record.iter().map(|(method, param)| (*method, *param, class(&shared))).collect()
+}
