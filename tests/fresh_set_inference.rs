@@ -404,14 +404,38 @@ fn competing_definitions_do_not_prove_a_factory() {
     use roundhouse::{ClassId, Symbol, dialect::MethodReceiver};
     let app = ingest_app_from_tree(
         [
-            ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"articles\" do |t|\n    t.string \"title\"\n  end\nend\n"),
+            ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"features\" do |t|\n    t.string \"title\"\n  end\nend\n"),
             ("app/models/article.rb", r#"
 class Article < ApplicationRecord
+  self.abstract_class = true
+  def changed = Set.new([1])
+  MUTABLE = [:other]
+  MUTABLE << :changed
+  attr_reader(*MUTABLE)
   def original = Set.new([1])
   def aliased = Set.new([1])
   alias_method :aliased, :original
   def stored = Set.new([1])
   attr_reader :stored
+  NAMES = [:numbers]
+  def numbers = Set.new([1])
+  attr_reader(*NAMES)
+  attr_reader :letters
+  def letters = Set.new(["a"])
+  def explicit = Set.new([1])
+  self.attr_reader :explicit
+  def codes = Set.new([2])
+  attr_writer :codes
+  def labels = Set.new(["b"])
+  def tags = Set.new(["c"])
+end
+"#),
+            ("app/models/feature.rb", r#"
+class Feature < Article
+  FIELDS = %w[labels].freeze
+  attr_accessor(*FIELDS)
+  def other_tags = @tags
+  alias tags other_tags
 end
 "#),
             ("app/services/values.rb", r#"
@@ -433,9 +457,16 @@ end
             .fresh_set_factories
             .contains_key(&(MethodReceiver::Instance, Symbol::from(name)))
     };
+    assert!(!known("Article", "changed"));
+    assert!(!known("Article", "explicit"));
     assert!(known("Article", "original"));
     assert!(!known("Article", "aliased"));
     assert!(!known("Article", "stored"));
+    assert!(!known("Article", "numbers"));
+    assert!(known("Article", "letters"));
+    assert!(known("Article", "codes"));
+    assert!(!known("Article", "labels"));
+    assert!(!known("Article", "tags"));
     assert!(!known("Values", "first"));
     assert!(!known("Values", "last"));
 }

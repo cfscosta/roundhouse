@@ -1547,21 +1547,21 @@ impl Analyzer {
                 classes.entry(id.clone()).or_default().constructor_calls_super = expr_calls_super(&method.body);
             }
         }
-        // A model alias or generated reader can replace a factory
-        // without contributing a second MethodDef.
-        for model in &app.models {
-            let Some(info) = classes.get_mut(&model.name) else { continue };
-            if info.fresh_set_factories.is_empty() { continue; }
-            let mut readers = HashMap::default();
-            register_attr_accessors(&model.body, &mut readers);
-            for item in &model.body {
-                if let ModelBodyItem::Alias { new, .. } = item {
-                    readers.insert(new.clone(), Ty::Untyped);
+        // A generated reader or alias can replace a factory without a
+        // MethodDef, including when a parent calls it on a subclass.
+        if classes.values().any(|info| !info.fresh_set_factories.is_empty()) {
+            for model in &app.models {
+                let mut owner = &model.name;
+                let mut seen = HashSet::default();
+                while seen.insert(owner) {
+                    let Some(info) = classes.get_mut(owner) else { break };
+                    info.fresh_set_factories.retain(|(side, name), _| {
+                        *side == MethodReceiver::Class || !model_shadows_set_factory(model, name)
+                    });
+                    let Some(parent) = model_parents.get(owner).copied().flatten() else { break };
+                    owner = parent;
                 }
             }
-            info.fresh_set_factories.retain(|(side, name), _| {
-                *side == crate::dialect::MethodReceiver::Class || !readers.contains_key(name)
-            });
         }
         use crate::dialect::ControllerBodyItem;
         // Visibility is positional: a bare `private` makes what follows
@@ -13749,6 +13749,54 @@ fn register_plain_text_attr(
         methods.entry(Symbol::from(format!("{a}?"))).or_insert(Ty::Bool);
         methods.entry(Symbol::from(format!("{a}="))).or_insert(Ty::Untyped);
     }
+}
+
+// Only declarations in the same body have a known order. A later def
+// wins over a reader, but cannot restore a proof lost to competing defs.
+fn model_shadows_set_factory(model: &Model, name: &Symbol) -> bool {
+    use crate::lower::model_to_library::markers::accessor_names;
+    for (index, item) in model.body.iter().enumerate().rev() {
+        match item {
+            ModelBodyItem::Method { method, .. }
+                if method.receiver == MethodReceiver::Instance && method.name == *name => return false,
+            ModelBodyItem::Alias { new, .. } if new == name => return true,
+            ModelBodyItem::Unknown { expr, .. } => {
+                let ExprNode::Send { recv, method, args, .. } = &*expr.node else { continue };
+                if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef))
+                    || !matches!(method.as_str(), "attr_reader" | "attr_accessor")
+                {
+                    continue;
+                }
+                for arg in args {
+                    if let ExprNode::Lit { value: Literal::Str { value } } = &*arg.node {
+                        if value == name.as_str() { return true; }
+                        continue;
+                    }
+                    // Only trust the shared literal expansion when the
+                    // list cannot have been reassigned or mutated.
+                    if let ExprNode::Splat { value } = &*arg.node {
+                        let ExprNode::Const { path } = &*value.node else { return true };
+                        let mut assignments = model.body.iter().enumerate().filter_map(|(i, item)| {
+                            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+                            let ExprNode::Assign { target: LValue::Const { path: target }, .. } = &*expr.node
+                                else { return None };
+                            (target.last() == path.last()).then_some(i)
+                        });
+                        let Some(start) = assignments.next() else { return true };
+                        if start >= index || assignments.next().is_some()
+                            || model.body[start + 1..index].iter().any(|item| !matches!(item, ModelBodyItem::Method { .. }))
+                        {
+                            return true;
+                        }
+                    }
+                    let names = accessor_names(model, std::slice::from_ref(arg));
+                    if names.is_empty() || names.contains(name) { return true; }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn register_attr_accessors(body: &[ModelBodyItem], methods: &mut HashMap<Symbol, Ty>) {
