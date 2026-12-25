@@ -623,6 +623,10 @@ mod inline_batch_walks;
 mod has_many_find_or_create_bang_app;
 #[path = "spinel_toolchain/has_many_find_or_create_bang.rs"]
 mod has_many_find_or_create_bang;
+#[path = "support/rich_text_markup_app.rs"]
+mod rich_text_markup_app;
+#[path = "spinel_toolchain/rich_text_markup.rs"]
+mod rich_text_markup;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "spinel_toolchain/string_in_time_zone.rs"]

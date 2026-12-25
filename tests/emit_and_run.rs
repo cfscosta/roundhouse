@@ -860,6 +860,10 @@ mod inline_batch_walks;
 mod has_many_find_or_create_bang_app;
 #[path = "emit_and_run/has_many_find_or_create_bang.rs"]
 mod has_many_find_or_create_bang;
+#[path = "support/rich_text_markup_app.rs"]
+mod rich_text_markup_app;
+#[path = "emit_and_run/rich_text_markup.rs"]
+mod rich_text_markup;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]
