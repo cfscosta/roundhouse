@@ -41,6 +41,10 @@ class Resolv
   class ResolvError < StandardError
   end
 
+  # Not a Timeout::Error, the stdlib's superclass: no lookup here raises it, and an app only names it in a rescue.
+  class ResolvTimeout < StandardError
+  end
+
   # ---- Test stub slot ---------------------------------------------
   #
   # campfire's suite stubs this method thirteen times

@@ -105,6 +105,10 @@ mod class_param_or_assign_app;
 mod class_param_or_assign;
 #[path = "spinel_toolchain/addressable.rs"]
 mod addressable;
+#[path = "support/surfguard_app.rs"]
+mod surfguard_app;
+#[path = "spinel_toolchain/surfguard_policy.rs"]
+mod surfguard_policy;
 #[path = "spinel_toolchain/conditional_definitions.rs"]
 mod conditional_definitions;
 #[path = "support/column_attribute_default_app.rs"]
@@ -231,6 +235,10 @@ mod json_separators;
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
 mod to_json_escapes;
+#[path = "support/model_markup_app.rs"]
+mod model_markup_app;
+#[path = "spinel_toolchain/model_markup.rs"]
+mod model_markup;
 #[path = "support/data_attribute_app.rs"]
 mod data_attribute_app;
 #[path = "spinel_toolchain/data_attribute_values.rs"]

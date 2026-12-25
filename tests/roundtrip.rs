@@ -287,6 +287,7 @@ fn tiny_blog_round_trips() {
         html_safe_method_owners: Default::default(),
         html_safe_method_defs: Default::default(),
         html_safe_whole_defs: Default::default(),
+        html_safe_twins: Default::default(),
         time_formats: std::collections::BTreeMap::new(),
         date_format_names: std::collections::BTreeSet::new(),
         generated_helper_methods: std::collections::BTreeMap::new(),
