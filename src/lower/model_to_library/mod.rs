@@ -725,10 +725,8 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     let _body_names = schema::share_model_body_names(models, &Default::default());
     for model in models {
         let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
-        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults);
-        if ancestor_defines_persisted(model) {
-            methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == persisted_sym && m.name_span.is_synthetic()));
-        }
+        let skip_default_persisted = ancestor_defines_persisted(model);
+        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
         if let Some(ignored) = model_ignored.get(&model.name) {
             if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
                 methods.push(synth_ignored_columns(&model.name, ignored));
@@ -756,7 +754,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -2116,7 +2114,7 @@ pub(crate) fn build_methods(
     schema: &Schema,
     params_specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> Vec<MethodDef> {
-    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false)
+    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false, false)
 }
 
 /// Return the instance method surface synthesized for a model, for ingest
@@ -2147,6 +2145,7 @@ fn build_methods_with_finder_inputs(
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
     cruby_unset_defaults: bool,
+    ancestor_defines_persisted: bool,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
@@ -2309,7 +2308,7 @@ fn build_methods_with_finder_inputs(
     push_attr_accessor_methods(&mut methods, model);
     // AFTER the accessors: the constructor assigns exactly what they
     // declare, and it checks `methods` for an existing `initialize`.
-    self::validations::push_active_model_constructor(&mut methods, model);
+    self::validations::push_active_model_constructor(&mut methods, model, ancestor_defines_persisted);
     // `attribute :name, :type` (Rails Attributes API) — typed virtual
     // readers + cast writers; same before-user-methods ordering.
     self::markers::push_attribute_api_methods(&mut methods, model, models, runtime_relation, schema.tables.get(&model.table.0));

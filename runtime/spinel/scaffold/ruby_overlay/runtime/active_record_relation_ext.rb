@@ -2121,14 +2121,35 @@ module ActiveRecord
       alias_method :rh_shared_reflect_on_association, :reflect_on_association
 
       def reflect_on_association(name)
-        refl = rh_shared_reflect_on_association(name)
-        return nil if refl.nil?
-        refl._target_class_name = _association_class_name(name)
-        refl
+        klass = self
+        while klass && klass != ActiveRecord::Base && klass < ActiveRecord::Base
+          refl = klass.rh_shared_reflect_on_association(name)
+          unless refl.nil?
+            refl._target_class_name = klass._association_class_name(name)
+            return refl
+          end
+          klass = klass.superclass
+        end
+        nil
       end
 
       def reflect_on_all_associations(macro = nil)
-        all = _association_names.map { |name| reflect_on_association(name) }.compact
+        chain = []
+        klass = self
+        while klass && klass != ActiveRecord::Base && klass < ActiveRecord::Base
+          chain << klass
+          klass = klass.superclass
+        end
+        by_name = {}
+        chain.reverse_each do |ancestor|
+          ancestor._association_names.each do |name|
+            refl = ancestor.rh_shared_reflect_on_association(name)
+            next if refl.nil?
+            refl._target_class_name = ancestor._association_class_name(name)
+            by_name[refl.name] = refl
+          end
+        end
+        all = by_name.values
         return all if macro.nil?
         want = macro.to_sym
         all.select { |r| r.macro == want }
@@ -2218,18 +2239,23 @@ module ActiveRecord
       when :integer, :bigint then "integer"
       else type.to_s
       end
-      sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name(col_name)} #{sql_type}"
-      sql << " DEFAULT " << quote_default_for_ddl(default, type) unless default.equal?(NO_DEFAULT)
-      sql << " NOT NULL" if null == false
+      col_def = +"#{quote_column_name(col_name)} #{sql_type}"
+      col_def << " DEFAULT " << quote_default_for_ddl(default, type) unless default.equal?(NO_DEFAULT)
+      col_def << " NOT NULL" if null == false
+      fk_sql = nil
+      fk_to_table = nil
+      fk_pk = nil
+      fk_on_delete = nil
+      fk_on_update = nil
       if foreign_key
         fk_opts = foreign_key.is_a?(Hash) ? foreign_key : {}
-        to_table = fk_opts[:to_table] || fk_opts["to_table"] || ActiveSupport::Inflector.pluralize(ref_name.to_s)
-        pk = fk_opts[:primary_key] || fk_opts["primary_key"] || "id"
-        on_delete = fk_action_sql(fk_opts[:on_delete] || fk_opts["on_delete"])
-        on_update = fk_action_sql(fk_opts[:on_update] || fk_opts["on_update"])
-        sql << " REFERENCES #{quote_table_name(to_table)} (#{quote_column_name(pk)})"
-        sql << " ON DELETE #{on_delete}" if on_delete
-        sql << " ON UPDATE #{on_update}" if on_update
+        fk_to_table = (fk_opts[:to_table] || fk_opts["to_table"] || ActiveSupport::Inflector.pluralize(ref_name.to_s)).to_s
+        fk_pk = (fk_opts[:primary_key] || fk_opts["primary_key"] || "id").to_s
+        fk_on_delete = fk_action_sql(fk_opts[:on_delete] || fk_opts["on_delete"])
+        fk_on_update = fk_action_sql(fk_opts[:on_update] || fk_opts["on_update"])
+        fk_sql = +" REFERENCES #{quote_table_name(fk_to_table)} (#{quote_column_name(fk_pk)})"
+        fk_sql << " ON DELETE #{fk_on_delete}" if fk_on_delete
+        fk_sql << " ON UPDATE #{fk_on_update}" if fk_on_update
         prev_ddl = @__rh_in_ddl_alter
         @__rh_in_ddl_alter = true
         begin
@@ -2238,13 +2264,25 @@ module ActiveRecord
           @__rh_in_ddl_alter = prev_ddl
         end
       end
-      # Not with foreign keys on: SQLite refuses a REFERENCES column with a default on a table that holds rows.
-      fk_off = foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
-      begin
-        execute("PRAGMA foreign_keys = OFF") if fk_off
-        execute(sql)
-      ensure
-        execute("PRAGMA foreign_keys = ON") if fk_off
+      # SQLite refuses `ALTER TABLE ... ADD COLUMN ... DEFAULT <non-NULL> REFERENCES ...`
+      # whenever `PRAGMA foreign_keys = ON`, and `PRAGMA foreign_keys = OFF` is a no-op
+      # inside a transaction. Rebuild the table atomically so non-NULL defaults work
+      # under enabled foreign keys without disabling cascades across migrations.
+      if foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
+        table_str = table.to_s
+        rebuild_sqlite_table_for_constraint(table_str, preserve_views: true) do |ddl, tmp_table, resolved_table|
+          hdr = ddl.match(/\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)\s*\(/i)
+          open_idx = hdr ? (hdr.end(0) - 1) : ddl.index("(")
+          close_idx = open_idx && matching_paren_index(ddl, open_idx)
+          raise ArgumentError, "Cannot parse CREATE TABLE SQL for #{resolved_table}" if close_idx.nil?
+          ref_target = fk_to_table.downcase(:ascii) == resolved_table.downcase(:ascii) ? tmp_table : fk_to_table
+          rebuild_fk = +" REFERENCES #{quote_table_name(ref_target)} (#{quote_column_name(fk_pk)})"
+          rebuild_fk << " ON DELETE #{fk_on_delete}" if fk_on_delete
+          rebuild_fk << " ON UPDATE #{fk_on_update}" if fk_on_update
+          insert_column_before_table_constraints(ddl, open_idx, close_idx, "#{col_def}#{rebuild_fk}")
+        end
+      else
+        execute("ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{col_def}#{fk_sql}")
       end
       if polymorphic
         poly_sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name("#{ref_name}_type")} varchar"
@@ -2262,6 +2300,53 @@ module ActiveRecord
     alias_method :add_belongs_to, :add_reference
 
     private
+
+    def insert_column_before_table_constraints(ddl, open_idx, close_idx, col_sql)
+      item_starts = [open_idx + 1]
+      depth = 0
+      in_quote = nil
+      i = open_idx + 1
+      while i < close_idx
+        ch = ddl[i]
+        if in_quote
+          if in_quote == "]"
+            in_quote = nil if ch == "]"
+          elsif ch == in_quote
+            if ddl[i + 1] == in_quote
+              i += 1
+            else
+              in_quote = nil
+            end
+          end
+        elsif ch == "-" && ddl[i + 1] == "-"
+          nl = ddl.index("\n", i + 2)
+          i = nl ? nl : close_idx
+        elsif ch == "/" && ddl[i + 1] == "*"
+          ce = ddl.index("*/", i + 2)
+          i = ce ? (ce + 1) : close_idx
+        elsif ch == "'" || ch == '"' || ch == "`"
+          in_quote = ch
+        elsif ch == "["
+          in_quote = "]"
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+        elsif ch == "," && depth == 0
+          item_starts << (i + 1)
+        end
+        i += 1
+      end
+      constraint_pos = item_starts.find do |pos|
+        slice = ddl[pos...close_idx].lstrip
+        slice.match?(/\A(?:CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|CHECK\b|FOREIGN\s+KEY\b)/i)
+      end
+      if constraint_pos
+        "#{ddl[0...constraint_pos]} #{col_sql},#{ddl[constraint_pos..]}"
+      else
+        "#{ddl[0...close_idx]}, #{col_sql}#{ddl[close_idx..]}"
+      end
+    end
 
     def fk_action_sql(action)
       return nil if action.nil?
