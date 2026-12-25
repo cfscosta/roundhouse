@@ -73,12 +73,10 @@ use crate::ident::Symbol;
 use crate::ty::Ty;
 
 /// App-defined `to_fs` formats, as the lowering consults them: the Time
-/// registry's formats, the names the Date registry holds, and the
-/// `typed_store` attributes declared `date` (typed `Time`, read as Dates).
+/// registry's formats and the names the Date registry holds.
 pub(crate) struct TimeFormats<'a> {
     pub(crate) time: &'a BTreeMap<Symbol, crate::app::TimeFormat>,
     pub(crate) date_names: &'a BTreeSet<Symbol>,
-    pub(crate) store_dates: &'a BTreeSet<Symbol>,
     /// Whether the tables are the app's. Without them, `:default` may be
     /// the app's own, so it is not read.
     pub(crate) from_app: bool,
@@ -90,13 +88,13 @@ impl Default for TimeFormats<'_> {
     fn default() -> Self {
         const TIME: &BTreeMap<Symbol, crate::app::TimeFormat> = &BTreeMap::new();
         const NAMES: &BTreeSet<Symbol> = &BTreeSet::new();
-        TimeFormats { time: TIME, date_names: NAMES, store_dates: NAMES, from_app: false }
+        TimeFormats { time: TIME, date_names: NAMES, from_app: false }
     }
 }
 
 impl<'a> TimeFormats<'a> {
     pub(crate) fn of(app: &'a App) -> Self {
-        TimeFormats { time: &app.time_formats, date_names: &app.date_format_names, store_dates: &app.typed_store_date_attrs, from_app: true }
+        TimeFormats { time: &app.time_formats, date_names: &app.date_format_names, from_app: true }
     }
 }
 
@@ -105,34 +103,23 @@ impl<'a> TimeFormats<'a> {
 pub(crate) struct TakenFormats {
     time: BTreeMap<Symbol, crate::app::TimeFormat>,
     date_names: BTreeSet<Symbol>,
-    store_dates: BTreeSet<Symbol>,
 }
 
 impl TakenFormats {
     pub(crate) fn take(app: &mut App) -> Self {
-        // A `typed_store` declaration is read here, from the model body,
-        // because its accessor is typed `Time` for `date` and `time` alike.
-        let mut store_dates = std::mem::take(&mut app.typed_store_date_attrs);
-        for model in &app.models {
-            for (_, attrs) in super::typed_store::typed_store_decls(&model.body) {
-                store_dates.extend(attrs.into_iter().filter(|a| a.decl_ty.as_str() == "date" && !a.is_array).map(|a| a.name));
-            }
-        }
         TakenFormats {
             time: std::mem::take(&mut app.time_formats),
             date_names: std::mem::take(&mut app.date_format_names),
-            store_dates,
         }
     }
 
     pub(crate) fn formats(&self) -> TimeFormats<'_> {
-        TimeFormats { time: &self.time, date_names: &self.date_names, store_dates: &self.store_dates, from_app: true }
+        TimeFormats { time: &self.time, date_names: &self.date_names, from_app: true }
     }
 
     pub(crate) fn restore(self, app: &mut App) {
         app.time_formats = self.time;
         app.date_format_names = self.date_names;
-        app.typed_store_date_attrs = self.store_dates;
     }
 }
 
@@ -392,6 +379,15 @@ pub(crate) fn is_plain_time_receiver(recv: &Expr) -> bool {
 /// `core_ext/date/conversions.rb`), confirmed by running each one:
 /// `Date.new(2026, 1, 2).to_fs(:db)` → `"2026-01-02"`. `:long_ordinal`
 /// declines as it does for a time; `:iso8601` is `Date#iso8601`.
+// Not a check of the app's own formats, which are out of reach here: `registered_date_formats` refuses those.
+pub(crate) fn date_format_answered(args: &[Expr]) -> bool {
+    match args {
+        [] => true,
+        [format] => format_name(format).is_some_and(|name| name == "default" || builtin_date_format(&name).is_some()),
+        _ => false,
+    }
+}
+
 fn builtin_date_format(name: &str) -> Option<Builtin> {
     Some(match name {
         "db" => Builtin::Strftime("%Y-%m-%d"),
@@ -437,19 +433,10 @@ fn may_be_nil(recv: &Expr) -> bool {
     recv.ty.as_ref().is_some_and(|t| !std::ptr::eq(t.peel_nilable(), t))
 }
 
-/// A read of a `typed_store` attribute declared `date`: `starts_on` or
-/// `self.starts_on`.
-fn is_store_date(recv: &Expr, formats: &TimeFormats) -> bool {
-    matches!(&*recv.node, ExprNode::Send { recv: None, method, args, .. } if args.is_empty() && formats.store_dates.contains(method))
-        || matches!(&*recv.node, ExprNode::Send { recv: Some(r), method, args, .. }
-            if args.is_empty() && matches!(&*r.node, ExprNode::SelfRef) && formats.store_dates.contains(method))
-}
-
-/// A receiver that may hold a Date: one known as a Date, a `typed_store`
-/// date attribute, or one whose type is not known.
-fn may_be_date(recv: &Expr, formats: &TimeFormats) -> bool {
+/// A receiver that may hold a Date: one known as a Date, or one whose
+/// type is not known.
+fn may_be_date(recv: &Expr) -> bool {
     is_date_receiver(recv)
-        || is_store_date(recv, formats)
         || matches!(recv.ty.as_ref().map(Ty::peel_nilable), None | Some(Ty::Untyped | Ty::Var { .. }))
 }
 
@@ -492,15 +479,9 @@ fn rewrite_to_fs(expr: &mut Expr, formats: &TimeFormats) {
     // A Date reads `Date::DATE_FORMATS`, which is not lowered: under a
     // name the app registers there, a call that may be on a Date is kept
     // as written rather than given the Time table's or `to_s`.
-    if formats.date_names.contains(&Symbol::from(name.as_str())) && may_be_date(&recv, formats) {
+    if formats.date_names.contains(&Symbol::from(name.as_str())) && may_be_date(&recv) {
         return decline(expr, "the app registers this format for a Date, and the Date table is not lowered");
     }
-    // A `typed_store` attribute declared `date` is typed `Time`, so a bare
-    // call on it could take the Time table's `:default`: kept as written.
-    if args.is_empty() && is_store_date(&recv, formats) {
-        return decline(expr, "a typed_store date attribute is typed as a Time");
-    }
-
     // An app's registration wins over a built-in of the same name, as
     // it does in Rails — `register` merges into that very table. The
     // table is `Time::DATE_FORMATS`; a Date reads `Date::DATE_FORMATS`,
@@ -545,6 +526,11 @@ fn rewrite_to_fs(expr: &mut Expr, formats: &TimeFormats) {
     // raises: a bare call is kept as written, a `:default` declines below.
     if name == "default" && is_known_time(&recv) && !may_be_nil(&recv) {
         *expr.node = ExprNode::Send { recv: Some(recv), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false };
+        return;
+    }
+    // Not `to_s` on a Date that may be nil: `nil.strftime` raises as Rails' `nil.to_fs` does.
+    if name == "default" && matches!(recv.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Date)) {
+        *expr.node = strftime_call(recv, "%Y-%m-%d", span);
         return;
     }
     if bare {
@@ -597,7 +583,7 @@ fn rewrite_to_fs(expr: &mut Expr, formats: &TimeFormats) {
 }
 
 /// The format name a `to_fs` argument spells, if it is a literal.
-fn format_name(e: &Expr) -> Option<String> {
+pub(crate) fn format_name(e: &Expr) -> Option<String> {
     match &*e.node {
         ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => {
             Some(value.as_str().to_string())

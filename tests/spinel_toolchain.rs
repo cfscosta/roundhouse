@@ -1447,3 +1447,23 @@ mod time_tag_text_app;
 mod truncate_html_safe_app;
 #[path = "spinel_toolchain/view_text_values.rs"]
 mod view_text_values;
+#[path = "support/params_named_multiparameter_app.rs"]
+mod params_named_multiparameter_app;
+#[path = "spinel_toolchain/params_named_multiparameter.rs"]
+mod params_named_multiparameter;
+#[path = "support/typed_store_dates_app.rs"]
+mod typed_store_dates_app;
+#[path = "spinel_toolchain/typed_store_dates.rs"]
+mod typed_store_dates;
+#[path = "support/tableless_named_for_table_app.rs"]
+mod tableless_named_for_table_app;
+#[path = "spinel_toolchain/tableless_named_for_table.rs"]
+mod tableless_named_for_table;
+#[path = "support/temporal_bounds_app.rs"]
+mod temporal_bounds_app;
+#[path = "spinel_toolchain/temporal_bounds.rs"]
+mod temporal_bounds;
+#[path = "support/base_helpers_app.rs"]
+mod base_helpers_app;
+#[path = "spinel_toolchain/base_helpers.rs"]
+mod base_helpers;
