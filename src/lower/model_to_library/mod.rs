@@ -153,6 +153,24 @@ pub(crate) enum RuntimeRelation {
 /// would call `initialize` with an argument it may not take, or hydration
 /// would run a writer that reads a column whose default was skipped.
 pub(crate) fn hydration_keeps_defaults(app: &crate::App) -> HashSet<ClassId> {
+    let mut keeps = hydration_keeps_defaults_hard(app);
+    for model in &app.models {
+        if model.body.iter().any(|item| {
+            matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
+        }) {
+            keeps.insert(model.name.clone());
+        }
+    }
+    keeps
+}
+
+/// Structural blockers that prevent skipping `initialize` during CRuby direct
+/// hydration even with a runtime class-body guard: prepends, subclasses, custom
+/// `new`, aliased `initialize`/writers, or a dynamic default scope. Models
+/// excluded from `hydration_keeps_defaults` *solely* for `REPLAYED_CLASS_BODY`
+/// can still use CRuby direct hydration behind a runtime method-identity guard.
+pub(crate) fn hydration_keeps_defaults_hard(app: &crate::App) -> HashSet<ClassId> {
     use crate::analyze::forwarding::ConstructorContract;
     let constructors = crate::analyze::forwarding::constructor_contracts(app);
     let own_new = |model: &ClassId| {
@@ -173,15 +191,15 @@ pub(crate) fn hydration_keeps_defaults(app: &crate::App) -> HashSet<ClassId> {
         .iter()
         .filter(|model| {
             !crate::analyze::model_prepends(model).is_empty()
-                || model.body.iter().any(|item| {
-                    matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
-                        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
-                })
                 || app.module_mixins.iter().any(|mixin| {
                     mixin.kind == crate::app::MixinKind::Prepend && mixin.target.as_str() == model.name.0.as_str()
                 })
                 || app.library_classes.iter().any(|lc| below(lc, &model.name))
                 || own_new(&model.name)
+                || matches!(
+                    crate::lower::default_scope::default_scope(model),
+                    Some(crate::lower::default_scope::DefaultScope::Dynamic(_))
+                )
                 || model.body.iter().any(|item| {
                     matches!(item, crate::dialect::ModelBodyItem::Alias { new, .. }
                         if new.as_str() == "initialize" || new.as_str().ends_with('='))
@@ -725,10 +743,8 @@ pub(crate) fn lower_models_inner_with_ruby_values(
     let _body_names = schema::share_model_body_names(models, &Default::default());
     for model in models {
         let model_schema = model_schemas.get(&model.name).unwrap_or(schema);
-        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults);
-        if ancestor_defines_persisted(model) {
-            methods.retain(|m| !(m.receiver == MethodReceiver::Instance && m.name == persisted_sym && m.name_span.is_synthetic()));
-        }
+        let skip_default_persisted = ancestor_defines_persisted(model);
+        let mut methods = build_methods_with_finder_inputs(model, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
         if let Some(ignored) = model_ignored.get(&model.name) {
             if !methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "ignored_columns") {
                 methods.push(synth_ignored_columns(&model.name, ignored));
@@ -756,7 +772,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
                             if matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer")),
                     _ => true,
                 });
-                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults);
+                let mut methods = build_methods_with_finder_inputs(&definitions, models, model_schema, params_specs, finder_inputs, param_binds, errors_readers, runtime_relation, partial_stems, keeps_defaults, cruby_unset_defaults, skip_default_persisted);
                 // Preserve original source inputs for late derivations
                 // (e.g. raw helpers) without treating them as framework
                 // claims. Both kinds traverse the canonical Arel/typer.
@@ -845,7 +861,7 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             } else {
                 crate::lower::controller_to_library::params::written_scalar_ty(spec, field).unwrap_or(Ty::Str)
             };
-            register(field.clone(), ty);
+            register(crate::lower::controller_to_library::params::slot_name(field), ty);
             register(
                 crate::lower::controller_to_library::params::provided_field(field),
                 Ty::Bool,
@@ -2009,6 +2025,23 @@ fn writable_permit_fields(
             if writable.contains(*field) || public_writer {
                 return true;
             }
+            // Not a drop: Rails builds the attribute from the parts, so leaving it unset would be a wrong record.
+            if let Some(base) = crate::lower::controller_to_library::params::multiparameter_base(field)
+                .filter(|base| writable.contains(base) || model_defines_public_writer(model, base))
+            {
+                crate::emit::diagnostics::push(Diagnostic::unsupported(
+                    model.span,
+                    None,
+                    "permitted multiparameter key",
+                    format!(
+                        "`:\"{field}\"` permitted by name on `{model_name}`: assigning `{base}` from parts named one by one is not lowered; permit `:{base}`, which keeps its parts",
+                        field = field.as_str(),
+                        base = base.as_str(),
+                        model_name = model.name.0.as_str(),
+                    ),
+                ));
+                return false;
+            }
             let private = model_defines_writer(model, field);
             let kind = DiagnosticKind::LowerResidue {
                 pass: Symbol::from("permit_writer_filter"),
@@ -2219,7 +2252,7 @@ pub(crate) fn build_methods(
     schema: &Schema,
     params_specs: &crate::lower::controller_to_library::params::ParamsSpecs,
 ) -> Vec<MethodDef> {
-    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false)
+    build_methods_with_finder_inputs(model, models, schema, params_specs, FinderInputs::Scalar, false, ErrorsReaders::FieldRead, RuntimeRelation::Absent, &Default::default(), &Default::default(), false, false)
 }
 
 /// Return the instance method surface synthesized for a model, for ingest
@@ -2250,6 +2283,7 @@ fn build_methods_with_finder_inputs(
     partial_stems: &crate::lower::view_to_library::PartialStems,
     keeps_defaults: &HashSet<ClassId>,
     cruby_unset_defaults: bool,
+    ancestor_defines_persisted: bool,
 ) -> Vec<MethodDef> {
     // No-op outside an emit diagnostics scope, so the many direct
     // test callers of the lowering entries are unaffected.
@@ -2412,7 +2446,7 @@ fn build_methods_with_finder_inputs(
     push_attr_accessor_methods(&mut methods, model);
     // AFTER the accessors: the constructor assigns exactly what they
     // declare, and it checks `methods` for an existing `initialize`.
-    self::validations::push_active_model_constructor(&mut methods, model);
+    self::validations::push_active_model_constructor(&mut methods, model, ancestor_defines_persisted);
     // `attribute :name, :type` (Rails Attributes API) — typed virtual
     // readers + cast writers; same before-user-methods ordering.
     self::markers::push_attribute_api_methods(&mut methods, model, models, runtime_relation, schema.tables.get(&model.table.0));

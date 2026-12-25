@@ -3553,6 +3553,13 @@ fn emit_temporal_field(
             {
                 parts.push(InterpPart::Expr { expr: attr(value.as_str(), v.clone()) });
             }
+            ExprNode::Lit { value: Literal::Sym { value } }
+                if matches!(value.as_str(), "min" | "max") && crate::analyze::reparsed_bound(kind, v) =>
+            {
+                parts.push(InterpPart::Expr {
+                    expr: view_helpers_call("temporal_bound_attr", vec![lit_str(value.as_str().to_string()), lit_str(kind.to_string()), v.clone()]),
+                });
+            }
             _ => append_attr_parts(&mut parts, &[(k.clone(), v.clone())]),
         }
     }

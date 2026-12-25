@@ -563,7 +563,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         (Vec::new(), crate::det::HashMap::default())
     };
 
-    let route_helper_funcs = crate::lower::lower_routes_to_library_functions(app);
+    let route_helper_funcs = crate::lower::lower_rust_route_helpers(app);
     let route_helpers_lc: Option<crate::dialect::LibraryClass> = if !route_helper_funcs.is_empty() {
         let mut lcs = vec![crate::lower::module_funcs_to_library_class("RouteHelpers", &route_helper_funcs)];
         let registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
@@ -1076,7 +1076,8 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         // RouteHelpers`). Append per-method delegating wrappers so
         // both call shapes resolve.
         let bare_wrappers = render_route_helpers_bare_wrappers(lc);
-        let import = if body.contains("ViewHelpers::") { "use crate::view_helpers::ViewHelpers;\n\n" } else { "" };
+        let trait_import = if body.contains(".ruby_to_s()") { "use crate::http::RubyToS;\n" } else { "" };
+        let import = if body.contains("ViewHelpers::") { format!("{trait_import}use crate::view_helpers::ViewHelpers;\n\n") } else { String::new() };
         files.push(EmittedFile {
             path: PathBuf::from("src/route_helpers.rs"),
             content: format!("{import}{body}{bare_wrappers}"),

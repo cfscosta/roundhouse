@@ -1,5 +1,48 @@
 //! Small helpers shared across Python emission submodules.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::dialect::LibraryClass;
+
+pub(crate) fn ruby_to_s_import(body: &str) -> &'static str {
+    if body.contains("ruby_to_s") { "from app.ruby_text import ruby_to_s\n" } else { "" }
+}
+
+thread_local! {
+    static MODEL_NAMES: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Not the last segment: `Admin::Article` would replace the top-level `Article` of the same module.
+pub(super) fn with_model_names<R>(models: &[LibraryClass], f: impl FnOnce() -> R) -> R {
+    let mut taken: BTreeSet<String> = models.iter().map(|lc| lc.name.0.as_str().to_string()).collect();
+    let mut names = BTreeMap::new();
+    for lc in models {
+        let ruby = lc.name.0.as_str();
+        // Not these: `py_const_path` names them by their last segment.
+        if !ruby.contains("::") || ruby.starts_with("ActiveStorage::") || ruby.starts_with("ActionText::") {
+            continue;
+        }
+        let mut python = ruby.replace("::", "_");
+        while !taken.insert(python.clone()) {
+            python.push('_');
+        }
+        names.insert(ruby.to_string(), python);
+    }
+    let prev = MODEL_NAMES.with(|c| c.replace(names));
+    let r = f();
+    MODEL_NAMES.with(|c| c.replace(prev));
+    r
+}
+
+pub(super) fn namespaced_model(ruby: &str) -> Option<String> {
+    MODEL_NAMES.with(|c| c.borrow().get(ruby).cloned())
+}
+
+pub(super) fn class_name(ruby: &str) -> String {
+    namespaced_model(ruby).unwrap_or_else(|| ruby.rsplit("::").next().unwrap_or(ruby).to_string())
+}
+
 pub(super) fn indent_py(s: &str) -> String {
     s.lines()
         .map(|l| if l.is_empty() { String::new() } else { format!("    {l}") })
@@ -74,7 +117,7 @@ pub(super) fn py_ident(name: &str) -> String {
         // builtins the emitter generates
         "len", "list", "dict", "set", "str", "int", "float", "bool", "type",
         "range", "sum", "min", "max", "sorted", "map", "filter", "next",
-        "iter", "tuple", "bytes",
+        "iter", "tuple", "bytes", "ruby_to_s",
         // Python keywords
         "and", "as", "assert", "async", "await", "break", "class", "continue",
         "def", "del", "elif", "else", "except", "finally", "for", "from",
