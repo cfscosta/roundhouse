@@ -131,11 +131,16 @@ def said_by(log, kind, name, revision=None):
     return ""
 
 
+def plain(line):
+    # Not every word with a slash in it: `GET /users/1/edit` and `GET /users/2/edit` are two failures, and only a file's directory is the run's own.
+    return re.sub(r"\S*/(?=[\w.+-]+:\d+)", "", line)
+
+
 def both_said(candidate, baseline):
     if not candidate and not baseline:
         return "", False
     # Not compared as written: each run builds in a directory of its own, and its name is in the path.
-    if re.sub(r"\S*/", "", candidate) == re.sub(r"\S*/", "", baseline):
+    if plain(candidate) == plain(baseline):
         return candidate, False
     # Not the candidate's line alone: a failure both share can stop somewhere new on the candidate, and one line hides that.
     return f"on the candidate, {candidate or 'failed'}; on the pinned revision, {baseline or 'failed'}", True
@@ -353,7 +358,7 @@ def next_starts(state, result):
             if not kept:
                 # Not from the pin: the roll before this one ran the test on its candidate and did not hold it.
                 kept = [{"good": state["unknown"].get(key, state["whole"]), "bad": candidate, "line": line, "seen": candidate}]
-            elif line and kept[-1]["line"] and re.sub(r"\S*/", "", line) != re.sub(r"\S*/", "", kept[-1]["line"]):
+            elif line and kept[-1]["line"] and plain(line) != plain(kept[-1]["line"]):
                 # Not the first range again: a new sentence is a second stop, and it began after the roll that last quoted the old one.
                 kept.append({"good": kept[-1]["seen"], "bad": candidate, "line": line, "seen": candidate})
                 kept = kept[:1] + kept[1:][1 - KEPT_STARTS :]

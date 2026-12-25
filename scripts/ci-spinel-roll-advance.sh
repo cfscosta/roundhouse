@@ -53,11 +53,12 @@ close_issue() {
 
 note_changed() {
   local body=spinel-roll-verdict/changed.md open
-  python3 "$here/ci-spinel-roll.py" changed --verdict spinel-roll-verdict/verdict.json --run "$RUN_URL" > "$body"
+  # Not left to `set -e`: called before `||` the shell does not stop at a failure in here, and an empty answer would read as nothing to note.
+  python3 "$here/ci-spinel-roll.py" changed --verdict spinel-roll-verdict/verdict.json --run "$RUN_URL" > "$body" || return 1
   [ -s "$body" ] || return 0
   # Not one issue per roll: a sentence that differs every time, such as one with an address in it, would open eight a day.
   open=$(gh issue list --state open --search "\"$changed_title\" in:title" --limit 100 --json number,title \
-    --jq ".[] | select(.title == \"$changed_title\") | .number" | sort -n | head -n 1)
+    --jq ".[] | select(.title == \"$changed_title\") | .number" | sort -n | head -n 1) || return 1
   if [ -n "$open" ]; then
     gh issue edit "$open" --body-file "$body"
   else
@@ -74,6 +75,8 @@ for _ in 1 2 3; do
   # Not skipped as a pin someone else moved: a rerun after the push went through still has the issue to close.
   if [ "$current" = "$CANDIDATE" ]; then
     close_issue
+    # Not only after the push: a run whose note failed is run again, and finds the pin already moved.
+    note_changed || echo "::warning::the note on what changed in a shared failure was not written"
     exit 0
   fi
   # Not over a newer pin: a pull request that needed its own revision moved it while this roll ran.

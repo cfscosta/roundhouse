@@ -570,6 +570,13 @@ class Advance(unittest.TestCase):
             body = (Path(directory) / "work/spinel-roll-verdict/changed.md").read_text()
             self.assertIn("- Campfire's build: on the candidate, a; on the pinned revision, b", body)
             self.assertIn("https://example.com/run", body)
+            # A run again after the pin moved still writes the note, and a verdict that cannot be read is a warning, not a second issue.
+            done, calls, _, _ = self.roll(directory, changed=changed, ADVANCE="true")
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            (Path(directory) / "work/spinel-roll-verdict/verdict.json").write_text("{")
+            done, calls, _, _ = self.roll(directory, ADVANCE="true")
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+            self.assertIn("::warning::the note on what changed", done.stdout)
         with tempfile.TemporaryDirectory() as directory:
             done, calls, _, _ = self.roll(directory, notes=[3200], changed=changed, ADVANCE="true")
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -758,6 +765,9 @@ class Campfire(unittest.TestCase):
             # The same sentence under another build directory is the same reason.
             self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=seed.replace("/tmp/a/", "/tmp/b/"))
             self.assertEqual(roll.campfire_judged(directory), ("shared", f"Campfire's build: {seed}", False))
+            # A path that is the program's own word, not a file's directory, still tells two failures apart.
+            self.assertEqual(roll.both_said("FAIL S#c: GET /users/1/edit returned 500", "FAIL S#c: GET /users/2/edit returned 500")[1], True)
+            self.assertEqual(roll.both_said("/tmp/a/set.rb:637: error: x", "/home/b/set.rb:637: error: x")[1], False)
             write_work(Path(directory))
             self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=self.REFUSAL)
             result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
