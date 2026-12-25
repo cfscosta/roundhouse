@@ -6981,6 +6981,7 @@ fn ruby_family_runtime_files(
     // program (an initializer may be the only caller) and the file
     // programs (a top-level statement may be).
     if flavor == RubyFlavor::CRuby {
+        apply_cruby_lazy_row_autoloads(&mut files, app);
         apply_digest_gem(&mut files);
     }
     // Not CRuby's alone: JRuby bundles net-smtp as a gem too.
@@ -10661,6 +10662,91 @@ fn order_models_before_split_requires(models: Vec<String>, files: &[(String, Str
 
     let mut slots: Vec<Option<String>> = models.into_iter().map(Some).collect();
     order.into_iter().map(|i| slots[i].take().unwrap()).collect()
+}
+
+/// On CRuby, replace eager `require_relative "models/<model>_row"` lines in
+/// `app/models.rb` with lazy `autoload` registrations placed after all real
+/// models have loaded (so nested class/module namespaces already exist).
+/// Synthesized `<Model>Row` classes are only touched by fallback hydration paths
+/// or explicit `from_row` calls, so skipping eager parsing at boot saves both
+/// boot time and ISeq RSS.
+fn apply_cruby_lazy_row_autoloads(files: &mut Vec<(String, String)>, app: &App) {
+    use std::fmt::Write;
+
+    let user_classes: crate::det::HashSet<&str> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().map(|c| c.name.0.as_str()))
+        .collect();
+    let existing_paths: crate::det::HashSet<String> = files.iter().map(|(p, _)| p.clone()).collect();
+
+    let mut row_by_anchor: crate::det::HashMap<String, String> = crate::det::HashMap::default();
+    for model in &app.models {
+        let row_id = crate::lower::model_to_library::row::row_class_id(&model.name);
+        let row_name = row_id.0.as_str();
+        if user_classes.contains(row_name) {
+            continue;
+        }
+        let anchor = crate::emit::ruby::class_paths::class_anchor(row_name);
+        if existing_paths.contains(&format!("{anchor}.rb"))
+            && let Some(rel) = anchor.strip_prefix("app/")
+        {
+            row_by_anchor.insert(rel.to_string(), row_name.to_string());
+        }
+    }
+    if row_by_anchor.is_empty() {
+        return;
+    }
+
+    let Some((_, models_rb)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") else {
+        return;
+    };
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut deferred: Vec<(String, String)> = Vec::new();
+    let mut insert_at: usize = 0;
+    for line in models_rb.lines() {
+        if let Some(rest) = line.strip_prefix("require_relative \"")
+            && let Some(anchor) = rest.strip_suffix('"')
+            && let Some(row_name) = row_by_anchor.get(anchor)
+        {
+            deferred.push((row_name.clone(), anchor.to_string()));
+            continue;
+        }
+        kept_lines.push(line.to_string());
+        if line.starts_with("require_relative ") {
+            insert_at = kept_lines.len();
+        }
+    }
+    if deferred.is_empty() {
+        return;
+    }
+    let mut autoload_lines: Vec<String> = Vec::with_capacity(deferred.len());
+    for (row_name, anchor) in deferred {
+        let rb_path = format!("{anchor}.rb");
+        let mut line = String::new();
+        if let Some((ns, leaf)) = row_name.rsplit_once("::") {
+            writeln!(
+                line,
+                "if defined?(::{ns}) == \"constant\" && ::{ns}.is_a?(::Module); ::{ns}.autoload(:{leaf}, File.expand_path({rb_path:?}, __dir__)) unless ::{ns}.const_defined?(:{leaf}, false); else require_relative {anchor:?}; end"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                line,
+                "Object.autoload(:{row_name}, File.expand_path({rb_path:?}, __dir__)) unless Object.const_defined?(:{row_name}, false)"
+            )
+            .unwrap();
+        }
+        autoload_lines.push(line.trim_end().to_string());
+    }
+    if insert_at == 0 {
+        insert_at = kept_lines.len();
+    }
+    kept_lines.splice(insert_at..insert_at, autoload_lines);
+    let mut out = kept_lines.join("\n");
+    out.push('\n');
+    *models_rb = out;
 }
 
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
