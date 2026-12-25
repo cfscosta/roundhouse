@@ -1967,20 +1967,21 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                     block: block.clone(),
                     parenthesized: *parenthesized,
                 }
+            } else if plain_untyped && matches!(fmt, "json" | "turbo_stream" | "js") {
+                let mime = if fmt == "js" { mime_for_format(fmt).to_string() } else { format!("{}; charset=utf-8", mime_for_format(fmt)) };
+                let base_args = if rewrote_formats { &normalized_args } else { args };
+                ExprNode::Send {
+                    recv: None,
+                    method: method.clone(),
+                    args: add_content_type_kwarg(base_args, &mime, body.span),
+                    block: block.clone(),
+                    parenthesized: *parenthesized,
+                }
             } else if rewrote_formats {
                 ExprNode::Send {
                     recv: None,
                     method: method.clone(),
                     args: normalized_args,
-                    block: block.clone(),
-                    parenthesized: *parenthesized,
-                }
-            } else if plain_untyped && matches!(fmt, "json" | "turbo_stream" | "js") {
-                let mime = if fmt == "js" { mime_for_format(fmt).to_string() } else { format!("{}; charset=utf-8", mime_for_format(fmt)) };
-                ExprNode::Send {
-                    recv: None,
-                    method: method.clone(),
-                    args: add_content_type_kwarg(args, &mime, body.span),
                     block: block.clone(),
                     parenthesized: *parenthesized,
                 }
@@ -2190,11 +2191,22 @@ fn normalize_explicit_render_format(args: &[Expr]) -> (Vec<Expr>, bool, bool) {
                             let extracted = match &*v.node {
                                 ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
                                 ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
-                                ExprNode::Array { elements, .. } => elements.first().and_then(|first| match &*first.node {
-                                    ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
-                                    ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
-                                    _ => None,
-                                }),
+                                ExprNode::Array { elements, .. } => {
+                                    if elements.iter().all(|el| {
+                                        matches!(
+                                            &*el.node,
+                                            ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }
+                                        )
+                                    }) {
+                                        elements.first().and_then(|first| match &*first.node {
+                                            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                                            ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                                            _ => None,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
                                 _ => None,
                             };
                             if let Some(name) = extracted {

@@ -1814,8 +1814,19 @@ pub(super) fn rewrite_render_to_views(
                             ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. }
                         )
                 });
+                let has_non_lit_formats = source_items.iter().any(|item| match item {
+                    RenderSourceItem::OptionEntry { key, val, .. } => {
+                        matches!(
+                            &*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if value.as_str() == "formats"
+                        ) && !matches!(&*val.node, ExprNode::Lit { .. })
+                    }
+                    _ => false,
+                });
                 let needs_hoist = local_order_changed
                     || has_computed_local
+                    || has_non_lit_formats
                     || (has_non_lit_option && !non_lit_source.is_empty());
                 if needs_hoist {
                     for item in &mut source_items {
@@ -1844,7 +1855,14 @@ pub(super) fn rewrite_render_to_views(
                                     ));
                                 }
                             }
-                            RenderSourceItem::OptionEntry { val, .. } if !to_string => {
+                            RenderSourceItem::OptionEntry { key, val, .. }
+                                if !to_string
+                                    || matches!(
+                                        &*key.node,
+                                        ExprNode::Lit { value: Literal::Sym { value } }
+                                            if value.as_str() == "formats"
+                                    ) =>
+                            {
                                 if !matches!(&*val.node, ExprNode::Lit { .. }) {
                                     let var_name = alloc_temp("_rh_opt");
                                     let span = val.span;
@@ -2337,11 +2355,21 @@ fn extract_literal_format(v: &Expr) -> Option<&str> {
     match &*v.node {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
-        ExprNode::Array { elements, .. } => elements.first().and_then(|first| match &*first.node {
-            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
-            ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
-            _ => None,
-        }),
+        ExprNode::Array { elements, .. } => {
+            if !elements.iter().all(|el| {
+                matches!(
+                    &*el.node,
+                    ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } }
+                )
+            }) {
+                return None;
+            }
+            elements.first().and_then(|first| match &*first.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                _ => None,
+            })
+        }
         _ => None,
     }
 }

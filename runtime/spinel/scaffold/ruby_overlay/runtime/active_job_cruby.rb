@@ -498,6 +498,16 @@ module ActiveJob
       !key.nil? && !key.empty?
     end
 
+    def deserialize(job_data)
+      prev_json = defined?(@arguments_json) ? @arguments_json : nil
+      res = super
+      if defined?(@arguments_json) && @arguments_json != prev_json
+        @arguments = nil
+        @_rh_arguments_hydrated_from = nil
+      end
+      res
+    end
+
     private
 
     def _rh_compute_concurrency_parameter(option)
@@ -538,7 +548,12 @@ module ActiveJob
     ruby2_keywords(:initialize)
 
     def arguments
-      if (@arguments.nil? || @arguments.empty?) &&
+      hydrated_stale = defined?(@_rh_arguments_hydrated_from) &&
+                       !@_rh_arguments_hydrated_from.nil? &&
+                       @_rh_arguments_hydrated_from != :explicit &&
+                       defined?(@arguments_json) &&
+                       @_rh_arguments_hydrated_from != @arguments_json
+      if (@arguments.nil? || @arguments.empty? || hydrated_stale) &&
          defined?(@arguments_json) &&
          @arguments_json.is_a?(String) &&
          !@arguments_json.empty? &&

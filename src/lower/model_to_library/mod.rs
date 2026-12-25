@@ -958,43 +958,55 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             //   the owner proxy metadata.
             let has_many_proxy = if has_many_relation
                 && method.receiver == crate::dialect::MethodReceiver::Instance
-                && method.name_span.is_synthetic()
             {
                 let alias_orig = model_aliases(model, schema, &|n| {
                     model.associations().any(|a| a.name() == n)
                 })
                 .into_iter()
-                .find(|al| !al.redefined_later && al.new == method.name)
+                .rev()
+                .find(|al| {
+                    !al.redefined_later
+                        && al.new == method.name
+                        && al.span == method.name_span
+                })
                 .and_then(|al| match al.source {
                     Some(AliasSource::Synthesized { name, .. }) => Some(name),
                     _ => None,
                 });
-                let lookup_name = alias_orig.as_ref().unwrap_or(&method.name);
-                model.associations().find_map(|a| {
-                    if let crate::dialect::Association::HasMany {
-                        name,
-                        target,
-                        foreign_key,
-                        as_interface,
-                        scope,
-                        through: None,
-                        ..
-                    } = a
-                        && name == lookup_name
-                    {
-                        let unscope_fk = crate::lower::default_scope::reader_replaces_scope(models, a);
-                        Some((
-                            name.clone(),
-                            target.clone(),
-                            foreign_key.clone(),
-                            a.owner_key(),
-                            as_interface.clone(),
-                            scope.is_some(),
-                            unscope_fk,
-                        ))
-                    } else {
-                        None
-                    }
+                let lookup_name = if let Some(orig) = alias_orig.as_ref() {
+                    Some(orig)
+                } else if method.name_span.is_synthetic() {
+                    Some(&method.name)
+                } else {
+                    None
+                };
+                lookup_name.and_then(|lookup_name| {
+                    model.associations().find_map(|a| {
+                        if let crate::dialect::Association::HasMany {
+                            name,
+                            target,
+                            foreign_key,
+                            as_interface,
+                            scope,
+                            through: None,
+                            ..
+                        } = a
+                            && name == lookup_name
+                        {
+                            let unscope_fk = crate::lower::default_scope::reader_replaces_scope(models, a);
+                            Some((
+                                name.clone(),
+                                target.clone(),
+                                foreign_key.clone(),
+                                a.owner_key(),
+                                as_interface.clone(),
+                                scope.is_some(),
+                                unscope_fk,
+                            ))
+                        } else {
+                            None
+                        }
+                    })
                 })
             } else {
                 None

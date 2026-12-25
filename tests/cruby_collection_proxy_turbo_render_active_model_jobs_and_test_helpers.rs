@@ -180,6 +180,8 @@ Rails.application.routes.draw do
   resources :projects, only: [:index, :update] do
     member do
       patch :refresh
+      patch :stream_plain
+      get :nonliteral_formats
     end
   end
   get "/api_keys", to: "api_keys#index", as: :api_keys
@@ -213,6 +215,25 @@ class ProjectsController < ApplicationController
       format.turbo_stream { render "projects/updated", formats: [:turbo_stream] }
     end
   end
+
+  def stream_plain
+    respond_to do |format|
+      format.turbo_stream { render plain: "<turbo-stream action=\"remove\" target=\"x\"></turbo-stream>", formats: [:turbo_stream] }
+    end
+  end
+
+  def nonliteral_formats
+    @attempted = false
+    render :show, formats: [:html, mark_format_attempt]
+  end
+
+  private
+
+  def mark_format_attempt
+    @attempted = true
+    response.set_header("X-Format-Attempt", "1")
+    :text
+  end
 end
 "##;
 
@@ -232,6 +253,8 @@ end
 "#;
 
 const UPDATED_TURBO_STREAM_ERB: &str = r#"<turbo-stream action="replace" target="project_<%= @project.id %>"><template>Updated <%= @project.name %> (<%= @was_form %>)</template></turbo-stream>"#;
+
+const SHOW_HTML_ERB: &str = r#"<div>shown:<%= @attempted %></div>"#;
 
 const FAKE_GATEWAY_HELPER_RB: &str = r#"
 require Rails.root.join("db/migrate/20260102000001_add_notes_to_projects")
@@ -275,6 +298,19 @@ class ReplaceParentMigration < ActiveRecord::Migration
   end
 end
 
+class AddOwnerReferencesMigration < ActiveRecord::Migration
+  def change
+    add_reference(:ref_items, :owner, foreign_key: { on_delete: :cascade }, default: 7, null: false)
+    add_belongs_to(:ref_items, :backup_owner, foreign_key: { to_table: :owners }, default: 7)
+  end
+end
+
+class AddInvalidOwnerReferenceMigration < ActiveRecord::Migration
+  def change
+    add_reference(:ref_items, :broken_owner, foreign_key: { to_table: :owners }, default: 999)
+  end
+end
+
 class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
   class TimedGateway < FakeGateway
     def tick
@@ -294,6 +330,16 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, "<turbo-stream"
     assert_includes response.body, "Updated Alpha (true)"
+
+    patch stream_plain_project_path(project), as: :turbo_stream
+    assert_response :success
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, "<turbo-stream"
+
+    get nonliteral_formats_project_path(project)
+    assert_response :success
+    assert_equal "1", response.headers["X-Format-Attempt"]
+    assert_includes response.body, "shown:true"
 
     patch project_path(project), params: { project: { name: "Alpha" } }, as: :json
     assert_response :success
@@ -374,6 +420,38 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_equal "ThrottledJob/7:fast", restored.concurrency_key
     refute_nil restored.arguments_json
     refute restored.arguments_json.empty?
+
+    # Re-deserializing a different payload invalidates cached hydrated arguments
+    restored.deserialize({
+      "job_class" => "ThrottledJob",
+      "job_id" => "job-2",
+      "queue_name" => "default",
+      "executions" => 0,
+      "arguments" => [8]
+    })
+    assert_equal [8], restored.arguments
+    assert_equal "ThrottledJob/8:default", restored.concurrency_key
+
+    # Re-deserializing the same payload preserves in-place edits and explicit assignments
+    restored.arguments << 99
+    restored.deserialize({
+      "job_class" => "ThrottledJob",
+      "job_id" => "job-2b",
+      "queue_name" => "default",
+      "executions" => 0,
+      "arguments" => [8]
+    })
+    assert_equal [8, 99], restored.arguments
+
+    restored.arguments = [11]
+    restored.deserialize({
+      "job_class" => "ThrottledJob",
+      "job_id" => "job-2c",
+      "queue_name" => "default",
+      "executions" => 0,
+      "arguments" => [8]
+    })
+    assert_equal [11], restored.arguments
   end
 
   test "Array#+ across distinct classes keeps union type without breaking non-model receiver" do
@@ -583,6 +661,28 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     pool.migration_context.send(:run_one, cascade_proxy, :up)
     assert_equal [], conn.select_rows("SELECT id FROM fk_children")
 
+    # add_reference / add_belongs_to with non-NULL default and foreign_key inside transactional migration
+    conn.execute("CREATE TABLE owners (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO owners (id) VALUES (7)")
+    conn.execute("CREATE TABLE ref_items (id INTEGER PRIMARY KEY, label TEXT)")
+    conn.execute("INSERT INTO ref_items (id, label) VALUES (1, 'existing')")
+    ref_proxy = ActiveRecord::MigrationProxy.new("AddOwnerReferencesMigration", 20260103000002, nil)
+    ref_proxy.define_singleton_method(:migration) { AddOwnerReferencesMigration.new }
+    pool.migration_context.send(:run_one, ref_proxy, :up)
+    assert_equal [[1, "existing", 7, 7]], conn.select_rows("SELECT id, label, owner_id, backup_owner_id FROM ref_items")
+    assert_includes pool.migration_context.get_all_versions, 20260103000002
+    assert_equal 2, conn.foreign_keys(:ref_items).length
+
+    bad_ref_proxy = ActiveRecord::MigrationProxy.new("AddInvalidOwnerReferenceMigration", 20260103000003, nil)
+    bad_ref_proxy.define_singleton_method(:migration) { AddInvalidOwnerReferenceMigration.new }
+    assert_raises(StandardError) { pool.migration_context.send(:run_one, bad_ref_proxy, :up) }
+    refute_includes conn.column_names(:ref_items), "broken_owner_id"
+    refute_includes pool.migration_context.get_all_versions, 20260103000003
+
+    conn.execute("UPDATE ref_items SET backup_owner_id = NULL")
+    conn.execute("DELETE FROM owners WHERE id = 7")
+    assert_equal [], conn.select_rows("SELECT id FROM ref_items")
+
     ActiveRecord::Migration.suppress_messages do
       pool.migration_context.run(:up, 20260102000001)
     end
@@ -671,6 +771,7 @@ fn cruby_collection_proxy_turbo_render_active_model_jobs_and_test_helpers() {
             .write("app/controllers/api_keys_controller.rb", API_KEYS_CONTROLLER_RB)
             .write("app/controllers/sessions_controller.rb", SESSIONS_CONTROLLER_RB)
             .write("app/views/projects/updated.turbo_stream.erb", UPDATED_TURBO_STREAM_ERB)
+            .write("app/views/projects/show.html.erb", SHOW_HTML_ERB)
             .write("config/initializers/inflections.rb", INFLECTIONS_RB)
             .write("config/locales/en.yml", LOCALE_EN_YML)
             .write("config/routes/extra.rb", EXTRA_ROUTES_RB)
@@ -685,4 +786,30 @@ fn cruby_collection_proxy_turbo_render_active_model_jobs_and_test_helpers() {
     app()
         .run_tests(&["test/models/cruby_parity_suite_test.rb"])
         .assert_passes();
+}
+
+#[test]
+fn named_routes_omits_controller_and_action_for_endpoint_refused_routes() {
+    let app_dir = emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema.define(version: 1) do\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "config/routes.rb",
+            r#"Rails.application.routes.draw do
+  get "/health_proc", to: ->(_env) { [200, {}, ["ok"]] }, as: :health_proc
+end
+"#,
+        );
+    let (out, _errors) = app_dir.emit(roundhouse::project::BuildTarget::Ruby);
+    let routes_rb = std::fs::read_to_string(out.join("config/routes.rb")).unwrap();
+    assert!(
+        routes_rb.contains(r#""health_proc" => ["GET", "/health_proc(.:format)", "", ""]"#),
+        "expected empty controller/action for endpoint-refused route, got:\n{routes_rb}"
+    );
 }

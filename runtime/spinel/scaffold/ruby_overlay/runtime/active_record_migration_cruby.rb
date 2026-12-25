@@ -333,15 +333,6 @@ module ActiveRecord
       with_ddl_slot do
         ddl = select_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = #{quote(table_str)}").to_s
         raise ArgumentError, "Table #{table_str} does not exist" if ddl.empty?
-        new_ddl = yield ddl
-        index_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
-        trigger_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
-        prev_seq = if table_exists?("sqlite_sequence")
-          select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
-        end
-        cols = column_names(table_str)
-        col_list = cols.map { |c| Connection.quote_identifier(c) }.join(", ")
-
         tmp_table = nil
         loop do
           candidate = "__rh_rebuild_#{table_str}_#{SecureRandom.hex(4)}"
@@ -350,6 +341,15 @@ module ActiveRecord
             break
           end
         end
+
+        new_ddl = yield ddl, tmp_table
+        index_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        trigger_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        prev_seq = if table_exists?("sqlite_sequence")
+          select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
+        end
+        cols = column_names(table_str)
+        col_list = cols.map { |c| Connection.quote_identifier(c) }.join(", ")
 
         tmp_ddl = new_ddl.sub(
           /\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i,

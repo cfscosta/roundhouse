@@ -10971,9 +10971,13 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
         if !r.named || !r.helpers_enabled || r.as_name.is_empty() {
             continue;
         }
+        let endpoint_refused = r
+            .refused
+            .as_ref()
+            .is_some_and(|(param, _)| param == crate::lower::routes::ENDPOINT_REFUSAL);
         let class = r.controller.0.as_str();
         let base = class.strip_suffix("Controller").unwrap_or(class);
-        let ctrl_path = if class == "RoundhouseRedirects" || class.is_empty() {
+        let ctrl_path = if endpoint_refused || class == "RoundhouseRedirects" || class.is_empty() {
             String::new()
         } else {
             crate::naming::rails_underscore(base)
@@ -10993,11 +10997,16 @@ fn apply_named_routes(files: &mut [(String, String)], app: &App) {
         } else {
             format!("{}(.:format)", r.source_path)
         };
+        let action = if endpoint_refused {
+            String::new()
+        } else {
+            r.action.as_str().to_string()
+        };
         rows.entry(r.as_name.clone()).or_insert((
             verb,
             spec,
             ctrl_path,
-            r.action.as_str().to_string(),
+            action,
         ));
     }
     let entries: Vec<String> = rows
