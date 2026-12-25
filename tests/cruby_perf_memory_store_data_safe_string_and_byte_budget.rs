@@ -1,5 +1,6 @@
-//! CRuby Rails::MemoryStore zero-Marshal fast paths for SafeString, Data, and
-//! Struct graphs, plus per-shard byte budget eviction.
+//! CRuby Rails::MemoryStore zero-Marshal SafeString fast path, immutable
+//! subtree sharing, full-key shard distribution, and default 32 MiB byte
+//! budget eviction (leaving Data/Struct on Marshal).
 
 use std::path::Path;
 use std::process::Command;
@@ -21,18 +22,7 @@ MetricRow = Data.define(:name, :items) do
 end
 
 FrozenPoint = Data.define(:x, :y)
-CustomInitData = Data.define(:a) do
-  def initialize(a:)
-    super(a: a.to_i + 1)
-  end
-end
-
 EntryStruct = Struct.new(:label, :tags)
-CustomAssignStruct = Struct.new(:label) do
-  def []=(k, v)
-    super(k, "wrapped:#{v}")
-  end
-end
 
 marshal_dumps = 0
 marshal_loads = 0
@@ -71,58 +61,36 @@ begin
   unsafe_hit = store.read("frag_unsafe")
   raise "expected unsafe SafeString back" unless unsafe_hit.instance_of?(SafeString) && !unsafe_hit.html_safe?
 
-  # 2. Data containing mutable Arrays/Hashes bypasses Marshal and isolates mutations
-  row = MetricRow.new(name: +"alpha", items: [1, 2])
-  store.write("metric_row", { rows: [row, row], title: SafeString.new("<em>M</em>") })
-  row.items << 99
-  m1 = store.read("metric_row")
-  raise "expected MetricRow" unless m1[:rows][0].instance_of?(MetricRow)
-  raise "expected DAG identity preserved" unless m1[:rows][0].equal?(m1[:rows][1])
-  raise "write mutation leaked into Data" unless m1[:rows][0].items == [1, 2]
-  raise "expected nested SafeString safe" unless m1[:title].instance_of?(SafeString) && m1[:title].html_safe?
-  m1[:rows][0].items << 3
-  m2 = store.read("metric_row")
-  raise "read mutation leaked into Data" unless m2[:rows][0].items == [1, 2]
+  # 2. Plain Array/Hash graphs containing SafeString bypass Marshal and preserve safety/isolation
+  nested_safe = SafeString.new("<em>M</em>")
+  store.write("plain_graph", { title: nested_safe, items: [1, +"a"] })
+  nested_safe.safe_concat("!")
+  pg1 = store.read("plain_graph")
+  raise "expected nested SafeString safe" unless pg1[:title].instance_of?(SafeString) && pg1[:title].html_safe? && pg1[:title] == "<em>M</em>"
+  pg1[:items] << 2
+  pg2 = store.read("plain_graph")
+  raise "read mutation leaked in plain graph" unless pg2[:items] == [1, "a"]
 
-  # 3. Deeply immutable Data returns zero-copy
-  fp = FrozenPoint.new(x: 10, y: 20)
-  store.write("frozen_point", [fp, fp].freeze)
-  fp_hit = store.read("frozen_point")
-  raise "expected zero-copy immutable Data" unless fp_hit[0].equal?(fp)
+  # 3. Deeply immutable plain Arrays/Hashes return zero-copy; CopyBox shares immutable subtrees
+  deep_sub = [{ x: 1, y: 2 }.freeze, { x: 3, y: 4 }.freeze].freeze
+  store.write("frozen_arr", deep_sub)
+  raise "expected zero-copy immutable Array" unless store.read("frozen_arr").equal?(deep_sub)
 
-  # 4. Mutable and frozen Structs bypass Marshal and isolate mutations
-  st = EntryStruct.new(+"card", ["a", "b"])
-  store.write("entry_struct", [st, st])
-  st.tags << "c"
-  s1 = store.read("entry_struct")
-  raise "expected EntryStruct" unless s1[0].instance_of?(EntryStruct)
-  raise "expected Struct DAG identity" unless s1[0].equal?(s1[1])
-  raise "write mutation leaked into Struct" unless s1[0].tags == ["a", "b"]
-  s1[0].tags << "d"
-  s2 = store.read("entry_struct")
-  raise "read mutation leaked into Struct" unless s2[0].tags == ["a", "b"]
-
-  frozen_st = EntryStruct.new("fixed".freeze, ["k".freeze].freeze).freeze
-  store.write("frozen_struct", frozen_st)
-  raise "expected zero-copy immutable Struct" unless store.read("frozen_struct").equal?(frozen_st)
-
-  # 4b. CopyBox shares deeply-immutable subtrees zero-copy while isolating mutable siblings
-  deep_sub = [FrozenPoint.new(x: 1, y: 2), FrozenPoint.new(x: 3, y: 4)].freeze
-  mixed_row = MetricRow.new(name: deep_sub, items: [+"m"])
-  store.write("mixed_imm_sub", mixed_row)
+  mixed = { imm: deep_sub, mut: [+"m"] }
+  store.write("mixed_imm_sub", mixed)
   mixed_hit1 = store.read("mixed_imm_sub")
   mixed_hit2 = store.read("mixed_imm_sub")
-  raise "expected deeply-immutable subtree shared zero-copy" unless mixed_hit1.name.equal?(deep_sub) && mixed_hit2.name.equal?(deep_sub)
-  mixed_hit1.items[0] << "!"
-  raise "mutable sibling leaked across CopyBox reads" unless mixed_hit2.items == ["m"]
+  raise "expected deeply-immutable subtree shared zero-copy" unless mixed_hit1[:imm].equal?(deep_sub) && mixed_hit2[:imm].equal?(deep_sub)
+  mixed_hit1[:mut][0] << "!"
+  raise "mutable sibling leaked across CopyBox reads" unless mixed_hit2[:mut] == ["m"]
 
-  # 4c. Large graphs (>20,000 nodes) stay on CopyBox without Marshal fallback
-  large_items = Array.new(25_000) { |idx| FrozenPoint.new(x: idx, y: idx + 1) }
-  store.write("large_data_graph", large_items)
-  large_hit = store.read("large_data_graph")
-  raise "expected large graph length 25000" unless large_hit.length == 25_000 && large_hit[24_999].x == 24_999
+  # 4. Large plain graphs (>20,000 nodes) stay on CopyBox without Marshal fallback
+  large_items = Array.new(25_000) { |idx| [idx, idx + 1].freeze }
+  store.write("large_plain_graph", large_items)
+  large_hit = store.read("large_plain_graph")
+  raise "expected large graph length 25000" unless large_hit.length == 25_000 && large_hit[24_999] == [24_999, 25_000]
 
-  # 4d. Non-UTC Time with RH_TIME_ZONES preserves zone across CopyBox write/read
+  # 4b. Non-UTC Time with RH_TIME_ZONES preserves zone across CopyBox write/read
   unless ActiveSupport.const_defined?(:RH_TIME_ZONES)
     ActiveSupport.const_set(:RH_TIME_ZONES, ObjectSpace::WeakMap.new)
   end
@@ -133,26 +101,33 @@ begin
   raise "expected fresh Time copy" if tz_hit.equal?(tz_time)
   raise "expected RH_TIME_ZONES preserved, got #{ActiveSupport::RH_TIME_ZONES[tz_hit].inspect}" unless ActiveSupport::RH_TIME_ZONES[tz_hit] == "America/Sao_Paulo"
 
-  # 4e. Keys with identical prefixes and suffixes spread across multiple shards
+  # 4c. Keys with identical prefixes and suffixes spread across multiple shards
   shard_set = {}
   64.times { |idx| shard_set[store.send(:shard_of, "metric/v6/#{idx}/30d-29926770/#{idx * 75}//1798027527/")] = true }
   raise "expected keys with shared prefix/suffix to spread across shards, got only #{shard_set.size}" unless shard_set.size >= 16
 
-  raise "expected 0 Marshal dumps/loads for SafeString/Data/Struct fast paths, got #{marshal_dumps}/#{marshal_loads}" unless marshal_dumps == 0 && marshal_loads == 0
+  raise "expected 0 Marshal dumps/loads for SafeString/plain Array/Hash fast paths, got #{marshal_dumps}/#{marshal_loads}" unless marshal_dumps == 0 && marshal_loads == 0
 
-  # 5. Custom initialize Data, custom []= Struct, and singleton-method objects fall back to Marshal
-  cid = CustomInitData.new(a: 5)
-  store.write("custom_init_data", cid)
-  raise "expected Marshal fallback for custom initialize Data" unless marshal_dumps >= 1
-  raise "expected custom Data value" unless store.read("custom_init_data").a == 6
+  # 5. Data and Struct stay on Marshal (faster in C), preserving isolation, DAG identity, and SafeString safety
+  row = MetricRow.new(name: SafeString.new("<b>alpha</b>"), items: [1, 2])
+  store.write("metric_row", { rows: [row, row] })
+  raise "expected Data to use Marshal" unless marshal_dumps >= 1
+  row.items << 99
+  m1 = store.read("metric_row")
+  raise "expected MetricRow" unless m1[:rows][0].instance_of?(MetricRow)
+  raise "expected DAG identity preserved" unless m1[:rows][0].equal?(m1[:rows][1])
+  raise "write mutation leaked into Data" unless m1[:rows][0].items == [1, 2]
+  raise "expected SafeString inside Data to stay html_safe?" unless m1[:rows][0].name.instance_of?(SafeString) && m1[:rows][0].name.html_safe?
 
-  before_cs = marshal_dumps
-  cs = CustomAssignStruct.new
-  cs[:label] = "x"
-  store.write("custom_struct", cs)
-  raise "expected Marshal fallback for custom []= Struct" unless marshal_dumps > before_cs
-  raise "expected custom Struct value without double-wrapping" unless store.read("custom_struct").label == "wrapped:x"
+  before_st = marshal_dumps
+  st = EntryStruct.new(+"card", ["a", "b"])
+  store.write("entry_struct", [st, st])
+  raise "expected Struct to use Marshal" unless marshal_dumps > before_st
+  st.tags << "c"
+  s1 = store.read("entry_struct")
+  raise "expected EntryStruct" unless s1[0].instance_of?(EntryStruct) && s1[0].tags == ["a", "b"]
 
+  # 5b. Singleton-method String / extended SafeString fall back to Marshal
   before_sm = marshal_dumps
   sm_str = +"plain"
   sm_str.define_singleton_method(:tag) { :hi }
@@ -163,51 +138,30 @@ begin
   end
   raise "expected singleton-method String to bypass fast path" unless marshal_dumps > before_sm
 
-  # 5b. Struct with custom initialize_dup or extended module dup override falls back to Marshal
-  CustomDupStruct = Struct.new(:items) do
-    def initialize_dup(other)
-      super
-      items << :hooked
-    end
-  end
-  before_dup_struct = marshal_dumps
-  cds_items = []
-  cds = CustomDupStruct.new(cds_items)
-  store.write("custom_dup_struct", cds)
-  raise "expected Marshal fallback for Struct with custom initialize_dup" unless marshal_dumps > before_dup_struct
-  raise "initialize_dup hook must not have mutated caller array" unless cds_items.empty?
-
   module BadDupMod
     def dup
       self
     end
   end
-  before_ext_mod = marshal_dumps
-  ext_struct = EntryStruct.new("e", [1])
-  ext_struct.extend(BadDupMod)
-  store.write("extended_struct", ext_struct)
-  raise "expected Marshal fallback for extended Struct" unless marshal_dumps > before_ext_mod
-
   before_ext_ss = marshal_dumps
   ext_ss = SafeString.new("<b>x</b>")
   ext_ss.extend(BadDupMod)
   store.write("extended_ss", [ext_ss])
   raise "expected Marshal fallback for extended SafeString" unless marshal_dumps > before_ext_ss
 
-  # 6. Cyclic Data/Struct graphs safely fall back to Marshal instead of looping
+  # 6. Cyclic Data safely falls back to Marshal
   before_cyc = marshal_dumps
   cyc_arr = []
   cyc_data = MetricRow.new(name: "loop", items: cyc_arr)
   cyc_arr << cyc_data
   store.write("cyclic_data", cyc_data)
-  raise "expected cyclic Data to fall back to Marshal" unless marshal_dumps > before_cyc
+  raise "expected cyclic Data to use Marshal" unless marshal_dumps > before_cyc
   cyc_hit = store.read("cyclic_data")
   raise "expected cyclic identity after Marshal" unless cyc_hit.items[0].equal?(cyc_hit)
 
   # 7. Per-shard byte budget evicts expired entries first, then FIFO oldest entries,
   #    and skips entries larger than total store size
   small = Rails::MemoryStore.new(size: 32 * 1024) # 1024 B/shard
-  # Find keys that hash to the same shard
   shard_keys = []
   i = 0
   while shard_keys.length < 6
@@ -220,20 +174,15 @@ begin
   sleep 0.01
   small.write(shard_keys[1], "b" * 400)
   small.write(shard_keys[2], "c" * 400)
-  # Writing key 2 should evict expired key 0 first and keep key 1
   raise "expired key should be evicted" if small.exist?(shard_keys[0])
   raise "live key 1 should remain after evicting expired key 0" unless small.read(shard_keys[1]) == "b" * 400
   raise "live key 2 should be stored" unless small.read(shard_keys[2]) == "c" * 400
 
-  # Writing key 3 overflows 1024 B shard budget and FIFO-evicts key 1
   small.write(shard_keys[3], "d" * 500)
   raise "oldest key 1 should be FIFO-evicted on byte budget overflow" if small.exist?(shard_keys[1])
   raise "newest key 3 should be stored" unless small.read(shard_keys[3]) == "d" * 500
   raise "total bytes should stay bounded" unless small._rh_total_bytes <= 2048
 
-  # Oversized entry (> total store size) is rejected without corrupting shard byte tracking,
-  # and entries exceeding a single shard's share enforce aggregate total budget across shards,
-  # including Hash#default, deep tails past 256 nodes, and large increment counters.
   small.write(shard_keys[3], "z" * (40 * 1024))
   raise "oversized write should clear previous key and not store" if small.exist?(shard_keys[3])
 
