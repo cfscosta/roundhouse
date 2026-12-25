@@ -21445,7 +21445,7 @@ def self._preload_batch_{name}(records)
   out = by_id.values
   records.each do |r|
     if r.{name}_loaded?
-      held = r.{name}
+      held = r._preload_{name}_target
       out << held unless held.nil?
     else
       r._preload_{name}(by_id[{read_fk}])
@@ -21458,6 +21458,10 @@ def _preload_{name}(rec)
   @{name}_cache = rec
   @{name}_loaded = true
   nil
+end
+
+def _preload_{name}_target
+  @{name}_cache
 end
 "#
                 );

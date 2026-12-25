@@ -2535,6 +2535,26 @@ module ActiveRecord
         super
       end
 
+      def method_removed(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def method_undefined(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def singleton_method_removed(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def singleton_method_undefined(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
       def _rh_record_direct_hydration_baseline
         @__rh_dh_baseline_recorded = true
         @__rh_dh_synth_init = instance_method(:initialize)
@@ -2543,7 +2563,10 @@ module ActiveRecord
         @__rh_dh_synth_snap = instance_method(:_attributes_snapshot) if method_defined?(:_attributes_snapshot)
         @__rh_dh_synth_instantiate = method(:instantiate).unbind if respond_to?(:instantiate)
         @__rh_dh_synth_writers = if respond_to?(:_rh_direct_hydration_writers)
-          _rh_direct_hydration_writers.map { |w| [w, instance_method(w)].freeze }.freeze
+          _rh_direct_hydration_writers.map do |w|
+            m = (instance_method(w) rescue nil)
+            [w, (m && m.owner.equal?(self)) ? m : nil].freeze
+          end.freeze
         else
           [].freeze
         end
@@ -2554,8 +2577,10 @@ module ActiveRecord
       def _rh_direct_hydration_blocked?
         epoch = ActiveRecord::Base._rh_prepend_epoch
         return @__rh_direct_blocked if @__rh_direct_epoch == epoch
+        blocked = _rh_compute_direct_hydration_blocked?
+        @__rh_direct_blocked = blocked
         @__rh_direct_epoch = epoch
-        @__rh_direct_blocked = _rh_compute_direct_hydration_blocked?
+        blocked
       end
 
       def _rh_compute_direct_hydration_blocked?
@@ -2573,21 +2598,22 @@ module ActiveRecord
         if respond_to?(:__resolved_runtime_callbacks_for) && !__resolved_runtime_callbacks_for(:after_initialize).empty?
           return true
         end
-        new_owner = method(:new).owner
+        new_owner = (method(:new).owner rescue nil)
         return true unless new_owner == Class || new_owner == ActiveRecord::Base.singleton_class
         if respond_to?(:_rh_direct_hydration_writers) && !@__rh_dh_baseline_recorded
           return true
         end
         if @__rh_dh_baseline_recorded
-          return true unless instance_method(:initialize) == @__rh_dh_synth_init
+          return true unless (instance_method(:initialize) rescue nil) == @__rh_dh_synth_init
           return true if @__rh_dh_synth_after_init && (instance_method(:after_initialize) rescue nil) != @__rh_dh_synth_after_init
-          return true if @__rh_dh_synth_attrs && instance_method(:attributes) != @__rh_dh_synth_attrs
-          return true if @__rh_dh_synth_snap && instance_method(:_attributes_snapshot) != @__rh_dh_synth_snap
-          return true if @__rh_dh_synth_instantiate && method(:instantiate).unbind != @__rh_dh_synth_instantiate
-          return true unless instance_method(:mark_persisted!).owner == ActiveRecord::Base
-          return true unless instance_method(:_note_hydrated).owner == ActiveRecord::Base
+          return true if @__rh_dh_synth_attrs && (instance_method(:attributes) rescue nil) != @__rh_dh_synth_attrs
+          return true if @__rh_dh_synth_snap && (instance_method(:_attributes_snapshot) rescue nil) != @__rh_dh_synth_snap
+          return true if @__rh_dh_synth_instantiate && (method(:instantiate).unbind rescue nil) != @__rh_dh_synth_instantiate
+          return true unless (instance_method(:mark_persisted!).owner rescue nil) == ActiveRecord::Base
+          return true unless (instance_method(:_note_hydrated).owner rescue nil) == ActiveRecord::Base
           @__rh_dh_synth_writers.each do |pair|
-            m = instance_method(pair[0])
+            return true if pair[1].nil?
+            m = (instance_method(pair[0]) rescue nil)
             return true unless m == pair[1] && m.owner.equal?(self)
           end
         end
@@ -2670,6 +2696,21 @@ module ActiveRecord
 
     def extend_object(obj)
       ActiveRecord::Base._rh_bump_direct_hydration_epoch! if obj.is_a?(Module)
+      super
+    end
+
+    def method_added(method_name)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def method_removed(method_name)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def method_undefined(method_name)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
       super
     end
   end
