@@ -147,9 +147,12 @@ ensure
   SqliteAdapter.define_singleton_method(:escape_value, orig_esc)
 end
 
-# 5. ActionView::ViewHelpers.html_escape fast-paths plain Strings while keeping SafeString & custom to_s parity
+# 5. ActionView::ViewHelpers.html_escape preserves SafeString, singleton-marked Strings, and custom to_s parity
 assert_eq("a&lt;b&gt;&amp;&quot;&#39;", ActionView::ViewHelpers.html_escape("a<b>&\"'"))
 assert_eq("<b>safe</b>", ActionView::ViewHelpers.html_escape("<b>safe</b>".html_safe))
+marked = +"<em>raw</em>"
+marked.define_singleton_method(:html_safe?) { true }
+assert_eq("<em>raw</em>", ActionView::ViewHelpers.html_escape(marked))
 custom_safe = Object.new
 custom_safe.define_singleton_method(:to_s) { "<i>ok</i>".html_safe }
 assert_eq("<i>ok</i>", ActionView::ViewHelpers.html_escape(custom_safe))
