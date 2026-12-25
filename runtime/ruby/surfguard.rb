@@ -453,9 +453,9 @@ module Surfguard
   # -1 for a digit its base does not have (08), or for a number no address
   # part can hold.
   def self.numeric_part(part)
-    return part.length > 12 ? -1 : part.hex if part.start_with?("0x") || part.start_with?("0X")
+    return part.length > 12 ? -1 : part.to_i(16) if part.start_with?("0x") || part.start_with?("0X")
     return -1 if part.length > 14
     return part.to_i if part == "0" || !part.start_with?("0")
-    part.match?(/\A[0-7]+\z/) ? part.oct : -1
+    part.match?(/\A[0-7]+\z/) ? part.to_i(8) : -1
   end
 end
