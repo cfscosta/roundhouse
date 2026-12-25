@@ -133,7 +133,8 @@ pub(crate) fn output_within(mut command: std::process::Command, secs: u64) -> Re
                 let _ = child.wait();
                 return Err(format!("it did not finish in {secs} s"));
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            // Not a fixed step: `ruby -e 'print Gem.path'` ends in some 60 ms, and every transpile waits for it.
+            std::thread::sleep((started.elapsed() / 8).clamp(std::time::Duration::from_millis(1), std::time::Duration::from_millis(50)));
         };
         Ok(std::process::Output {
             status,
