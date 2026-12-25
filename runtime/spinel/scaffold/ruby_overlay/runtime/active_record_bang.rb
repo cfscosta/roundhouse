@@ -836,8 +836,39 @@ module ActiveRecord
       @id_previously_changed == true
     end
 
+    def _restore_attribute_and_unloaded(name)
+      wrote = @__unloaded_writes
+      was_unloaded = !wrote.nil? && wrote.include?(name)
+      restore_attribute!(name)
+      if was_unloaded
+        live = @__unloaded_writes
+        unless live.nil?
+          live.delete(name)
+          @__unloaded_writes = nil if live.empty?
+        end
+        column = name.to_sym
+        unloaded = @__unloaded_columns
+        if unloaded.nil?
+          @__unloaded_columns = { column => true }
+        elsif unloaded.is_a?(Hash)
+          if unloaded.frozen?
+            unloaded = unloaded.dup
+            @__unloaded_columns = unloaded
+          end
+          unloaded[column] = true
+        else
+          if unloaded.frozen?
+            unloaded = unloaded.dup
+            @__unloaded_columns = unloaded
+          end
+          unloaded.push(column) unless unloaded.include?(column)
+        end
+      end
+      nil
+    end
+
     # Copy-on-write `_note_loaded` so partial-SELECT rows can share one frozen
-    # `@__unloaded_columns` Array without per-row allocations.
+    # `@__unloaded_columns` Hash (O(1) `#include?`) or Array without per-row allocations.
     def _note_loaded(name)
       unloaded = @__unloaded_columns
       return nil if unloaded.nil?
@@ -904,27 +935,139 @@ module ActiveRecord
           alias_ops << [idx, col_name.freeze, col_type].freeze
         end
       end
-      missing = []
+      missing = nil
       schema_columns.each do |c|
         s = c.to_s
-        missing << c unless present.key?(s) || s == pk
+        next if present.key?(s) || s == pk
+        (missing ||= {})[c] = true
       end
-      unloaded = missing.empty? ? nil : missing.freeze
+      unloaded = missing.nil? ? nil : missing.freeze
       missing_pk_ivar = nil
       if !pk.empty? && !present.key?(pk)
         pk_spec = specs[pk]
         missing_pk_ivar = pk_spec ? pk_spec[1] : (:"@#{pk}" if schema_columns.include?(pk.to_sym))
       end
+      alias_names = alias_ops.empty? ? nil : alias_ops.map { |a| a[1] }.freeze
+      alias_types = alias_ops.empty? ? nil : alias_ops.map { |a| a[2] }.freeze
+      declared_types = declared_ops.empty? ? nil : declared_ops.map { |d| d[2] }.freeze
+      compiled_batch = _rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
       plan = [
         col_ops.freeze,
         alias_ops.empty? ? nil : alias_ops.freeze,
         unloaded,
         declared_ops.empty? ? nil : declared_ops.freeze,
-        missing_pk_ivar
+        missing_pk_ivar,
+        compiled_batch,
+        alias_names,
+        alias_types,
+        declared_types
       ].freeze
       cache.clear if cache.size >= 64
       cache[key] = plan
     end
+
+    RH_MAX_COMPILED_SELECTED_PLANS = 32
+    RH_VALID_IVAR_RE = /\A@[A-Za-z_][A-Za-z0-9_]*\z/.freeze
+    RH_VALID_SETTER_RE = /\A[A-Za-z_][A-Za-z0-9_]*=\z/.freeze
+
+    def self._rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
+      count = @_rh_sel_compiled_count || 0
+      return nil if count >= RH_MAX_COMPILED_SELECTED_PLANS
+      return nil if missing_pk_ivar && !RH_VALID_IVAR_RE.match?(missing_pk_ivar.name)
+      col_ops.each do |op|
+        if op[1] == :array_raw
+          return nil unless RH_VALID_SETTER_RE.match?(op[2].name)
+        else
+          return nil unless RH_VALID_IVAR_RE.match?(op[2].name)
+        end
+      end
+      declared_ops.each do |dop|
+        return nil unless RH_VALID_SETTER_RE.match?(dop[1].name)
+      end
+
+      id = count
+      @_rh_sel_compiled_count = count + 1
+      inst_name = :"__rh_sel_hyd_#{id}"
+      batch_name = :"__rh_sel_batch_#{id}"
+      lazy_dirty = respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+      after_init = respond_to?(:_rh_hydrate_after_initialize?) && _rh_hydrate_after_initialize?
+
+      lines = +"def #{inst_name}(raw, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+      lines << "  @persisted = true\n"
+      lines << "  @destroyed = false\n"
+      lines << "  @__unloaded_columns = unloaded\n" unless unloaded.nil?
+      lines << "  #{missing_pk_ivar.name} = nil\n" unless missing_pk_ivar.nil?
+      col_ops.each do |op|
+        idx = op[0].to_i
+        kind = op[1]
+        target = op[2].name
+        case kind
+        when :int
+          lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Integer) ? __v : ::Db._row_int(__v)\n"
+        when :int_opt
+          lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Integer)) ? __v : ::Db._row_int_opt(__v)\n"
+        when :text
+          lines << "  __v = raw[#{idx}]; #{target} = (__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text(__v)\n"
+        when :text_opt
+          lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v))\n"
+        when :bool
+          lines << "  __v = raw[#{idx}]; #{target} = __v == 1 ? true : (__v == 0 ? false : ::Db._row_bool(__v))\n"
+        when :bool_opt
+          lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : (__v == 1 ? true : (__v == 0 ? false : ::Db._row_bool_opt(__v)))\n"
+        when :float
+          lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Float) ? __v : ::Db._row_float(__v)\n"
+        when :float_opt
+          lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Float)) ? __v : ::Db._row_float_opt(__v)\n"
+        when :binary
+          lines << "  #{target} = ::Db._row_binary(raw[#{idx}])\n"
+        when :binary_opt
+          lines << "  #{target} = ::Db._row_binary_opt(raw[#{idx}])\n"
+        when :array_raw
+          lines << "  __v = raw[#{idx}]; send(:#{target}, __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v)))\n"
+        else
+          lines << "  #{target} = raw[#{idx}]\n"
+        end
+      end
+      unless alias_ops.empty?
+        lines << "  aliases = {}\n"
+        alias_ops.each_with_index do |aop, j|
+          lines << "  aliases[alias_names[#{j}]] = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[#{j}])\n"
+        end
+        lines << "  @__selected_aliases = aliases\n"
+      end
+      unless declared_ops.empty?
+        declared_ops.each_with_index do |dop, k|
+          lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
+        end
+      end
+      lines << "  if track_dirty\n"
+      if lazy_dirty
+        lines << "    @__rh_raw_row = raw\n"
+        lines << "    @__rh_raw_cols = cols\n"
+      else
+        lines << "    _note_hydrated\n"
+      end
+      lines << "    after_initialize\n" if after_init
+      lines << "  end\n"
+      lines << "  self\n"
+      lines << "end\n"
+      lines << "def self.#{batch_name}(rows, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+      lines << "  n = rows.length\n"
+      lines << "  return [] if n == 0\n"
+      lines << "  out = ::Array.new(n)\n"
+      lines << "  i = 0\n"
+      lines << "  while i < n\n"
+      lines << "    out[i] = allocate.#{inst_name}(rows[i], cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+      lines << "    i += 1\n"
+      lines << "  end\n"
+      lines << "  out\n"
+      lines << "end\n"
+      class_eval(lines, __FILE__, __LINE__)
+      batch_name
+    rescue SyntaxError
+      nil
+    end
+    private_class_method :_rh_compile_selected_hydrator
 
     def self._rh_hydrate_selected_instance(plan, raw, cols, track_dirty)
       rec = allocate
@@ -1026,29 +1169,25 @@ module ActiveRecord
       end
       records = []
       begin
-        stmt = (defined?(SqliteAdapter::DML_QUERY) && sql.match?(SqliteAdapter::DML_QUERY)) ?
-          Db.exec_returning(ActiveRecord::Relation.inline_sql(sql)) :
-          Db.prepare(sql)
-        begin
-          if Db.step?(stmt)
-            raw = Db._current_row(stmt)
-            if raw.nil? || _rh_direct_hydration_blocked?
-              # Non-SQLite driver fallback (e.g. JRuby/PG) or runtime-prepended model.
-              Db.finalize(stmt)
-              stmt = nil
-              ActiveRecord.adapter.each_row(sql) { |row| records << instantiate(row) }
+        if !_rh_direct_hydration_blocked? && defined?(::SqliteAdapter) && ::ActiveRecord.adapter == ::SqliteAdapter && defined?(::Db) && ::Db.respond_to?(:_fetch_rows_with_meta)
+          rows, cols, types = ::Db._fetch_rows_with_meta(sql)
+          unless rows.empty?
+            plan = _rh_selected_plan(cols, types)
+            batch_method = plan[5]
+            if batch_method
+              records = __send__(batch_method, rows, cols, plan[2], plan[6], plan[7], plan[8], true)
             else
-              cols = Db._stmt_columns(stmt)
-              types = Db.respond_to?(:_stmt_types) ? Db._stmt_types(stmt) : nil
-              plan = _rh_selected_plan(cols, types)
-              records << _rh_hydrate_selected_instance(plan, raw, cols, true)
-              while Db.step?(stmt)
-                records << _rh_hydrate_selected_instance(plan, Db._current_row(stmt), cols, true)
+              n = rows.length
+              records = ::Array.new(n)
+              i = 0
+              while i < n
+                records[i] = _rh_hydrate_selected_instance(plan, rows[i], cols, true)
+                i += 1
               end
             end
           end
-        ensure
-          Db.finalize(stmt) unless stmt.nil?
+        else
+          ActiveRecord.adapter.each_row(sql) { |row| records << instantiate(row) }
         end
       ensure
         Thread.current[:__rh_instantiation_batched] = prev if listening
@@ -1672,7 +1811,7 @@ module ActiveRecord
       missing = nil
       non_pk_pairs.each do |pair|
         unless row.key?(pair[1])
-          (missing ||= []) << pair[0]
+          (missing ||= {})[pair[0]] = true
         end
       end
       @__unloaded_columns = missing
