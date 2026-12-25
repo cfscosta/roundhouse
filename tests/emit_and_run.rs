@@ -24827,3 +24827,7 @@ mod repeated_model_macro;
 mod splat_constants_app;
 #[path = "emit_and_run/splat_constants.rs"]
 mod splat_constants;
+#[path = "support/singleton_mixins_app.rs"]
+mod singleton_mixins_app;
+#[path = "emit_and_run/singleton_mixins.rs"]
+mod singleton_mixins;

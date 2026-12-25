@@ -191,6 +191,7 @@ pub mod initializer_ledger;
 pub mod roda_app;
 pub mod routes;
 pub mod singleton_class;
+pub(crate) mod singleton_mixins;
 pub mod schema;
 pub mod sequel_migration;
 pub mod sequel_model;

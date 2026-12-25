@@ -1475,3 +1475,7 @@ mod repeated_model_macro;
 mod splat_constants_app;
 #[path = "spinel_toolchain/splat_constants.rs"]
 mod splat_constants;
+#[path = "support/singleton_mixins_app.rs"]
+mod singleton_mixins_app;
+#[path = "spinel_toolchain/singleton_mixins.rs"]
+mod singleton_mixins;

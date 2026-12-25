@@ -6713,14 +6713,15 @@ impl Analyzer {
     /// is, onto the class-side table, with the class's own methods winning.
     /// `extend self` is the module-function idiom, handled at ingest.
     fn fold_extended_modules(&mut self, app: &App) {
-        let mut wanted: Vec<(ClassId, Vec<ClassId>)> = Vec::new();
+        let mut wanted: Vec<(ClassId, Vec<(ClassId, bool)>)> = Vec::new();
         let extends_of = |exprs: &mut dyn Iterator<Item = &Expr>| {
-            let mut out: Vec<ClassId> = Vec::new();
+            let mut out: Vec<(ClassId, bool)> = Vec::new();
             for expr in exprs {
-                let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
-                if method.as_str() != "extend" {
-                    continue;
-                }
+                let (prepended, args) = match (&*expr.node, crate::ingest::singleton_mixins::mixed_in(expr)) {
+                    (ExprNode::Send { recv: None, method, args, .. }, _) if method.as_str() == "extend" => (false, args.as_slice()),
+                    (_, Some((true, modules))) if expr.decisions & crate::expr::BODY_STATEMENT != 0 => (true, modules),
+                    _ => continue,
+                };
                 for arg in args {
                     let ExprNode::Const { path } = &*arg.node else { continue };
                     // Rubydex resolved the written name in its real
@@ -6730,7 +6731,7 @@ impl Analyzer {
                         .unwrap_or_else(|| mixin_path_id(path));
                     let resolved = self.classes.contains_key(&id).then_some(id);
                     if let Some(id) = resolved {
-                        out.push(id);
+                        out.push((id, prepended));
                     }
                 }
             }
@@ -6757,7 +6758,7 @@ impl Analyzer {
         for (id, modules) in wanted {
             // The concern fold already includes nested methods with Ruby's
             // precedence. Walking those modules again would overwrite overrides.
-            for m in modules {
+            for (m, prepended) in modules {
                 if !module_ids.contains(&m) {
                     continue;
                 }
@@ -6769,7 +6770,7 @@ impl Analyzer {
                     // Not over an entry but the gem's `import`, which is `ActiveRecord::Base`'s: an extension is nearer.
                     let gem_seed = !cls.source_class_methods.contains(&name)
                         && cls.class_methods.get(&name).is_some_and(|ty| crate::lower::activerecord_import::is_seed(&name, ty));
-                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
+                    if !prepended && cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
                         continue;
                     }
                     cls.class_methods.insert(name.clone(), ty);

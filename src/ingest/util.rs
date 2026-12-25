@@ -594,8 +594,12 @@ fn body_extends_module(body: Option<Node<'_>>) -> bool {
     let Some(body) = body else { return false };
     flatten_statements(body).iter().any(|stmt| {
         stmt.as_call_node().is_some_and(|call| {
-            call.receiver().is_none_or(|r| r.as_self_node().is_some())
-                && constant_id_str(&call.name()) == "extend"
+            let on_singleton_class = call.receiver().and_then(|r| r.as_call_node()).is_some_and(|r| {
+                constant_id_str(&r.name()) == "singleton_class" && r.receiver().is_none_or(|of| of.as_self_node().is_some())
+            });
+            let verb = constant_id_str(&call.name());
+            ((call.receiver().is_none_or(|r| r.as_self_node().is_some()) && verb == "extend")
+                || (on_singleton_class && matches!(verb, "include" | "prepend" | "send" | "public_send" | "__send__")))
                 && call.block().is_none()
                 && call.arguments().is_some_and(|a| {
                     a.arguments().iter().any(|arg| {
