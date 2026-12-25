@@ -159,6 +159,17 @@ rescue ActiveRecord::RecordInvalid
 end
 raise "expected RecordInvalid on update! with blank code" unless raised_invalid
 
+# Private writer + private _unknown_mass_attribute hook still raises ActiveModel::UnknownAttributeError
+priv_w = Widget.new
+priv_w.singleton_class.class_eval { private :title=, :_unknown_mass_attribute }
+raised_priv_hook = false
+begin
+  priv_w.assign_attributes(title: "Blocked")
+rescue ActiveModel::UnknownAttributeError
+  raised_priv_hook = true
+end
+raise "expected UnknownAttributeError with private _unknown_mass_attribute hook" unless raised_priv_hook
+
 puts "OK"
 "##,
         );

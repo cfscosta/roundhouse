@@ -2523,6 +2523,7 @@ module ActiveRecord
       end
 
       RH_KERNEL_PUBLIC_SEND = ::Kernel.instance_method(:public_send)
+      RH_KERNEL_SEND = ::Kernel.instance_method(:send)
 
       # Table-driven O(1) mass-attribute dispatch backing CRuby models'
       # `_assign_mass_attribute(name, value)`. Each table entry maps a String
@@ -2534,7 +2535,7 @@ module ActiveRecord
         return false if spec.nil?
         setter = spec[0]
         unless record.respond_to?(setter)
-          record._unknown_mass_attribute(name)
+          RH_KERNEL_SEND.bind_call(record, :_unknown_mass_attribute, name)
           return true
         end
         val = case spec[1]
