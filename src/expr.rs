@@ -338,6 +338,8 @@ pub enum IrHint {
     StringBuilderResult,
     /// On a string `Lit` ingested from `+"literal"` (an unfrozen copy).
     MutableStringLiteral,
+    /// On a string `Lit` a variable holds in an app file under `# frozen_string_literal: true`.
+    FrozenStringLiteral,
     /// On a `Lambda` ingested from a lambda passed as a block (`&->(row) { … }`,
     /// `&lambda { |row| … }`). A lambda keeps its arity: unlike a block, it does
     /// not splat one yielded Array across its parameters, so the analyzer

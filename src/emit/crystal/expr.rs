@@ -341,7 +341,7 @@ fn rewrite_stdlib_const(name: &str) -> Option<&'static str> {
 /// signal that the lowerer guarantees Builder semantics are safe.
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
-        IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        IrHint::MutableStringLiteral | IrHint::FrozenStringLiteral => None, // emitted as the plain literal
         IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign {

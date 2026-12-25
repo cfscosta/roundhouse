@@ -480,9 +480,13 @@ fn post_rest_target_reorders_lhs(node: &Node<'_>) -> bool {
 fn assigned_literal(mut value: Expr, file: &str) -> Expr {
     if matches!(&*value.node, ExprNode::Lit { value: Literal::Str { .. } })
         && value.hint().is_none()
-        && super::sources::with_text(file, |text| !freezes_literals(text)).unwrap_or(false)
     {
-        value.set_hint(Some(crate::expr::IrHint::MutableStringLiteral));
+        value.set_hint(match super::sources::freezes_literals(file) {
+            Some(false) => Some(crate::expr::IrHint::MutableStringLiteral),
+            // Not the runtime's own files: Rust places their bare literals already (`str_color`).
+            Some(true) if !file.starts_with("runtime/ruby/") => Some(crate::expr::IrHint::FrozenStringLiteral),
+            _ => None,
+        });
     }
     value
 }
@@ -496,7 +500,7 @@ fn mutated_literal(recv: Option<Expr>, method: &str, file: &str) -> Option<Expr>
     if is_string_mutator(method)
         && matches!(&*recv.node, ExprNode::Lit { value: Literal::Str { .. } })
         && recv.hint().is_none()
-        && super::sources::with_text(file, |text| !freezes_literals(text)).unwrap_or(false)
+        && super::sources::freezes_literals(file) == Some(false)
     {
         recv.set_hint(Some(crate::expr::IrHint::MutableStringLiteral));
     }
@@ -543,36 +547,10 @@ fn is_string_mutator(method: &str) -> bool {
     )
 }
 
-/// Does the source's leading comment block say `frozen_string_literal: true`?
+/// Does Ruby freeze the String literals of this file (`# frozen_string_literal: true`)?
 pub(crate) fn freezes_literals(text: &str) -> bool {
-    // Not a bare prefix test: `=endnotes` neither opens nor closes an embedded document.
-    let marks = |line: &str, word: &str| line.strip_prefix(word).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r']));
-    let mut in_block = false;
-    for raw in text.lines() {
-        // Not the end of the comment section at `=begin`: Ruby still reads a directive after an `=begin`/`=end` block.
-        if in_block {
-            in_block = !marks(raw, "=end");
-            continue;
-        }
-        if marks(raw, "=begin") {
-            in_block = true;
-            continue;
-        }
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(comment) = line.strip_prefix('#') else { return false };
-        let comment = comment.to_ascii_lowercase().replace('-', "_");
-        // Ruby allows space before the colon too (`frozen_string_literal : true`).
-        if let Some(at) = comment.find("frozen_string_literal") {
-            let rest = comment[at + "frozen_string_literal".len()..].trim_start();
-            if let Some(value) = rest.strip_prefix(':') {
-                return value.trim_start().starts_with("true");
-            }
-        }
-    }
-    false
+    // Not a search of the comments' text: prose can quote the directive, and Ruby has its own rules for a quoted value, a repeated one or a byte-order mark.
+    ruby_prism::parse(text.as_bytes()).frozen_string_literals()
 }
 
 fn fresh_reserved_local(loc: &ruby_prism::Location<'_>, stem: &str) -> Symbol {

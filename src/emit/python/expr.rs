@@ -393,7 +393,7 @@ fn try_emit_raise_stmt(e: &Expr) -> Option<String> {
 /// tail) and is handled in `emit_expr`.
 fn try_string_builder_stmt(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
-        IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        IrHint::MutableStringLiteral | IrHint::FrozenStringLiteral => None, // emitted as the plain literal
         IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {

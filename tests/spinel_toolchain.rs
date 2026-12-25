@@ -1603,3 +1603,7 @@ mod loop_alias_reader_splat;
 mod model_name_collision_app;
 #[path = "spinel_toolchain/model_name_collision.rs"]
 mod model_name_collision;
+#[path = "support/frozen_directive_app.rs"]
+mod frozen_directive_app;
+#[path = "spinel_toolchain/frozen_directive.rs"]
+mod frozen_directive;
