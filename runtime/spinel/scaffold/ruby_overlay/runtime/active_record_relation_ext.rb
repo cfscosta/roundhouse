@@ -1572,7 +1572,11 @@ module ActiveRecord
     private :_create_through_assoc
 
     def hold_in_list(record)
-      @list_target._hold(record) if @list_target.is_a?(ActiveRecord::Associations::CollectionProxy)
+      if @list_target.is_a?(ActiveRecord::Associations::CollectionProxy)
+        @list_target._hold(record)
+      elsif @list_target.is_a?(Array) && !@list_target.frozen?
+        @list_target << record
+      end
     end
 
     def create(conditions = {}, &block)

@@ -59,7 +59,11 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             .map(|(key, ty)| (key.clone(), ty.clone())).collect();
         let mut foreign_keys = crate::det::HashMap::default();
         for assoc in model.associations() {
-            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, .. } = assoc {
+            // Not one whose key holds another column of the target than its primary key: the lookup reads a record by that.
+            if let crate::dialect::Association::BelongsTo { name, target, foreign_key, polymorphic: false, primary_key, .. } = assoc
+                && super::scope_chain::association_primary_key(&app.models, target, primary_key.as_ref())
+                    == super::scope_chain::association_primary_key(&app.models, target, None)
+            {
                 fields.insert(name.clone(), Ty::Class { id: target.clone(), args: vec![].into() });
                 foreign_keys.insert(name.clone(), foreign_key.clone());
             }
@@ -646,6 +650,8 @@ fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
             // Rails yields before the initialization callbacks; the runtime's `new` has run them by then.
             Some(ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, body, .. }) =>
                 params.len() <= 1 && extra_params.is_empty() && !model.initialization_hook && !leaves_block(body)
+                    // Rails gives the record the list's owner again before it is saved, whatever the block wrote.
+                    && !writes_attribute(body, &|name| owner_keys.contains(model.foreign_keys.get(name).unwrap_or(name)))
                     && !params.first().is_some_and(|param| rebinds(body, param)),
             _ => false,
         }
@@ -691,6 +697,18 @@ fn chain_calls(e: &Expr, name: &str) -> bool {
         ExprNode::Send { recv: None, method, .. } => method.as_str() == name,
         _ => false,
     }
+}
+
+fn writes_attribute(e: &Expr, named: &dyn Fn(&Symbol) -> bool) -> bool {
+    let written = |target: &LValue| matches!(target, LValue::Attr { name, .. } if named(name));
+    let mut found = match &*e.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => written(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().any(written),
+        ExprNode::Send { recv: Some(_), method, .. } => method.as_str().strip_suffix('=').is_some_and(|name| named(&Symbol::from(name))),
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found |= writes_attribute(c, named));
+    found
 }
 
 /// Whether the block's own name for the record comes to name something else, which has no type of its own in the block.

@@ -1598,6 +1598,8 @@ pub struct AssocRegistry {
     /// (model, belongs_to name) -> foreign-key column, for
     /// `where(user: user)` -> `where(user_id: user && user.id)`.
     belongs_to_fk: HashMap<(ClassId, Symbol), Symbol>,
+    /// Those of them whose foreign key holds another column of the target than its primary key.
+    belongs_to_other_key: HashSet<(ClassId, Symbol)>,
     /// (model, belongs_to name) pairs declared `polymorphic: true`: their
     /// condition also constrains `<name>_type` (see `lower_relation_args`).
     polymorphic_belongs_to: HashMap<(ClassId, Symbol), (Symbol, Vec<ClassId>)>,
@@ -2305,6 +2307,7 @@ impl AssocRegistry {
             join_tails,
             unrenderable_join_scopes,
             belongs_to_fk,
+            belongs_to_other_key,
             polymorphic_belongs_to,
             assoc_target,
             assoc_table,
@@ -2338,6 +2341,7 @@ impl AssocRegistry {
         join_tails.remove(&key);
         unrenderable_join_scopes.remove(&key);
         belongs_to_fk.remove(&key);
+        belongs_to_other_key.remove(&key);
         polymorphic_belongs_to.remove(&key);
         assoc_target.remove(&key);
         assoc_table.remove(&key);
@@ -2917,6 +2921,9 @@ pub fn build_assoc_registry(models: &[Model]) -> AssocRegistry {
                     );
                     reg.belongs_to_fk
                         .insert((m.name.clone(), name.clone()), foreign_key.clone());
+                    if pk != association_primary_key(models, target, None) {
+                        reg.belongs_to_other_key.insert((m.name.clone(), name.clone()));
+                    }
                     reg.assoc_table
                         .insert((m.name.clone(), name.clone()), Symbol::from(t.as_str()));
                     reg.assoc_target
@@ -5737,7 +5744,10 @@ fn keyed_find_or(
     let [arg] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
     // Not by the count of the lowered keys: a called value's class is not known, and its key lowers to the id alone.
-    if entries.iter().any(|(key, _)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if ctx.assocs.polymorphic_belongs_to(model, value).is_some())) {
+    // Nor by another column of the record than its primary key, which is what the lookup reads of one.
+    if entries.iter().any(|(key, _)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } }
+        if ctx.assocs.polymorphic_belongs_to(model, value).is_some() || ctx.assocs.belongs_to_other_key.contains(&(model.clone(), value.clone()))))
+    {
         return None;
     }
     let mut lowered = args.to_vec();

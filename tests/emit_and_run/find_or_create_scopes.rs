@@ -61,3 +61,20 @@ fn a_method_of_a_longer_name_does_not_take_the_report_off() {
         .emit(roundhouse::project::BuildTarget::Rust);
     assert!(errors.iter().any(|e| e.contains("find-or-create")), "{errors:#?}");
 }
+
+/// A `belongs_to` that holds another column of its record: the lookup would read the record's id.
+#[test]
+fn a_key_that_holds_another_column_is_reported() {
+    for call in ["Thing.find_or_create_by!(keeper: keeper, name: name)", "[Thing.find_or_create_by!(keeper: keeper, name: name)]"] {
+        let (_tree, errors) = app()
+            .write(
+                "app/models/thing.rb",
+                &format!(
+                    "class Thing < ApplicationRecord\n  belongs_to :owner\n  belongs_to :keeper, class_name: \"Owner\", foreign_key: :owner_token, primary_key: :token\n\n  def self.kept(keeper, name)\n    {call}\n  end\nend\n"
+                ),
+            )
+            .edit("app/models/owner.rb", "  has_many :coded, class_name: \"Thing\", primary_key: :token, foreign_key: :owner_token\n", "")
+            .emit(roundhouse::project::BuildTarget::Ruby);
+        assert!(errors.iter().any(|e| e.contains("find-or-create")), "{call}: {errors:#?}");
+    }
+}

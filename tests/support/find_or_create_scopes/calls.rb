@@ -51,3 +51,6 @@ held.things.first.views = 77
 Thing.listed_block(held, "h3")
 LINES << "a change not saved: #{held.things.map { |t| t.views.to_s }.join(",")}"
 LINES << "the list read on: #{Thing.ids_of(held).size} #{Thing.names_of(held).join(",")} #{held.things.last.name}"
+fresh = Owner.with_things(kept.id)
+Thing.under_list(fresh, "h4")
+LINES << "a list not read yet: #{fresh.things.map { |t| t.name }.join(",")}"
