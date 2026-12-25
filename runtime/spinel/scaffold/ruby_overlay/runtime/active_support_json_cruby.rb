@@ -175,13 +175,17 @@ end
 
 # Rails' `Enumerable#as_json` and `Struct#as_json`, for the two the json gem writes as their `to_s`. Not on Enumerable
 # itself: a Relation and an app's own collection have their `to_json`.
-class Set
-  def to_json(*args) = to_a.to_json(*args)
+module ActiveSupport
+  module ToJsonThroughCollection
+    def to_json(state = nil, *)
+      value = is_a?(Struct) ? to_h : to_a
+      # Not Rails' `to_s` for `JSON.generate(set)`: a Set inside a Hash comes here with the same state, and is an Array there.
+      return ActiveSupport::JSON.encode_without_escape(value) if state.is_a?(::JSON::State) || state.is_a?(Hash) && state[:escape] == false
+      ActiveSupport::JSON.encode(value)
+    end
+  end
 end
-
-class Struct
-  def to_json(*args) = to_h.to_json(*args)
-end
+[Set, Struct].each { |owner| owner.prepend(ActiveSupport::ToJsonThroughCollection) }
 
 class Time
   def as_json(_options = nil)

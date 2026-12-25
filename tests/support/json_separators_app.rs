@@ -25,6 +25,9 @@ puts "separators passed"
 /// Run on CRuby alone, whose overlay writes them.
 pub const COLLECTIONS: &str = r##"
 raise "set" unless Set.new([1, "<"]).to_json == "[1,\"\\u003c\"]" && { a: Set.new([1]) }.to_json == "{\"a\":[1]}"
+at = Time.utc(2020, 1, 1)
+raise "set of times" unless Set.new([at]).to_json == "[\"2020-01-01T00:00:00.000Z\"]" && { a: Set.new([at]) }.to_json == "{\"a\":[\"2020-01-01T00:00:00.000Z\"]}"
+raise "struct of times" unless Struct.new(:a).new(at).to_json == "{\"a\":\"2020-01-01T00:00:00.000Z\"}"
 raise "struct" unless Struct.new(:a, :b).new(1, "x").to_json == "{\"a\":1,\"b\":\"x\"}"
 "##;
 
