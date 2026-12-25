@@ -332,6 +332,10 @@ def verdict(directory, shards, lanes, candidate, baseline, campfire=False, logs=
 
 STARTS = re.compile(r"<!-- spinel-roll-starts: (.*?) -->", re.S)
 KEPT_STARTS = 3
+NAMED_TESTS = 12
+ISSUE_CHARACTERS = 60000
+KEPT_CHARACTERS = 20000
+ITEM_CHARACTERS = 400
 # Not every commit of every range: an issue's body ends at 65,536 characters, and the state the next roll reads is its last line.
 SHOWN_COMMITS = 150
 LISTED_RANGES = 3
@@ -346,7 +350,48 @@ def read_starts(body, baseline):
     # Not the starts kept under another pin: each range in them lies between two of that pin's rolls.
     if not isinstance(state, dict) or state.get("pin") != baseline:
         state = {}
-    return {"pin": baseline, "whole": state.get("whole") or baseline, "unknown": state.get("unknown") or {}, "starts": state.get("starts") or {}}
+    try:
+        words = state.get("words") or []
+        unknown = {key: words[at] for key, at in (state.get("unknown") or {}).items()}
+        starts = {
+            key: [{"good": words[good], "bad": words[bad], "line": words[line] if line >= 0 else "", "seen": words[seen]} for good, bad, line, seen in kept]
+            for key, kept in (state.get("starts") or {}).items()
+        }
+    except (IndexError, TypeError, ValueError):
+        return {"pin": baseline, "whole": baseline, "unknown": {}, "starts": {}}
+    return {"pin": baseline, "whole": state.get("whole") or baseline, "unknown": unknown, "starts": starts}
+
+
+def kept_starts(state):
+    # Not each test's commits and sentence spelled out: a Spinel that breaks every test gives hundreds of entries with the same three, and an issue's body ends at 65,536 characters.
+    def written(unknown, starts):
+        words, said = [], {}
+
+        def at(word):
+            if word not in words:
+                words.append(word)
+            return words.index(word)
+
+        def at_line(line):
+            # Not a word for each directory: fifty tests stopped by one sentence built it under fifty directories.
+            if not line:
+                return -1
+            if plain(line) not in said:
+                said[plain(line)] = at(line)
+            return said[plain(line)]
+
+        kept = {
+            "starts": {key: [[at(e["good"]), at(e["bad"]), at_line(e["line"]), at(e["seen"])] for e in entries] for key, entries in starts.items()},
+            "unknown": {key: at(good) for key, good in unknown.items()},
+        }
+        return json.dumps({"pin": state["pin"], "whole": state["whole"], "words": words, **kept}, separators=(",", ":")).replace("-->", "--\\u003e")
+
+    for unknown, starts in ((state["unknown"], state["starts"]), ({}, state["starts"]), ({}, {})):
+        text = written(unknown, starts)
+        # Not past the room left for it: what does not fit starts again from the last whole roll, which is wider and still true.
+        if len(text) <= KEPT_CHARACTERS:
+            break
+    return text
 
 
 def next_starts(state, result):
@@ -406,21 +451,50 @@ def starts_report(state, commits=spinel_commits):
         kind, _, name = key.partition(":")
         label = {"campfire": "Campfire's build", "work": "compile work on real-blog"}.get(key) or f"`{name}` ({kind})"
         for entry in kept:
-            groups.setdefault((entry["good"], entry["bad"]), []).append(label + (f": {entry['line']}" if entry["line"] else ""))
+            groups.setdefault((entry["good"], entry["bad"]), {}).setdefault(plain(entry["line"]), []).append((label, entry["line"]))
     lines = []
     if groups:
         lines += ["", "### Where each failure starts", "", "The roll that first saw it, and the roll before: the commit is among those between the two."]
-    for nth, ((good, bad), labels) in enumerate(groups.items()):
+    for nth, ((good, bad), said) in enumerate(groups.items()):
         lines += ["", f"#### `{good[:10]}...{bad[:10]}` ([compare](https://github.com/matz/spinel/compare/{good}...{bad}))", ""]
-        lines += [f"- {label}" for label in labels]
+        for labelled in said.values():
+            line, labels = labelled[0][1], [label for label, _ in labelled]
+            if len(labels) == 1:
+                lines.append(f"- {labels[0]}" + (f": {line}" if line else ""))
+                continue
+            # Not a line each: one sentence that stops fifty tests is one finding, and fifty copies of it bury the others.
+            more = f", and {len(labels) - NAMED_TESTS} more" if len(labels) > NAMED_TESTS else ""
+            lines.append(f"- {len(labels)} tests" + (f": {line}" if line else ", with no sentence quoted"))
+            lines.append(f"  - {', '.join(labels[:NAMED_TESTS])}{more}")
         listed = commits(good, bad) if nth < LISTED_RANGES else None
         if listed:
             more = [f"- and {len(listed) - SHOWN_COMMITS} more"] if len(listed) > SHOWN_COMMITS else []
             shown = [f"- `{sha}` {subject}" for sha, _, subject in (line.partition(" ") for line in listed[:SHOWN_COMMITS])]
             lines += ["", f"<details><summary>{len(listed)} commits</summary>", "", *shown, *more, "", "</details>"]
     # Not a file of the run: the next roll is another run, and the issue is what it can read.
-    kept = json.dumps(state, separators=(",", ":")).replace("-->", "--\\u003e")
-    return "\n".join([*lines, "", f"<!-- spinel-roll-starts: {kept} -->", ""])
+    return "\n".join([*lines, "", f"<!-- spinel-roll-starts: {kept_starts(state)} -->", ""])
+
+
+def fit(text, limit=ISSUE_CHARACTERS):
+    # Not the report as written: GitHub refuses a body past 65,536 characters, and the roll would then leave the issue as the roll before wrote it.
+    head, mark, tail = text.partition("\n### Where each failure starts")
+    if not mark:
+        head, mark, tail = text.partition("\n<!-- spinel-roll-starts:")
+    blocks = head.split("\n### ")
+    for shown in (None, 60, 30, 15, 8, 3):
+        fitted = []
+        for block in blocks:
+            rows = block.split("\n")
+            items = [row for row in rows if row.startswith("- ")]
+            if shown is not None and len(items) > shown:
+                last = max(i for i, row in enumerate(rows) if row.startswith("- "))
+                kept = [row for row in rows[: last + 1] if not row.startswith("- ")] + [row[:ITEM_CHARACTERS] for row in items[:shown]]
+                rows = kept + [f"- and {len(items) - shown} more: the run's summary names them all"] + rows[last + 1 :]
+            fitted.append("\n".join(rows))
+        whole = "\n### ".join(fitted) + mark + tail
+        if len(whole) <= limit:
+            return whole
+    return whole[:limit]
 
 
 def changed_report(result, run):
@@ -464,6 +538,8 @@ def main():
     wor.add_argument("--out", required=True)
     cam = sub.add_parser("campfire")
     cam.add_argument("--dir", required=True)
+    fits = sub.add_parser("fit")
+    fits.add_argument("--report", required=True)
     sta = sub.add_parser("starts")
     sta.add_argument("--verdict", required=True)
     sta.add_argument("--previous", required=True)
@@ -501,6 +577,9 @@ def main():
         Path(args.out).write_text(json.dumps(counted))
         for revision in REVISIONS:
             print(f"{revision}: {counted[revision]['units']} units")
+        return 0
+    if args.command == "fit":
+        sys.stdout.write(fit(Path(args.report).read_text()))
         return 0
     if args.command == "starts":
         previous, path = Path(args.previous), Path(args.verdict)

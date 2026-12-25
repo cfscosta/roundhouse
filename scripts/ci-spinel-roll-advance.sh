@@ -43,6 +43,9 @@ if [ "${WRITE:-false}" != true ]; then
 fi
 
 if [ "${ADVANCE:-}" != true ]; then
+  # Not the report itself: the run's summary takes all of it, and an issue's body does not.
+  python3 "$here/ci-spinel-roll.py" fit --report "$report" > "$report.issue" || cp "$report" "$report.issue"
+  report=$report.issue
   # Not a comment each time: a roll every three hours would bury the latest answer.
   if [ -n "$issue" ]; then
     gh issue edit "$issue" --body-file "$report"

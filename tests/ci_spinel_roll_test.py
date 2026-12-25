@@ -605,7 +605,9 @@ class Advance(unittest.TestCase):
             done, calls, _, _ = self.roll(directory, issues=[3133], body=f"## Spinel roll: blocked\n{kept}", items=items)
             self.assertEqual(done.returncode, 1, done.stderr)
             self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3133"]])
+            self.assertIn("--body-file spinel-roll-verdict/report.md.issue", calls[0])
             report = (Path(directory) / "work/spinel-roll-verdict/report.md").read_text()
+            self.assertEqual((Path(directory) / "work/spinel-roll-verdict/report.md.issue").read_text(), report)
             # The failure the issue already knew keeps its range; the new one starts after the roll before this one.
             self.assertIn(f"#### `{self.PINNED[:10]}...{earlier[:10]}`", report)
             self.assertIn("- `aasm::fires` (toolchain): spinel: set.rb:637: no", report)
@@ -724,6 +726,42 @@ class Starts(unittest.TestCase):
             state = self.after(state, candidate * 40, *((f"toolchain:t{i}", "regressions", "") for i in range(n + 1)), ("campfire", "regressions", ""))
         many = roll.starts_report(state, commits=lambda good, bad: ["1fa6e47297 Split a splatted call"])
         self.assertEqual((many.count("#### `"), many.count("<details>")), (5, roll.LISTED_RANGES))
+
+    def test_one_sentence_that_stops_many_tests_is_said_once(self):
+        items = [(f"toolchain:t{i:02d}", "regressions", f"spinel: /tmp/{i}/headers.rb:32: --rbs seed contradicted") for i in range(roll.NAMED_TESTS + 3)]
+        state = self.after(self.fresh(), self.A, *items, ("toolchain:alone", "regressions", "LLVM ERROR: out of memory"), ("framework:q1", "regressions", ""), ("framework:q2", "regressions", ""))
+        report = roll.starts_report(state, commits=lambda good, bad: None)
+        self.assertIn(f"- {roll.NAMED_TESTS + 3} tests: spinel: /tmp/0/headers.rb:32: --rbs seed contradicted\n  - `t00` (toolchain), `t01` (toolchain)", report)
+        self.assertIn("`t11` (toolchain), and 3 more\n", report)
+        self.assertIn("- `alone` (toolchain): LLVM ERROR: out of memory", report)
+        self.assertIn("- 2 tests, with no sentence quoted\n  - `q1` (framework), `q2` (framework)", report)
+        self.assertEqual(report.count("headers.rb:32"), 2)
+        # The directory of the first is kept for all: it was the run's own, and the sentence is what is compared.
+        kept = roll.read_starts(report, self.PIN)
+        self.assertEqual(kept["starts"]["toolchain:t05"][0]["line"], "spinel: /tmp/0/headers.rb:32: --rbs seed contradicted")
+        self.assertEqual({key: [dict(e, line="") for e in entries] for key, entries in kept["starts"].items()}, {key: [dict(e, line="") for e in entries] for key, entries in state["starts"].items()})
+        self.assertEqual(len(self.after(kept, self.B, *items)["starts"]["toolchain:t05"]), 1)
+
+    def test_what_is_kept_and_what_is_written_fit_an_issue(self):
+        many = [(f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:{i}: a sentence of its own, {'x' * 200}") for i in range(40)]
+        unknown = [(f"toolchain:{'u' * 60}{i:04d}", "undetermined", "") for i in range(400)]
+        state = self.after(self.fresh(), self.A, *many, *unknown)
+        self.assertEqual((len(state["starts"]), len(state["unknown"])), (40, 400))
+        kept = roll.read_starts(roll.starts_report(state, commits=lambda good, bad: None), self.PIN)
+        # What was not decided is let go first: its tests start again from the last whole roll.
+        self.assertEqual((kept["starts"], kept["unknown"], kept["whole"]), (state["starts"], {}, self.A))
+        huge = self.after(self.fresh(), self.A, *((f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:{i}: {'x' * 250}") for i in range(300)))
+        self.assertLessEqual(len(roll.kept_starts(huge)), roll.KEPT_CHARACTERS)
+        self.assertEqual(roll.read_starts(roll.starts_report(huge, commits=lambda good, bad: None), self.PIN)["starts"], {})
+        tail = roll.starts_report(self.after(self.fresh(), self.A, ("toolchain:x", "regressions", "spinel: a.rb:1: no")), commits=lambda good, bad: None) + "\n[The run](https://example.com/run)\n"
+        head = "## Spinel roll: blocked\n\nCandidate `c`, pinned `b`.\n\n### Fail on the candidate, pass on the pinned revision\n\n" + "".join(f"- `t{i}` (toolchain shard 1): {'y' * 300}\n" for i in range(150))
+        head += "\n### Not decided\n\n" + "".join(f"- `u{i}` (toolchain shard 2): not run again\n" for i in range(250))
+        fitted = roll.fit(head + tail)
+        self.assertLessEqual(len(fitted), roll.ISSUE_CHARACTERS)
+        self.assertTrue(fitted.endswith(tail))
+        self.assertIn("### Not decided\n\n- `u0` (toolchain shard 2): not run again\n", fitted)
+        self.assertRegex(fitted, r"- and \d+ more: the run's summary names them all\n\n### Not decided")
+        self.assertEqual(roll.fit("## Spinel roll: blocked\n\n- one\n" + tail), "## Spinel roll: blocked\n\n- one\n" + tail)
 
     def test_the_verdict_names_what_each_item_is(self):
         with tempfile.TemporaryDirectory() as directory:
