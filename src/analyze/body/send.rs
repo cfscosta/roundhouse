@@ -72,6 +72,49 @@ const HASH_PAIR_METHODS: [&str; 21] = [
     "partition", "sum", "filter_map", "minmax_by", "find_all",
 ];
 
+/// The Enumerator a blockless Hash method answers (`h.transform_values`), read where `with_index` chains onto it.
+/// Without a block those methods type as the Hash itself, which has no `with_index`.
+pub(crate) struct HashEnumerator<'e> {
+    method: &'e str,
+    key: &'e Ty,
+    value: &'e Ty,
+}
+
+impl<'e> HashEnumerator<'e> {
+    /// The enumerator under `recv.with_index { … }` or `recv.each_with_index { … }`.
+    pub(crate) fn walked_by(recv: Option<&'e Expr>, method: &Symbol) -> Option<Self> {
+        if !matches!(method.as_str(), "with_index" | "each_with_index") {
+            return None;
+        }
+        let ExprNode::Send { recv: Some(hash), method, args, block: None, .. } = &*recv?.node else { return None };
+        let Some(Ty::Hash { key, value }) = hash.ty.as_ref() else { return None };
+        let method = method.as_str();
+        let known = matches!(method, "transform_values" | "transform_values!" | "transform_keys" | "transform_keys!"
+            | "select" | "filter" | "reject" | "each" | "each_pair");
+        (known && args.is_empty()).then_some(HashEnumerator { method, key, value })
+    }
+
+    /// What the block is given: what the method yields, and its index.
+    fn block_params(&self) -> Vec<Ty> {
+        let yielded = match self.method {
+            "transform_values" | "transform_values!" => self.value.clone(),
+            "transform_keys" | "transform_keys!" => self.key.clone(),
+            _ => Ty::Tuple { elems: vec![self.key.clone(), self.value.clone()].into() },
+        };
+        vec![yielded, Ty::Int]
+    }
+
+    /// The walk answers what the method does with that block.
+    pub(super) fn answer(&self, block_ret: Ty) -> Ty {
+        let (key, value) = match self.method {
+            "transform_values" | "transform_values!" => (self.key.clone(), block_ret),
+            "transform_keys" | "transform_keys!" => (block_ret, self.value.clone()),
+            _ => (self.key.clone(), self.value.clone()),
+        };
+        Ty::Hash { key: std::sync::Arc::new(key), value: std::sync::Arc::new(value) }
+    }
+}
+
 impl<'a> BodyTyper<'a> {
     /// `record[:column]` / `read_attribute(:column)` (and their writer
     /// twins) are schema-indexed APIs.  The generic ActiveRecord catalog
@@ -952,7 +995,11 @@ impl<'a> BodyTyper<'a> {
                 }
             }
         }
-        let Some(mut param_tys) = self.block_params_for(recv_ty, method, class_object_receiver) else {
+        let yielded = match HashEnumerator::walked_by(recv, method) {
+            Some(walk) => Some(walk.block_params()),
+            None => self.block_params_for(recv_ty, method, class_object_receiver),
+        };
+        let Some(mut param_tys) = yielded else {
             return new_ctx;
         };
         // A block that takes more than one parameter splats ONE yielded

@@ -676,6 +676,10 @@ mod select_pairs_required_app;
 mod select_pairs_required;
 #[path = "emit_and_run/super_over_declared_method.rs"]
 mod super_over_declared_method;
+#[path = "support/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index_contract;
+#[path = "emit_and_run/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "emit_and_run/each_with_index.rs"]

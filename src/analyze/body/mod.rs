@@ -117,6 +117,7 @@ mod narrowing;
 mod pagy;
 mod association_relation;
 mod send;
+pub(crate) use send::HashEnumerator;
 mod active_storage;
 mod buffered_stdlib;
 pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
@@ -4089,6 +4090,9 @@ impl<'a> BodyTyper<'a> {
                     ctx.instance_body.then_some(ctx.self_ty.as_ref()).flatten(),
                 ) {
                     return t;
+                }
+                if block.is_some() && let Some(walk) = send::HashEnumerator::walked_by(recv.as_ref(), method) {
+                    return walk.answer(block_ret.unwrap_or_else(unknown));
                 }
                 if let Some(t) = recv.as_ref().and_then(|recv| send::literal_array_extreme_ty(recv, method, args, block.is_some())) {
                     return t;

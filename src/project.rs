@@ -3587,6 +3587,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "each_cons") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#each_cons"),
                 (Some(_), "lazy") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#lazy"),
                 (Some(_), "with_object") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Enumerator#with_object"),
+                (Some(r), _) if crate::analyze::HashEnumerator::walked_by(Some(r), method).is_some() => Some("Hash enumerator with_index"),
                 (Some(_), "include?") if matches!(recv_ty, Some(Ty::Class { id, .. })
                     if matches!(id.0.as_str(), "Class" | "Module")) => Some("Module#include?"),
                 // The uri library is the ruby family's and spinel's `packages/uri`; no strict runtime carries it.

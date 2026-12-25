@@ -357,6 +357,10 @@ mod cable_broadcast_json;
 mod encrypted_session_cookie_contract;
 #[path = "spinel_toolchain/encrypted_session_cookie.rs"]
 mod encrypted_session_cookie;
+#[path = "support/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index_contract;
+#[path = "spinel_toolchain/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "spinel_toolchain/each_with_index.rs"]
