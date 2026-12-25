@@ -323,6 +323,8 @@ fn first_key_into_indifferent(ty: &Ty, keys: &[Expr]) -> Option<usize> {
             let named = matches!(&*next.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
             let plain = at.iter().any(|ty| match ty {
                 Ty::Hash { .. } | Ty::Record { .. } | Ty::Untyped | Ty::Var { .. } => true,
+                // Not an object of the app's own class: its `dig` reads the key as it is given.
+                Ty::Class { .. } => indifferent::value_of(ty).is_none(),
                 Ty::Array { .. } => !named,
                 _ => false,
             });

@@ -252,7 +252,11 @@ module ActiveSupport
   ZONE_NAMES: Hash[String, String]
   class TimeZoneData
     def name: () -> String
-    def initialize: (String name, Array[Integer] transitions, Array[Integer] offsets, Integer initial_offset, Array[Integer] rule, Array[bool] dsts) -> void
+    def initialize: (String name, Array[Integer] transitions, Array[Integer] offsets, Integer initial_offset, Array[Integer] rule, Array[bool] dsts, Array[String] names, String initial_name, Array[String] rule_names) -> void
+    def abbreviation_at: (Integer epoch) -> String
+    def dst_at?: (Integer epoch) -> bool
+    def last_transition: (Integer epoch) -> Integer
+    def rule_dst?: (Integer epoch) -> bool
     def offset_at: (Integer epoch) -> Integer
     def base_offset_at: (Integer epoch) -> Integer
     def rule_or: (Integer epoch, Integer fallback) -> Integer
@@ -286,12 +290,18 @@ module ActiveSupport
   def self.current_tzinfo: () -> TimeZoneInfo
   def self.parse_tz_rule: (String spec) -> Array[Integer]
   def self.posix_seconds: (String text) -> Integer
+  def self.tz_name: (Array[Integer] b, Integer at) -> String
+  def self.tz_rule_names: (String spec) -> Array[String]
   DEFAULT_ZONE: Array[TimeZoneData]
   def self.set_default_zone: (String name) -> nil
   def self.current_zone: () -> TimeZoneData?
   def self.use_zone: (String? zone) { () -> untyped } -> untyped
   def self.present: (Time t) -> Time
   def self.present_in_zone: (Time t, TimeZoneData zone) -> Time
+  def self.zone_of: (Time t) -> TimeZoneData?
+  def self.zone_abbreviation: (Time t) -> String
+  def self.dst?: (Time t) -> bool
+  def self.strftime_named: (Time t, String format) -> String
   def self.present_db: (Time? t) -> Time?
   def self.in_time_zone: (Time t, String? zone) -> Time
   def self.zone_name: (TimeZone? zone) -> String?

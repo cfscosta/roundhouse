@@ -3302,6 +3302,9 @@ impl<'a> BodyTyper<'a> {
                 if id.0.as_str() == "Time" || (instance_receiver && self.time_subclass(id)) {
                     let ty = if instance_receiver && matches!(method.as_str(), "now" | "at") {
                         Some(Ty::Time)
+                    } else if instance_receiver && id.0.as_str() == "Time" && matches!(method.as_str(), "today" | "yesterday" | "tomorrow") {
+                        // `Time.zone`'s, which is typed `Time` flat: a Date there, where a time's own `tomorrow` is a time.
+                        Some(Ty::Date)
                     } else if instance_receiver {
                         time_method(method)
                     } else {

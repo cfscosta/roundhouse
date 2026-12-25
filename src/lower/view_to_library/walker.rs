@@ -2183,10 +2183,18 @@ pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         return None;
     }
     let (classes, singleton) = receiver_classes(r)?;
-    classes
-        .iter()
-        .all(|c| ctx.html_safe_methods.resolves_marked(c, method.as_str(), singleton))
-        .then(|| e.clone())
+    let marks = &ctx.html_safe_methods;
+    if classes.iter().all(|c| marks.resolves_marked(c, method.as_str(), singleton)) {
+        return Some(e.clone());
+    }
+    if !classes.iter().all(|c| marks.resolves_to_twin(c, method.as_str(), singleton, !args.is_empty())) {
+        return None;
+    }
+    let mut shown = e.clone();
+    if let ExprNode::Send { method, .. } = &mut *shown.node {
+        *method = Symbol::from(crate::lower::markup_text::twin_name(method.as_str()));
+    }
+    Some(shown)
 }
 
 /// Not `to_plain_text`, `to_html` or a value that may be anything else: only an Action Text value's own `to_s` is sanitized.
@@ -3904,6 +3912,7 @@ mod tests {
                 .collect(),
             whole: Default::default(),
             marked: [("Hat".to_string(), "to_html_label".to_string(), false)].into_iter().collect(),
+            twins: Default::default(),
         });
         ctx
     }

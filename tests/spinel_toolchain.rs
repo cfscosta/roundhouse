@@ -243,6 +243,10 @@ mod temporal_fields;
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
 mod to_json_escapes;
+#[path = "support/model_markup_app.rs"]
+mod model_markup_app;
+#[path = "spinel_toolchain/model_markup.rs"]
+mod model_markup;
 #[path = "support/data_attribute_app.rs"]
 mod data_attribute_app;
 #[path = "spinel_toolchain/data_attribute_values.rs"]
@@ -277,6 +281,10 @@ fn ordinary_class_body_calls_run_natively() {
 }
 #[path = "support/select_pairs_required_app.rs"]
 mod select_pairs_required_app;
+#[path = "support/time_zone_readers_app.rs"]
+mod time_zone_readers_app;
+#[path = "spinel_toolchain/time_zone_readers.rs"]
+mod time_zone_readers;
 #[path = "support/time_current_zone_app.rs"]
 mod time_current_zone_app;
 #[path = "spinel_toolchain/time_current_zone.rs"]

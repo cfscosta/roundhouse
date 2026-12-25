@@ -2893,30 +2893,36 @@ module ActiveRecord
       return self unless block_given?
       ensure_batch_order!(order)
       return self if of == 0
-      keys = batch_keys(order)
+      loaded = !@records.nil?
+      records = loaded ? batch_records(order) : []
+      keys = loaded ? ids_of(records) : batch_keys(order)
       size = of < 0 ? keys.length : of
       column = @model.primary_key.to_s.to_sym
       i = 0
       while i < keys.length
         slice = []
+        rows = []
         j = i
         while j < keys.length && j < i + size
           slice << keys[j]
+          rows << records[j] if loaded
           j += 1
         end
-        yield where({ column => slice })
+        batch = where({ column => slice })
+        # Not read again from the database: a loaded relation's records may hold changes not saved yet.
+        batch.preloaded(rows, true) if loaded
+        yield batch
         i = j
       end
       self
     end
 
-    # Not `ids` on the batch relation: this one keeps its order, which Rails' batches ignore.
+    # Not the keys as read: a join gives a row's key once per joined row, and its batch would come up again.
     def batch_keys(order)
-      return ids_of(batch_records(order)) unless @records.nil?
       rel = spawn
       rel.clear_ordering
       rel.reordered!
-      rel.order_sql!(format_order_hash({ @model.primary_key.to_s.to_sym => (order == :desc ? :desc : :asc) })).ids
+      rel.order_sql!(format_order_hash({ @model.primary_key.to_s.to_sym => (order == :desc ? :desc : :asc) })).ids.uniq
     end
 
     # Via loaded_records (not to_a): no shallow Array copy of the
