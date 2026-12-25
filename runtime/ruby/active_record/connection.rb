@@ -2002,7 +2002,13 @@ module ActiveRecord
           touch_opt = value
           next
         end
-        self[canonical.to_sym] = value
+        column = canonical.to_sym
+        # Not the writer's cast: Rails serializes the value here without checking it, so `"1"` is 1 and an unknown label NULL.
+        if self.class.schema_enum_columns.include?(column)
+          stored = self.class._enum_where_value(canonical, value)
+          value = stored unless stored.is_a?(String)
+        end
+        self[column] = value
         names.push(canonical)
       end
       if has_touch && touch_opt

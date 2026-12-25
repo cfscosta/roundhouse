@@ -447,7 +447,11 @@ fn enum_stored_value(
     raw: &str,
 ) -> Option<(Ty, String)> {
     let labels = model.enums.get(column)?;
-    let (_, stored) = labels.iter().find(|(label, _)| label == raw)?;
+    let Some((_, stored)) = labels.iter().find(|(label, _)| label == raw) else {
+        // Not the text: the writer reads a String as a label, and the YAML's `-3` is a stored value.
+        let stores_integers = labels.iter().any(|(_, stored)| matches!(stored, crate::expr::Literal::Int { .. }));
+        return (stores_integers && raw.parse::<i64>().is_ok()).then(|| (Ty::Int, raw.to_string()));
+    };
     match stored {
         crate::expr::Literal::Int { value } => Some((Ty::Int, value.to_string())),
         crate::expr::Literal::Str { value } => Some((Ty::Str, value.clone())),

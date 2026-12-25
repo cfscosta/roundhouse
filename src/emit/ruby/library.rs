@@ -13589,7 +13589,7 @@ pub(crate) fn apply_hydration_nil_lowering(lcs: &mut [LibraryClass], app: &App) 
         let nullable: BTreeSet<Symbol> = table
             .columns
             .iter()
-            .filter(|c| c.nullable && !c.primary_key && c.name.as_str() != "id")
+            .filter(|c| c.holds_nil() && c.name.as_str() != "id")
             .map(|c| c.name.clone())
             .collect();
         // Not the 0 sentinel for a primary key a `select` left out: Rails answers nil there.
@@ -19995,6 +19995,11 @@ fn writer_column(name: &Symbol) -> Symbol {
 
 /// `x` in the `ActiveRecord.enum_*(x.to_s, ...)` a write casts through.
 fn enum_cast_input(e: &Expr) -> Option<Expr> {
+    if let ExprNode::Send { method, args, .. } = &*e.node
+        && matches!(method.as_str(), "enum_cast_int" | "enum_stored_int")
+    {
+        return args.first().cloned();
+    }
     if let ExprNode::Send { method, args, .. } = &*e.node
         && matches!(method.as_str(), "enum_int" | "enum_int_or_nil" | "enum_str" | "enum_str_or_nil" | "enum_str_kept" | "enum_str_kept_or_nil" | "enum_int_kept")
         && let Some(first) = args.first()

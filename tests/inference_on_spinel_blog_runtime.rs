@@ -867,7 +867,10 @@ fn untyped_subexpressions_baseline() {
     // hand it the record, the list's name and its owner, unseeded here; relation.rbs and connection.rbs type them.
     // +2 on `_restrict_dependent_destroy_error` (active_record/connection.rb): only generated models call it, so its `kind`
     // and `human_record` are unseeded here; connection.rbs types them for the RBS-paired gate.
-    const CEILING: usize = 1760;
+    // MEASURED 1786 on an enum's write cast by its input's own type (1760): `enum_stored_int` and `enum_cast_int` read their
+    // unseeded `value`, `labels`, `values` and `attr` (active_record/relation.rb), and `update_columns` hands the column's
+    // name and value to `_enum_where_value` (active_record/connection.rb); relation.rbs types them for the RBS-paired gate.
+    const CEILING: usize = 1786;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \

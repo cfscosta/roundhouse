@@ -1430,7 +1430,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         methods,
         // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
         nullable_columns: table.map_or_else(Vec::new, |t| {
-            t.columns.iter().filter(|c| c.nullable && !c.primary_key).map(schema::col_storage_name).collect()
+            t.columns.iter().filter(|c| c.holds_nil()).map(schema::col_storage_name).collect()
         }),
         unopened_name_segments: Vec::new(),
         origin: None,
@@ -2585,6 +2585,8 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
     let mut macro_methods: HashSet<(crate::ident::Symbol, crate::dialect::MethodReceiver)> = HashSet::default();
     for item in &model.body {
         let ModelBodyItem::Method { method, .. } = item else { continue };
+        let through_enum_cast = calls_enum_cast(method, model);
+        let method = through_enum_cast.as_ref().unwrap_or(method);
         if let Some(idx) = methods
             .iter()
             .position(|m| m.name == method.name && m.receiver == method.receiver)
@@ -2638,6 +2640,7 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
                     let mut raw = existing.clone();
                     let column = existing.name.as_str().trim_end_matches('=');
                     raw.name = crate::ident::Symbol::from(match existing.kind {
+                        AccessorKind::AttributeWriter if model.enums.contains_key(&accessor) => enum_cast_writer(column),
                         AccessorKind::AttributeWriter => format!("_write_{column}_raw"),
                         _ => format!("_read_{column}_raw"),
                     });
@@ -2686,6 +2689,33 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
         methods.push(method.clone());
         selected_source_methods.insert(method.name_span);
     }
+}
+
+/// The writer Rails generates for an enum, which casts, where the model writes one of its own.
+fn enum_cast_writer(column: &str) -> String {
+    format!("_write_{column}_enum")
+}
+
+/// `method` with each `super` of an enum's writer (`_write_status_raw(value)`, `ingest::column_accessors`) reaching
+/// the casting writer: on an enum that name is hydration's, which stores what the row holds (`schema::enum_storage_writer`).
+fn calls_enum_cast(method: &MethodDef, model: &Model) -> Option<MethodDef> {
+    fn rename(e: &mut Expr, from: &Symbol, to: &str) {
+        e.node.for_each_child_mut(&mut |c| rename(c, from, to));
+        if let ExprNode::Send { recv: None, method, .. } = &mut *e.node
+            && method == from
+        {
+            *method = Symbol::from(to);
+        }
+    }
+    let mut out = None;
+    for column in model.enums.keys() {
+        let raw = Symbol::from(format!("_write_{column}_raw"));
+        let writer = Symbol::from(format!("{column}="));
+        if model_defines_instance_method(model, &writer) && calls_bare(&method.body, &raw) {
+            rename(&mut out.get_or_insert_with(|| method.clone()).body, &raw, &enum_cast_writer(column.as_str()));
+        }
+    }
+    out
 }
 
 fn calls_bare(e: &Expr, name: &Symbol) -> bool {
@@ -4738,7 +4768,7 @@ pub(crate) fn nullable_column_names(table: Option<&Table>) -> Vec<Symbol> {
     let Some(t) = table else { return Vec::new() };
     t.columns
         .iter()
-        .filter(|c| c.nullable && !c.primary_key)
+        .filter(|c| c.holds_nil())
         .map(|c| if c.unset_until_assigned { schema::col_storage_name(c) } else { c.name.clone() })
         .collect()
 }

@@ -96,7 +96,8 @@ pub struct Column {
     /// Target lowering may leave computed defaults on the legacy persistence path.
     #[serde(skip)]
     pub legacy_default_persistence: bool,
-    /// The primary key of a target that holds Rails' nil on a record not saved yet; the others keep the `0` sentinel.
+    /// The primary key, or an enum's column, of a target that holds Rails' nil on a record not saved yet; the others
+    /// keep the `0` sentinel, which an Integer enum reads as the label stored as 0.
     #[serde(skip)]
     pub nil_until_saved: bool,
     pub primary_key: bool,
@@ -154,6 +155,11 @@ pub struct Column {
 }
 
 impl Column {
+    /// Whether the record's slot for a column that is not the key holds nil.
+    pub fn holds_nil(&self) -> bool {
+        (self.nullable || self.nil_until_saved) && !self.primary_key
+    }
+
     pub fn persisted_computed_default(&self) -> Option<&str> {
         if self.legacy_default_persistence { None } else { self.computed_default() }
     }

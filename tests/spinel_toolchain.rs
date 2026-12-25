@@ -1559,3 +1559,7 @@ mod inherited_column_reader;
 mod attribute_api_super_app;
 #[path = "spinel_toolchain/attribute_api_super.rs"]
 mod attribute_api_super;
+#[path = "support/enum_input_type_app.rs"]
+mod enum_input_type_app;
+#[path = "spinel_toolchain/enum_input_type.rs"]
+mod enum_input_type;
