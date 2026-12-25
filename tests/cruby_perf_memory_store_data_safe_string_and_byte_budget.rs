@@ -199,6 +199,59 @@ begin
   raise "aggregate bytes across oversized-shard entries exceeded 32 KiB: #{small._rh_total_bytes}" unless small._rh_total_bytes <= 32 * 1024
   raise "second oversized entry should be stored" unless small.exist?(other_shard_key)
 
+  # Ordinary write into another shard after a near-full oversized write must still respect aggregate 32 KiB cap
+  small.clear
+  small.write(shard_keys[0], "m" * 32_000)
+  small.write(other_shard_key, "n" * 800)
+  raise "ordinary write after oversized write exceeded 32 KiB budget: #{small._rh_total_bytes}" unless small._rh_total_bytes <= 32 * 1024
+  raise "new ordinary entry must be stored" unless small.read(other_shard_key) == "n" * 800
+
+  # Concurrent increments on an oversized counter (size: 1024 => 32 B/shard) remain atomic
+  tiny = Rails::MemoryStore.new(size: 1024)
+  tiny.increment("ctr", 1, expires_in: 60)
+  threads = 4.times.map do
+    Thread.new { 25.times { tiny.increment("ctr", 1, expires_in: 60) } }
+  end
+  threads.each(&:join)
+  raise "expected atomic oversized counter == 101, got #{tiny.read('ctr').inspect}" unless tiny.read("ctr") == 101
+
+  # Concurrent unless_exist between an oversized writer and an ordinary writer on the same key admits exactly one
+  race_store = Rails::MemoryStore.new(size: 32 * 1024)
+  20.times do |round|
+    rk = "race_ue_#{round}"
+    results = []
+    mu = Mutex.new
+    t1 = Thread.new do
+      ok = race_store.write(rk, "L" * 2048, unless_exist: true)
+      mu.synchronize { results << ok }
+    end
+    t2 = Thread.new do
+      ok = race_store.write(rk, "s", unless_exist: true)
+      mu.synchronize { results << ok }
+    end
+    t1.join
+    t2.join
+    raise "expected exactly one unless_exist winner, got #{results.inspect}" unless results.count(true) == 1
+  end
+
+  # Coordinated oversized admission into a full shard evicts expired entries before live oldest entry
+  cap_store = Rails::MemoryStore.new(size: 32 * 1024 * 1024)
+  cap_keys = []
+  ci = 0
+  while cap_keys.length < 1025
+    ck = "cap_#{ci}"
+    cap_keys << ck if cap_store.send(:shard_of, ck) == 0
+    ci += 1
+  end
+  cap_store.write(cap_keys[0], "oldest_live")
+  1022.times { |idx| cap_store.write(cap_keys[idx + 1], "mid_#{idx}") }
+  cap_store.write(cap_keys[1023], "soon_expired", expires_in: 0.001)
+  sleep 0.01
+  cap_store.write(cap_keys[1024], "B" * (2 * 1024 * 1024))
+  raise "expired entry should be evicted before oldest live entry on oversized write" if cap_store.exist?(cap_keys[1023])
+  raise "oldest live entry should survive when an expired entry frees the slot" unless cap_store.read(cap_keys[0]) == "oldest_live"
+  raise "oversized entry should be stored" unless cap_store.exist?(cap_keys[1024])
+
   big_default_hash = Hash.new("d" * (40 * 1024))
   small.write("big_default", big_default_hash)
   raise "Hash with oversized default should be rejected" if small.exist?("big_default")

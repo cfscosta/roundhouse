@@ -97,6 +97,8 @@ module Rails
       @mutexes = []
       @shard_bytes = Array.new(SHARD_COUNT, 0)
       @oversized_mutex = Mutex.new
+      @oversized_active = false
+      @evict_cursor = 0
       i = 0
       while i < SHARD_COUNT
         @shards.push({})
@@ -197,12 +199,18 @@ module Rails
       k = key.to_s
       shard = shard_of(k)
       entry_bytes = estimate_entry_bytes(k, s_val)
-      if entry_bytes > @max_bytes_per_shard
-        store_oversized_in_shard(shard, k, s_val, expires_at, nil, entry_bytes, false)
+      if @oversized_active || entry_bytes > @max_bytes_per_shard
+        store_coordinated_in_shard(shard, k, s_val, expires_at, nil, entry_bytes, false)
       else
+        need_coordinated = false
         @mutexes[shard].synchronize do
-          store_in_shard(shard, k, s_val, expires_at, nil, entry_bytes)
+          if @oversized_active
+            need_coordinated = true
+          else
+            store_in_shard(shard, k, s_val, expires_at, nil, entry_bytes)
+          end
         end
+        store_coordinated_in_shard(shard, k, s_val, expires_at, nil, entry_bytes, false) if need_coordinated
       end
       s_val
     end
@@ -216,39 +224,40 @@ module Rails
     def increment_str(key, amount, ttl)
       k = key.to_s
       s = shard_of(k)
-      oversized = nil
+      return increment_coordinated(s, k, amount, ttl) if @oversized_active
+      need_coordinated = false
       result = @mutexes[s].synchronize do
-        entry = @shards[s][k]
-        if entry && !expired?(entry)
-          n = decode(entry[0]).to_i + amount
-          box = ImmutableBox.new(n, n.is_a?(Integer) ? n.size : 8)
-          entry_bytes = estimate_entry_bytes(k, box)
-          if entry_bytes > @max_bytes_per_shard
-            old = @shards[s].delete(k)
-            @shard_bytes[s] = [@shard_bytes[s] - old[3].to_i, 0].max if old
-            oversized = [box, entry[1], entry[2], entry_bytes] if entry_bytes <= @max_bytes
-          else
-            store_in_shard(s, k, box, entry[1], entry[2], entry_bytes)
-          end
-          n
+        if @oversized_active
+          need_coordinated = true
+          nil
         else
-          box = ImmutableBox.new(amount, amount.is_a?(Integer) ? amount.size : 8)
-          expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
-          entry_bytes = estimate_entry_bytes(k, box)
-          if entry_bytes > @max_bytes_per_shard
-            old = @shards[s].delete(k)
-            @shard_bytes[s] = [@shard_bytes[s] - old[3].to_i, 0].max if old
-            oversized = [box, expires_at, nil, entry_bytes] if entry_bytes <= @max_bytes
+          entry = @shards[s][k]
+          if entry && !expired?(entry)
+            n = decode(entry[0]).to_i + amount
+            box = ImmutableBox.new(n, n.is_a?(Integer) ? n.size : 8)
+            entry_bytes = estimate_entry_bytes(k, box)
+            if entry_bytes > @max_bytes_per_shard
+              need_coordinated = true
+              nil
+            else
+              store_in_shard(s, k, box, entry[1], entry[2], entry_bytes)
+              n
+            end
           else
-            store_in_shard(s, k, box, expires_at, nil, entry_bytes)
+            box = ImmutableBox.new(amount, amount.is_a?(Integer) ? amount.size : 8)
+            entry_bytes = estimate_entry_bytes(k, box)
+            if entry_bytes > @max_bytes_per_shard
+              need_coordinated = true
+              nil
+            else
+              expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
+              store_in_shard(s, k, box, expires_at, nil, entry_bytes)
+              amount
+            end
           end
-          amount
         end
       end
-      if oversized
-        store_oversized_in_shard(s, k, oversized[0], oversized[1], oversized[2], oversized[3], false)
-      end
-      result
+      need_coordinated ? increment_coordinated(s, k, amount, ttl) : result
     end
 
     # Rails' `increment(name, amount = 1, expires_in:)`, the call
@@ -283,21 +292,27 @@ module Rails
       s = shard_of(k)
       entry_bytes = estimate_entry_bytes(k, encoded)
       unless_exist = !opts.nil? && !!opts[:unless_exist]
-      if entry_bytes > @max_bytes_per_shard
-        return store_oversized_in_shard(s, k, encoded, expires_at, version, entry_bytes, unless_exist)
+      if @oversized_active || entry_bytes > @max_bytes_per_shard
+        return store_coordinated_in_shard(s, k, encoded, expires_at, version, entry_bytes, unless_exist)
       end
-      if unless_exist
-        stored = false
-        @mutexes[s].synchronize do
+      need_coordinated = false
+      stored = false
+      @mutexes[s].synchronize do
+        if @oversized_active
+          need_coordinated = true
+        elsif unless_exist
           entry = @shards[s][k]
           if entry.nil? || expired?(entry)
             stored = store_in_shard(s, k, encoded, expires_at, version, entry_bytes)
           end
+        else
+          stored = store_in_shard(s, k, encoded, expires_at, version, entry_bytes)
         end
-        return stored
       end
-      @mutexes[s].synchronize { store_in_shard(s, k, encoded, expires_at, version, entry_bytes) }
-      true
+      if need_coordinated
+        return store_coordinated_in_shard(s, k, encoded, expires_at, version, entry_bytes, unless_exist)
+      end
+      stored
     end
 
     def store_in_shard(shard, key, encoded, expires_at, version = nil, entry_bytes = nil)
@@ -331,12 +346,51 @@ module Rails
     end
     private :store_in_shard
 
-    # Coordinated global admission for entries larger than a single shard's
-    # share (`@max_bytes_per_shard`) but within the store's total `@max_bytes`
-    # budget. Acquires `@oversized_mutex` outside all shard mutexes and locks
-    # at most one shard at a time so normal writes stay lock-free across shards
-    # while total memory across all 32 shards remains bounded by `@max_bytes`.
-    def store_oversized_in_shard(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
+    # Coordinated global admission when an entry exceeds a single shard's share
+    # (`@max_bytes_per_shard`) or while any shard currently borrows beyond its
+    # share (`@oversized_active`). Acquires `@oversized_mutex` outside all shard
+    # mutexes (strict lock ordering: `@oversized_mutex` -> `@mutexes[s]`).
+    # Normal writes pay only an unlocked boolean check plus a recheck under
+    # their own shard lock when no oversized entry is active, staying lock-free
+    # across shards while preserving strict aggregate `@max_bytes`, atomic
+    # `unless_exist`, and atomic `increment_str` when oversized entries exist.
+    def store_coordinated_in_shard(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
+      @oversized_mutex.synchronize do
+        @oversized_active = true
+        admit_coordinated_locked(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
+      end
+    end
+    private :store_coordinated_in_shard
+
+    def increment_coordinated(shard, key, amount, ttl)
+      @oversized_mutex.synchronize do
+        @oversized_active = true
+        n = nil
+        box = nil
+        expires_at = nil
+        version = nil
+        entry_bytes = nil
+        @mutexes[shard].synchronize do
+          entry = @shards[shard][key]
+          if entry && !expired?(entry)
+            n = decode(entry[0]).to_i + amount
+            expires_at = entry[1]
+            version = entry[2]
+          else
+            n = amount
+            expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
+            version = nil
+          end
+          box = ImmutableBox.new(n, n.is_a?(Integer) ? n.size : 8)
+          entry_bytes = estimate_entry_bytes(key, box)
+        end
+        admit_coordinated_locked(shard, key, box, expires_at, version, entry_bytes, false)
+        n
+      end
+    end
+    private :increment_coordinated
+
+    def admit_coordinated_locked(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
       if entry_bytes > @max_bytes
         unless unless_exist
           @mutexes[shard].synchronize do
@@ -345,74 +399,132 @@ module Rails
             end
           end
         end
+        refresh_oversized_active_locked
         return false
       end
-      @oversized_mutex.synchronize do
-        if unless_exist
-          already_live = @mutexes[shard].synchronize do
-            entry = @shards[shard][key]
-            !entry.nil? && !expired?(entry)
-          end
-          return false if already_live
-        end
-        total = 0
-        s = 0
-        while s < SHARD_COUNT
-          @mutexes[s].synchronize do
-            if s == shard && (old = @shards[s].delete(key))
+      total = 0
+      already_live = false
+      s = 0
+      while s < SHARD_COUNT
+        @mutexes[s].synchronize do
+          if s == shard
+            if unless_exist
+              entry = @shards[s][key]
+              if !entry.nil? && !expired?(entry)
+                already_live = true
+              elsif entry
+                @shards[s].delete(key)
+                @shard_bytes[s] = [@shard_bytes[s] - entry[3].to_i, 0].max
+              end
+            elsif (old = @shards[s].delete(key))
               @shard_bytes[s] = [@shard_bytes[s] - old[3].to_i, 0].max
             end
-            total += @shard_bytes[s]
+          end
+          total += @shard_bytes[s]
+        end
+        if already_live
+          refresh_oversized_active_locked
+          return false
+        end
+        s += 1
+      end
+      if total + entry_bytes > @max_bytes
+        now = monotonic_now
+        s = 0
+        while s < SHARD_COUNT && total + entry_bytes > @max_bytes
+          @mutexes[s].synchronize do
+            b = @shards[s]
+            b.delete_if do |_k, v|
+              if !v[1].nil? && now >= v[1]
+                @shard_bytes[s] -= v[3].to_i
+                total -= v[3].to_i
+                true
+              else
+                false
+              end
+            end
+            @shard_bytes[s] = 0 if @shard_bytes[s] < 0
           end
           s += 1
         end
-        if total + entry_bytes > @max_bytes
-          now = monotonic_now
-          s = 0
-          while s < SHARD_COUNT && total + entry_bytes > @max_bytes
+        while total + entry_bytes > @max_bytes
+          evicted_any = false
+          i = 0
+          while i < SHARD_COUNT && total + entry_bytes > @max_bytes
+            s = (@evict_cursor + i) & (SHARD_COUNT - 1)
             @mutexes[s].synchronize do
               b = @shards[s]
-              b.delete_if do |_k, v|
-                if !v[1].nil? && now >= v[1]
-                  @shard_bytes[s] -= v[3].to_i
-                  total -= v[3].to_i
-                  true
-                else
-                  false
-                end
-              end
-              @shard_bytes[s] = 0 if @shard_bytes[s] < 0
-            end
-            s += 1
-          end
-          s = 0
-          while s < SHARD_COUNT && total + entry_bytes > @max_bytes
-            @mutexes[s].synchronize do
-              b = @shards[s]
-              while !b.empty? && total + entry_bytes > @max_bytes
+              unless b.empty?
                 _ek, ev = b.shift
-                @shard_bytes[s] -= ev[3].to_i
+                @shard_bytes[s] = [@shard_bytes[s] - ev[3].to_i, 0].max
                 total -= ev[3].to_i
+                evicted_any = true
               end
-              @shard_bytes[s] = 0 if @shard_bytes[s] < 0
             end
-            s += 1
+            if total + entry_bytes <= @max_bytes
+              @evict_cursor = (s + 1) & (SHARD_COUNT - 1)
+              break
+            end
+            i += 1
           end
+          break unless evicted_any
         end
-        @mutexes[shard].synchronize do
-          b = @shards[shard]
-          while b.size >= MAX_ENTRIES_PER_SHARD
-            _ek, ev = b.shift
-            @shard_bytes[shard] -= ev[3].to_i
+      end
+      stored = true
+      shard_over = false
+      @mutexes[shard].synchronize do
+        b = @shards[shard]
+        if unless_exist
+          cur = b[key]
+          if !cur.nil? && !expired?(cur)
+            stored = false
+          elsif cur
+            b.delete(key)
+            @shard_bytes[shard] = [@shard_bytes[shard] - cur[3].to_i, 0].max
           end
-          @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+        elsif (old = b.delete(key))
+          @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max
+        end
+        if stored
+          if b.size >= MAX_ENTRIES_PER_SHARD
+            now = monotonic_now
+            b.delete_if do |_k, v|
+              if !v[1].nil? && now >= v[1]
+                @shard_bytes[shard] -= v[3].to_i
+                true
+              else
+                false
+              end
+            end
+            while b.size >= MAX_ENTRIES_PER_SHARD
+              _ek, ev = b.shift
+              @shard_bytes[shard] -= ev[3].to_i
+            end
+            @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+          end
           b[key] = [encoded, expires_at, version, entry_bytes]
           @shard_bytes[shard] += entry_bytes
         end
-        true
+        shard_over = @shard_bytes[shard] > @max_bytes_per_shard
       end
+      refresh_oversized_active_locked unless shard_over
+      stored
     end
-    private :store_oversized_in_shard
+    private :admit_coordinated_locked
+
+    def refresh_oversized_active_locked
+      any_over = false
+      s = 0
+      while s < SHARD_COUNT
+        @mutexes[s].synchronize do
+          any_over = true if @shard_bytes[s] > @max_bytes_per_shard
+        end
+        break if any_over
+        s += 1
+      end
+      @oversized_active = any_over
+    end
+    private :refresh_oversized_active_locked
 
     def delete(key, opts = nil)
       delete_entry(entry_key(key, opts))
@@ -479,13 +591,16 @@ module Rails
     end
 
     def clear
-      s = 0
-      while s < SHARD_COUNT
-        @mutexes[s].synchronize do
-          @shards[s].clear
-          @shard_bytes[s] = 0
+      @oversized_mutex.synchronize do
+        s = 0
+        while s < SHARD_COUNT
+          @mutexes[s].synchronize do
+            @shards[s].clear
+            @shard_bytes[s] = 0
+          end
+          s += 1
         end
-        s += 1
+        @oversized_active = false
       end
     end
 
