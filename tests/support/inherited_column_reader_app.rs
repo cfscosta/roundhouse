@@ -36,6 +36,8 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/models/concerns/shout.rb", SHOUT)
         .write("app/models/widget.rb", WIDGET)
         .write("app/models/gadget.rb", GADGET)
+        .edit("db/schema.rb", "create_table \"widgets\"", "create_table \"gizmos\", force: :cascade do |t|\n    t.text \"body\"\n  end\n\n  create_table \"widgets\"")
+        .write("app/models/gizmo.rb", "class Gizmo < ApplicationRecord\n  def custom = \"custom\"\n  alias body custom\nend\n")
 }
 
 pub const SCRIPT: &str = r##"def check(label, got, want)
@@ -55,5 +57,6 @@ found = Widget.find(w.id)
 check("a loaded row", [found.title, found.body, found[:title], found[:body], found.rank], ["shout", "inherited body", "t", "written", 2])
 g = Gadget.create!(title: "q", body: "r")
 check("an STI subclass", [g.title, g.body, g[:title]], ["shout!", "inherited body", "q"])
+check("an alias the model gives", Gizmo.new(body: "x").body, "custom")
 puts "inherited readers passed"
 "##;

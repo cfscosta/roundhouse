@@ -136,7 +136,7 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
                 copy.name_span = crate::span::Span::synthetic();
                 methods.insert(to.clone(), copy.clone());
                 if routed.contains(&to) && !defined.contains(&to) {
-                    if super::app::calls_super(&copy.body) {
+                    if super::app::calls_super(&copy.body) || super::app::defaults_call_super(&copy) {
                         refused.push((
                             to.clone(),
                             crate::diagnostic::Diagnostic::unsupported(

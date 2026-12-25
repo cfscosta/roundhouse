@@ -801,8 +801,16 @@ fn walrus_breaks_comprehension(recv: &Expr, params: &[crate::ident::Symbol], bod
     if !names.is_empty() {
         return true;
     }
-    walrus_names(body, &mut names);
-    params.iter().any(|p| names.iter().any(|n| n == p.as_str()))
+    // Not `walrus_names`: a block inside may be a comprehension of its own, whose `:=` binds past it.
+    fn assigned(e: &Expr, out: &mut Vec<String>) {
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
+            out.push(super::shared::py_ident(name.as_str()));
+        }
+        e.node.for_each_child(&mut |c| assigned(c, out));
+    }
+    assigned(body, &mut names);
+    // (a block of no parameter is written `for _ in`)
+    if params.is_empty() { names.iter().any(|n| n == "_") } else { params.iter().any(|p| names.iter().any(|n| n == p.as_str())) }
 }
 
 thread_local! {
@@ -1135,7 +1143,7 @@ pub(super) fn emit_expr(e: &Expr) -> String {
             format!("(setattr({}, {:?}, ({ASSIGNED} := {})) or {ASSIGNED})", emit_expr(recv), name.as_str(), emit_expr(value))
         }
         ExprNode::Assign { target: LValue::Index { recv, index }, value } => {
-            format!("({}.__setitem__({}, ({ASSIGNED} := {})) or {ASSIGNED})", emit_expr(recv), emit_expr(index), emit_expr(value))
+            format!("({}.__setitem__({}, ({ASSIGNED} := {})), {ASSIGNED})[1]", emit_expr(recv), emit_expr(index), emit_expr(value))
         }
         ExprNode::Assign { target: LValue::Const { .. }, .. } => {
             crate::emit::diagnostics::report_unsupported(e.span, "python", "Assign", "a constant assigned where its value is read")

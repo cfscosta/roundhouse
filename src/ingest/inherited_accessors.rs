@@ -77,6 +77,8 @@ fn inherited_column_methods<'a>(app: &'a App, model: &Model) -> Vec<(Symbol, &'a
         .iter()
         .flat_map(|c| ["", "=", "?"].map(|suffix| Symbol::from(format!("{}{suffix}", c.name.as_str()))))
         .filter(|name| !model_defines_instance_method(model, name))
+        // Nor one the model gives by `alias body custom`: the forwarder would stand after it.
+        .filter(|name| !model.body.iter().any(|item| matches!(item, ModelBodyItem::Alias { new, .. } if new == name)))
         .filter_map(|name| inherited_method(app, model, &name).map(|m| (name, m)))
         .collect()
 }

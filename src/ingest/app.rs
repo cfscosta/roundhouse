@@ -7703,7 +7703,8 @@ fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<
 
 fn bind_super(winner: &mut crate::dialect::Action, name: &Symbol, defined: &mut crate::det::HashSet<Symbol>) -> Option<Symbol> {
     // Not a winner that forwards anonymously (`def f(...)`, `def f(**)`): its `super` passes what no name holds.
-    if winner.anonymous_formal.is_some() {
+    // Nor one that calls it in a parameter's default, which is not rewritten.
+    if winner.anonymous_formal.is_some() || defaults_call_super(winner) {
         return None;
     }
     // A distinct name per level, so each shadowed definition keeps its own `super`.
@@ -9353,6 +9354,10 @@ pub(super) fn calls_super(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, crate::expr::ExprNode::Super { .. });
     e.node.for_each_child(&mut |c| found |= calls_super(c));
     found
+}
+
+pub(super) fn defaults_call_super(action: &crate::dialect::Action) -> bool {
+    action.opt_params.iter().map(|(_, default)| default).chain(action.kw_params.iter().filter_map(|(_, default)| default.as_ref())).any(calls_super)
 }
 
 fn calls_bare_super(e: &crate::expr::Expr) -> bool {
