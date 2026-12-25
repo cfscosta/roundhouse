@@ -19550,7 +19550,8 @@ pub(crate) fn apply_typed_writer_cast_lowering(lcs: &mut [LibraryClass], app: &A
                     .filter(|c| !c.primary_key && !c.array_stored && !model.enums.contains_key(&c.name))
                     .filter_map(|c| {
                         let cast = match c.col_type {
-                            crate::schema::ColumnType::Integer | crate::schema::ColumnType::BigInt => "cast_integer",
+                            crate::schema::ColumnType::Integer => "cast_integer",
+                            crate::schema::ColumnType::BigInt => "cast_bigint",
                             crate::schema::ColumnType::Float => "cast_float",
                             crate::schema::ColumnType::Decimal { .. } => "cast_decimal",
                             crate::schema::ColumnType::Boolean => "cast_boolean",

@@ -611,6 +611,10 @@ mod rails_nilable_receivers;
 mod zoned_datetime_input_app;
 #[path = "spinel_toolchain/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/bigint_string_app.rs"]
+mod bigint_string_app;
+#[path = "spinel_toolchain/bigint_string.rs"]
+mod bigint_string;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "spinel_toolchain/string_in_time_zone.rs"]

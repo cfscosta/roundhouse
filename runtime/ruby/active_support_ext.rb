@@ -1633,7 +1633,7 @@ module ActiveSupport
         value.to_i
       end
     elsif value.is_a?(String)
-      ActiveSupport.integer_from_string(value)
+      ActiveSupport.integer_from_string(value, 16)
     elsif value.is_a?(Time)
       value.to_i
     elsif value.is_a?(ActiveSupport::Duration)
@@ -1643,6 +1643,11 @@ module ActiveSupport
     else
       nil
     end
+  end
+
+  # Not `cast_integer`: Rails reads `limit * 4` bytes of a String, 32 for an 8-byte column.
+  def self.cast_bigint(value)
+    value.is_a?(String) ? ActiveSupport.integer_from_string(value, 32) : ActiveSupport.cast_integer(value)
   end
 
   # `Helpers::Numeric#cast`'s `value.presence` for a value that is not
@@ -1767,9 +1772,9 @@ module ActiveSupport
   # string walks from the start, so the loop stops at the first
   # character that is not space by moving `i` to the end, then taking
   # the required `i = i + 1` step. A string that is not blank is `to_i`
-  # of its first 16 bytes. The first 16 characters are enough: `to_i`
-  # reads only an ASCII prefix, and 16 characters are at least 16 bytes.
-  def self.integer_from_string(value)
+  # of its first `width` bytes. As many characters are enough: `to_i`
+  # reads only an ASCII prefix, and a character is at least one byte.
+  def self.integer_from_string(value, width)
     i = 0
     n = value.length
     blank = true
@@ -1779,19 +1784,19 @@ module ActiveSupport
       i = i + 1
     end
     return nil if blank
-    prefix = n > 16 ? value[0, 16] : value
-    ActiveSupport.integer_from_bytes(prefix.bytes)
+    prefix = n > width ? value[0, width] : value
+    ActiveSupport.integer_from_bytes(prefix.bytes, width)
   end
 
-  # `byteslice(0, 16).to_i`. Strict targets lower `String#bytes`, not
+  # `byteslice(0, width).to_i`. Strict targets lower `String#bytes`, not
   # `byteslice`. For a string `blank?` accepted, the two slices' `to_i`
   # are the same integer: `to_i` reads only an ASCII prefix, and a
   # non-ASCII byte stops it. Underscores between digits count, as
   # Ruby's `to_i` does (`"1_0"` is 10, `"1__0"` is 1). `phase` 3 ignores
   # the rest of the window so the loop stays a counter (`i = i + 1`).
-  def self.integer_from_bytes(raw)
+  def self.integer_from_bytes(raw, width)
     limit = raw.length
-    limit = 16 if limit > 16
+    limit = width if limit > width
     i = 0
     phase = 0
     sign = 1

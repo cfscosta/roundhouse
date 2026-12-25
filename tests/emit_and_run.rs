@@ -848,6 +848,10 @@ mod string_in_time_zone;
 mod zoned_datetime_input_app;
 #[path = "emit_and_run/zoned_datetime_input.rs"]
 mod zoned_datetime_input;
+#[path = "support/bigint_string_app.rs"]
+mod bigint_string_app;
+#[path = "emit_and_run/bigint_string.rs"]
+mod bigint_string;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]

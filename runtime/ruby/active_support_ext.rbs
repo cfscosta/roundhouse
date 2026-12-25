@@ -164,13 +164,14 @@ module ActiveSupport
   # or Float before the cast uses that class.
   def self.cast_string: (::Object? value) -> String?
   def self.cast_integer: (::Object? value) -> Integer?
-  def self.integer_from_string: (String value) -> Integer?
+  def self.cast_bigint: (::Object? value) -> Integer?
+  def self.integer_from_string: (String value, Integer width) -> Integer?
   def self.cast_float: (::Object? value) -> Float?
   def self.cast_decimal: (::Object? value) -> Float?
   def self.numeric_blank?: (::Object? value) -> bool
   def self.numericality_number: (::Object? raw, ::Object? value) -> (Integer | Float)?
   def self.float_from_string: (String value) -> Float?
-  def self.integer_from_bytes: (Array[Integer] raw) -> Integer
+  def self.integer_from_bytes: (Array[Integer] raw, Integer width) -> Integer
   def self.string_first: (String text, Integer limit) -> String
   def self.string_last: (String text, Integer limit) -> String
   def self.squish: (String text) -> String
