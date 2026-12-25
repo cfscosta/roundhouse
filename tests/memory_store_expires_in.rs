@@ -84,6 +84,7 @@ fn spinel_fragment_cache_reads_and_writes_string_entries_with_ttl_and_unless_exi
 require "base64"
 require "json"
 require_relative "runtime/ruby/rails"
+require_relative "runtime/spinel/active_support_cache"
 require_relative "runtime/spinel/fragment_cache"
 require_relative "runtime/spinel/active_support_duration"
 

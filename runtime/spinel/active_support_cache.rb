@@ -171,7 +171,11 @@ module ActiveSupport
         stored
       end
 
-      # Rails::Cache#increment forwards here. Keep the integer in this
+      def increment(key, amount = 1, expires_in: 0)
+        increment_str(key, amount, expires_in.to_i)
+      end
+
+      # `increment` forwards here. Keep the integer in this
       # store's bounded, readable table, not the inherited fragment table.
       # The first increment starts the window; later increments retain it.
       def increment_str(key, amount, ttl)
@@ -214,6 +218,18 @@ module ActiveSupport
         MemoryStore.reject_options(options)
         key = ActiveSupport::Cache.expanded_key(name)
         @lock.synchronize { delete_locked(key) }
+      end
+
+      def delete_matched(matcher, options = nil)
+        MemoryStore.reject_options(options)
+        delete_names("", matcher)
+      end
+
+      def delete_names(prefix, matcher)
+        @lock.synchronize do
+          @data.keys.each { |key| delete_locked(key) if key.start_with?(prefix) && key.delete_prefix(prefix).match?(matcher) }
+        end
+        nil
       end
 
       def read_multi(*names)
@@ -365,6 +381,10 @@ module ActiveSupport
     # the block, and they do not write it. A subclass of `Rails::Cache`,
     # so it can stand in for `Rails.cache`.
     class NullStore < Rails::Cache
+      def delete_matched(matcher, options = nil)
+        nil
+      end
+
       def increment(key, amount = 1, expires_in: 0)
         nil
       end

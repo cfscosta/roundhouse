@@ -209,7 +209,7 @@ begin
   raise "Array with oversized tail past 256 nodes should be rejected" if small.exist?("big_tail")
 
   small.increment("ctr", 1, expires_in: 60)
-  small.increment("ctr", 10**40_000)
+  small.increment("ctr", 10**100_000)
   raise "oversized increment counter should not exceed budget" if small.exist?("ctr")
   raise "total store bytes must stay within budget" unless small._rh_total_bytes <= 32 * 1024
 

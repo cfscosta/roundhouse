@@ -30,6 +30,14 @@ end
   has_many :books
 end
 "##)
+        .write("app/models/card.rb", r##"class Card < Paper
+  has_many :taggings, foreign_key: :sheet_id, dependent: :destroy
+
+  def add_named(name)
+    tags.find_or_create_by(name: name)
+  end
+end
+"##)
         .write("app/models/crate.rb", r##"class Crate < ApplicationRecord
   include Making
   has_many :books, primary_key: :code, foreign_key: :crate_code
@@ -97,6 +105,39 @@ end
   end
 end
 "##)
+        .write("app/models/paper.rb", r##"class Paper < ApplicationRecord
+  self.abstract_class = true
+  has_many :taggings, foreign_key: :sheet_id
+  has_many :tags, through: :taggings
+end
+"##)
+        .write("app/models/binder.rb", r##"class Binder < ApplicationRecord
+  self.abstract_class = true
+  has_many :taggings, foreign_key: :sheet_id
+  has_many :tags, through: :taggings
+  has_many :marked, through: :taggings, source: :tag
+end
+"##)
+        .write("app/models/page.rb", r##"class Page < Binder
+  has_many :tags, foreign_key: :sheet_id
+
+  def add_named(name)
+    tags.find_or_create_by(name: name)
+  end
+
+  def add_marked(name)
+    marked.create!(name: name)
+  end
+end
+"##)
+        .write("app/models/sheet.rb", r##"class Sheet < Paper
+  has_many :tags, foreign_key: :sheet_id
+
+  def add_named(name)
+    tags.find_or_create_by(name: name)
+  end
+end
+"##)
         .write("app/models/tagging.rb", r##"class Tagging < ApplicationRecord
   belongs_to :article, optional: true
   belongs_to :subject, polymorphic: true, optional: true
@@ -138,7 +179,7 @@ end
   FORMS = ["create", "create!", "where", "find_or_create_by", "create_or_find_by"]
 
   def self.clean
-    [Book, Tagging, Tag, Link, Shelf, Crate, Article, Note, Tray].each(&:delete_all)
+    [Book, Tagging, Tag, Link, Shelf, Crate, Article, Note, Sheet, Page, Card, Tray].each(&:delete_all)
     Topic.unscoped.delete_all
   end
 
@@ -305,6 +346,25 @@ end
     got
   end
 
+  # A list its class declares again is not the joined one its parent declares. Another list of the parent's is still
+  # joined, and so is a list whose `through:` alone is declared again.
+  def self.declared_again
+    sheet = Sheet.create!
+    sheet.add_named("x")
+    got = [Tagging.count, Tag.where(sheet_id: sheet.id).count]
+    clean
+    page = Page.create!
+    page.add_named("x")
+    page.add_marked("y")
+    got << Tagging.where(sheet_id: page.id).count
+    clean
+    card = Card.create!
+    card.add_named("x")
+    got << Tagging.where(sheet_id: card.id).count
+    clean
+    got
+  end
+
   # An owner that is a call, and a through list kept in a local.
   def self.on_other_owners
     refused = 0
@@ -348,6 +408,15 @@ end
     t.string "label"
     t.string "type"
   end
+  create_table "cards", force: :cascade do |t|
+    t.string "label"
+  end
+  create_table "pages", force: :cascade do |t|
+    t.string "label"
+  end
+  create_table "sheets", force: :cascade do |t|
+    t.string "label"
+  end
   create_table "links", force: :cascade do |t|
     t.integer "article_id"
     t.integer "topic_id"
@@ -367,12 +436,14 @@ end
     t.string "subject_type"
     t.integer "subject_id"
     t.integer "tag_id"
+    t.integer "sheet_id"
     t.string "place", default: "none"
   end
   create_table "tags", force: :cascade do |t|
     t.string "name"
     t.integer "pages"
     t.integer "tray_id"
+    t.integer "sheet_id"
   end
 end
 "##)
@@ -458,13 +529,22 @@ got = Probe.joined_once_loaded
 raise "loaded before: #{got.inspect}, Rails [[a, b], [none, none], [kept, none, none], [kept, none, none]]" unless got == [["a", "b"], ["none", "none"], ["kept", "none", "none"], ["kept", "none", "none"]]
 got = [Probe.joined_to(Note.create!), Probe.joined_to(Memo.create!)]
 raise "a polymorphic join: #{got.inspect}, Rails [Note, true, true, 1] twice" unless got == [["Note", true, true, 1]] * 2
+got = Probe.declared_again
+raise "declared again: #{got.inspect}, Rails [0, 1, 1, 1]" unless got == [0, 1, 1, 1]
 puts "probe passed"
+"##;
+
+/// `first_or_create`, which the Ruby target alone has.
+const PROXY_JOINED: &str = r##"article = Article.create!
+2.times { article.tags.where(name: "x").first_or_create }
+got = [Tag.count, Tagging.where(article_id: article.id).count]
+raise "first_or_create, twice: #{got.inspect}, Rails [1, 1]" unless got == [1, 1]
 "##;
 
 /// A record created through a has_many `through:` is its owner's by the join's row: both are saved, or neither is.
 #[test]
 fn a_record_created_through_a_join_is_saved_with_its_row() {
-    let run = app().run_ruby(JOINED);
+    let run = app().run_ruby(&format!("{JOINED}{PROXY_JOINED}"));
     run.assert_passes();
     assert!(run.stdout.contains("probe passed"), "{}", run.stdout);
 }

@@ -111,6 +111,7 @@ module Rails
         end
         entries[k] = value
         expires[k] = ttl_f > 0.0 ? Time.now.to_f + ttl_f : 0.0
+        VALUES.delete(k)
       end
       value
     end
@@ -127,7 +128,7 @@ module Rails
         hit = entries[k]
         due = expires[k]
         now = Time.now.to_f
-        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
+        if (hit.nil? || due.nil? || (due != 0.0 && due <= now)) && !VALUES.exist?(k)
           # Cleared before the insert, not after: a true answer must mean the entry is held.
           if entries.size >= SHARD_MAX && !entries.key?(k)
             entries.clear
@@ -141,70 +142,173 @@ module Rails
       stored
     end
 
+    # Any value but a String, which the shards above hold: a Hash, a count, nil. Not made on first use: two threads
+    # would each make one.
+    VALUES = ActiveSupport::Cache::MemoryStore.new
+
+    def entry_key(key, opts)
+      namespace_prefix(opts) + ActiveSupport::Cache.expanded_key(key)
+    end
+
+    def namespace_prefix(opts)
+      namespace = opts.is_a?(Hash) ? opts[:namespace] : nil
+      namespace = namespace.call if namespace.is_a?(Proc)
+      namespace.nil? ? "" : "#{namespace}:"
+    end
+
     def read(key, opts = {})
-      read_str(key.to_s)
+      k = entry_key(key, opts)
+      text = read_str(k)
+      text.nil? ? VALUES.read(k) : text
     end
 
     def exist?(key, opts = {})
-      !read_str(key.to_s).nil?
+      k = entry_key(key, opts)
+      !read_str(k).nil? || VALUES.exist?(k)
     end
 
     def write(key, value, opts = {})
       ttl_present = false
       ttl = 0.0
       unless_exist = false
+      k = entry_key(key, opts)
       if opts.is_a?(Hash)
-        if opts.key?(:expires_in) && !opts[:expires_in].nil?
+        if !opts[:expires_in].nil?
           ttl_present = true
           ttl = opts[:expires_in].to_f
+        elsif !opts[:expires_at].nil?
+          ttl_present = true
+          ttl = opts[:expires_at].to_f - Time.now.to_f
         end
         unless_exist = !!opts[:unless_exist]
       end
-      if unless_exist
-        # Rails stores an entry that is already expired: true when nothing live held the key, false otherwise.
-        return read_str(key.to_s).nil? if ttl_present && ttl <= 0.0
-        return write_if_absent_str(key.to_s, value.to_s, ttl)
+      # Not kept with a `version:`, which has no place here: a read of another version would answer it.
+      versioned = opts.is_a?(Hash) && !opts[:version].nil?
+      return !exist?(k) if unless_exist && (versioned || (ttl_present && ttl <= 0.0))
+      return write_value(k, value, ttl, unless_exist) if unless_exist && !value.is_a?(String)
+      return write_if_absent_str(k, value, ttl) if unless_exist
+      if versioned || (ttl_present && ttl <= 0.0)
+        delete(k)
+      elsif value.is_a?(String)
+        write_str(k, value, ttl)
+      else
+        write_value(k, value, ttl, false)
       end
-      if ttl_present && ttl <= 0.0
-        forget(key.to_s)
-        return true
-      end
-      if value.is_a?(String)
-        write_str(key.to_s, value, ttl)
-        return true
-      end
-      value
+      true
     end
 
-    # The sharded twin of the shared `increment_str`: read-modify-write
-    # under the shard's lock, so two workers counting the same key do
-    # not both see the same old value. The expiry is kept from the
-    # first write in the window, as the shared version's note says.
+    # A record is not kept: the store copies what it holds, and it has no copy of one. The next read is a miss.
+    # Under the shard's lock, as every write is: the two tables hold one entry between them.
+    def write_value(k, value, ttl, unless_exist)
+      s = shard_of(k)
+      keep = storable?(value, [STORABLE_NODES], 0)
+      stored = true
+      SHARD_LOCKS[s].synchronize do
+        if unless_exist && (live_text_locked?(s, k) || VALUES.exist?(k))
+          stored = false
+        else
+          SHARD_ENTRIES[s].delete(k)
+          SHARD_EXPIRES[s].delete(k)
+          if !keep
+            VALUES.delete(k)
+          elsif ttl > 0.0
+            VALUES.write(k, value, { expires_in: ttl })
+          else
+            VALUES.write(k, value)
+          end
+        end
+      end
+      stored
+    end
+
+    def live_text_locked?(s, k)
+      due = SHARD_EXPIRES[s][k]
+      !due.nil? && (due == 0.0 || due > Time.now.to_f)
+    end
+
+    STORABLE_NODES = 10_000
+
+    # `left` counts every visit, a shared Array's each time, as the copy will make it; a recursive value runs out of depth.
+    def storable?(value, left, depth)
+      left[0] = left[0] - 1
+      return false if left[0] < 0 || depth > 100
+      return value.all? { |item| storable?(item, left, depth + 1) } if value.is_a?(Array)
+      if value.is_a?(Hash)
+        return false unless storable?(value.default, left, depth + 1)
+        return value.all? { |name, item| storable?(name, left, depth + 1) && storable?(item, left, depth + 1) }
+      end
+      value.nil? || value == true || value == false || value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer) || value.is_a?(Float)
+    end
+
+    def delete(key, opts = {})
+      k = entry_key(key, opts)
+      live = !read_str(k).nil?
+      forget(k)
+      VALUES.delete(k) || live
+    end
+
+    def delete_multi(names, opts = {})
+      count = 0
+      names.each { |name| count += 1 if delete(name, opts) }
+      count
+    end
+
+    # `/^a/` is the start of the name, not of the namespace before it.
+    def delete_matched(matcher, opts = {})
+      prefix = namespace_prefix(opts)
+      SHARD_ENTRIES.each do |entries|
+        entries.keys.each { |k| forget(k) if k.start_with?(prefix) && k.delete_prefix(prefix).match?(matcher) }
+      end
+      VALUES.delete_names(prefix, matcher)
+      nil
+    end
+
+    def increment(key, amount = 1, expires_in: 0)
+      increment_str(ActiveSupport::Cache.expanded_key(key), amount, expires_in.to_i)
+    end
+
+    def decrement(key, amount = 1, expires_in: 0)
+      increment(key, -amount, expires_in: expires_in)
+    end
+
+    def read_multi(*names)
+      out = {}
+      names.each { |name| out[name] = read(name) if exist?(name) }
+      out
+    end
+
+    def write_multi(hash, opts = {})
+      hash.each { |name, value| write(name, value, opts) }
+      true
+    end
+
+    def fetch_multi(*names)
+      out = {}
+      names.each { |name| out[name] = yield(name) }
+      out
+    end
+
+    # A String's count goes on as an Integer, which is what Rails reads back after.
     def increment_str(key, amount, ttl)
       k = key.to_s
       s = shard_of(k)
-      entries = SHARD_ENTRIES[s]
-      expires = SHARD_EXPIRES[s]
-      ttl_f = ttl.to_f
-      n = 0
+      count = 0
       SHARD_LOCKS[s].synchronize do
-        hit = entries[k]
-        due = expires[k]
-        now = Time.now.to_f
-        if hit.nil? || due.nil? || (due != 0.0 && due <= now)
-          n = amount
-          if entries.size >= SHARD_MAX && !entries.key?(k)
-            entries.clear
-            expires.clear
+        if live_text_locked?(s, k)
+          due = SHARD_EXPIRES[s][k]
+          text = SHARD_ENTRIES[s][k].to_s
+          left = due == 0.0 ? 0.0 : due - Time.now.to_f
+          if left > 0.0
+            VALUES.write(k, text.to_i, { expires_in: left })
+          elsif due == 0.0
+            VALUES.write(k, text.to_i)
           end
-          entries[k] = amount.to_s
-          expires[k] = ttl_f > 0.0 ? now + ttl_f : 0.0
-        else
-          n = hit.to_i + amount
-          entries[k] = n.to_s
         end
+        SHARD_ENTRIES[s].delete(k)
+        SHARD_EXPIRES[s].delete(k)
+        count = VALUES.increment_str(k, amount, ttl)
       end
-      n
+      count
     end
 
     def forget(k)
@@ -219,6 +323,8 @@ module Rails
     # The sharded twin of the shared `clear`: every shard, each under
     # its own lock. Reached by the test harness before each test.
     def clear
+      # A MemoryStore's own `clear` comes here by `super`.
+      VALUES.clear unless is_a?(ActiveSupport::Cache::MemoryStore)
       s = 0
       while s < SHARD_COUNT
         SHARD_LOCKS[s].synchronize do

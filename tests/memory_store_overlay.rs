@@ -157,14 +157,14 @@ threads = n_threads.times.map do |t|
 end
 threads.each(&:join)
 raise errs.pop unless errs.empty?
-total = 4.times.sum { |i| store.read_str("rate-#{i}").to_i }
+total = 4.times.sum { |i| store.read("rate-#{i}").to_i }
 expected = n_threads * rounds
 raise "increment lost: #{total} != #{expected}" unless total == expected
 
 # Clear wipes every shard.
 store.clear
 raise "clear left str" unless store.read_str("views/rooms/show/messages/0-ts").nil?
-raise "clear left rate" unless store.read_str("rate-0").nil?
+raise "clear left rate" unless store.read("rate-0").nil?
 
 puts "ALL OK"
 "##;
@@ -185,6 +185,7 @@ fn spinel_fragment_cache_write_unless_exist_distinguishes_explicit_expiry() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = r##"
 require_relative "runtime/ruby/rails"
+require_relative "runtime/spinel/active_support_cache"
 require_relative "runtime/spinel/fragment_cache"
 
 cache = Rails::Cache.new
@@ -237,6 +238,25 @@ begin
   raise "cap acquire" unless cache.write("lock/cap", "1", unless_exist: true) == true
   raise "cap entry dropped" unless cache.read_str("lock/cap") == "1"
   raise "cap reacquired" unless cache.write("lock/cap", "2", unless_exist: true) == false
+  cache.clear
+  cache.write("live/text", "t")
+  cache.write("live/count", 1)
+  ActiveSupport::Cache::NullStore.new.delete_matched(/live/)
+  raise "null store" unless [cache.read("live/text"), cache.read("live/count")] == ["t", 1]
+  cache.write("versioned", 1, version: 1, unless_exist: true)
+  raise "versioned" unless cache.read("versioned").nil?
+  wide = [0]
+  25.times { wide = [wide, wide] }
+  deep = {}
+  25.times { inner = Hash.new(deep); inner[:child] = deep; deep = inner }
+  round = []
+  round << round
+  [wide, deep, round].each { |value| raise "kept" unless cache.write("shared", value) && cache.read("shared").nil? }
+  cache.write("count", "0")
+  8.times.map { Thread.new { 200.times { cache.increment("count") } } }.each(&:join)
+  raise "count #{cache.read("count")}" unless cache.read("count") == 1600
+  won = 8.times.map { |i| Thread.new { cache.write("won", i.even? ? "s" : i, unless_exist: true) } }.map(&:value)
+  raise "won #{won}" unless won.count(true) == 1
   cache.clear
   full.each { |k| cache.write_str(k, "v", 0) }
   cache.write_str("lock/cap", "w", 0)

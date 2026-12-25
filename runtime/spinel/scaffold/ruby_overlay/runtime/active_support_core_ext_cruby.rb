@@ -242,8 +242,29 @@ module ActiveSupport
         Regexp.new("\\A[[:space:]]*\\z".encode(enc), Regexp::FIXEDENCODING).match?(value)
       end
     else
-      value.respond_to?(:empty?) ? !!value.empty? : false
+      # A record answers for itself, as it does in the shared predicate
+      # this one replaces: `ActiveRecord::Core` declares `blank?` and
+      # `present?`, so in Rails a record never reaches `Object#blank?`
+      # and its `empty?` is never asked, whatever it would say.
+      if defined?(::ActiveRecord::Base) && value.is_a?(::ActiveRecord::Base)
+        false
+      else
+        value.respond_to?(:empty?) ? !!value.empty? : false
+      end
     end
+  end
+
+  # Delegate lowered `ActiveSupport.squish` / `squish!` to the CRuby pure-C
+  # `String#squish` / `squish!` fast path instead of the shared runtime's
+  # per-character `text.chars` + regex loop.
+  singleton_class.send(:remove_method, :squish) if respond_to?(:squish)
+  def self.squish(text)
+    text.squish
+  end
+
+  singleton_class.send(:remove_method, :squish!) if respond_to?(:squish!)
+  def self.squish!(text)
+    text.squish!
   end
 
   # Lock-free RCU cache for `ActiveSupport.find_zone!` when `ENV["TZDIR"]` is

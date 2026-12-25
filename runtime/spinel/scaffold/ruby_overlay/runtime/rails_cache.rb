@@ -115,14 +115,40 @@ module Rails
       total
     end
 
-    def fetch(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      entry = @shards[s][k]
-      return decode(entry[0]) if entry && !expired?(entry)
-      value = yield
-      write(key, value, opts)
+    def fetch(key, opts = nil)
+      force = !opts.nil? && opts[:force]
+      unless block_given?
+        raise ArgumentError, "Missing block: Calling `Cache#fetch` with `force: true` requires a block." if force
+        return read(key, opts)
+      end
+      unless force
+        encoded = live_encoded(entry_key(key, opts), entry_version(key, opts))
+        return decode(encoded) unless encoded.nil?
+      end
+      write_options = WriteOptions.new(opts.nil? ? {} : opts.dup)
+      value = yield(key, write_options)
+      write(key, value, write_options.to_h) unless value.nil? && !opts.nil? && opts[:skip_nil]
       value
+    end
+
+    # What `fetch` hands its block second, to set the expiry from the value.
+    class WriteOptions
+      def initialize(options) = @options = options
+      def to_h = @options
+      def version = @options[:version]
+      def version=(version)
+        @options[:version] = version
+      end
+      def expires_in = @options[:expires_in]
+      def expires_in=(expires_in)
+        @options.delete(:expires_at)
+        @options[:expires_in] = expires_in
+      end
+      def expires_at = @options[:expires_at]
+      def expires_at=(expires_at)
+        @options.delete(:expires_in)
+        @options[:expires_at] = expires_at
+      end
     end
 
     # The typed seam `src/lower/rails_cache.rs` rewrites provably-String
@@ -172,10 +198,10 @@ module Rails
       shard = shard_of(k)
       entry_bytes = estimate_entry_bytes(k, s_val)
       if entry_bytes > @max_bytes_per_shard
-        store_oversized_in_shard(shard, k, s_val, expires_at, entry_bytes, false)
+        store_oversized_in_shard(shard, k, s_val, expires_at, nil, entry_bytes, false)
       else
         @mutexes[shard].synchronize do
-          store_in_shard(shard, k, s_val, expires_at, entry_bytes)
+          store_in_shard(shard, k, s_val, expires_at, nil, entry_bytes)
         end
       end
       s_val
@@ -193,90 +219,92 @@ module Rails
       oversized = nil
       result = @mutexes[s].synchronize do
         entry = @shards[s][k]
-        if entry && !expired?(entry) && entry[0].is_a?(String)
-          n = entry[0].to_i + amount
-          new_val = n.to_s.freeze
-          entry_bytes = estimate_entry_bytes(k, new_val)
+        if entry && !expired?(entry)
+          n = decode(entry[0]).to_i + amount
+          box = ImmutableBox.new(n, n.is_a?(Integer) ? n.size : 8)
+          entry_bytes = estimate_entry_bytes(k, box)
           if entry_bytes > @max_bytes_per_shard
             old = @shards[s].delete(k)
-            @shard_bytes[s] = [@shard_bytes[s] - old[2].to_i, 0].max if old
-            oversized = [new_val, entry[1], entry_bytes] if entry_bytes <= @max_bytes
+            @shard_bytes[s] = [@shard_bytes[s] - old[3].to_i, 0].max if old
+            oversized = [box, entry[1], entry[2], entry_bytes] if entry_bytes <= @max_bytes
           else
-            store_in_shard(s, k, new_val, entry[1], entry_bytes)
+            store_in_shard(s, k, box, entry[1], entry[2], entry_bytes)
           end
           n
         else
-          new_val = amount.to_s.freeze
+          box = ImmutableBox.new(amount, amount.is_a?(Integer) ? amount.size : 8)
           expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
-          entry_bytes = estimate_entry_bytes(k, new_val)
+          entry_bytes = estimate_entry_bytes(k, box)
           if entry_bytes > @max_bytes_per_shard
             old = @shards[s].delete(k)
-            @shard_bytes[s] = [@shard_bytes[s] - old[2].to_i, 0].max if old
-            oversized = [new_val, expires_at, entry_bytes] if entry_bytes <= @max_bytes
+            @shard_bytes[s] = [@shard_bytes[s] - old[3].to_i, 0].max if old
+            oversized = [box, expires_at, nil, entry_bytes] if entry_bytes <= @max_bytes
           else
-            store_in_shard(s, k, new_val, expires_at, entry_bytes)
+            store_in_shard(s, k, box, expires_at, nil, entry_bytes)
           end
           amount
         end
       end
       if oversized
-        store_oversized_in_shard(s, k, oversized[0], oversized[1], oversized[2], false)
+        store_oversized_in_shard(s, k, oversized[0], oversized[1], oversized[2], oversized[3], false)
       end
       result
     end
 
     # Rails' `increment(name, amount = 1, expires_in:)`, the call
     # `rate_limit` makes on the controller's `cache_store`.
-    def increment(key, amount = 1, expires_in: 0)
-      increment_str(key, amount, expires_in.to_i)
+    def increment(key, amount = 1, expires_in: 0, **options)
+      increment_str(entry_key(key, options), amount, expires_in.to_i)
     end
 
-    def read(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      entry = @shards[s][k]
-      return nil if entry.nil?
-      encoded = expired?(entry) ? live_encoded_after_expiry_recheck(s, k) : entry[0]
+    def decrement(key, amount = 1, expires_in: 0, **options)
+      increment_str(entry_key(key, options), -amount, expires_in.to_i)
+    end
+
+    def read(key, opts = nil)
+      encoded = live_encoded(entry_key(key, opts), entry_version(key, opts))
       encoded.nil? ? nil : decode(encoded)
     end
 
-    def write(key, value, opts = {})
+    def write(key, value, opts = nil)
       expires_at = nil
-      ttl = opts[:expires_in]
-      expires_at = monotonic_now + ttl.to_f if ttl
+      unless opts.nil?
+        ttl = opts[:expires_in]
+        expires_at = ttl ? monotonic_now + ttl.to_f : opts[:expires_at]&.to_f
+      end
       # Freeze plain Strings and SafeStrings so `read_str` can hand them back
       # without a copy while `read` still dups. Deeply immutable graphs avoid
       # Marshal and read zero-copy; plain mutable Array/Hash graphs copy
       # directly without Marshal; Data, Struct, records, and custom classes
       # stay on Marshal (Marshal copies them in C faster than a Ruby walk).
       encoded = encode(value)
-      k = key.to_s
+      k = entry_key(key, opts)
+      version = entry_version(key, opts)
       s = shard_of(k)
       entry_bytes = estimate_entry_bytes(k, encoded)
-      unless_exist = !!opts[:unless_exist]
+      unless_exist = !opts.nil? && !!opts[:unless_exist]
       if entry_bytes > @max_bytes_per_shard
-        stored = store_oversized_in_shard(s, k, encoded, expires_at, entry_bytes, unless_exist)
-        return unless_exist ? stored : value
+        return store_oversized_in_shard(s, k, encoded, expires_at, version, entry_bytes, unless_exist)
       end
       if unless_exist
         stored = false
         @mutexes[s].synchronize do
           entry = @shards[s][k]
           if entry.nil? || expired?(entry)
-            stored = store_in_shard(s, k, encoded, expires_at, entry_bytes)
+            stored = store_in_shard(s, k, encoded, expires_at, version, entry_bytes)
           end
         end
         return stored
       end
-      @mutexes[s].synchronize { store_in_shard(s, k, encoded, expires_at, entry_bytes) }
-      value
+      @mutexes[s].synchronize { store_in_shard(s, k, encoded, expires_at, version, entry_bytes) }
+      true
     end
 
-    def store_in_shard(shard, key, encoded, expires_at, entry_bytes = nil)
+    def store_in_shard(shard, key, encoded, expires_at, version = nil, entry_bytes = nil)
       bucket = @shards[shard]
       entry_bytes = estimate_entry_bytes(key, encoded) if entry_bytes.nil?
       if (old = bucket.delete(key))
-        @shard_bytes[shard] = [@shard_bytes[shard] - old[2].to_i, 0].max
+        @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max
       end
       return false if entry_bytes > @max_bytes_per_shard
       if bucket.size >= MAX_ENTRIES_PER_SHARD ||
@@ -284,7 +312,7 @@ module Rails
         now = monotonic_now
         bucket.delete_if do |_k, v|
           if !v[1].nil? && now >= v[1]
-            @shard_bytes[shard] -= v[2].to_i
+            @shard_bytes[shard] -= v[3].to_i
             true
           else
             false
@@ -293,11 +321,11 @@ module Rails
         while bucket.size >= MAX_ENTRIES_PER_SHARD ||
               (@shard_bytes[shard] + entry_bytes > @max_bytes_per_shard && !bucket.empty?)
           _ek, ev = bucket.shift
-          @shard_bytes[shard] -= ev[2].to_i
+          @shard_bytes[shard] -= ev[3].to_i
         end
         @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
       end
-      bucket[key] = [encoded, expires_at, entry_bytes]
+      bucket[key] = [encoded, expires_at, version, entry_bytes]
       @shard_bytes[shard] += entry_bytes
       true
     end
@@ -308,12 +336,12 @@ module Rails
     # budget. Acquires `@oversized_mutex` outside all shard mutexes and locks
     # at most one shard at a time so normal writes stay lock-free across shards
     # while total memory across all 32 shards remains bounded by `@max_bytes`.
-    def store_oversized_in_shard(shard, key, encoded, expires_at, entry_bytes, unless_exist)
+    def store_oversized_in_shard(shard, key, encoded, expires_at, version, entry_bytes, unless_exist)
       if entry_bytes > @max_bytes
         unless unless_exist
           @mutexes[shard].synchronize do
             if (old = @shards[shard].delete(key))
-              @shard_bytes[shard] = [@shard_bytes[shard] - old[2].to_i, 0].max
+              @shard_bytes[shard] = [@shard_bytes[shard] - old[3].to_i, 0].max
             end
           end
         end
@@ -332,7 +360,7 @@ module Rails
         while s < SHARD_COUNT
           @mutexes[s].synchronize do
             if s == shard && (old = @shards[s].delete(key))
-              @shard_bytes[s] = [@shard_bytes[s] - old[2].to_i, 0].max
+              @shard_bytes[s] = [@shard_bytes[s] - old[3].to_i, 0].max
             end
             total += @shard_bytes[s]
           end
@@ -346,8 +374,8 @@ module Rails
               b = @shards[s]
               b.delete_if do |_k, v|
                 if !v[1].nil? && now >= v[1]
-                  @shard_bytes[s] -= v[2].to_i
-                  total -= v[2].to_i
+                  @shard_bytes[s] -= v[3].to_i
+                  total -= v[3].to_i
                   true
                 else
                   false
@@ -363,8 +391,8 @@ module Rails
               b = @shards[s]
               while !b.empty? && total + entry_bytes > @max_bytes
                 _ek, ev = b.shift
-                @shard_bytes[s] -= ev[2].to_i
-                total -= ev[2].to_i
+                @shard_bytes[s] -= ev[3].to_i
+                total -= ev[3].to_i
               end
               @shard_bytes[s] = 0 if @shard_bytes[s] < 0
             end
@@ -375,10 +403,10 @@ module Rails
           b = @shards[shard]
           while b.size >= MAX_ENTRIES_PER_SHARD
             _ek, ev = b.shift
-            @shard_bytes[shard] -= ev[2].to_i
+            @shard_bytes[shard] -= ev[3].to_i
           end
           @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
-          b[key] = [encoded, expires_at, entry_bytes]
+          b[key] = [encoded, expires_at, version, entry_bytes]
           @shard_bytes[shard] += entry_bytes
         end
         true
@@ -386,58 +414,64 @@ module Rails
     end
     private :store_oversized_in_shard
 
-    def delete(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      @mutexes[s].synchronize do
-        if (removed = @shards[s].delete(k))
-          @shard_bytes[s] = [@shard_bytes[s] - removed[2].to_i, 0].max
-        end
+    def delete(key, opts = nil)
+      delete_entry(entry_key(key, opts))
+    end
+
+    def delete_multi(names, opts = nil)
+      names.count { |name| delete(name, opts) }
+    end
+
+    # `/^a/` is the start of the name, not of the namespace before it.
+    def delete_matched(matcher, opts = nil)
+      prefix = entry_key("", opts)
+      @shards.each do |bucket|
+        bucket.keys.each { |k| delete_entry(k) if k.start_with?(prefix) && k.delete_prefix(prefix).match?(matcher) }
       end
       nil
     end
 
-    def exist?(key, opts = {})
-      k = key.to_s
-      s = shard_of(k)
-      entry = @shards[s][k]
-      return false if entry.nil?
-      return true unless expired?(entry)
-      !live_encoded_after_expiry_recheck(s, k).nil?
+    def cleanup(_opts = nil)
+      @shards.each_with_index do |bucket, s|
+        bucket.keys.each { |k| live_encoded_after_expiry_recheck(s, k) }
+      end
+      nil
+    end
+
+    def exist?(key, opts = nil)
+      !live_encoded(entry_key(key, opts), entry_version(key, opts)).nil?
     end
 
     # Rails' `ActiveSupport::Cache::Store#read_multi(*names)`: returns a Hash
     # mapping only the requested keys that are present (and unexpired) in the
     # store to their decoded values.
     def read_multi(*names)
+      opts = names.last.instance_of?(Hash) ? names.pop : nil
       out = {}
       names.each do |name|
-        k = name.to_s
-        s = shard_of(k)
-        entry = @shards[s][k]
-        next if entry.nil?
-        encoded = expired?(entry) ? live_encoded_after_expiry_recheck(s, k) : entry[0]
+        encoded = live_encoded(entry_key(name, opts), entry_version(name, opts))
         out[name] = decode(encoded) unless encoded.nil?
       end
       out
     end
 
     # Rails' `ActiveSupport::Cache::Store#write_multi(hash, options = nil)`.
-    def write_multi(hash, opts = {})
+    def write_multi(hash, opts = nil)
       hash.each { |name, value| write(name, value, opts) }
       true
     end
 
     # Rails' `ActiveSupport::Cache::Store#fetch_multi(*names, **options, &block)`.
     def fetch_multi(*names, **opts)
-      found = read_multi(*names)
+      raise ArgumentError, "Missing block: `Cache#fetch_multi` requires a block." unless block_given?
+      found = opts[:force] ? {} : read_multi(*names, opts)
       out = {}
       names.each do |name|
         if found.key?(name)
           out[name] = found[name]
         else
           value = yield(name)
-          write(name, value, opts)
+          write(name, value, opts) unless value.nil? && opts[:skip_nil]
           out[name] = value
         end
       end
@@ -457,6 +491,48 @@ module Rails
 
     private
 
+    # The name an entry is filed under. A String is nearly every one, and the fragment seam's own.
+    def entry_key(key, opts)
+      name = key.is_a?(String) ? key.to_s : ActiveSupport::Cache.expanded_key(key)
+      namespace = opts.nil? ? nil : opts[:namespace]
+      return name if namespace.nil?
+      namespace = namespace.call if namespace.respond_to?(:call)
+      "#{namespace}:#{name}"
+    end
+
+    # An entry of another version is a miss: a record's `cache_key` has no time in it.
+    def entry_version(key, opts)
+      given = opts.nil? ? nil : opts[:version]
+      return given.to_s unless given.nil?
+      return nil if key.is_a?(String) || key.is_a?(Symbol)
+      expanded_version(key)
+    end
+
+    def expanded_version(key)
+      return key.cache_version&.to_s if key.respond_to?(:cache_version)
+      return nil unless key.is_a?(Array)
+      versions = key.filter_map { |element| expanded_version(element) }
+      versions.empty? ? nil : versions.join("/")
+    end
+
+    def live_encoded(k, version)
+      s = shard_of(k)
+      entry = @shards[s][k]
+      return nil if entry.nil?
+      return nil if version && entry[2] && version != entry[2]
+      expired?(entry) ? live_encoded_after_expiry_recheck(s, k, version) : entry[0]
+    end
+
+    def delete_entry(k)
+      s = shard_of(k)
+      @mutexes[s].synchronize do
+        removed = @shards[s].delete(k)
+        return false if removed.nil?
+        @shard_bytes[s] = [@shard_bytes[s] - removed[3].to_i, 0].max
+        true
+      end
+    end
+
     # Hash all key bytes via Ruby's native `String#hash` so structured keys with
     # shared prefixes AND shared suffixes (e.g. trailing `/` or common timestamps)
     # distribute uniformly across all 32 shards instead of piling onto one shard
@@ -467,14 +543,14 @@ module Rails
 
     # Unlocked path already saw expiry. Re-check under the shard lock so
     # a write that landed in between is returned, not discarded as a miss.
-    def live_encoded_after_expiry_recheck(s, k)
+    def live_encoded_after_expiry_recheck(s, k, version = nil)
       encoded = nil
       @mutexes[s].synchronize do
         entry = @shards[s][k]
         if entry && expired?(entry)
           @shards[s].delete(k)
-          @shard_bytes[s] = [@shard_bytes[s] - entry[2].to_i, 0].max
-        elsif entry
+          @shard_bytes[s] = [@shard_bytes[s] - entry[3].to_i, 0].max
+        elsif entry && !(version && entry[2] && version != entry[2])
           encoded = entry[0]
         end
       end
@@ -483,7 +559,7 @@ module Rails
 
     FAST_PATH_MAX_NODES = 250_000
 
-    # Entry = [encoded_value, expires_at_or_nil, estimated_bytes].
+    # Entry = [encoded_value, expires_at_or_nil, version_or_nil, estimated_bytes].
     # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
     #   dup'd by `read`, preserving `SafeString#html_safe?` without Marshal).
     # - ImmutableBox: deeply frozen/primitive value returned zero-copy.
@@ -493,8 +569,11 @@ module Rails
     #   classes, ivar-bearing objects, cycles, and oversized graphs.
     def encode(value)
       if value.nil? || value.equal?(true) || value.equal?(false) ||
-         value.instance_of?(Integer) || value.instance_of?(Float) || value.instance_of?(Symbol)
+         value.instance_of?(Float) || value.instance_of?(Symbol)
         return ImmutableBox.new(value, 8)
+      end
+      if value.instance_of?(Integer)
+        return ImmutableBox.new(value, value.size)
       end
       if value.instance_of?(String)
         return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods.empty?
@@ -580,8 +659,12 @@ module Rails
     # - 0: cyclic, custom/Data/Struct/ivar-bearing, too deep, or over node budget (Marshal)
     def classify_plain_graph(val, depth, visiting, states, budget, bytes_acc = nil)
       if val.nil? || val.equal?(true) || val.equal?(false) ||
-         val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+         val.instance_of?(Float) || val.instance_of?(Symbol)
         bytes_acc[0] += 8 if bytes_acc
+        return 2
+      end
+      if val.instance_of?(Integer)
+        bytes_acc[0] += val.size if bytes_acc
         return 2
       end
       if val.instance_of?(String)
