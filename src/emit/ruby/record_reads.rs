@@ -71,8 +71,6 @@ pub(super) fn apply(
             compare_a_symbol_by_its_name(method);
             compare_a_symbol_by_its_name_in_decode_plucked(method);
             rewrite_loaded_predicate(method);
-            inline_unloaded_column_guard(&mut method.body);
-            short_circuit_nil_temporal_reader(&mut method.body);
             if keeps_the_row && method.receiver == MethodReceiver::Class && matches!(method.name.as_str(), "from_row" | "from_stmt") {
                 keep_the_row_attributes_built(&mut method.body);
             }
@@ -97,6 +95,12 @@ pub(super) fn apply(
         }
         install_cruby_preload_tree(lc);
         install_index_ivar_table(lc);
+        // Narrow unloaded-column guards and short-circuit nil temporal readers
+        // AFTER `install_index_ivar_table` inspects the original `[]` arms.
+        for method in &mut lc.methods {
+            inline_unloaded_column_guard(&mut method.body);
+            short_circuit_nil_temporal_reader(&mut method.body);
+        }
     }
 }
 
