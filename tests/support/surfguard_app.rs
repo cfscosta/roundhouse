@@ -32,9 +32,10 @@ pub fn app() -> emit_and_run::Overlay {
 pub const ASSERTIONS: &str = r##"got = [OutboundGuard.pinned("1.1.1.1"), OutboundGuard.pinned("8.8.8.8"), OutboundGuard.pinned("127.1")]
 raise got.inspect unless got == ["1.1.1.1", nil, nil]
 blocked = [OutboundGuard.blocked?("1.1.1.1"), OutboundGuard.blocked?("168.63.129.16"), OutboundGuard.blocked?("0.0.0.0/0"),
-           OutboundGuard.blocked?("192.52.193.1"), OutboundGuard.strictly_blocked?("192.52.193.1")]
-raise blocked.inspect unless blocked == [false, true, true, false, true]
-urls = [OutboundGuard.for_url("https://1.1.1.1:8443/hook"), OutboundGuard.for_url("https://8.8.8.8/hook"), OutboundGuard.for_url("https://[::1]/")]
-raise urls.inspect unless urls == ["1.1.1.1", nil, nil]
+           OutboundGuard.blocked?("8.8.8.8"), OutboundGuard.blocked?("192.52.193.1"), OutboundGuard.strictly_blocked?("192.52.193.1")]
+raise blocked.inspect unless blocked == [false, true, true, true, false, true]
+urls = [OutboundGuard.for_url("https://1.1.1.1:8443/hook"), OutboundGuard.for_url("https://8.8.8.8/hook"), OutboundGuard.for_url("https://[::1]/"),
+        OutboundGuard.for_url("https://192.52.193.1/")]
+raise urls.inspect unless urls == ["1.1.1.1", nil, nil, nil]
 puts "surfguard policy passed"
 "##;
