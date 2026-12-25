@@ -1559,7 +1559,7 @@ impl Analyzer {
                     readers.insert(new.clone(), Ty::Untyped);
                 }
             }
-            info.fresh_set_factories.retain(|(side, name)| {
+            info.fresh_set_factories.retain(|(side, name), _| {
                 *side == crate::dialect::MethodReceiver::Class || !readers.contains_key(name)
             });
         }
@@ -6171,6 +6171,8 @@ impl Analyzer {
         InferenceSig {
             instance,
             class_methods,
+            set_factories: self.classes.iter().filter(|(_, c)| !c.fresh_set_factories.is_empty())
+                .map(|(id, c)| (id.clone(), c.fresh_set_factories.clone())).collect(),
             params: self.inferred_params.clone(),
         }
     }
@@ -6201,6 +6203,7 @@ impl Analyzer {
         let classes: Vec<(&ClassId, &ClassInfo)> = self.classes.iter().collect();
         crate::par::map_chunked(&classes, |(id, cls)| {
             prev.instance.get(*id) == Some(&cls.instance_methods) && prev.class_methods.get(*id) == Some(&cls.class_methods)
+                && (cls.fresh_set_factories.is_empty() || prev.set_factories.get(*id) == Some(&cls.fresh_set_factories))
         })
         .into_iter()
         .all(|same| same)
@@ -6345,6 +6348,7 @@ impl Analyzer {
             model.scopes().map(|s| s.name.clone()).collect();
         for method in model.methods() {
             let ret = self.method_return_ty(class_id, method);
+            self.classes.entry(class_id.clone()).or_default().harvest_set_factory(method);
             let target = match method.receiver {
                 crate::dialect::MethodReceiver::Instance => {
                     &mut self.classes.entry(class_id.clone()).or_default().instance_methods
@@ -6500,6 +6504,7 @@ impl Analyzer {
         for (lc, rets) in app.library_classes.iter().zip(returns) {
             let class_id = &lc.name;
             for (method, ret) in lc.methods.iter().zip(rets) {
+                self.classes.entry(class_id.clone()).or_default().harvest_set_factory(method);
                 let target = match method.receiver {
                     crate::dialect::MethodReceiver::Instance => {
                         &mut self.classes.entry(class_id.clone()).or_default().instance_methods
@@ -7079,6 +7084,12 @@ impl Analyzer {
         }
         let ty = tuple_return_ty(&method.body)
             .or_else(|| effective_return_ty_with(&method.body, Self::class_object_return_ty))?;
+        if let Ty::Class { id, args } = &ty
+            && id.0.as_str() == "Set" && !args.is_empty()
+            && body::fresh_set::refines_set(&method.body)
+        {
+            return Some(Ty::Class { id: id.clone(), args: vec![].into() });
+        }
         // A caller can store the returned array, including through another helper.
         if matches!(&ty, Ty::Array { elem } if **elem != Ty::Untyped)
             && let Some(array) = return_leaves(&method.body).into_iter()

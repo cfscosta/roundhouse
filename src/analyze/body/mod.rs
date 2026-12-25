@@ -338,7 +338,7 @@ pub struct ClassInfo {
     /// source, known before the first harvest registers their returns.
     pub source_instance_methods: crate::det::HashSet<Symbol>,
     /// Methods whose entire body constructs a fresh Set from literals.
-    pub fresh_set_factories: crate::det::HashSet<(crate::dialect::MethodReceiver, Symbol)>,
+    pub fresh_set_factories: HashMap<(crate::dialect::MethodReceiver, Symbol), Option<Ty>>,
     /// The `private` / `protected` ones among `source_instance_methods`:
     /// what `respond_to?` (public only, by default) answers `false` for
     /// although the class defines it (`lower::respond_to`).

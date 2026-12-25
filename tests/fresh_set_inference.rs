@@ -145,12 +145,18 @@ raise unless values.forwarded == [2, 1]
 }
 
 fn analyzed(source: &str) -> roundhouse::App {
+    analyzed_with_signature(source, "")
+}
+
+fn analyzed_with_signature(source: &str, signature: &str) -> roundhouse::App {
     let mut app = ingest_app_from_tree(
         [
             ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
             ("app/services/values.rb", source),
+            ("sig/values.rbs", signature),
         ]
         .into_iter()
+        .filter(|(_, s)| !s.is_empty())
         .map(|(p, s)| (p.into(), s.as_bytes().to_vec()))
         .collect(),
     )
@@ -160,8 +166,11 @@ fn analyzed(source: &str) -> roundhouse::App {
 }
 
 fn inferred(source: &str, name: &str) -> Ty {
-    analyzed(source)
-        .library_classes
+    body_type(&analyzed(source), name)
+}
+
+fn body_type(app: &roundhouse::App, name: &str) -> Ty {
+    app.library_classes
         .iter()
         .flat_map(|c| &c.methods)
         .find(|m| m.name.as_str() == name)
@@ -179,9 +188,13 @@ class Values
   def rooted = ::Set.new([1]).to_a
   def both = Set.new([1]) | Set.new([2])
   def list = both.to_a
+  def delayed_list = delayed.to_a
+  def delayed = Set.new([number])
+  def number = one
+  def one = 1
 end
 "#;
-    for name in ["list", "rooted"] {
+    for name in ["list", "rooted", "delayed_list"] {
         assert_eq!(
             inferred(source, name),
             Ty::Array {
@@ -229,6 +242,91 @@ end
         matches!(&ty, Ty::Class { id, args } if id.0.as_str()=="Set" && args.is_empty()),
         "{ty:?}"
     );
+}
+
+#[test]
+fn declared_set_elements_survive_storage_and_local_aliases() {
+    let app = analyzed_with_signature(
+        r#"
+class Values
+  def names = @names
+  def direct = names
+  def stored
+    copy = names
+    copy
+  end
+  def factory = Set.new(["a"])
+  def aliased
+    copy = self.factory
+    other = copy
+    other
+  end
+  def from_parameter(items)
+    copy = items
+    copy
+  end
+  def caller = from_parameter(names)
+  def forwarded = names
+  def assigned
+    copy = forwarded
+    copy
+  end
+  def helper(items)
+    copy = items
+    copy
+  end
+  def check = helper(names)
+end
+"#,
+        r#"
+class Values
+  def names: () -> Set[String]
+  def factory: () -> Set[String]
+  def from_parameter: (Set[String]) -> Set[String]
+end
+"#,
+    );
+    for name in ["direct", "stored", "aliased", "from_parameter", "assigned", "helper", "check"] {
+        let ty = body_type(&app, name);
+        assert!(
+            matches!(&ty, Ty::Class { id, args } if id.0.as_str() == "Set" && args.as_slice() == [Ty::Str]),
+            "{name}: {ty:?}"
+        );
+    }
+}
+
+#[test]
+fn storing_an_indirect_or_external_factory_result_still_erases_evidence() {
+    let app = analyzed(
+        r#"
+class Source
+  def names = Set.new(["a"])
+end
+class Values
+  def forwarded = Source.new.names
+  def external
+    copy = Source.new.names
+    copy
+  end
+  def indirect
+    copy = forwarded
+    copy
+  end
+  def from_parameter(items)
+    copy = items
+    copy
+  end
+  def caller = from_parameter(forwarded)
+end
+"#,
+    );
+    for name in ["external", "indirect", "from_parameter"] {
+        let ty = body_type(&app, name);
+        assert!(
+            matches!(&ty, Ty::Class { id, args } if id.0.as_str() == "Set" && args.is_empty()),
+            "{name}: {ty:?}"
+        );
+    }
 }
 
 #[test]
@@ -333,7 +431,7 @@ end
     let known = |owner: &str, name: &str| {
         analyzer.class_registry()[&ClassId(Symbol::from(owner))]
             .fresh_set_factories
-            .contains(&(MethodReceiver::Instance, Symbol::from(name)))
+            .contains_key(&(MethodReceiver::Instance, Symbol::from(name)))
     };
     assert!(known("Article", "original"));
     assert!(!known("Article", "aliased"));

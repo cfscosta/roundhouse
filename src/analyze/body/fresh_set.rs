@@ -56,11 +56,30 @@ impl ClassInfo {
             MethodReceiver::Instance => self.source_instance_methods.contains(&method.name),
         };
         if !seen && constructs_set(&method.body) {
-            self.fresh_set_factories.insert(key);
+            self.fresh_set_factories.insert(key, None);
         } else {
             self.fresh_set_factories.remove(&key);
         }
     }
+
+    // Retain the element only for proven sibling conversions. Ordinary
+    // calls, including ones passed to other methods, get an open Set.
+    pub(in crate::analyze) fn harvest_set_factory(&mut self, method: &MethodDef) {
+        if !self.fresh_set_factories.is_empty()
+            && let Some(slot) = self.fresh_set_factories.get_mut(&(method.receiver, method.name.clone()))
+        {
+            *slot = method.body.ty.clone();
+        }
+    }
+}
+
+// Only these whole bodies receive a refinement in analyze_method_body.
+// A method forwarding a declared Set keeps the declared arguments.
+pub(in crate::analyze) fn refines_set(body: &Expr) -> bool {
+    literal_source(body).is_some()
+        || matches!(&*body.node, ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(method.as_str(), "+" | "|" | "union")
+                && matches!(&recv.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Set"))
 }
 
 // The element proof describes the newly allocated array at the conversion.
@@ -99,17 +118,9 @@ pub(in crate::analyze) fn stored_set_array(
 }
 
 impl BodyTyper<'_> {
-    // A caller can mutate a stored Set through any alias. Erase the
-    // inferred type on the value too, since ivar harvesting reads it.
     pub(super) fn stored_value_type(&self, value: &mut Expr, ctx: &Ctx) -> Ty {
         let mut ty = self.analyze_expr(value, ctx);
-        if let Ty::Class { id, args } = &mut ty
-            && id.0.as_str() == "Set"
-            && !args.is_empty()
-        {
-            *args = vec![].into();
-            value.ty = Some(ty.clone());
-        } else if matches!(&ty, Ty::Array { elem } if **elem != Ty::Untyped)
+        if matches!(&ty, Ty::Array { elem } if **elem != Ty::Untyped)
             && let Some(array) = super::super::value_leaves(value, false)
                 .into_iter()
                 .find_map(|leaf| stored_set_array(self.classes, leaf))
@@ -170,7 +181,7 @@ impl BodyTyper<'_> {
     }
 
     pub(super) fn fresh_set_element(&self, expr: &Expr, ctx: &Ctx) -> Option<Ty> {
-        let fresh = self.fresh_set_type(expr, ctx);
+        let mut fresh = self.fresh_set_type(expr, ctx);
         if fresh.is_none() {
             // A sibling call is safe only when its body constructs a new
             // Set each time. In particular, a memoized reader can alias.
@@ -197,11 +208,12 @@ impl BodyTyper<'_> {
             } else {
                 MethodReceiver::Instance
             };
-            if !self
+            let factory = self
                 .classes
                 .get(id)?
                 .fresh_set_factories
-                .contains(&(side, method.clone()))
+                .get(&(side, method.clone()))?;
+            if !matches!(&expr.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "Set")
                 || self.strict_descendants(id).iter().any(|child| {
                     self.classes.get(child).is_some_and(|info| match side {
                         MethodReceiver::Class => {
@@ -217,8 +229,12 @@ impl BodyTyper<'_> {
             {
                 return None;
             }
+            fresh = match &expr.ty {
+                Some(Ty::Class { args, .. }) if !args.is_empty() => expr.ty.clone(),
+                _ => factory.clone(),
+            };
         }
-        let Ty::Class { id, args } = fresh.as_ref().or(expr.ty.as_ref())? else {
+        let Ty::Class { id, args } = fresh.as_ref()? else {
             return None;
         };
         let [item] = args.as_slice() else { return None };
