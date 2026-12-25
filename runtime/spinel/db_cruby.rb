@@ -181,22 +181,15 @@ module Db
   end
 
   def self.dup_row_strings(row)
+    out = row.dup
     i = 0
-    n = row.length
+    n = out.length
     while i < n
-      v = row[i]
-      if v.is_a?(String) && !v.frozen?
-        out = row.dup
-        while i < n
-          cell = out[i]
-          out[i] = cell.dup if cell.is_a?(String) && !cell.frozen?
-          i += 1
-        end
-        return out
-      end
+      v = out[i]
+      out[i] = v.dup if v.is_a?(String) && !v.frozen?
       i += 1
     end
-    row
+    out
   end
   # Query-log capture (issue #27). `nil` ⇒ not capturing; an Array ⇒
   # accumulate the SQL each prepare/exec issues. The funnel hook

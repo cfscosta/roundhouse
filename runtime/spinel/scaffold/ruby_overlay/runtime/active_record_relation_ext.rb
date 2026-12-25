@@ -550,7 +550,7 @@ module ActiveRecord
       end
     end
 
-    def _cruby_build_pluck_decoder(col, row_key)
+    def _cruby_build_pluck_decoder(col, row_key, allow_probe: true)
       target_model, target_col = _cruby_pluck_decoder(col)
       col_type = if target_col.is_a?(Symbol)
         table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
@@ -558,7 +558,7 @@ module ActiveRecord
       end
       custom_decode = if target_model.method(:decode_plucked).owner == ActiveRecord::Base.singleton_class
         false
-      elsif col_type == :json || col_type == :jsonb ||
+      elsif !allow_probe || col_type == :json || col_type == :jsonb ||
             (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
         true
       else
@@ -684,7 +684,7 @@ module ActiveRecord
       decoders = Array.new(ncols) do |idx|
         name = stmt_cols[idx]
         col_spec = plain.key?(name) ? plain[name] : name
-        _cruby_build_pluck_decoder(col_spec, name)
+        _cruby_build_pluck_decoder(col_spec, name, allow_probe: false)
       end
       _cruby_decode_positional_rows(rows, decoders, types, ncols)
     end

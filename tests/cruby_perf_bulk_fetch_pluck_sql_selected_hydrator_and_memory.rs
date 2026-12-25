@@ -179,7 +179,51 @@ class PerfBulkFetchTest < ActiveSupport::TestCase
         big_rows = Db._fetch_rows(big_sql)
         assert_equal 4, big_rows.length
         refute Fiber[:rh_qcache].key?(big_sql), "expected >256 KiB result to skip QueryCache retention"
+
+        # Numeric-only cached rows must return independent row Arrays on both capture and replay
+        raw_num = [1]
+        copied_num = Db.dup_row_strings(raw_num)
+        refute_same raw_num, copied_num
+        copied_num[0] = 9
+        assert_equal [1], raw_num
+
+        num_sql = "SELECT 1"
+        r1 = Db._fetch_rows(num_sql)
+        r2 = Db._fetch_rows(num_sql)
+        refute_same r1[0], r2[0]
+        r2[0][0] = 7
+        assert_equal [[1]], Db._fetch_rows(num_sql)
       end
+
+      # Custom decode_plucked that leaves Strings unchanged but transforms Integers
+      # must remain active for pluck_sql (no single-String probe bypass).
+      orig_decode = Item.method(:decode_plucked)
+      Item.singleton_class.define_method(:decode_plucked) do |col, val|
+        col.to_s == "points" && val.is_a?(Integer) ? val * 2 : orig_decode.call(col, val)
+      end
+      begin
+        doubled = Item.where(id: [i1.id, i2.id]).order(:id).pluck(Arel.sql("points"))
+        assert_equal [2, 4], doubled
+      ensure
+        Item.singleton_class.define_method(:decode_plucked, orig_decode)
+      end
+
+      # Concurrent selected-hydrator compilation reserves distinct IDs under mutex
+      shapes = [
+        ["id", "title"],
+        ["id", "points"],
+        ["id", "active"],
+        ["id", "title", "points"],
+        ["id", "title", "active"],
+        ["id", "points", "active"]
+      ]
+      threads = shapes.map do |cols|
+        Thread.new { Item.send(:_rh_selected_plan, cols, nil) }
+      end
+      plans = threads.map(&:value)
+      batch_names = plans.map { |p| p[5] }.compact
+      assert_equal shapes.length, batch_names.length
+      assert_equal batch_names.uniq.length, batch_names.length, "compiled batch names must not collide across threads"
     end
   end
 end

@@ -969,101 +969,104 @@ module ActiveRecord
     RH_MAX_COMPILED_SELECTED_PLANS = 32
     RH_VALID_IVAR_RE = /\A@[A-Za-z_][A-Za-z0-9_]*\z/.freeze
     RH_VALID_SETTER_RE = /\A[A-Za-z_][A-Za-z0-9_]*=\z/.freeze
+    RH_SEL_COMPILE_MUTEX = Mutex.new
 
     def self._rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
-      count = @_rh_sel_compiled_count || 0
-      return nil if count >= RH_MAX_COMPILED_SELECTED_PLANS
-      return nil if missing_pk_ivar && !RH_VALID_IVAR_RE.match?(missing_pk_ivar.name)
-      col_ops.each do |op|
-        if op[1] == :array_raw
-          return nil unless RH_VALID_SETTER_RE.match?(op[2].name)
-        else
-          return nil unless RH_VALID_IVAR_RE.match?(op[2].name)
+      RH_SEL_COMPILE_MUTEX.synchronize do
+        count = @_rh_sel_compiled_count || 0
+        return nil if count >= RH_MAX_COMPILED_SELECTED_PLANS
+        return nil if missing_pk_ivar && !RH_VALID_IVAR_RE.match?(missing_pk_ivar.name)
+        col_ops.each do |op|
+          if op[1] == :array_raw
+            return nil unless RH_VALID_SETTER_RE.match?(op[2].name)
+          else
+            return nil unless RH_VALID_IVAR_RE.match?(op[2].name)
+          end
         end
-      end
-      declared_ops.each do |dop|
-        return nil unless RH_VALID_SETTER_RE.match?(dop[1].name)
-      end
+        declared_ops.each do |dop|
+          return nil unless RH_VALID_SETTER_RE.match?(dop[1].name)
+        end
 
-      id = count
-      @_rh_sel_compiled_count = count + 1
-      inst_name = :"__rh_sel_hyd_#{id}"
-      batch_name = :"__rh_sel_batch_#{id}"
-      lazy_dirty = respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
-      after_init = respond_to?(:_rh_hydrate_after_initialize?) && _rh_hydrate_after_initialize?
+        id = count
+        @_rh_sel_compiled_count = count + 1
+        inst_name = :"__rh_sel_hyd_#{id}"
+        batch_name = :"__rh_sel_batch_#{id}"
+        lazy_dirty = respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+        after_init = respond_to?(:_rh_hydrate_after_initialize?) && _rh_hydrate_after_initialize?
 
-      lines = +"def #{inst_name}(raw, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
-      lines << "  @persisted = true\n"
-      lines << "  @destroyed = false\n"
-      lines << "  @__unloaded_columns = unloaded\n" unless unloaded.nil?
-      lines << "  #{missing_pk_ivar.name} = nil\n" unless missing_pk_ivar.nil?
-      col_ops.each do |op|
-        idx = op[0].to_i
-        kind = op[1]
-        target = op[2].name
-        case kind
-        when :int
-          lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Integer) ? __v : ::Db._row_int(__v)\n"
-        when :int_opt
-          lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Integer)) ? __v : ::Db._row_int_opt(__v)\n"
-        when :text
-          lines << "  __v = raw[#{idx}]; #{target} = (__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text(__v)\n"
-        when :text_opt
-          lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v))\n"
-        when :bool
-          lines << "  __v = raw[#{idx}]; #{target} = __v == 1 ? true : (__v == 0 ? false : ::Db._row_bool(__v))\n"
-        when :bool_opt
-          lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : (__v == 1 ? true : (__v == 0 ? false : ::Db._row_bool_opt(__v)))\n"
-        when :float
-          lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Float) ? __v : ::Db._row_float(__v)\n"
-        when :float_opt
-          lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Float)) ? __v : ::Db._row_float_opt(__v)\n"
-        when :binary
-          lines << "  #{target} = ::Db._row_binary(raw[#{idx}])\n"
-        when :binary_opt
-          lines << "  #{target} = ::Db._row_binary_opt(raw[#{idx}])\n"
-        when :array_raw
-          lines << "  __v = raw[#{idx}]; send(:#{target}, __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v)))\n"
+        lines = +"def #{inst_name}(raw, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+        lines << "  @persisted = true\n"
+        lines << "  @destroyed = false\n"
+        lines << "  @__unloaded_columns = unloaded\n" unless unloaded.nil?
+        lines << "  #{missing_pk_ivar.name} = nil\n" unless missing_pk_ivar.nil?
+        col_ops.each do |op|
+          idx = op[0].to_i
+          kind = op[1]
+          target = op[2].name
+          case kind
+          when :int
+            lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Integer) ? __v : ::Db._row_int(__v)\n"
+          when :int_opt
+            lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Integer)) ? __v : ::Db._row_int_opt(__v)\n"
+          when :text
+            lines << "  __v = raw[#{idx}]; #{target} = (__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text(__v)\n"
+          when :text_opt
+            lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v))\n"
+          when :bool
+            lines << "  __v = raw[#{idx}]; #{target} = __v == 1 ? true : (__v == 0 ? false : ::Db._row_bool(__v))\n"
+          when :bool_opt
+            lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : (__v == 1 ? true : (__v == 0 ? false : ::Db._row_bool_opt(__v)))\n"
+          when :float
+            lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Float) ? __v : ::Db._row_float(__v)\n"
+          when :float_opt
+            lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Float)) ? __v : ::Db._row_float_opt(__v)\n"
+          when :binary
+            lines << "  #{target} = ::Db._row_binary(raw[#{idx}])\n"
+          when :binary_opt
+            lines << "  #{target} = ::Db._row_binary_opt(raw[#{idx}])\n"
+          when :array_raw
+            lines << "  __v = raw[#{idx}]; send(:#{target}, __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v)))\n"
+          else
+            lines << "  #{target} = raw[#{idx}]\n"
+          end
+        end
+        unless alias_ops.empty?
+          lines << "  aliases = {}\n"
+          alias_ops.each_with_index do |aop, j|
+            lines << "  aliases[alias_names[#{j}]] = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[#{j}])\n"
+          end
+          lines << "  @__selected_aliases = aliases\n"
+        end
+        unless declared_ops.empty?
+          declared_ops.each_with_index do |dop, k|
+            lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
+          end
+        end
+        lines << "  if track_dirty\n"
+        if lazy_dirty
+          lines << "    @__rh_raw_row = raw\n"
+          lines << "    @__rh_raw_cols = cols\n"
         else
-          lines << "  #{target} = raw[#{idx}]\n"
+          lines << "    _note_hydrated\n"
         end
+        lines << "    after_initialize\n" if after_init
+        lines << "  end\n"
+        lines << "  self\n"
+        lines << "end\n"
+        lines << "def self.#{batch_name}(rows, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+        lines << "  n = rows.length\n"
+        lines << "  return [] if n == 0\n"
+        lines << "  out = ::Array.new(n)\n"
+        lines << "  i = 0\n"
+        lines << "  while i < n\n"
+        lines << "    out[i] = allocate.#{inst_name}(rows[i], cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+        lines << "    i += 1\n"
+        lines << "  end\n"
+        lines << "  out\n"
+        lines << "end\n"
+        class_eval(lines, __FILE__, __LINE__)
+        batch_name
       end
-      unless alias_ops.empty?
-        lines << "  aliases = {}\n"
-        alias_ops.each_with_index do |aop, j|
-          lines << "  aliases[alias_names[#{j}]] = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[#{j}])\n"
-        end
-        lines << "  @__selected_aliases = aliases\n"
-      end
-      unless declared_ops.empty?
-        declared_ops.each_with_index do |dop, k|
-          lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
-        end
-      end
-      lines << "  if track_dirty\n"
-      if lazy_dirty
-        lines << "    @__rh_raw_row = raw\n"
-        lines << "    @__rh_raw_cols = cols\n"
-      else
-        lines << "    _note_hydrated\n"
-      end
-      lines << "    after_initialize\n" if after_init
-      lines << "  end\n"
-      lines << "  self\n"
-      lines << "end\n"
-      lines << "def self.#{batch_name}(rows, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
-      lines << "  n = rows.length\n"
-      lines << "  return [] if n == 0\n"
-      lines << "  out = ::Array.new(n)\n"
-      lines << "  i = 0\n"
-      lines << "  while i < n\n"
-      lines << "    out[i] = allocate.#{inst_name}(rows[i], cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
-      lines << "    i += 1\n"
-      lines << "  end\n"
-      lines << "  out\n"
-      lines << "end\n"
-      class_eval(lines, __FILE__, __LINE__)
-      batch_name
     rescue SyntaxError
       nil
     end
