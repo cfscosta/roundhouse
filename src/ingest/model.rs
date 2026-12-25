@@ -102,6 +102,9 @@ fn ingest_registered_model(
         file: file.into(),
         message: "model class name must be a simple constant or path".into(),
     })?);
+    if let Some(merged) = super::model_reopen::merged(source, &root, &class, &name_path, &nesting) {
+        return ingest_registered_model(&merged, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
+    }
     let class_name = Symbol::from(name_path.join("::"));
     let owner = ClassId(class_name.clone());
     // Rails: `full_table_name_prefix + undecorated_table_name`. The
@@ -187,6 +190,7 @@ fn ingest_registered_model(
         Row::closed()
     };
 
+    super::model_reopen::report_left_out(&root, file, &class, &name_path, &nesting);
     let mut comments = collect_comments(&result);
     // Discard comments that precede the `class` keyword — file-level
     // magic pragmas, doc blocks. We'll attach those to `Model` itself

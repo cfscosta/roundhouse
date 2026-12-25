@@ -24932,3 +24932,7 @@ mod attribute_api_super;
 mod enum_input_type_app;
 #[path = "emit_and_run/enum_input_type.rs"]
 mod enum_input_type;
+#[path = "support/model_same_file_reopen_app.rs"]
+mod model_same_file_reopen_app;
+#[path = "emit_and_run/model_same_file_reopen.rs"]
+mod model_same_file_reopen;
