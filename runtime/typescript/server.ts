@@ -248,27 +248,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
   }
 
-  // Per-request format inference. Strip a `.json` suffix from the
-  // request path before route matching so `/articles/1.json` and
-  // `/articles/1` share one route entry, and remember the format
-  // so the controller's respond_to-flattened branch can pick the
-  // right view + Content-Type. Mirrors the Ruby scaffold's
-  // main.rb:82-93 — every target needs this glue at its server
-  // entry point since route patterns are format-agnostic.
-  let request_format: string = "html";
-  let route_path = url.pathname;
-  if (route_path.endsWith(".json")) {
-    request_format = "json";
-    route_path = route_path.slice(0, -5);
-  }
-
-  const match = Router.match(method, route_path, dispatchTable);
+  // The path goes in whole: Router.match peels the extension, holds it to the route's format constraint and reports it.
+  const match = Router.match(method, url.pathname, dispatchTable);
   if (!match) {
     res.statusCode = 404;
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
     res.end(`Not Found: ${method} ${url.pathname}`);
     return;
   }
+
+  const request_format = match.path_params["format"] === "json" ? "json" : "html";
 
   const ctrlClass = controllerRegistry[match.controller];
   if (!ctrlClass) {
