@@ -5736,13 +5736,16 @@ fn keyed_find_or(
     }
     let [arg] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
+    // Not by the count of the lowered keys: a called value's class is not known, and its key lowers to the id alone.
+    if entries.iter().any(|(key, _)| matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if ctx.assocs.polymorphic_belongs_to(model, value).is_some())) {
+        return None;
+    }
     let mut lowered = args.to_vec();
     if !lower_relation_args(model, &Symbol::from("where"), &mut lowered, ctx).is_empty() || lowered_keys_collide(&lowered) {
         return None;
     }
     let [condition] = lowered.as_slice() else { return None };
     let ExprNode::Hash { entries: columns, .. } = &*condition.node else { return None };
-    // A polymorphic key is two columns, which no renaming of one key says.
     if columns.len() != entries.len() {
         return None;
     }

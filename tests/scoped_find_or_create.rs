@@ -427,11 +427,12 @@ fn forwarded_initialization_blocks_fail_before_signature_loss() {
 
 #[test]
 fn a_block_in_the_initialization_block_binds_its_own_names() {
-    for signature in ["record", "index; record"] {
+    for (signature, seen) in [("record", "1"), ("index; record", "")] {
         let model = format!(
             r#"
 class Comment < ApplicationRecord
   belongs_to :article
+  def self.seen = @seen
   def self.nested
     Comment.where(article_id: 41).find_or_create_by!(commenter: "Nested") do |record|
       [1].each do |{signature}|
@@ -446,9 +447,12 @@ end
         let run = emit_and_run::real_blog()
             .write("app/models/comment.rb", &model)
             .run_ruby(
-                r#"Db.exec("INSERT INTO articles (id, title, body, created_at, updated_at) VALUES (41, 'Owner', 'A sufficiently long body', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+                &format!(
+                    r#"Db.exec("INSERT INTO articles (id, title, body, created_at, updated_at) VALUES (41, 'Owner', 'A sufficiently long body', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
 raise "not initialized" unless Comment.nested.body == "outer record"
-"#,
+raise "the inner block saw #{{Comment.seen}}" unless Comment.seen == "{seen}"
+"#
+                ),
             );
         run.assert_passes();
     }

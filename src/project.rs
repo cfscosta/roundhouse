@@ -12470,7 +12470,12 @@ fn report_unsupported_bundled_constants(app: &App, target: BuildTarget) {
                 format!("`{}` is the Ruby-family runtime's; the {target} runtime ships none", method.as_str()),
             );
         }
-        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura") && crate::lower::needs_ruby_runtime(expr) {
+        if !matches!(target, "ruby" | "jruby" | "spinel" | "futamura")
+            // Nor a model's own method of the name.
+            && crate::lower::needs_ruby_runtime(expr, &|id| app.models.iter().any(|m| m.name == *id && !m.body.iter().any(|item| {
+                matches!(item, crate::dialect::ModelBodyItem::Method { method, .. } if method.name.as_str().starts_with("find_or_create_by"))
+            })))
+        {
             emit::diagnostics::report_unsupported(
                 expr.span,
                 target,

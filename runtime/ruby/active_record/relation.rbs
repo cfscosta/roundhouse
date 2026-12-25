@@ -133,6 +133,7 @@ module ActiveRecord
     @inverse_owner: Base?
     @inverse_name: Symbol?
     @list_target: Array[Base]?
+    @list_key: String
     @reordering: bool
     # Rails NullRelation — `none` / empty IN. Kept across spawn/chain.
     @null: bool

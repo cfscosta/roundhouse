@@ -649,14 +649,19 @@ fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
 }
 
 /// Of the calls `runtime_answers` leaves, those no strict target has been shown to compile.
-pub(crate) fn needs_ruby_runtime(e: &Expr) -> bool {
+pub(crate) fn needs_ruby_runtime(e: &Expr, is_model: &dyn Fn(&ClassId) -> bool) -> bool {
     let ExprNode::Send { recv: Some(recv), method, block, .. } = &*e.node else { return false };
     fn on_model_chain(e: &Expr) -> bool {
         matches!(&*e.node, ExprNode::Send { recv: Some(recv), .. } if matches!(&*recv.node, ExprNode::Const { .. }) || on_model_chain(recv))
     }
     matches!(method.as_str(), "find_or_create_by" | "find_or_create_by!")
         && (block.is_some() || method.as_str() == "find_or_create_by!" || on_model_chain(recv))
-        && (matches!(&*recv.node, ExprNode::Const { .. }) || matches!(recv.ty.as_ref(), Some(Ty::Relation { .. } | Ty::Array { .. })))
+        && match (recv.ty.as_ref(), &*recv.node) {
+            (_, ExprNode::Const { path }) => is_model(&ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::")))),
+            (Some(Ty::Relation { .. }), _) => true,
+            (Some(Ty::Array { elem }), _) => matches!(&**elem, Ty::Class { id, .. } if is_model(id)),
+            _ => false,
+        }
 }
 
 fn chain_calls(e: &Expr, name: &str) -> bool {

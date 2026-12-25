@@ -20,6 +20,8 @@ LINES << "by_id: " + begin; show(Thing.by_id(o, "nby_id")) + " " + show(Thing.by
 LINES << "cast: " + begin; show(Thing.cast(o, "ncast")) + " " + show(Thing.cast(o, "ncast")) + " of " + Thing.where(name: "ncast").count.to_s; rescue => e; e.class.name; end
 LINES << "either: " + begin; show(Thing.either(o, "neither")) + " " + show(Thing.either(o, "neither")) + " of " + Thing.where(name: "neither").count.to_s; rescue => e; e.class.name; end
 LINES << "either_kept: " + begin; show(Thing.either_kept(o, "neither_kept")) + " " + show(Thing.either_kept(o, "neither_kept")) + " of " + Thing.where(name: "neither_kept").count.to_s; rescue => e; e.class.name; end
+LINES << "either_as_the_owner: " + begin; show(Thing.either_as_the_owner(o, "neither_as_the_owner")) + " " + show(Thing.either_as_the_owner(o, "neither_as_the_owner")) + " of " + Thing.where(name: "neither_as_the_owner").count.to_s; rescue => e; e.class.name; end
+LINES << "either_unowned: " + begin; show(Thing.either_unowned(o, "neither_unowned")) + " " + show(Thing.either_unowned(o, "neither_unowned")) + " of " + Thing.where(name: "neither_unowned").count.to_s; rescue => e; e.class.name; end
 LINES << "merged: " + begin; show(Thing.merged(o, "nmerged")) + " " + show(Thing.merged(o, "nmerged")) + " of " + Thing.where(name: "nmerged").count.to_s; rescue => e; e.class.name; end
 LINES << "list: " + begin; show(Thing.list(o, "nlist")) + " " + show(Thing.list(o, "nlist")) + " of " + Thing.where(name: "nlist").count.to_s; rescue => e; e.class.name; end
 LINES << "one_of_list: " + begin; show(Thing.one_of_list(o, "none_of_list")) + " " + show(Thing.one_of_list(o, "none_of_list")) + " of " + Thing.where(name: "none_of_list").count.to_s; rescue => e; e.class.name; end
@@ -34,8 +36,14 @@ LINES << "block_scoped: " + begin; show(Thing.block_scoped(o, "nblock_scoped")) 
 LINES << "block_unused: " + begin; show(Thing.block_unused(o, "nblock_unused")) + " " + show(Thing.block_unused(o, "nblock_unused")) + " of " + Thing.where(name: "nblock_unused").count.to_s; rescue => e; e.class.name; end
 LINES << "block_nested: " + begin; show(Thing.block_nested(o, "nblock_nested")) + " " + show(Thing.block_nested(o, "nblock_nested")) + " of " + Thing.where(name: "nblock_nested").count.to_s; rescue => e; e.class.name; end
 LINES << "block_or: " + begin; show(Thing.block_or(o, "nblock_or")) + " " + show(Thing.block_or(o, "nblock_or")) + " of " + Thing.where(name: "nblock_or").count.to_s; rescue => e; e.class.name; end
-held = Owner.find(Owner.create!(name: "h").id)
+kept = Owner.create!(name: "h")
+Thing.create!(owner: kept, name: "h0")
+held = Owner.with_things(kept.id)
 before = held.things.to_a.size
 Thing.listed(held, "h1")
 Thing.under_list(held, "h2")
 LINES << "a loaded list: #{before} #{held.things.to_a.size} #{held.things.size} #{held.things.count}"
+held.things.first.views = 77
+Thing.listed_block(held, "h3")
+LINES << "a change not saved: #{held.things.map { |t| t.views.to_s }.join(",")}"
+LINES << "the list read on: #{Thing.ids_of(held).size} #{Thing.names_of(held).join(",")} #{held.things.last.name}"

@@ -1420,6 +1420,7 @@ module ActiveRecord
     end
 
     def _attach_association_owner(owner, assoc_name, fk_col = nil, type_col = nil, type_val = nil)
+      @list_key = fk_col.to_s
       @__assoc_owner = owner
       @__assoc_name = assoc_name
       @__assoc_fk = fk_col
@@ -1532,9 +1533,8 @@ module ActiveRecord
     end
     private :_create_through_assoc
 
-    # Not `<<`: a `CollectionProxy`'s saves the record as its owner's, and its owner reads the rows again.
-    def hold_in_list(_record)
-      @list_target.__send__(:_reset_owner_cache!) if @list_target.is_a?(ActiveRecord::Associations::CollectionProxy)
+    def hold_in_list(record)
+      @list_target._hold(record) if @list_target.is_a?(ActiveRecord::Associations::CollectionProxy)
     end
 
     def create(conditions = {}, &block)
@@ -2398,6 +2398,16 @@ module ActiveRecord
         return source unless source.is_a?(Array)
         relation = ActiveRecord::Relation._association_relation(@_assoc_owner, @_assoc_name, source)
         @_relation_source = relation
+      end
+
+      # Not `<<`, which saves the record, nor a read of the rows again, which loses what is changed in them. The Relation
+      # behind may hold the read's rows in an Array of its own.
+      def _hold(record)
+        source = @_relation_source
+        rows = source.is_a?(Array) ? source.last : source.instance_variable_get(:@records)
+        push = Array.instance_method(:<<)
+        push.bind_call(self, record) unless frozen?
+        push.bind_call(rows, record) if rows.is_a?(Array) && !rows.equal?(self) && !rows.frozen?
       end
 
       # Built before the proxy is frozen: it could not be kept after, and a `reset` would be lost with it.
