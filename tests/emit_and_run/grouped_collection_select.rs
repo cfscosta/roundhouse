@@ -18,6 +18,8 @@ fn a_grouped_collection_select_it_cannot_write_is_refused() {
         "Article.all, group_of(article), :title, :commenter, :body",
         "Article.all, :comments, :title, :commenter, :body, { disabled: \"bo\" }",
         "Article.all, :comments, :title, :commenter, :body, {}, { multiple: true }",
+        "Article.all, :comments, :title, :commenter, :body, { selected: ->(comment) { comment.id == 1 } }",
+        "Article.all, :comments, :title, :commenter, :body, { include_blank: :any }",
     ] {
         let (_tree, errors) = app()
             .write(

@@ -412,6 +412,9 @@ fn emit_collection_check_boxes(
     Some(out)
 }
 
+/// Around a `selected:` read at render, in the choices `emit_collection_select` hands on: a list or nil is told apart there.
+const GIVEN_SELECTION: &str = "rh_given_selection";
+
 /// `form.collection_select :winner_id, users, :id, :name, options,
 /// html_options` as Rails' `Tags::CollectionSelect` renders it: a
 /// `select` whose options are `options_from_collection_for_select(users,
@@ -445,10 +448,11 @@ fn emit_collection_select(
     // record's value read as `Tags::Base#value` reads it, through its
     // reader. One read, written to a local: each option compares against
     // it, and so does the prompt's "only while blank".
-    let selection = opts[..optioned]
-        .iter()
-        .find(|(k, _)| is_key(k, "selected"))
-        .map(|(_, v)| v.clone())
+    let given = opts[..optioned].iter().find(|(k, _)| is_key(k, "selected")).map(|(_, v)| v.clone());
+    // Not compared as one text where the caller gives it: Rails selects each of a list, and nothing for nil.
+    let given_literal = given.clone().filter(|v| matches!(&*v.node, ExprNode::Lit { .. }));
+    let is_given = given.is_some();
+    let selection = given
         .unwrap_or_else(|| {
             if binding.model_name.is_empty() || binding.recordless {
                 Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
@@ -468,7 +472,11 @@ fn emit_collection_select(
     let helper = if grouped { "option_groups_from_collection_for_select" } else { "options_from_collection_for_select" };
     let mut read = vec![collection.clone()];
     read.extend_from_slice(&args[2..2 + methods]);
-    read.push(local_var.clone());
+    read.push(match given_literal {
+        Some(literal) => literal,
+        None if is_given => send(None, GIVEN_SELECTION, vec![local_var.clone()], None, true),
+        None => local_var.clone(),
+    });
     let choices = send(None, helper, read, None, false);
     let mut out = vec![bind];
     out.extend(emit_select_reading(Some(field), Some(&choices), &opts, binding, ctx, Some(local_var)));
@@ -1443,6 +1451,9 @@ fn helper_owned_selection(
             ExprNode::Lit { value: Literal::Nil } => (None, false),
             ExprNode::Lit { .. } => (Some(e), false),
             ExprNode::Array { .. } => normalize_explicit_selected(e, field_str, norm_binds),
+            ExprNode::Send { recv: None, method, args, .. } if method.as_str() == GIVEN_SELECTION => {
+                normalize_explicit_selected(args[0].clone(), field_str, norm_binds)
+            }
             _ => (Some(e), select_multiple),
         },
     }
@@ -1876,8 +1887,14 @@ fn grouped_collection_options(
         send(Some(Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(of) })), method, Vec::new(), None, false)
     };
     let var = Symbol::from(format!("_options_{field_str}"));
+    // Read once, as Rails does: it is compared with the selection and written.
+    let value = Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from("_value") });
+    let bind = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: Symbol::from("_value") }, value: to_s(read("_choice", value_method)) },
+    );
     let mut option = Vec::new();
-    push_dynamic_option(&mut option, to_s(read("_choice", text_method)), to_s(read("_choice", value_method)), &[], selected.as_ref(), multiple);
+    push_dynamic_option(&mut option, to_s(read("_choice", text_method)), value, &[], selected.as_ref(), multiple);
     let options = Expr::new(
         Span::synthetic(),
         ExprNode::Lambda {
@@ -1886,7 +1903,7 @@ fn grouped_collection_options(
             params: vec![Symbol::from("_choice")],
             block_param: None,
             block_locals: Vec::new(),
-            body: options_append(&var, string_interp(option)),
+            body: super::seq(vec![bind, options_append(&var, string_interp(option))]),
             block_style: crate::expr::BlockStyle::Do,
         },
     );

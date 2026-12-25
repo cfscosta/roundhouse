@@ -1588,6 +1588,21 @@ pub fn collection_select_refusal(args: &[Expr], grouped: bool) -> Option<&'stati
         if keys.iter().any(|k| !matches!(k.as_str(), "include_blank" | "prompt" | "selected")) {
             return Some("an option other than `include_blank:`, `prompt:` or `selected:` (`disabled:` disables options) is not modeled");
         }
+        if let ExprNode::Hash { entries, .. } = &*options.node {
+            for (k, v) in entries {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { continue };
+                let callable = matches!(&*v.node, ExprNode::Lambda { .. } | ExprNode::MethodRef { .. })
+                    || matches!(&*v.node, ExprNode::Send { recv: None, method, block: Some(_), .. } if matches!(method.as_str(), "lambda" | "proc"));
+                if key.as_str() == "selected" && callable {
+                    return Some("a `selected:` that is asked of each element is not modeled");
+                }
+                if key.as_str() == "include_blank"
+                    && matches!(&*v.node, ExprNode::Lit { value } if !matches!(value, Literal::Bool { .. } | Literal::Str { .. } | Literal::Nil))
+                {
+                    return Some("an `include_blank:` that is neither a flag nor a String is not modeled");
+                }
+            }
+        }
     }
     if let Some(html) = html {
         let Some(keys) = keys(html) else {

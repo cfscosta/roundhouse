@@ -12,7 +12,7 @@ pub fn script() -> String {
         r##"{}
 WANT = {:?}
 # Options stand without a break between them here, and a select's own attributes in another order, in every select.
-def even(html) = html.gsub("</option>\n", "</option>").gsub(/<select ([^>]*)>/) {{ |tag| "<select " + tag[8..-2].scan(/[a-z]+="[^"]*"/).sort.join(" ") + ">" }}
+def even(html) = html.gsub("</option>\n", "</option>").gsub(/<select ([^>]*)>/) {{ |tag| "<select " + tag[8..-2].scan(/[^\s=]+(?:="[^"]*")?/).sort.join(" ") + ">" }}
 io = +""
 Views::Articles.form_into(io, Article.find_by!(title: "ann"), nil, nil)
 got = even(io[io.index("<label")...io.index("</form>")]).split("\n")
