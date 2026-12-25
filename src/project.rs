@@ -5969,13 +5969,8 @@ end
 /// The ruby family's `runtime/ipaddr.rb`: Ruby's own, plus the ONE
 /// method the port has and the stdlib does not. `runtime/ruby/ipaddr.rb`
 /// keeps the address as an `Array[Integer]` of octets because the strict
-/// targets have no 128-bit `to_i`, and the runtime code written over it
-/// reads that array — `Surfguard.embedded_ipv4` takes the last four for
-/// a NAT64 / SIIT target. On this tree the class under the same require
-/// path is the stdlib's, so without this reopen that call was a
-/// `NoMethodError` for every `64:ff9b::/96` and `::ffff:0:0:0/96`
-/// address: the guard failed CLOSED, but an unfurl of one 500'd where
-/// Rails refuses it (three of campfire's 24 guard tests). `hton` is the
+/// targets have no 128-bit `to_i`, and `octets` is registered for every
+/// target (`analyze::registry::stdlib`). `hton` is the
 /// masked address in network order, which is what the port's `@octets`
 /// holds too.
 const IPADDR_STDLIB: &str = r##"# Ruby's own ipaddr — see `project::IPADDR_STDLIB`.
@@ -6379,6 +6374,13 @@ fn ruby_family_runtime_files(
                         # The port at runtime/ruby/typeid.rb exists for the targets\n\
                         # that have no gem to load.\n\
                         require \"typeid\"\n"
+                .to_string();
+        }
+        // `Surfguard`: the gem itself, in the version the app locks.
+        if path == "runtime/surfguard.rb" {
+            *content = "# The surfguard gem — see `project::ruby_family_runtime_files`.\n\
+                        # The port at runtime/ruby/surfguard.rb is spinel's.\n\
+                        require \"surfguard\"\n"
                 .to_string();
         }
         // `SQLite3::Database`: the sqlite3 gem the CRuby tree's Db shim
@@ -13909,10 +13911,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         // `Resolv.stubs(:getaddresses)` lands on the wrong class.
         "resolv",
         // basecamp/surfguard's SSRF address policy, ported over the
-        // IPAddr above. Not swapped for the real gem on the CRuby/JRuby
-        // trees the way ipaddr and zlib are: surfguard is a GIT gem, so
-        // there is no `gem install` to swap TO. One implementation,
-        // every target, ours.
+        // IPAddr above. Swapped for the gem on the CRuby/JRuby trees
+        // below, as typeid is.
         "surfguard",
         // `useragent` 0.16.11 + `platform_agent` 1.0.1, ported. NOT
         // swapped for the real gems on the CRuby/JRuby trees the way
@@ -15231,7 +15231,7 @@ fn apply_runtime_gem_wiring(
     let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let pin = *gem == "rubyzip";
+            let pin = matches!(*gem, "rubyzip" | "surfguard");
             let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
@@ -20398,6 +20398,31 @@ mod tests {
         assert!(jruby_gemfile.contains("gem \"net-ssh\""), "{jruby_gemfile}");
         assert!(jruby_gemfile.contains("gem \"ed25519\""), "{jruby_gemfile}");
         assert!(!jruby_gemfile.contains("gem \"bcrypt_pbkdf\""), "{jruby_gemfile}");
+    }
+
+    /// The ruby family loads surfguard in the version the app locks, from Git or from RubyGems.
+    #[test]
+    fn surfguard_is_declared_as_the_app_locks_it() {
+        let declared = |lock: Option<&str>| {
+            let mut files = vec![
+                ("app/models/guard.rb".to_string(), "class Guard\n  def self.x(ip) = Surfguard.blocked_address?(ip)\nend\n".to_string()),
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+                ("runtime/gem_facades.rb".to_string(), String::new()),
+            ];
+            let mut app = App::new();
+            app.gem_lock = lock.map(crate::gems::Lockfile::parse);
+            apply_runtime_gem_wiring(&mut files, &app, RubyFlavor::CRuby).unwrap();
+            let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
+            gemfile.lines().find(|l| l.contains("surfguard")).unwrap_or("").to_string()
+        };
+        assert_eq!(declared(None), "gem \"surfguard\"");
+        let published = "GEM\n  remote: https://rubygems.org/\n  specs:\n    surfguard (0.3.0)\n\nDEPENDENCIES\n  surfguard\n";
+        assert_eq!(declared(Some(published)), "gem \"surfguard\", \"= 0.3.0\"");
+        let git = "GIT\n  remote: https://github.com/basecamp/surfguard.git\n  revision: 59e278c01a537755f22791429051891949231ead\n  specs:\n    surfguard (0.2.0)\n\nDEPENDENCIES\n  surfguard!\n";
+        assert_eq!(
+            declared(Some(git)),
+            "gem \"surfguard\", git: \"https://github.com/basecamp/surfguard.git\", ref: \"59e278c01a537755f22791429051891949231ead\""
+        );
     }
 
     /// The boot requires `net/ssh` and `ed25519` only for an app that names
