@@ -211,6 +211,10 @@ mod previewer_open_tempfile_app;
 mod previewer_open_tempfile;
 #[path = "emit_and_run/framework_surface_rest.rs"]
 mod framework_surface_rest;
+#[path = "support/time_zone_readers_app.rs"]
+mod time_zone_readers_app;
+#[path = "emit_and_run/time_zone_readers.rs"]
+mod time_zone_readers;
 #[path = "support/time_current_zone_app.rs"]
 mod time_current_zone_app;
 #[path = "emit_and_run/time_current_zone.rs"]
