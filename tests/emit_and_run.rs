@@ -24815,3 +24815,7 @@ mod temporal_bounds;
 mod base_helpers_app;
 #[path = "emit_and_run/base_helpers.rs"]
 mod base_helpers;
+#[path = "support/literal_hash_labels_app.rs"]
+mod literal_hash_labels_app;
+#[path = "emit_and_run/literal_hash_labels.rs"]
+mod literal_hash_labels;
