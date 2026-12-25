@@ -24,6 +24,8 @@ const MODEL: &str = r##"
   def self.next_day_in_utc(time) = Time.at(time.to_i).in_time_zone("Etc/UTC").tomorrow
 
   def self.zone_days
+    # The day may turn between two of the reads.
+    sleep 5 if Time.now.min == 59 && Time.now.sec > 55
     today = Time.zone.today
     [
       today.to_s == Date.current.to_s, Time.zone.tomorrow == today + 1, Time.zone.yesterday == today - 1,
