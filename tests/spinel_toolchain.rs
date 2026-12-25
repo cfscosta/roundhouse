@@ -55,6 +55,10 @@ mod rack_mounts;
 mod time_change_usec_contract;
 #[path = "spinel_toolchain/time_change_usec.rs"]
 mod time_change_usec;
+#[path = "support/comparable_view.rs"]
+mod comparable_view_contract;
+#[path = "spinel_toolchain/comparable_view.rs"]
+mod comparable_view;
 #[path = "support/option_dsl.rs"]
 mod option_dsl;
 #[path = "spinel_toolchain/option_dsl.rs"]
