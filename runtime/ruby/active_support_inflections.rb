@@ -118,7 +118,7 @@ module ActiveSupport
   # is UTF-16, half an emoji sorts before it.
   def self.word_char?(c)
     return ascii_word_char?(c) if c <= "\u007f"
-    c.upcase != c.downcase || (c >= "\u0300" && c < "\u2000") || (c >= "\u3040" && c <= "\ud7a3")
+    c.upcase != c.downcase || (c >= "\u0300" && c < "\u2000") || (c >= "\u3040" && c <= "\ud7a3") || (c >= "\uff66" && c <= "\uff9f")
   end
 
   # The String methods over the Inflector bodies below. A nil receiver
