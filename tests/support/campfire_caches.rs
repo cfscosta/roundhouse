@@ -22,6 +22,28 @@ impl Contract {
     }
 }
 
+pub fn disabled_cache_store() -> Overlay {
+    real_blog()
+        .write("config/environments/test.rb", "Rails.application.configure do\n  config.cache_store = :null_store\nend\n")
+        .write("config/environments/production.rb", "Rails.application.configure do\n  config.cache_store = :memory_store\nend\n")
+}
+
+/// Typed fetches and split view reads/writes must both miss, even when
+/// a second request reads the very same key before its expiry.
+pub const DISABLED_CACHE: &str = r#"
+cache = Rails.cache
+raise "blockless fetch" unless cache.fetch("missing").nil?
+raise "fetch key" unless cache.fetch("key") { |name| name } == "key"
+raise "first fetch" unless cache.fetch_str("user", 60) { "first" } == "first"
+raise "stale fetch" unless cache.fetch_str("user", 60) { "second" } == "second"
+cache.write_str("fragment", "first", 60)
+raise "stale fragment" unless cache.read_str("fragment").nil?
+2.times do
+  raise "retained write" unless cache.write_if_absent_str("once", "v", 60)
+  raise "retained counter" unless cache.increment_str("count", 1, 60) == 1
+end
+"#;
+
 /// `_, (_, removed_size) = @entries.shift` — `ResponseCache#write`'s
 /// eviction. Each group destructures its own element, a scalar group
 /// value pads with nil, and the assignment evaluates to its RHS.

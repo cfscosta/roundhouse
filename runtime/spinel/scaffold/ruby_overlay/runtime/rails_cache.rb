@@ -978,6 +978,46 @@ module ActiveSupport
       end
     end
 
+    # Mirror the CRuby cache API without retaining values. In particular,
+    # a fetch block may still set expiry options on a miss.
+    if defined?(ActiveSupport::Cache::NullStore)
+      class NullStore
+        def fetch(name, options = nil)
+          return fetch_without_block(options) unless block_given?
+          yield(name, Rails::MemoryStore::WriteOptions.new(options.nil? ? {} : options.dup))
+        end
+
+        def increment(name, amount = 1, **options)
+          nil
+        end
+        alias decrement increment
+
+        def delete_multi(names, options = nil)
+          0
+        end
+
+        def cleanup(options = nil)
+          nil
+        end
+
+        def read_multi(*names)
+          {}
+        end
+
+        def write_multi(entries, options = nil)
+          # Rails returns the empty batch unchanged. For actual writes
+          # use the same success result as the runtime's MemoryStore.
+          entries.empty? ? entries : true
+        end
+
+        def fetch_multi(*names)
+          raise ArgumentError, "fetch_multi requires a block" unless block_given?
+          names.pop if names.last.is_a?(Hash)
+          names.to_h { |name| [name, yield(name)] }
+        end
+      end
+    end
+
     unless defined?(ActiveSupport::Cache::FileStore)
       class FileStore
         attr_reader :cache_path

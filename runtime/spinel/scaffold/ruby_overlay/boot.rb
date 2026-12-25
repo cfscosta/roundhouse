@@ -349,6 +349,7 @@ begin
   require_relative "config/application"
 rescue LoadError
 end
+Rails.configure_cache_store
 # The image processor behind variants: a comment-only stub unless the
 # app declares `attachable.variant …`, in which case project.rs swaps
 # in the ruby-vips reopen.

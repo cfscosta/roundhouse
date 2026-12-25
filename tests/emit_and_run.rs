@@ -1668,6 +1668,7 @@ raise "cache hit" unless Article.cached_label("second") == "first"
 puts "nullable sites passed"
 "#;
     let run = guarded_column_app()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit(
             "app/models/article.rb",
             "  def self.confident\n",
@@ -11103,6 +11104,7 @@ puts "ok"
 /// Overlay for the `cached: true` collection-cache gate probes.
 fn cached_collection_probe() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit(
             "app/models/article.rb",
             "class Article < ApplicationRecord\n  has_many :comments, dependent: :destroy",

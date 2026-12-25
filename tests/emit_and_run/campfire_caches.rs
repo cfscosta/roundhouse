@@ -17,6 +17,11 @@ fn nested_multi_write_destructures_each_group() {
 }
 
 #[test]
+fn null_store_disables_typed_cache_reads() {
+    contract::disabled_cache_store().run_ruby(contract::DISABLED_CACHE).assert_passes();
+}
+
+#[test]
 fn data_define_block_methods_belong_to_the_data_class() {
     let run = contract::DATA_BLOCK_METHODS
         .overlay()
@@ -42,6 +47,54 @@ end
 #[test]
 fn response_helpers_run_as_rails_runs_them() {
     assert_runs(&contract::RESPONSE_HELPERS);
+}
+
+#[test]
+fn null_store_discards_grouped_writes_and_fetches() {
+    contract::disabled_cache_store().run_ruby(r#"
+cache = Rails.cache
+options = { expires_in: 60 }.freeze
+value = cache.fetch("entry", options) do |key, write_options|
+  raise "missing expiry" unless write_options.expires_in == 60
+  write_options.expires_in = 1
+  key
+end
+raise "retained entry" unless value == "entry" && cache.read("entry").nil?
+raise "incremented" unless cache.increment("i", 1, namespace: "x").nil?
+raise "decremented" unless cache.decrement("i").nil?
+raise "removed entries" unless cache.delete_multi(["a", "b"]) == 0
+raise "cleanup" unless cache.cleanup.nil?
+raise "empty write" unless cache.write_multi({}) == {}
+begin
+  cache.fetch("missing", force: true)
+  raise "forced fetch accepted without a block"
+rescue ArgumentError
+end
+cache.write_multi({ "a" => 1, "b" => false }, expires_in: 60)
+raise "grouped write retained" unless cache.read_multi("a", "b").empty?
+values = cache.fetch_multi("a", "b", expires_in: 60) { |name| name == "a" ? false : nil }
+raise values.inspect unless values == { "a" => false, "b" => nil }
+raise "grouped fetch retained" unless cache.read_multi("a", "b").empty?
+raise "options treated as a key" unless cache.fetch_multi("a", { expires_in: 60 }) { |k| k } == { "a" => "a" }
+begin
+  cache.fetch_multi("a")
+  raise "missing block accepted"
+rescue ArgumentError
+end
+"#).assert_passes();
+}
+
+#[test]
+fn a_null_store_disables_rails_cache_only_in_the_configured_environment() {
+    for (environment, expected) in [("test", "fresh"), ("production", "cached")] {
+        contract::disabled_cache_store()
+            .run_ruby_env(&format!(r#"
+cache = Rails.cache
+cache.fetch('fixture', expires_in: 60) {{ 'cached' }}
+raise 'unexpected value after cache lookup' unless cache.fetch('fixture', expires_in: 60) {{ 'fresh' }} == {expected:?}
+"#), &[("RAILS_ENV", environment)])
+            .assert_passes();
+    }
 }
 
 /// The same helpers where campfire calls them — a controller concern,

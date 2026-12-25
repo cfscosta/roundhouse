@@ -66,5 +66,6 @@ raise "new version" unless Rails.cache.fetch(Article.find(article.id)) { "c" } =
 
 pub fn app() -> emit_and_run::Overlay {
     emit_and_run::real_blog()
+        .edit("config/environments/test.rb", "config.cache_store = :null_store", "config.cache_store = :memory_store")
         .edit("app/models/article.rb", "class Article < ApplicationRecord\n", &format!("class Article < ApplicationRecord\n{MODEL}"))
 }

@@ -133,9 +133,11 @@ fn an_app_cache_store_nothing_binds_keeps_the_lowering() {
 
 #[test]
 fn a_configured_cache_store_keeps_the_lowering() {
-    // No target installs `config.cache_store`, in `config/application.rb`
-    // or an environment file: `Rails.cache` stays the runtime's store,
-    // which has `fetch_str`, and standing down would only lose caching.
+    // The null store implements fetch_str too. Unsupported custom
+    // configurations still leave the runtime store in place.
+    let test = "Rails.application.configure do\n  config.cache_store = :null_store\nend\n";
+    let body = with_store(Some(("config/environments/test.rb", test)));
+    assert!(body.contains("fetch_str"), "the null store supports typed fetch:\n{body}");
     let application = "require \"rails\"\n\nmodule Probe\n  class Application < Rails::Application\n    config.cache_store = :custom_store\n  end\nend\n";
     let body = with_store(Some(("config/application.rb", application)));
     assert!(body.contains("fetch_str"), "config.cache_store is not installed:\n{body}");
