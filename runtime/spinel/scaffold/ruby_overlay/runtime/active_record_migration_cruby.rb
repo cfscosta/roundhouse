@@ -278,13 +278,12 @@ module ActiveRecord
     end
 
     def tables_referencing_table(table_str)
-      target = table_str.downcase
+      target = table_str.downcase(:ascii)
       refs = []
       select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").each do |row|
         other = row[0].to_s
-        next if other.downcase == target
         fks = select_rows("PRAGMA foreign_key_list(#{quote(other)})")
-        refs << other if fks.any? { |fk| fk[2].to_s.downcase == target }
+        refs << other if fks.any? { |fk| fk[2].to_s.downcase(:ascii) == target }
       end
       refs
     end
@@ -330,19 +329,13 @@ module ActiveRecord
       end
     end
 
-    def rebuild_sqlite_table_for_constraint(table_str)
+    def rebuild_sqlite_table_for_constraint(table_str, preserve_views: false)
       with_ddl_slot do
-        ddl = select_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = #{quote(table_str)}").to_s
-        raise ArgumentError, "Table #{table_str} does not exist" if ddl.empty?
-        new_ddl = yield ddl
-        index_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
-        trigger_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
-        prev_seq = if table_exists?("sqlite_sequence")
-          select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
-        end
-        cols = column_names(table_str)
-        col_list = cols.map { |c| Connection.quote_identifier(c) }.join(", ")
-
+        resolved = select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+          .find { |r| r[0].to_s.downcase(:ascii) == table_str.to_s.downcase(:ascii) }
+        raise ArgumentError, "Table #{table_str} does not exist" if resolved.nil? || resolved[1].to_s.empty?
+        table_str = resolved[0].to_s
+        ddl = resolved[1].to_s
         tmp_table = nil
         loop do
           candidate = "__rh_rebuild_#{table_str}_#{SecureRandom.hex(4)}"
@@ -351,6 +344,20 @@ module ActiveRecord
             break
           end
         end
+
+        new_ddl = yield ddl, tmp_table, table_str
+        index_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        trigger_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        view_defs = if preserve_views
+          select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL ORDER BY rowid").map { |r| [r[0].to_s, r[1].to_s] }
+        else
+          []
+        end
+        prev_seq = if table_exists?("sqlite_sequence")
+          select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
+        end
+        cols = column_names(table_str)
+        col_list = cols.map { |c| Connection.quote_identifier(c) }.join(", ")
 
         tmp_ddl = new_ddl.sub(
           /\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i,
@@ -379,10 +386,12 @@ module ActiveRecord
           run_atomic_ddl do
             ActiveRecord.adapter.execute_ddl(tmp_ddl)
             ActiveRecord.adapter.execute_ddl("INSERT INTO #{Connection.quote_identifier(tmp_table)} (#{col_list}) SELECT #{col_list} FROM #{Connection.quote_identifier(table_str)}") unless cols.empty?
+            view_defs.reverse_each { |vname, _| ActiveRecord.adapter.execute_ddl("DROP VIEW IF EXISTS #{Connection.quote_identifier(vname)}") }
             ActiveRecord.adapter.execute_ddl("DROP TABLE #{Connection.quote_identifier(table_str)}")
             ActiveRecord.adapter.execute_ddl("ALTER TABLE #{Connection.quote_identifier(tmp_table)} RENAME TO #{Connection.quote_identifier(table_str)}")
             index_sqls.each { |idx_sql| ActiveRecord.adapter.execute_ddl(idx_sql) }
             trigger_sqls.each { |trig_sql| ActiveRecord.adapter.execute_ddl(trig_sql) }
+            view_defs.each { |_, vsql| ActiveRecord.adapter.execute_ddl(vsql) }
             if !prev_seq.nil? && table_exists?("sqlite_sequence")
               cur_seq = select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
               if cur_seq.nil?
@@ -638,7 +647,7 @@ module ActiveRecord
       add_check_constraint remove_check_constraint
       add_timestamps remove_timestamps
       enable_extension disable_extension
-      execute exec_query
+      execute exec_query update insert delete exec_update exec_delete exec_insert
     ].freeze
 
     def method_missing(name, *args, **kwargs, &block)
@@ -1008,6 +1017,7 @@ module ActiveRecord
         end
         __cruby_clear_local_column_metadata
       end
+      ActiveRecord::Base._cruby_invalidate_table_cache! if ActiveRecord::Base.respond_to?(:_cruby_invalidate_table_cache!)
       @__dynamic_table_name
     end
 
@@ -1179,25 +1189,8 @@ module ActiveRecord
       if mig.disable_ddl_transaction || ActiveRecord::Base.connection.transaction_open?
         execute_step.call
       else
-        conn = ActiveRecord::Base.connection
-        fk_was = conn.select_value("PRAGMA foreign_keys").to_i
-        disabled_fk = false
-        if fk_was == 1 && !Db.transaction_open?
-          conn.send(:execute_ddl_in_slot, "PRAGMA foreign_keys = OFF")
-          disabled_fk = (conn.select_value("PRAGMA foreign_keys").to_i == 0)
-        end
-        begin
-          ActiveRecord::Base.transaction do
-            execute_step.call
-            if disabled_fk
-              violations = conn.select_rows("PRAGMA foreign_key_check")
-              unless violations.empty?
-                raise ActiveRecord::StatementInvalid, "Foreign key violations after migration #{proxy.version}: #{violations.inspect}"
-              end
-            end
-          end
-        ensure
-          conn.send(:execute_ddl_in_slot, "PRAGMA foreign_keys = ON") if disabled_fk
+        ActiveRecord::Base.transaction do
+          execute_step.call
         end
       end
       proxy

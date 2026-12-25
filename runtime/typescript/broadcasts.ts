@@ -80,6 +80,15 @@ export class Broadcasts {
     return `<turbo-stream${attributes} action="${action}" target="${target}"><template>${html}</template></turbo-stream>`;
   }
 
+  static turbo_stream_fragment_with(
+    action: string,
+    target: string,
+    html: string,
+    attributes: string,
+  ): string {
+    return Broadcasts.turbo_stream_fragment(action, target, html, attributes);
+  }
+
   static prepend(opts: BroadcastOpts): void {
     emit("prepend", opts);
   }

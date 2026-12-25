@@ -1251,7 +1251,10 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_params = closure;
     }
 
-    let reserved_io = collect_view_local_bindings(&rewritten);
+    let mut reserved_io = collect_view_local_bindings(&rewritten);
+    if let Some(binding) = form_binding {
+        reserved_io.insert(binding.form_local.clone());
+    }
     let mut accumulator = "io".to_string();
     while locals.iter().any(|l| l == &accumulator) || reserved_io.contains(&accumulator) {
         accumulator = format!("_{accumulator}");
@@ -1349,6 +1352,7 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     // it).
     let mut rewritten = rewritten;
     let mut prelude: Vec<Expr> = Vec::new();
+    let mut bound_form_info: Option<(String, String, Symbol, bool, String)> = None;
     if let Some(binding) = form_binding {
         let record_var = Symbol::from(binding.record_local.as_str());
         let form_method_var = Symbol::from("f_method");
@@ -1358,6 +1362,15 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
             .and_then(|class| ctx.model_param_keys.get(class))
             .cloned()
             .unwrap_or_else(|| binding.model_name.clone());
+        if binding.builder.is_none() {
+            bound_form_info = Some((
+                binding.form_local.clone(),
+                model_name.clone(),
+                record_var.clone(),
+                binding.recordless,
+                binding.id_prefix.clone(),
+            ));
+        }
         let overridden = binding.builder.as_ref().and_then(|b| ctx.builder_overrides.get(b)).cloned().unwrap_or_default();
         rewritten = self::form_with::rewrite_form_object_reads(
             &rewritten,
@@ -1461,7 +1474,63 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
     }
     body_stmts.extend(prelude);
     stamp_view_string_locals(&mut rewritten, &ctx.locals);
-    body_stmts.extend(walk_counting(&rewritten, &ctx));
+    let walked_stmts = walk_counting(&rewritten, &ctx);
+    // If a stock bound form partial still forwards its builder local (`f`) to
+    // an unbound child partial or helper, materialize a matching FormBuilder
+    // instance so the local resolves instead of raising NameError. Custom
+    // builders already receive the caller's builder parameter and are left intact.
+    if let Some((form_local, model_name, record_var, recordless, id_prefix)) = bound_form_info
+        && walked_stmts.iter().any(|s| self::form_with::expr_references_form_param(s, &form_local))
+    {
+        let builder_const = Expr::new(
+            Span::synthetic(),
+            ExprNode::Const {
+                path: vec![
+                    Symbol::from("ActionView"),
+                    Symbol::from("Helpers"),
+                    Symbol::from("FormBuilder"),
+                ],
+            },
+        );
+        let record_arg = if recordless {
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Nil })
+        } else {
+            var_ref(record_var)
+        };
+        let template_arg = send(
+            Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("ActionView"), Symbol::from("Base")] },
+            )),
+            "new",
+            Vec::new(),
+            None,
+            true,
+        );
+        let mut opt_entries: Vec<(Expr, Expr)> = Vec::new();
+        if !id_prefix.is_empty() {
+            opt_entries.push((lit_sym(Symbol::from("namespace")), lit_str(id_prefix)));
+        }
+        opt_entries.push((
+            lit_sym(Symbol::from("allow_method_names_outside_object")),
+            Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Bool { value: true } }),
+        ));
+        let options_arg = Expr::new(Span::synthetic(), ExprNode::Hash { entries: opt_entries, kwargs: false });
+        body_stmts.push(Expr::new(
+            Span::synthetic(),
+            ExprNode::Assign {
+                target: LValue::Var { id: VarId(0), name: Symbol::from(form_local.as_str()) },
+                value: send(
+                    Some(builder_const),
+                    "new",
+                    vec![lit_str(model_name), record_arg, template_arg, options_arg],
+                    None,
+                    true,
+                ),
+            },
+        ));
+    }
+    body_stmts.extend(walked_stmts);
     body_stmts.push(accumulator_result_ref(&ctx.accumulator));
 
     let mut body = seq(body_stmts);
@@ -2707,6 +2776,18 @@ pub(crate) fn insert_framework_stubs(
             Ty::Str,
         ),
     );
+    bc.class_methods.insert(
+        Symbol::from("turbo_stream_fragment_with"),
+        crate::lower::typing::fn_sig(
+            vec![
+                (Symbol::from("action"), Ty::Str),
+                (Symbol::from("target"), Ty::Str),
+                (Symbol::from("html"), Ty::Str),
+                (Symbol::from("attributes"), Ty::Str),
+            ],
+            Ty::Str,
+        ),
+    );
     tag_all_method(&mut bc);
     classes.insert(ClassId(Symbol::from("Broadcasts")), bc);
 
@@ -3318,8 +3399,9 @@ fn partial_form_bindings_and_conflicts(
                     if let (Some(p), Some(form_local), Some(record_local)) =
                         (partial, form_local, record_local)
                     {
-                        // `ingest::form_partial_record`'s local is no model's name: the form's record names it.
-                        let model_name = if record_local.starts_with("__") { form.model_name.clone() } else { Some(record_local.clone()) };
+                        // `ingest::form_partial_record`'s local is no model's name, and an explicit
+                        // `scope:` on `form_with` governs the parameter prefix over the record local's name.
+                        let model_name = if record_local.starts_with("__") || form.scoped { form.model_name.clone() } else { Some(record_local.clone()) };
                         if let Some(key) = partial_name_to_key_from(&p, own_dir, stems)
                             && let Some(model_name) = model_name
                         {
@@ -4413,17 +4495,38 @@ fn action_template_locals_keys(
         }
     }
 
-    fn extract_format_from_expr(expr: &Expr) -> Option<String> {
-        let mut last: Option<String> = None;
+    fn extract_formats_from_expr(expr: &Expr) -> Option<Vec<String>> {
+        let mut last: Option<Vec<String>> = None;
         visit_kwarg_entries(expr, &mut |entries| {
             for (k, v) in entries {
-                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format") {
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "format" | "formats")) {
                     match &*v.node {
                         ExprNode::Lit { value: Literal::Sym { value } } => {
-                            last = Some(value.as_str().to_string());
+                            last = Some(vec![value.as_str().to_string()]);
                         }
                         ExprNode::Lit { value: Literal::Str { value } } => {
-                            last = Some(value.clone());
+                            last = Some(vec![value.clone()]);
+                        }
+                        ExprNode::Array { elements, .. } if !elements.is_empty() => {
+                            let mut fmts = Vec::with_capacity(elements.len());
+                            let mut all_lit = true;
+                            for el in elements {
+                                match &*el.node {
+                                    ExprNode::Lit { value: Literal::Sym { value } } => {
+                                        fmts.push(value.as_str().to_string());
+                                    }
+                                    ExprNode::Lit { value: Literal::Str { value } } => {
+                                        fmts.push(value.clone());
+                                    }
+                                    _ => {
+                                        all_lit = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_lit {
+                                last = Some(fmts);
+                            }
                         }
                         _ => {}
                     }
@@ -4431,6 +4534,58 @@ fn action_template_locals_keys(
             }
         });
         last
+    }
+
+    fn resolve_targets_for_formats(
+        target: &str,
+        formats_opt: Option<&[String]>,
+        fallback_format: Option<&str>,
+        own_module: Option<&str>,
+        inheritor_modules: &[String],
+        allow_root_fallback: bool,
+        existing_views: &crate::det::HashSet<(String, String)>,
+    ) -> Vec<(String, String)> {
+        if let Some(fmts) = formats_opt {
+            if fmts.len() == 1 {
+                return resolve_targets(
+                    target,
+                    Some(fmts[0].as_str()),
+                    own_module,
+                    inheritor_modules,
+                    allow_root_fallback,
+                    existing_views,
+                );
+            }
+            for fmt in fmts {
+                let candidates = resolve_targets(
+                    target,
+                    Some(fmt.as_str()),
+                    own_module,
+                    inheritor_modules,
+                    allow_root_fallback,
+                    existing_views,
+                );
+                if candidates.iter().any(|k| existing_views.contains(k)) {
+                    return candidates;
+                }
+            }
+            return resolve_targets(
+                target,
+                fmts.first().map(String::as_str),
+                own_module,
+                inheritor_modules,
+                allow_root_fallback,
+                existing_views,
+            );
+        }
+        resolve_targets(
+            target,
+            fallback_format,
+            own_module,
+            inheritor_modules,
+            allow_root_fallback,
+            existing_views,
+        )
     }
 
     fn resolve_targets(
@@ -4640,24 +4795,24 @@ fn action_template_locals_keys(
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty()
             {
-                let mut trailing_format: Option<String> = None;
+                let mut trailing_formats: Option<Vec<String>> = None;
                 for a in &args[1..] {
-                    if let Some(f) = extract_format_from_expr(a) {
-                        trailing_format = Some(f);
+                    if let Some(f) = extract_formats_from_expr(a) {
+                        trailing_formats = Some(f);
                     }
                 }
                 match &*args[0].node {
                     ExprNode::Lit { value: Literal::Sym { value } } => {
                         let target = value.as_str();
-                        let fmt = trailing_format.as_deref().or(active_format);
                         let mut keys = Vec::new();
                         for a in &args[1..] {
                             keys.extend(extract_locals_from_expr(a));
                         }
                         if !keys.is_empty() {
-                            for key in resolve_targets(
+                            for key in resolve_targets_for_formats(
                                 target,
-                                fmt,
+                                trailing_formats.as_deref(),
+                                active_format,
                                 own_module,
                                 inheritor_modules,
                                 false,
@@ -4669,15 +4824,16 @@ fn action_template_locals_keys(
                     }
                     ExprNode::Lit { value: Literal::Str { value } } => {
                         // `mark_render_format` does not tag String targets with
-                        // negotiated formats — only explicit `format:` applies.
+                        // negotiated formats — only explicit `format:` / `formats:` applies.
                         let mut keys = Vec::new();
                         for a in &args[1..] {
                             keys.extend(extract_locals_from_expr(a));
                         }
                         if !keys.is_empty() {
-                            for key in resolve_targets(
+                            for key in resolve_targets_for_formats(
                                 value,
-                                trailing_format.as_deref(),
+                                trailing_formats.as_deref(),
+                                None,
                                 own_module,
                                 inheritor_modules,
                                 true,
@@ -4690,9 +4846,8 @@ fn action_template_locals_keys(
                     _ => {
                         let (target, has_partial) = extract_render_target_from_expr(&args[0]);
                         if !has_partial {
-                            let fmt_owned = trailing_format
-                                .or_else(|| extract_format_from_expr(&args[0]));
-                            let fmt = fmt_owned.as_deref().or(active_format);
+                            let fmts_owned = trailing_formats
+                                .or_else(|| extract_formats_from_expr(&args[0]));
                             let mut keys = extract_locals_from_expr(&args[0]);
                             for a in &args[1..] {
                                 keys.extend(extract_locals_from_expr(a));
@@ -4700,9 +4855,10 @@ fn action_template_locals_keys(
                             if !keys.is_empty()
                                 && let Some(t) = target.as_deref()
                             {
-                                for key in resolve_targets(
+                                for key in resolve_targets_for_formats(
                                     t,
-                                    fmt,
+                                    fmts_owned.as_deref(),
+                                    active_format,
                                     own_module,
                                     inheritor_modules,
                                     false,

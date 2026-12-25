@@ -809,6 +809,7 @@ pub(super) fn rewrite_render_to_views(
                             }
                         }
                         "format" => {}
+                        "formats" if extract_literal_formats(v).is_some() => {}
                         "locals" => {
                             extract_template_locals_value(
                                 v,
@@ -1136,6 +1137,7 @@ pub(super) fn rewrite_render_to_views(
                             // The flattener's dispatch marker, read by
                             // `render_kwargs_have_format` above.
                             "format" => {}
+                            "formats" if extract_literal_formats(v).is_some() => {}
                             "locals" => {
                                 extract_template_locals_value(
                                     v,
@@ -1387,48 +1389,21 @@ pub(super) fn rewrite_render_to_views(
             // The turbo_stream marker has to be read BEFORE the lookup:
             // its contract is keyed by the format-qualified stem
             // (`create_turbo_stream`), the same name the view lowers to.
-            let is_turbo_stream = render_kwargs_have_format(args, "turbo_stream");
-            // The contract is keyed by the FORMAT-QUALIFIED stem, so a
-            // format marker has to be reflected here or the lookup asks
-            // for a template that need not exist. campfire's avatar
-            // action is the case that proves it: `users/avatars/` holds
-            // `show.svg.erb` and NO `show.html.erb`, so looking up bare
-            // `show` missed and the render became MissingTemplate — for a
-            // template that is right there.
-            let is_svg = render_kwargs_have_format(args, "svg");
-            // campfire's raw `pwa/service_worker.js`, reached by the
-            // implicit render's js arm — same qualified-stem rule.
-            let is_js = render_kwargs_have_format(args, "js");
-            let is_json = render_kwargs_have_format(args, "json");
-            // Mastodon's `custom_css#show`: `resolve_formats_only_render`
-            // plants the same `format:` marker for a resolvable
-            // `content_type:`, so this reads the same way `svg` does.
-            let is_css = render_kwargs_have_format(args, "css");
-            // Unlike `svg`/`js`/`json`, a css-marked render isn't
-            // guaranteed a `_css`-suffixed template: `render
-            // content_type: :css` names no template at all, and an
-            // action can answer it with its ONLY (format-agnostic)
-            // template — a bare `show.erb`, ingested as the `html`
-            // view — the same way a feed format falls back to a
-            // format-agnostic template below. `css_qualified` gates
-            // the contract-stem and final dispatch the same way
-            // `feed_qualified` already does, so a controller with no
-            // `show.css.erb` sibling gets its one template (with
-            // `content_type: "text/css"` still set) instead of a
-            // `MissingTemplate` raise for a template that was never
-            // going to exist (CodeRabbit 4277530506).
+            let resolved_fmt = resolve_render_format_for_module(
+                args,
+                &render_module,
+                view_method.as_str(),
+                view_ivars,
+            );
+            let is_turbo_stream = resolved_fmt == Some("turbo_stream");
+            let is_svg = resolved_fmt == Some("svg");
+            let is_js = resolved_fmt == Some("js");
+            let is_json = resolved_fmt == Some("json");
+            let is_css = resolved_fmt == Some("css");
             let css_qualified = is_css
                 && view_ivars.contains_key(&(render_module.clone(), format!("{}_css", view_method.as_str())));
-            let is_md = render_kwargs_have_format(args, "md");
-            // A feed branch (`format.rss { render action: "stories" }`):
-            // the format-qualified template (`stories.rss.builder` →
-            // `stories_rss`) when there is one, else a format-AGNOSTIC
-            // template of the bare name — Rails matches a template with
-            // no format to any requested format (the 2023 lobsters
-            // snapshot's `home/rss.erb`).
-            let feed_fmt = ["rss", "atom", "xml"]
-                .into_iter()
-                .find(|f| render_kwargs_have_format(args, f));
+            let is_md = resolved_fmt == Some("md");
+            let feed_fmt = resolved_fmt.filter(|f| matches!(*f, "rss" | "atom" | "xml"));
             let feed_qualified = feed_fmt.is_some_and(|f| {
                 view_ivars.contains_key(&(render_module.clone(), format!("{}_{f}", view_method.as_str())))
             });
@@ -1598,7 +1573,7 @@ pub(super) fn rewrite_render_to_views(
             // `_json` variant skips the flash extras below. A
             // turbo_stream template is an ordinary ERB view lowered
             // through the normal path, so it takes them like html does.
-            let json_format = render_kwargs_have_format(args, "json") || json_only;
+            let json_format = is_json || json_only;
             let (view_method, content_type) =
                 if is_turbo_stream {
                     (
@@ -1812,8 +1787,19 @@ pub(super) fn rewrite_render_to_views(
                             ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. }
                         )
                 });
+                let has_non_lit_formats = source_items.iter().any(|item| match item {
+                    RenderSourceItem::OptionEntry { key, val, .. } => {
+                        matches!(
+                            &*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if value.as_str() == "formats"
+                        ) && !matches!(&*val.node, ExprNode::Lit { .. })
+                    }
+                    _ => false,
+                });
                 let needs_hoist = local_order_changed
                     || has_computed_local
+                    || has_non_lit_formats
                     || (has_non_lit_option && !non_lit_source.is_empty());
                 if needs_hoist {
                     for item in &mut source_items {
@@ -1842,7 +1828,14 @@ pub(super) fn rewrite_render_to_views(
                                     ));
                                 }
                             }
-                            RenderSourceItem::OptionEntry { val, .. } if !to_string => {
+                            RenderSourceItem::OptionEntry { key, val, .. }
+                                if !to_string
+                                    || matches!(
+                                        &*key.node,
+                                        ExprNode::Lit { value: Literal::Sym { value } }
+                                            if value.as_str() == "formats"
+                                    ) =>
+                            {
                                 if !matches!(&*val.node, ExprNode::Lit { .. }) {
                                     let var_name = alloc_temp("_rh_opt");
                                     let span = val.span;
@@ -2331,26 +2324,79 @@ fn visit_render_kwarg_entries<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a [(Expr,
     }
 }
 
-fn render_kwargs_have_format(args: &[Expr], fmt: &str) -> bool {
-    let mut last_fmt: Option<&str> = None;
+fn extract_literal_formats(v: &Expr) -> Option<Vec<&str>> {
+    match &*v.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(vec![value.as_str()]),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(vec![value.as_str()]),
+        ExprNode::Array { elements, .. } => {
+            if elements.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(elements.len());
+            for el in elements {
+                match &*el.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.as_str()),
+                    ExprNode::Lit { value: Literal::Str { value } } => out.push(value.as_str()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn render_kwargs_formats(args: &[Expr]) -> Option<Vec<&str>> {
+    let mut last: Option<Vec<&str>> = None;
     for arg in args {
         visit_render_kwarg_entries(arg, &mut |entries| {
             for (k, v) in entries {
-                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format") {
-                    match &*v.node {
-                        ExprNode::Lit { value: Literal::Sym { value } } => {
-                            last_fmt = Some(value.as_str());
-                        }
-                        ExprNode::Lit { value: Literal::Str { value } } => {
-                            last_fmt = Some(value.as_str());
-                        }
-                        _ => {}
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "format" | "formats")) {
+                    if let Some(fmts) = extract_literal_formats(v) {
+                        last = Some(fmts);
                     }
                 }
             }
         });
     }
-    last_fmt == Some(fmt)
+    last
+}
+
+fn stem_for_explicit_format(module: &str, base: &str, fmt: &str, view_ivars: &super::ViewIvarMap) -> String {
+    match fmt {
+        "rss" | "atom" | "xml" | "css" => {
+            let q = format!("{base}_{fmt}");
+            if view_ivars.contains_key(&(module.to_string(), q.clone())) {
+                q
+            } else {
+                base.to_string()
+            }
+        }
+        "turbo_stream" | "svg" | "js" | "md" | "json" => format!("{base}_{fmt}"),
+        _ => base.to_string(),
+    }
+}
+
+/// Resolve the winning format from `format:` / `formats:` against available
+/// templates in `(module, base)`. For a multi-format fallback list like
+/// `formats: [:js, :html]`, pick the first format whose template exists.
+fn resolve_render_format_for_module<'a>(
+    args: &'a [Expr],
+    module: &str,
+    base: &str,
+    view_ivars: &super::ViewIvarMap,
+) -> Option<&'a str> {
+    let fmts = render_kwargs_formats(args)?;
+    if fmts.len() == 1 {
+        return Some(fmts[0]);
+    }
+    for &fmt in &fmts {
+        let stem = stem_for_explicit_format(module, base, fmt, view_ivars);
+        if view_ivars.contains_key(&(module.to_string(), stem)) {
+            return Some(fmt);
+        }
+    }
+    fmts.first().copied()
 }
 
 /// Collect every local variable name read or bound inside `expr` so
@@ -2415,36 +2461,10 @@ fn qualified_stem_for_module(
     base: &str,
     view_ivars: &super::ViewIvarMap,
 ) -> String {
-    if let Some(f) = ["rss", "atom", "xml"].into_iter().find(|f| render_kwargs_have_format(args, f)) {
-        let q = format!("{base}_{f}");
-        if view_ivars.contains_key(&(module.to_string(), q.clone())) {
-            return q;
-        }
-        return base.to_string();
+    match resolve_render_format_for_module(args, module, base, view_ivars) {
+        Some(fmt) => stem_for_explicit_format(module, base, fmt, view_ivars),
+        None => base.to_string(),
     }
-    if render_kwargs_have_format(args, "turbo_stream") {
-        return format!("{base}_turbo_stream");
-    }
-    if render_kwargs_have_format(args, "svg") {
-        return format!("{base}_svg");
-    }
-    if render_kwargs_have_format(args, "css") {
-        let q = format!("{base}_css");
-        if view_ivars.contains_key(&(module.to_string(), q.clone())) {
-            return q;
-        }
-        return base.to_string();
-    }
-    if render_kwargs_have_format(args, "js") {
-        return format!("{base}_js");
-    }
-    if render_kwargs_have_format(args, "md") {
-        return format!("{base}_md");
-    }
-    if render_kwargs_have_format(args, "json") {
-        return format!("{base}_json");
-    }
-    base.to_string()
 }
 
 /// Merge a single `key: <str-value>` entry into the trailing
@@ -5183,13 +5203,13 @@ pub(crate) const JSON_RESPONSE_TYPE: &str = "application/json; charset=utf-8";
 /// lowering can write down EXACTLY; the caller reports it as an error.
 ///
 /// Supported: `turbo_stream.<append|prepend|replace|update|before|after>
-/// (target, partial: "p"[, locals: {…}])` and `turbo_stream.remove(
-/// target)`, with a String/Symbol target or a `dom_id(…)` /
-/// `helpers.dom_id(…)` call, singly or as an Array literal. Everything
-/// else needs turbo-rails behavior the runtime does not carry: the
-/// `*_all` actions (`targets=`), option attributes (`method: :morph`),
-/// block and positional-content forms, `refresh`/custom actions, and
-/// values built by app code (`responder.render(view_context)`).
+/// (target, partial: "p"[, locals: {…}][, method: :morph | :replace])` and
+/// `turbo_stream.remove(target)`, with a String/Symbol target or a
+/// `dom_id(…)` / `helpers.dom_id(…)` call, singly or as an Array literal.
+/// Everything else needs turbo-rails behavior the runtime does not carry:
+/// the `*_all` actions (`targets=`), arbitrary custom attributes, block and
+/// positional-content forms, `refresh`/custom actions, and values built by
+/// app code (`responder.render(view_context)`).
 fn turbo_stream_render_body(
     value: &Expr,
     module_name: Option<&str>,
@@ -5262,6 +5282,7 @@ fn turbo_stream_render_body(
             return Err("the target is not a String (literal or interpolated), a Symbol, or a `dom_id(…)` call");
         }
     };
+    let mut turbo_method: Option<&str> = None;
     let html = if action == "remove" {
         if args.len() != 1 {
             return Err("`remove` takes only a target");
@@ -5297,9 +5318,20 @@ fn turbo_stream_render_body(
                         locals.push((value.clone(), lv.clone()));
                     }
                 }
+                "method" if matches!(action, "replace" | "update") => {
+                    let val = match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                        _ => return Err("`method:` must be a literal `:morph` or `:replace`"),
+                    };
+                    if matches!(val, "morph" | "replace") {
+                        turbo_method = Some(val);
+                    } else {
+                        return Err("`method:` must be `:morph` or `:replace`");
+                    }
+                }
                 _ => {
-                    return Err("only `partial:` and `locals:` are lowered (`method: :morph` and \
-                                other attributes need a turbo-stream attribute writer)");
+                    return Err("only `partial:`, `locals:`, and `method:` (`:morph` / `:replace` on replace/update) are lowered");
                 }
             }
         }
@@ -5347,16 +5379,33 @@ fn turbo_stream_render_body(
                                 reachable from this controller)"),
         }
     };
-    Ok(Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(const_path(&["Broadcasts"], span)),
-            method: Symbol::from("turbo_stream_fragment"),
-            args: vec![
+    let (fn_name, mut call_args) = if let Some(m) = turbo_method {
+        (
+            "turbo_stream_fragment_with",
+            vec![
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
+                target,
+                html,
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!(" method=\"{m}\"") } }),
+            ],
+        )
+    } else {
+        (
+            "turbo_stream_fragment",
+            vec![
                 Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
                 target,
                 html,
             ],
+        )
+    };
+    let _ = &mut call_args;
+    Ok(Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(const_path(&["Broadcasts"], span)),
+            method: Symbol::from(fn_name),
+            args: call_args,
             block: None,
             parenthesized: true,
         },

@@ -40,6 +40,7 @@ end
             r#"class Board < ApplicationRecord
   has_many :members
   alias roster members
+  alias crew roster
   has_many :cards
 
   def self.active_card_count_for(template)
@@ -163,8 +164,13 @@ class RelationAndStructTest < ActiveSupport::TestCase
     # Detached build on an unsaved unheld association raises instead of silently dropping.
     unheld = Board.new(name: "Unheld")
     assert_raises(NotImplementedError) { unheld.build_on_rel(unheld.members, role: "ghost") }
-    # Association alias keeps Relation behavior.
+    # Association aliases (including chained aliases and preloaded caches) keep Relation behavior.
     assert_equal 2, board.roster.where(role: [ "admin", "ops" ]).count
+    assert_equal 2, board.crew.where(role: [ "admin", "ops" ]).count
+    preloaded = Board.includes(:members).find(board.id)
+    assert_equal 2, preloaded.roster.where(role: [ "admin", "ops" ]).count
+    assert_equal board.id, preloaded.roster.build(role: "alias_built").board_id
+    assert_equal board.id, preloaded.crew.build(role: "chain_built").board_id
 
     # SQL select(:col) vs Enumerable select { ... } vs bare select ArgumentError
     assert_equal [ "Alpha", "Beta", "Old", "Gamma" ], board.card_titles_sql

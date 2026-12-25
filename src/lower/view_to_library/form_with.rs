@@ -2322,7 +2322,7 @@ fn expr_writes_accumulator(expr: &Expr, acc: &str) -> bool {
 
 /// True when `expr` still reads `form_param` as a `Var` or bare 0-arg `Send`
 /// (not shadowed by a nested lambda parameter of the same name).
-fn expr_references_form_param(expr: &Expr, form_param: &str) -> bool {
+pub(super) fn expr_references_form_param(expr: &Expr, form_param: &str) -> bool {
     if form_param_ref_name(expr) == Some(form_param) {
         return true;
     }
