@@ -49,9 +49,9 @@ module ActiveSupport
     return nil if value.nil?
     return nil if value.is_a?(String) && value.empty?
     date = case value
-    when Date then value.to_date
+    when Date, Time then value.to_date
     when String then Date.iso8601(value)
-    else raise TypeError, "expected Date or ISO date text"
+    else raise TypeError, "expected Date, Time or ISO date text"
     end
     date.iso8601
   end
