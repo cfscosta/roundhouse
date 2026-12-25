@@ -2656,7 +2656,10 @@ module ActiveRecord
 
       def find_or_create_by(conditions = {}, &block)
         begin
-          _relation.find_or_create_by(conditions, &block)
+          rec = _relation.find_or_create_by(conditions, &block)
+          # Not one it found: Rails leaves the list it holds as it was read.
+          Array.instance_method(:push).bind_call(self, rec) if rec.previously_new_record? && rec.persisted? && none? { |r| r.equal?(rec) }
+          rec
         ensure
           _reset_owner_cache!
         end
@@ -2664,7 +2667,10 @@ module ActiveRecord
 
       def find_or_create_by!(conditions = {}, &block)
         begin
-          _relation.find_or_create_by!(conditions, &block)
+          rec = _relation.find_or_create_by!(conditions, &block)
+          # Not one it found: Rails leaves the list it holds as it was read.
+          Array.instance_method(:push).bind_call(self, rec) if rec.previously_new_record? && rec.persisted? && none? { |r| r.equal?(rec) }
+          rec
         ensure
           _reset_owner_cache!
         end

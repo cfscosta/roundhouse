@@ -17,6 +17,7 @@ pub fn script() -> String {
     format!(
         r##"{}
 WANT = {:?}
+raise "#{{LINES.size}} lines, want #{{WANT.split("\n").size}}" unless LINES.size == WANT.split("\n").size
 apart = LINES.zip(WANT.split("\n")).reject {{ |line, want| line == want }}
 raise apart.map {{ |line, want| "#{{line}}\nwant #{{want}}" }}.join("\n") unless apart.empty?
 puts "find-or-create scopes passed"

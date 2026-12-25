@@ -619,11 +619,18 @@ fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
     let mut owner_keys: Vec<Symbol> = Vec::new();
     let id = match (recv.ty.as_ref(), &*recv.node) {
         (_, ExprNode::Const { path }) => ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::"))),
-        (Some(Ty::Relation { of }), _) => of.clone(),
+        (Some(Ty::Relation { of }), _) => {
+            match list_keys(recv, models) {
+                Some(None) => return false,
+                Some(Some(keys)) => owner_keys = keys,
+                None => {}
+            }
+            of.clone()
+        }
         // Not any Array of records: one that is no association's reader, nor a scope of one, has no such method.
         (Some(Ty::Array { elem }), _) => {
             let Ty::Class { id, .. } = &**elem else { return false };
-            let Some(keys) = list_keys(recv, models) else { return false };
+            let Some(Some(keys)) = list_keys(recv, models) else { return false };
             owner_keys = keys;
             id.clone()
         }
@@ -674,8 +681,8 @@ pub(crate) fn needs_ruby_runtime(e: &Expr, is_model: &dyn Fn(&ClassId) -> bool) 
 }
 
 /// The owner's column of the has_many `e` reads, itself or under a scope: of each it may be, where the owner's class is
-/// not known. `None` for any other list.
-fn list_keys(e: &Expr, models: &ModelColumns) -> Option<Vec<Symbol>> {
+/// not known. `Some(None)` for one whose record is more than the owner's key, `None` where `e` reads no has_many.
+fn list_keys(e: &Expr, models: &ModelColumns) -> Option<Option<Vec<Symbol>>> {
     let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
     if args.is_empty() {
         let declared: Vec<&Option<Symbol>> = match recv.as_ref().map(|owner| (owner.ty.as_ref().map(Ty::peel_nilable), &*owner.node)) {
@@ -685,7 +692,7 @@ fn list_keys(e: &Expr, models: &ModelColumns) -> Option<Vec<Symbol>> {
             _ => Vec::new(),
         };
         if !declared.is_empty() {
-            return declared.into_iter().cloned().collect();
+            return Some(declared.into_iter().cloned().collect());
         }
     }
     super::scope_chain::is_relation_chain_method(method.as_str()).then(|| recv.as_ref().and_then(|r| list_keys(r, models))).flatten()
