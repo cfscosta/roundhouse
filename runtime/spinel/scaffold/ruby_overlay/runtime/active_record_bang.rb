@@ -850,6 +850,10 @@ module ActiveRecord
       nil
     end
 
+    def self._rh_cow_lazy_dirty?
+      false
+    end
+
     def _clear_lazy_dirty
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
@@ -862,7 +866,9 @@ module ActiveRecord
 
     # Lazy Dirty baseline for records hydrated directly from a DB row: zero
     # Hash/RawBaseline allocation on read-only rows, materialized identically
-    # via `_attributes_snapshot` on first Dirty/save/rollback access.
+    # via `_attributes_snapshot` on first Dirty/save/rollback/mutation access.
+    # Copy-on-first-write models set `@__rh_raw_row = true` without retaining
+    # the SQLite row Array and snapshot `self` before the first attribute write.
     def _dirty_baseline
       base = @__last_saved_attributes
       return base unless base.nil?
@@ -871,7 +877,9 @@ module ActiveRecord
       cols = @__rh_raw_cols
       @__rh_raw_row = nil
       @__rh_raw_cols = nil
-      @__last_saved_attributes = if cols
+      @__last_saved_attributes = if raw.equal?(true)
+        respond_to?(:_rh_cow_dirty_baseline) ? _rh_cow_dirty_baseline : _attributes_snapshot
+      elsif cols
         self.class._rh_snapshot_from_selected_row(cols, raw)
       else
         self.class._rh_snapshot_from_row(raw)
@@ -1042,11 +1050,13 @@ module ActiveRecord
         inst_name = :"__rh_sel_hyd_#{id}"
         batch_name = :"__rh_sel_batch_#{id}"
         lazy_dirty = respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+        cow_dirty = lazy_dirty && respond_to?(:_rh_cow_lazy_dirty?) && _rh_cow_lazy_dirty?
         after_init = respond_to?(:_rh_hydrate_after_initialize?) && _rh_hydrate_after_initialize?
 
         lines = +"def #{inst_name}(raw, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
         lines << "  @persisted = true\n"
         lines << "  @destroyed = false\n"
+        lines << "  __coerced = false\n" if cow_dirty
         lines << "  @__unloaded_columns = unloaded\n" unless unloaded.nil?
         lines << "  #{missing_pk_ivar.name} = nil\n" unless missing_pk_ivar.nil?
         col_ops.each do |op|
@@ -1059,9 +1069,17 @@ module ActiveRecord
           when :int_opt
             lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Integer)) ? __v : ::Db._row_int_opt(__v)\n"
           when :text
-            lines << "  __v = raw[#{idx}]; #{target} = (__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text(__v)\n"
+            if cow_dirty
+              lines << "  __v = raw[#{idx}]; if __v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY; #{target} = __v; else; #{target} = ::Db._row_text(__v); __coerced = true; end\n"
+            else
+              lines << "  __v = raw[#{idx}]; #{target} = (__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text(__v)\n"
+            end
           when :text_opt
-            lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v))\n"
+            if cow_dirty
+              lines << "  __v = raw[#{idx}]; if __v.nil?; #{target} = nil; elsif __v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY; #{target} = __v; else; #{target} = ::Db._row_text_opt(__v); __coerced = true; end\n"
+            else
+              lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v))\n"
+            end
           when :bool
             lines << "  __v = raw[#{idx}]; #{target} = __v == 1 ? true : (__v == 0 ? false : ::Db._row_bool(__v))\n"
           when :bool_opt
@@ -1071,9 +1089,13 @@ module ActiveRecord
           when :float_opt
             lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Float)) ? __v : ::Db._row_float_opt(__v)\n"
           when :binary
-            lines << "  #{target} = ::Db._row_binary(raw[#{idx}])\n"
+            lines << "  #{target} = ::Db._row_binary(raw[#{idx}])#{cow_dirty ? '; __coerced = true' : ''}\n"
           when :binary_opt
-            lines << "  #{target} = ::Db._row_binary_opt(raw[#{idx}])\n"
+            if cow_dirty
+              lines << "  __v = raw[#{idx}]; if __v.nil?; #{target} = nil; else; #{target} = ::Db._row_binary_opt(__v); __coerced = true; end\n"
+            else
+              lines << "  #{target} = ::Db._row_binary_opt(raw[#{idx}])\n"
+            end
           when :array_raw
             lines << "  __v = raw[#{idx}]; send(:#{target}, __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v)))\n"
           else
@@ -1088,12 +1110,20 @@ module ActiveRecord
           lines << "  @__selected_aliases = aliases\n"
         end
         unless declared_ops.empty?
+          lines << "  __coerced = true\n" if cow_dirty
           declared_ops.each_with_index do |dop, k|
             lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
           end
         end
         lines << "  if track_dirty\n"
-        if lazy_dirty
+        if cow_dirty
+          lines << "    if __coerced\n"
+          lines << "      @__rh_raw_row = raw\n"
+          lines << "      @__rh_raw_cols = cols\n"
+          lines << "    else\n"
+          lines << "      @__rh_raw_row = true\n"
+          lines << "    end\n"
+        elsif lazy_dirty
           lines << "    @__rh_raw_row = raw\n"
           lines << "    @__rh_raw_cols = cols\n"
         else
@@ -1135,6 +1165,7 @@ module ActiveRecord
       rec.instance_variable_set(missing_pk_ivar, nil) unless missing_pk_ivar.nil?
       i = 0
       n = col_ops.length
+      coerced = false
       while i < n
         op = col_ops[i]
         v = raw[op[0]]
@@ -1144,9 +1175,21 @@ module ActiveRecord
         when :int_opt
           v.nil? || v.is_a?(::Integer) ? v : ::Db._row_int_opt(v)
         when :text
-          v.is_a?(::String) && v.encoding != ::Encoding::BINARY ? v : ::Db._row_text(v)
+          if v.is_a?(::String) && v.encoding != ::Encoding::BINARY
+            v
+          else
+            coerced = true
+            ::Db._row_text(v)
+          end
         when :text_opt
-          v.nil? ? nil : (v.is_a?(::String) && v.encoding != ::Encoding::BINARY ? v : ::Db._row_text_opt(v))
+          if v.nil?
+            nil
+          elsif v.is_a?(::String) && v.encoding != ::Encoding::BINARY
+            v
+          else
+            coerced = true
+            ::Db._row_text_opt(v)
+          end
         when :bool
           v == 1 ? true : (v == 0 ? false : ::Db._row_bool(v))
         when :bool_opt
@@ -1156,9 +1199,15 @@ module ActiveRecord
         when :float_opt
           v.nil? || v.is_a?(::Float) ? v : ::Db._row_float_opt(v)
         when :binary
+          coerced = true
           ::Db._row_binary(v)
         when :binary_opt
-          ::Db._row_binary_opt(v)
+          if v.nil?
+            nil
+          else
+            coerced = true
+            ::Db._row_binary_opt(v)
+          end
         when :array_raw
           rec.send(op[2], v.nil? ? nil : (v.is_a?(::String) && v.encoding != ::Encoding::BINARY ? v : ::Db._row_text_opt(v)))
           i += 1
@@ -1181,6 +1230,7 @@ module ActiveRecord
         rec.instance_variable_set(:@__selected_aliases, aliases)
       end
       if declared_ops
+        coerced = true
         k = 0
         dn = declared_ops.length
         while k < dn
@@ -1190,7 +1240,9 @@ module ActiveRecord
         end
       end
       if track_dirty
-        if respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+        if !coerced && respond_to?(:_rh_cow_lazy_dirty?) && _rh_cow_lazy_dirty?
+          rec.instance_variable_set(:@__rh_raw_row, true)
+        elsif respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
           rec.instance_variable_set(:@__rh_raw_row, raw)
           rec.instance_variable_set(:@__rh_raw_cols, cols)
         else
