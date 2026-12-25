@@ -51,6 +51,10 @@ module ActiveRecord
     end
 
     def self.__ensure_callback_hook!(kind)
+      if kind == :after_initialize && !@__runtime_hydration_hooked
+        @__runtime_hydration_hooked = true
+        singleton_class.prepend(__runtime_hydration_module)
+      end
       __runtime_callbacks_module.module_eval do
         next if method_defined?(kind == :after_initialize ? :initialize : kind, false)
         if kind == :after_initialize
@@ -199,7 +203,6 @@ module ActiveRecord
     def self.__runtime_callbacks_module
       @__runtime_callbacks_module ||= Module.new.tap do |mod|
         prepend(mod)
-        singleton_class.prepend(__runtime_hydration_module)
       end
     end
 
@@ -231,6 +234,7 @@ module ActiveRecord
 
     def self.__bump_runtime_callbacks_version!
       @__runtime_callbacks_version = (@__runtime_callbacks_version || 0) + 1
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch! if ActiveRecord::Base.respond_to?(:_rh_bump_direct_hydration_epoch!)
     end
 
     def self.__runtime_callbacks_for(kind)
