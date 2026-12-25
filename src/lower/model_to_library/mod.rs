@@ -153,6 +153,24 @@ pub(crate) enum RuntimeRelation {
 /// would call `initialize` with an argument it may not take, or hydration
 /// would run a writer that reads a column whose default was skipped.
 pub(crate) fn hydration_keeps_defaults(app: &crate::App) -> HashSet<ClassId> {
+    let mut keeps = hydration_keeps_defaults_hard(app);
+    for model in &app.models {
+        if model.body.iter().any(|item| {
+            matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
+        }) {
+            keeps.insert(model.name.clone());
+        }
+    }
+    keeps
+}
+
+/// Structural blockers that prevent skipping `initialize` during CRuby direct
+/// hydration even with a runtime class-body guard: prepends, subclasses, custom
+/// `new`, aliased `initialize`/writers, or a dynamic default scope. Models
+/// excluded from `hydration_keeps_defaults` *solely* for `REPLAYED_CLASS_BODY`
+/// can still use CRuby direct hydration behind a runtime method-identity guard.
+pub(crate) fn hydration_keeps_defaults_hard(app: &crate::App) -> HashSet<ClassId> {
     use crate::analyze::forwarding::ConstructorContract;
     let constructors = crate::analyze::forwarding::constructor_contracts(app);
     let own_new = |model: &ClassId| {
@@ -173,15 +191,15 @@ pub(crate) fn hydration_keeps_defaults(app: &crate::App) -> HashSet<ClassId> {
         .iter()
         .filter(|model| {
             !crate::analyze::model_prepends(model).is_empty()
-                || model.body.iter().any(|item| {
-                    matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
-                        if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0)
-                })
                 || app.module_mixins.iter().any(|mixin| {
                     mixin.kind == crate::app::MixinKind::Prepend && mixin.target.as_str() == model.name.0.as_str()
                 })
                 || app.library_classes.iter().any(|lc| below(lc, &model.name))
                 || own_new(&model.name)
+                || matches!(
+                    crate::lower::default_scope::default_scope(model),
+                    Some(crate::lower::default_scope::DefaultScope::Dynamic(_))
+                )
                 || model.body.iter().any(|item| {
                     matches!(item, crate::dialect::ModelBodyItem::Alias { new, .. }
                         if new.as_str() == "initialize" || new.as_str().ends_with('='))
@@ -1158,6 +1176,109 @@ fn wrap_has_many_returns(
             wrap_early_returns(body, &make_proxy);
             let inner = std::mem::replace(body, nil_lit());
             *body = make_proxy(inner);
+        }
+    }
+
+    // Inline fast-path: once a preloaded/loaded `has_many` cache slot already
+    // holds a `CollectionProxy`, return it directly without re-entering
+    // `ActiveRecord::Relation._association_proxy`.
+    let loaded_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from(format!("{assoc_name}_loaded")) });
+    let cache_ivar = Expr::new(Span::synthetic(), ExprNode::Ivar { name: Symbol::from(format!("{assoc_name}_cache")) });
+    let proxy_const = Expr::new(
+        Span::synthetic(),
+        ExprNode::Const {
+            path: vec![
+                Symbol::from("ActiveRecord"),
+                Symbol::from("Associations"),
+                Symbol::from("CollectionProxy"),
+            ],
+        },
+    );
+    let is_proxy = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(cache_ivar.clone()),
+            method: Symbol::from("is_a?"),
+            args: vec![proxy_const],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let owner_matches = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(cache_ivar.clone()),
+                    method: Symbol::from("_assoc_owner"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("equal?"),
+            args: vec![Expr::new(Span::synthetic(), ExprNode::SelfRef)],
+            block: None,
+            parenthesized: true,
+        },
+    );
+    let name_matches = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(cache_ivar.clone()),
+                    method: Symbol::from("_assoc_name"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("=="),
+            args: vec![Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value: assoc_name.clone() } },
+            )],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let fast_guard = Expr::new(
+        Span::synthetic(),
+        ExprNode::If {
+            cond: loaded_ivar,
+            then_branch: Expr::new(
+                Span::synthetic(),
+                ExprNode::If {
+                    cond: is_proxy,
+                    then_branch: Expr::new(
+                        Span::synthetic(),
+                        ExprNode::If {
+                            cond: owner_matches,
+                            then_branch: Expr::new(
+                                Span::synthetic(),
+                                ExprNode::If {
+                                    cond: name_matches,
+                                    then_branch: Expr::new(Span::synthetic(), ExprNode::Return { value: cache_ivar }),
+                                    else_branch: nil_lit(),
+                                },
+                            ),
+                            else_branch: nil_lit(),
+                        },
+                    ),
+                    else_branch: nil_lit(),
+                },
+            ),
+            else_branch: nil_lit(),
+        },
+    );
+    match &mut *body.node {
+        ExprNode::Seq { exprs } => exprs.insert(0, fast_guard),
+        _ => {
+            let orig = std::mem::replace(body, nil_lit());
+            *body = Expr::new(orig.span, ExprNode::Seq { exprs: vec![fast_guard, orig] });
         }
     }
 }

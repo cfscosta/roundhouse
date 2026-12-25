@@ -783,10 +783,19 @@ module ActiveRecord
     # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
     # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites
     # statically-typed call sites; dynamic hashes and test-side calls arrive here.
+    # Resolve once per entry point so nested `where_args! -> add_condition ->
+    # hash_conditions` calls do not re-scan and re-allocate the condition Hash.
     alias_method :rh_shared_where_args!, :where_args!
 
     def where_args!(condition, args)
-      rh_shared_where_args!(resolve_belongs_to_conditions(condition), args)
+      resolved = resolve_belongs_to_conditions(condition)
+      prev = @__rh_cond_resolved
+      @__rh_cond_resolved = true
+      begin
+        rh_shared_where_args!(resolved, args)
+      ensure
+        @__rh_cond_resolved = prev
+      end
     end
 
     alias_method :rh_shared_not, :not
@@ -801,24 +810,49 @@ module ActiveRecord
     alias_method :rh_shared_add_condition, :add_condition
 
     def add_condition(condition, args, negate)
-      rh_shared_add_condition(resolve_belongs_to_conditions(condition), args, negate)
+      return rh_shared_add_condition(condition, args, negate) if @__rh_cond_resolved
+      resolved = resolve_belongs_to_conditions(condition)
+      prev = @__rh_cond_resolved
+      @__rh_cond_resolved = true
+      begin
+        rh_shared_add_condition(resolved, args, negate)
+      ensure
+        @__rh_cond_resolved = prev
+      end
     end
 
     alias_method :rh_shared_hash_conditions, :hash_conditions
 
     def hash_conditions(hash)
+      return rh_shared_hash_conditions(hash) if @__rh_cond_resolved
       rh_shared_hash_conditions(resolve_belongs_to_conditions(hash))
     end
 
     def resolve_belongs_to_conditions(condition)
       return condition unless condition.is_a?(Hash) && !condition.empty?
+      cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
+      if cols
+        all_schema_syms = true
+        condition.each_key do |k|
+          if k.is_a?(Symbol)
+            unless cols.include?(k)
+              all_schema_syms = false
+              break
+            end
+          else
+            all_schema_syms = false
+            break
+          end
+        end
+        return condition if all_schema_syms
+      end
       if @model.respond_to?(:reflect_on_association)
-        cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
         rewritten = nil
         condition.each do |k, v|
-          ks = k.to_s
-          if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(k.to_sym))
-            refl = @model.reflect_on_association(k)
+          ks = k.is_a?(Symbol) ? k.name : k.to_s
+          ksym = k.is_a?(Symbol) ? k : k.to_sym
+          if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(ksym))
+            refl = @model.reflect_on_association(ksym)
             if refl && refl.macro == :belongs_to
               unless rewritten
                 rewritten = {}
@@ -830,7 +864,7 @@ module ActiveRecord
               rewritten[refl.foreign_key.to_sym] = coerce_belongs_to_value(v)
               if refl.polymorphic?
                 type_key = :"#{ks}_type"
-                unless condition.key?(type_key) || condition.key?(type_key.to_s)
+                unless condition.key?(type_key) || condition.key?(type_key.name)
                   if v.is_a?(ActiveRecord::Base)
                     rewritten[type_key] = v.class.respond_to?(:polymorphic_name) ? v.class.polymorphic_name : v.class.name
                   elsif v.nil?
@@ -848,7 +882,7 @@ module ActiveRecord
         end
         condition = rewritten if rewritten
       end
-      _expand_association_conditions(condition)
+      _expand_association_conditions(condition, cols)
     end
 
     def coerce_belongs_to_value(val)
@@ -1254,38 +1288,37 @@ module ActiveRecord
 
     private
 
-    def _expand_association_conditions(hash)
-      cols = @model.schema_columns
-      changed = false
-      out = {}
+    def _expand_association_conditions(hash, cols = nil)
+      cols ||= @model.schema_columns
+      out = nil
       hash.each do |k, v|
-        ksym = k.to_sym
+        ksym = k.is_a?(Symbol) ? k : k.to_sym
         if !cols.include?(ksym) && !v.is_a?(Hash)
-          type_col = :"#{ksym}_type"
-          id_col = :"#{ksym}_id"
+          ks = k.is_a?(Symbol) ? k.name : k.to_s
+          type_col = :"#{ks}_type"
+          id_col = :"#{ks}_id"
           if cols.include?(type_col) && cols.include?(id_col)
             if v.is_a?(ActiveRecord::Base)
-              changed = true
-              out[type_col] = v.class.name
+              out ||= _copy_prefix_hash(hash, k)
+              out[type_col] = v.class.respond_to?(:base_class) ? v.class.base_class.name : v.class.name
               out[id_col] = v._primary_key_value
+              next
             elsif v.nil?
-              changed = true
+              out ||= _copy_prefix_hash(hash, k)
               out[type_col] = nil
               out[id_col] = nil
+              next
             elsif v.is_a?(Array) && !v.empty? && v.all? { |item| item.is_a?(ActiveRecord::Base) }
-              types = v.map { |item| item.class.name }.uniq
+              types = v.map { |item| item.class.respond_to?(:base_class) ? item.class.base_class.name : item.class.name }.uniq
               if types.length == 1
-                changed = true
+                out ||= _copy_prefix_hash(hash, k)
                 out[type_col] = types[0]
                 out[id_col] = v.map(&:_primary_key_value)
-              else
-                out[k] = v
+                next
               end
-            else
-              out[k] = v
             end
           elsif cols.include?(id_col)
-            changed = true
+            out ||= _copy_prefix_hash(hash, k)
             if v.is_a?(ActiveRecord::Base)
               out[id_col] = v._primary_key_value
             elsif v.is_a?(Array)
@@ -1293,15 +1326,23 @@ module ActiveRecord
             else
               out[id_col] = v
             end
-          else
-            out[k] = v
+            next
           end
-        else
-          out[k] = v
         end
+        out[k] = v if out
       end
-      changed ? out : hash
+      out || hash
     end
+
+    def _copy_prefix_hash(hash, stop_key)
+      copied = {}
+      hash.each do |pk, pv|
+        break if pk.equal?(stop_key)
+        copied[pk] = pv
+      end
+      copied
+    end
+    private :_copy_prefix_hash
 
     def _cruby_pluck_decoder(col)
       if col.is_a?(String) && col.include?(".")
@@ -1502,6 +1543,276 @@ module ActiveRecord
     end
   end
   Relation.prepend(RelationInstantiationInstrumentation)
+
+  # Level-wise cross-branch preloader for CRuby nested `includes` trees: merges
+  # identical target models reached across sibling branches at the same depth
+  # (e.g. `from_node: { parent: :items }, to_node: { parent: :items }`) into one
+  # `IN (...)` batch per `(model, association)` and shares `bt_group` batches
+  # across Hash branches with identical owners.
+  module PreloaderBatch
+    def self.run(root_model, root_records, root_specs)
+      return nil if root_records.nil? || root_records.empty? || root_specs.nil? || root_specs.empty?
+      frontier = [[root_model, root_records, root_specs]]
+      until frontier.empty?
+        by_model = {}
+        frontier.each do |entry|
+          recs = entry[1]
+          next if recs.nil? || recs.empty?
+          root_cls = entry[0]
+          homogeneous = true
+          i = 0
+          n = recs.length
+          while i < n
+            unless recs[i].instance_of?(root_cls)
+              homogeneous = false
+              break
+            end
+            i += 1
+          end
+          if homogeneous
+            (by_model[root_cls] ||= []) << entry
+          else
+            recs.group_by(&:class).each do |cls, grp|
+              (by_model[cls] ||= []) << [cls, grp, entry[2]]
+            end
+          end
+        end
+        next_frontier = []
+        by_model.each do |model, entries|
+          targets = if model.respond_to?(:_rh_preload_targets) &&
+                       model.method(:_rh_preload_targets).owner == model.singleton_class
+            model._rh_preload_targets
+          end
+          if targets.nil?
+            entries.each do |entry|
+              model.preload_associations(entry[1], entry[2]) if model.respond_to?(:preload_associations)
+            end
+            next
+          end
+          bt_groups = if model.respond_to?(:_rh_preload_bt_groups) &&
+                         model.method(:_rh_preload_bt_groups).owner == model.singleton_class
+            model._rh_preload_bt_groups
+          end
+          assoc_owners = {}
+          assoc_seen = {}
+          assoc_nested_branches = {}
+          eager_calls = []
+          entries.each do |entry|
+            recs = entry[1]
+            next if recs.nil? || recs.empty?
+            collect_specs(recs, entry[2], assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+          end
+
+          # Apply eager filters before ordinary batches so filtered caches are
+          # retained and reused when collecting nested targets below.
+          eager_calls.each do |call|
+            model._eager_dispatch(call[2], call[0], call[1]) if model.respond_to?(:_eager_dispatch)
+          end
+
+          # Execute multi-association belongs_to groups sharing identical owners in one SQL query.
+          consumed = {}
+          if bt_groups && !bt_groups.empty?
+            grouped_by_idx = {}
+            assoc_owners.each_key do |sym|
+              gidx = bt_groups[sym]
+              (grouped_by_idx[gidx] ||= []) << sym unless gidx.nil?
+            end
+            grouped_by_idx.each do |gidx, syms|
+              next if syms.length < 2
+              # Partition by identical owner lists (preserving object identity) so we never
+              # preload an association onto records whose branch did not ask for it.
+              owner_buckets = []
+              syms.each do |sym|
+                owners = assoc_owners[sym]
+                bucket = owner_buckets.find { |b| same_owner_list?(b[0], owners) }
+                if bucket
+                  bucket[1] << sym
+                else
+                  owner_buckets << [owners, [sym]]
+                end
+              end
+              owner_buckets.each do |owners, group_syms|
+                next if group_syms.length < 2
+                group_method = :"_preload_batch_bt_group_#{gidx}"
+                next unless model.respond_to?(group_method)
+                model.public_send(group_method, owners, group_syms)
+                group_syms.each do |sym|
+                  consumed[sym] = true
+                  branches = assoc_nested_branches[sym]
+                  next if branches.nil? || branches.empty?
+                  enqueue_nested_branches(next_frontier, targets[sym], sym, owners, nil, branches)
+                end
+              end
+            end
+          end
+
+          assoc_owners.each do |sym, owners|
+            next if consumed[sym]
+            branches = assoc_nested_branches[sym]
+            batch_method = :"_preload_batch_#{sym}"
+            if targets.key?(sym) && model.respond_to?(batch_method)
+              loaded = model.public_send(batch_method, owners)
+              next if branches.nil? || branches.empty?
+              enqueue_nested_branches(next_frontier, targets[sym], sym, owners, loaded, branches)
+            elsif model.respond_to?(:_preload_dispatch)
+              if branches.nil? || branches.empty?
+                model._preload_dispatch(owners, sym, nil)
+              else
+                branches.each do |branch|
+                  model._preload_dispatch(branch[0], sym, branch[1])
+                end
+              end
+            end
+          end
+        end
+        frontier = next_frontier
+      end
+      nil
+    end
+
+    def self.enqueue_nested_branches(next_frontier, target_cls, sym, all_owners, batch_loaded, branches)
+      if branches.length == 1 && !batch_loaded.nil? && same_owner_list?(branches[0][0], all_owners)
+        return if batch_loaded.empty?
+        push_frontier_targets(next_frontier, target_cls, batch_loaded, branches[0][1])
+        return
+      end
+      branches.each do |branch|
+        branch_owners = branch[0]
+        branch_nested = branch[1]
+        next if branch_nested.nil? || branch_nested.empty?
+        branch_targets = if !batch_loaded.nil? && same_owner_list?(branch_owners, all_owners)
+          batch_loaded
+        else
+          collect_loaded_targets(branch_owners, sym)
+        end
+        next if branch_targets.empty?
+        push_frontier_targets(next_frontier, target_cls, branch_targets, branch_nested)
+      end
+    end
+    private_class_method :enqueue_nested_branches
+
+    def self.push_frontier_targets(next_frontier, target_cls, targets_list, nested_specs)
+      if target_cls
+        next_frontier << [target_cls, targets_list, nested_specs]
+      else
+        targets_list.group_by(&:class).each do |cls, grp|
+          next_frontier << [cls, grp, nested_specs] if cls.respond_to?(:preload_associations)
+        end
+      end
+    end
+    private_class_method :push_frontier_targets
+
+    def self.collect_specs(recs, specs, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+      specs.each do |spec|
+        if spec.is_a?(Hash)
+          spec.each do |name, nested|
+            sym = name.is_a?(Symbol) ? name : name.to_sym
+            if nested.is_a?(ActiveRecord::EagerFilter)
+              eager_calls << [sym, nested, recs]
+            else
+              add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
+            end
+          end
+        elsif spec.is_a?(Array)
+          collect_specs(recs, spec, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+        elsif !spec.nil?
+          sym = spec.is_a?(Symbol) ? spec : spec.to_sym
+          add_assoc_branch(sym, recs, nil, assoc_owners, assoc_seen, assoc_nested_branches)
+        end
+      end
+    end
+    private_class_method :collect_specs
+
+    def self.add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
+      owners = assoc_owners[sym]
+      if owners.nil?
+        seen = {}
+        owners = []
+        recs.each do |r|
+          oid = r.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            owners << r
+          end
+        end
+        assoc_owners[sym] = owners
+        assoc_seen[sym] = seen
+      else
+        seen = assoc_seen[sym]
+        recs.each do |r|
+          oid = r.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            owners << r
+          end
+        end
+      end
+      unless nested.nil?
+        branches = (assoc_nested_branches[sym] ||= [])
+        nested_list = nested.is_a?(Array) ? nested : [nested]
+        existing = branches.find { |b| same_owner_list?(b[0], recs) }
+        if existing
+          existing[1].concat(nested_list)
+        else
+          branches << [recs, nested_list.dup]
+        end
+      end
+    end
+    private_class_method :add_assoc_branch
+
+    def self.same_owner_list?(a, b)
+      return true if a.equal?(b)
+      return false unless a.length == b.length
+      i = 0
+      n = a.length
+      while i < n
+        return false unless a[i].equal?(b[i])
+        i += 1
+      end
+      true
+    end
+    private_class_method :same_owner_list?
+
+    def self.collect_loaded_targets(owners, sym)
+      cache_ivar = :"@#{sym}_cache"
+      loaded_m = :"#{sym}_loaded?"
+      seen = {}
+      out = []
+      owners.each do |r|
+        t = if r.instance_variable_defined?(cache_ivar)
+          r.instance_variable_get(cache_ivar)
+        elsif r.respond_to?(loaded_m) && r.public_send(loaded_m)
+          r.public_send(sym)
+        end
+        next if t.nil?
+        items = if t.is_a?(Array)
+          t
+        elsif defined?(ActiveRecord::Relation) && t.is_a?(ActiveRecord::Relation)
+          t.loaded? ? t.records : t.to_a
+        else
+          nil
+        end
+        if items
+          items.each do |item|
+            next if item.nil?
+            oid = item.object_id
+            unless seen.key?(oid)
+              seen[oid] = true
+              out << item
+            end
+          end
+        else
+          oid = t.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            out << t
+          end
+        end
+      end
+      out
+    end
+    private_class_method :collect_loaded_targets
+  end
 
   module Associations
     # CRuby reopen of `ActiveRecord::Associations::Preloader` adding support for
@@ -2380,34 +2691,9 @@ module ActiveRecord
     end
   end
 
-  # Expand `where(assoc: record)` hashes on CRuby when `assoc` is not itself a
-  # schema column, matching Rails' `PredicateBuilder` for polymorphic
-  # (`<assoc>_type` + `<assoc>_id`) and standard `<assoc>_id` associations.
-  module RelationRecordHashConditions
-    def hash_conditions(hash)
-      if hash.is_a?(Hash) && @model.respond_to?(:schema_columns)
-        cols = @model.schema_columns
-        needs_expand = hash.any? do |k, v|
-          !cols.include?(k.to_sym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
-        end
-        if needs_expand
-          merged = {}
-          hash.each do |k, v|
-            ksym = k.to_sym
-            if !cols.include?(ksym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
-              merged[:"#{k}_type"] = v.nil? ? nil : v.class.base_class.name if cols.include?(:"#{k}_type")
-              merged[:"#{k}_id"] = v.nil? ? nil : v._primary_key_value
-            else
-              merged[k] = v
-            end
-          end
-          return super(merged)
-        end
-      end
-      super
-    end
-  end
-  Relation.prepend(RelationRecordHashConditions)
+  # Note: association-name expansion for `where(assoc: record)` (both standard
+  # `<assoc>_id` and polymorphic `<assoc>_type` + `<assoc>_id`) is handled in a
+  # single pass by `Relation#resolve_belongs_to_conditions` above.
 
   # Cache records loaded through an unrefined root `has_many` association
   # `Relation` onto its persisted owner (`owner._preload_<assoc>(rows)`), and

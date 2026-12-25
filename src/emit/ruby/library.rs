@@ -16604,6 +16604,13 @@ fn emit_library_class_decl_inner(
         if super::record_reads::marks_as_written(lc, m) {
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
         }
+        if super::record_reads::marks_direct_hydration_baseline(m) {
+            writeln!(
+                s,
+                "{body_pad}_rh_record_direct_hydration_baseline if respond_to?(:_rh_record_direct_hydration_baseline)"
+            )
+            .unwrap();
+        }
     };
     let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {
         for (_, item) in items {
@@ -20366,6 +20373,8 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
         return;
     }
 
+    let custom_instantiate = super::record_reads::models_with_custom_instantiate(lcs, &app.library_classes);
+
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
 
@@ -20388,7 +20397,7 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
             );
         }
 
-        let src = preload_methods_source(lc, model, app);
+        let src = preload_methods_source(lc, model, app, &custom_instantiate);
         let methods = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
             panic!("apply_preload_lowering: generated source failed to parse: {e}\n{src}")
         });
@@ -21445,9 +21454,17 @@ fn order_literal(scope_body: &Expr) -> Option<&str> {
 /// through `runtime_src::parse_methods`). Templates stay boring on
 /// purpose: statement-level assigns and explicit nil-guards round-trip
 /// through every walker; no `||=`-on-index, no ternaries.
-fn preload_methods_source(lc: &LibraryClass, model: &crate::dialect::Model, app: &App) -> String {
+fn preload_methods_source(
+    lc: &LibraryClass,
+    model: &crate::dialect::Model,
+    app: &App,
+    custom_instantiate: &crate::det::HashSet<ClassId>,
+) -> String {
     let targets = preload_targets(lc, model, app);
     let mut src = String::new();
+    // Always read stored foreign keys via `r[:<fk>]` so runtime-defined or
+    // overridden reader methods cannot divert preload key collection or seating.
+    let fk_read = |fk: &str| -> String { format!("r[:{fk}]") };
 
     // Batch loaders + belongs_to cache setters.
     for (name, kind) in &targets {
@@ -21457,6 +21474,7 @@ fn preload_methods_source(lc: &LibraryClass, model: &crate::dialect::Model, app:
             // rest and answers both for the next level, in one Array typed
             // from `by_id.values` (Spinel can't add a separately built one).
             PreloadKind::BelongsTo { fk, target, table, key_list, default_scoped } => {
+                let read_fk = fk_read(fk);
                 let load = if *default_scoped {
                     // Not what a `scoping { … }` around it narrows to: Rails' preloader reads no current scope.
                     format!("ActiveRecord::Relation.new({target}).drop_inherited_scope!.where({{id: ids}}).to_a")
@@ -21472,7 +21490,7 @@ def self._preload_batch_{name}(records)
   ids = []
   records.each do |r|
     unless r.{name}_loaded?
-      v = r[:{fk}]
+      v = {read_fk}
       ids << v unless v.nil? || v == 0
     end
   end
@@ -21486,10 +21504,10 @@ def self._preload_batch_{name}(records)
   out = by_id.values
   records.each do |r|
     if r.{name}_loaded?
-      held = r.{name}
+      held = r._preload_{name}_target
       out << held unless held.nil?
     else
-      r._preload_{name}(by_id[r[:{fk}]])
+      r._preload_{name}(by_id[{read_fk}])
     end
   end
   out
@@ -21499,6 +21517,10 @@ def _preload_{name}(rec)
   @{name}_cache = rec
   @{name}_loaded = true
   nil
+end
+
+def _preload_{name}_target
+  @{name}_cache
 end
 "#
                 );
@@ -22075,34 +22097,30 @@ end
     }
     bt_groups.retain(|(_, _, _, _, members)| members.len() >= 2);
     for (idx, (target, table, key_list, default_scoped, members)) in bt_groups.iter().enumerate() {
-        let raw_table = app
-            .models
-            .iter()
-            .find(|m| m.name.0.as_str() == target)
-            .map_or_else(
-                || table.replace("\\\"", ""),
-                |m| m.table.0.as_str().to_string(),
-            );
-        let quoted_table = format!("\\\"{}\\\"", raw_table.replace('"', "\"\""));
         let mut collect_arms = String::new();
         let mut seat_arms = String::new();
         for (name, fk) in members {
+            let read_fk = fk_read(fk);
             let _ = write!(
                 collect_arms,
-                "      when :{name}\n        unless r.{name}_loaded?\n          v = r[:{fk}]\n          ids << v unless v.nil? || v == 0\n        end\n"
+                "      when :{name}\n        unless r.{name}_loaded?\n          v = {read_fk}\n          ids << v unless v.nil? || v == 0\n        end\n"
             );
             let _ = write!(
                 seat_arms,
-                "      when :{name}\n        r._preload_{name}(by_id[r[:{fk}]]) unless r.{name}_loaded?\n"
+                "      when :{name}\n        r._preload_{name}(by_id[{read_fk}]) unless r.{name}_loaded?\n"
             );
         }
         let load = if *default_scoped {
             format!(
                 "    ActiveRecord::Relation.new({target}).drop_inherited_scope!.where({{id: ids}}).to_a.each do |rec|\n      by_id[rec.id] = rec\n    end"
             )
+        } else if custom_instantiate.contains(&ClassId(Symbol::from(target.as_str()))) {
+            format!(
+                "    ActiveRecord.adapter.each_row(\"SELECT * FROM {table} WHERE {table}.id IN (\" + Db.{key_list}(ids) + \")\") do |row|\n      rec = {target}.instantiate(row)\n      by_id[rec.id] = rec\n    end"
+            )
         } else {
             format!(
-                "    adapter = ActiveRecord.adapter\n    adapter.each_row(\"SELECT {quoted_table}.* FROM {quoted_table} WHERE {quoted_table}.\\\"id\\\" IN (\" + Db.{key_list}(ids) + \")\") do |row|\n      rec = {target}.instantiate(row)\n      by_id[rec.id] = rec\n    end"
+                "    {target}._hydrate_all(\"SELECT \" + {target}._columns_sql + \" FROM {table} WHERE {table}.id IN (\" + Db.{key_list}(ids) + \")\").each do |rec|\n      by_id[rec.id] = rec\n    end"
             )
         };
         let _ = write!(
