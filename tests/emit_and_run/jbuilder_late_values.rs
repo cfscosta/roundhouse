@@ -76,6 +76,23 @@ json.k do
 end
 json.shifted n << 2
 "#, r#"{"k":{"n":1},"shifted":4}"#),
+    ("integer_beside_a_parameter", r#"n = 1
+n += 1
+json.k do
+  json.n n
+end
+json.rows([5]) do |n|
+  json.n n
+end
+json.shifted n << 2
+"#, r#"{"k":{"n":2},"rows":[{"n":5}],"shifted":8}"#),
+    ("shadowed_integer", r#"n = 1
+json.rows([[1]]) do |n|
+  json.n n
+  n << 2
+end
+json.n n
+"#, r#"{"rows":[{"n":[1,2]}],"n":1}"#),
     ("part_of_a_string", r#"s = +"ab"
 json.k do
   json.s s

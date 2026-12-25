@@ -332,6 +332,7 @@ fn integer_query_columns(source: &str) -> Vec<String> {
         .next()
         .unwrap()
         .trim()
+        .trim_end_matches(".freeze")
         .trim_start_matches('{')
         .trim_end_matches('}')
         .split(',')

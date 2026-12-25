@@ -24795,3 +24795,23 @@ fn a_declared_reader_in_a_superclass_is_trusted_on_spinel() {
 fn a_source_gems_shipped_sig_declares_its_reader_on_spinel() {
     memoized_reader::app(memoized_reader::SHIPPED_SIG).run_spinel(&memoized_reader::render_script(memoized_reader::SHIPPED_SIG)).assert_passes();
 }
+#[path = "support/params_named_multiparameter_app.rs"]
+mod params_named_multiparameter_app;
+#[path = "emit_and_run/params_named_multiparameter.rs"]
+mod params_named_multiparameter;
+#[path = "support/typed_store_dates_app.rs"]
+mod typed_store_dates_app;
+#[path = "emit_and_run/typed_store_dates.rs"]
+mod typed_store_dates;
+#[path = "support/tableless_named_for_table_app.rs"]
+mod tableless_named_for_table_app;
+#[path = "emit_and_run/tableless_named_for_table.rs"]
+mod tableless_named_for_table;
+#[path = "support/temporal_bounds_app.rs"]
+mod temporal_bounds_app;
+#[path = "emit_and_run/temporal_bounds.rs"]
+mod temporal_bounds;
+#[path = "support/base_helpers_app.rs"]
+mod base_helpers_app;
+#[path = "emit_and_run/base_helpers.rs"]
+mod base_helpers;

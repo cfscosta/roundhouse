@@ -1456,6 +1456,29 @@ fn capture_call_with(
     )
 }
 
+// Not `rewrite`, which leaves `tag.<el>` alone in a class with a `tag` of its own.
+pub(super) fn expand_builder_call(call: &Expr, diags: &mut Vec<Diagnostic>) -> Option<Expr> {
+    let mut built = call.clone();
+    let ExprNode::Send { recv: Some(recv), .. } = &mut *built.node else { return None };
+    *recv.node = ExprNode::Send { recv: None, method: Symbol::from("tag"), args: vec![], block: None, parenthesized: false };
+    let mut own = Vec::new();
+    rewrite_tag_send(&mut built, false, true, None, &mut own);
+    if matches!(&*built.node, ExprNode::Send { recv: Some(recv), .. } if is_tag_helper(recv)) {
+        return None;
+    }
+    diags.extend(own);
+    Some(built)
+}
+
+pub(super) fn escaped_html(content: Expr, span: crate::span::Span) -> Expr {
+    safe_helper_call(escaped_content(content), span)
+}
+
+pub(super) fn safe_helper_call(mut call: Expr, span: crate::span::Span) -> Expr {
+    qualify_view_helpers(&mut call);
+    html_safe(call, span)
+}
+
 /// Content is escaped, as Rails escapes it — unless the source already
 /// marked it safe, which is `tag.style(custom_styles.to_s.html_safe, …)`
 /// or nested tag expressions like `tag.label(tag.span("a") + tag.input(...))`
@@ -1512,7 +1535,7 @@ fn unwrap_html_safe_content(content: &Expr) -> Option<Expr> {
     }
 }
 
-fn to_s(e: Expr) -> Expr {
+pub(super) fn to_s(e: Expr) -> Expr {
     let span = e.span;
     Expr::new(
         span,

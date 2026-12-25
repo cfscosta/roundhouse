@@ -28,13 +28,24 @@ pub(super) fn plan(body: &Expr) -> HashMap<usize, Late> {
     let mut writes = false;
     any(body, &mut |e| writes |= !changed(e).is_empty());
     if writes {
-        any(body, &mut |e| {
-            if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
+        any(body, &mut |e| match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
                 for r in refs(value) {
                     plan.link(name, &r);
                 }
                 plan.kinds.entry(name.clone()).and_modify(|k| *k = (*k).min(kind(value))).or_insert(kind(value));
             }
+            ExprNode::OpAssign { target: LValue::Var { name, .. }, value, .. } => {
+                plan.kinds.entry(name.clone()).and_modify(|k| *k = (*k).min(kind(value))).or_insert(Kind::Other);
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        plan.kinds.insert(name.clone(), Kind::Other);
+                    }
+                }
+            }
+            _ => {}
         });
         plan.list(&flatten_cache_blocks(stmts_of(body)), true, &Around::default());
     }
@@ -61,6 +72,8 @@ fn kind(value: &Expr) -> Kind {
 struct Around<'a> {
     later: Vec<&'a Expr>,
     fresh: HashSet<Symbol>,
+    // Not in `Plan::kinds`, which holds one kind a name: a parameter hides an outer local of its name in its block alone.
+    params: HashSet<Symbol>,
 }
 
 #[derive(Default)]
@@ -87,7 +100,7 @@ impl Plan {
         }
     }
 
-    fn places(&self, value: &Expr, copied: bool) -> HashSet<Place> {
+    fn places(&self, value: &Expr, copied: bool, params: &HashSet<Symbol>) -> HashSet<Place> {
         let mut out = HashSet::default();
         for r in refs(value) {
             if !r.place.element && (r.held || !copied) {
@@ -100,7 +113,7 @@ impl Plan {
                 self.links.iter().filter(|(a, b)| out.contains(a) && !out.contains(b)).map(|(_, b)| b.clone()).collect();
             if more.is_empty() {
                 // Not an Integer's `<<`, a shift, nor a part of a String, which is a String of its own.
-                out.retain(|p| match self.kinds.get(&p.name) {
+                out.retain(|p| match self.kinds.get(&p.name).filter(|_| !params.contains(&p.name)) {
                     Some(Kind::Integer) => false,
                     Some(Kind::Text) => !p.element,
                     _ => true,
@@ -122,7 +135,7 @@ impl Plan {
                 _ => plain_array_value(stmt),
             };
             if let Some(value) = handed {
-                let places = self.places(value, merge);
+                let places = self.places(value, merge, &around.params);
                 let outside = places.iter().filter(|p| !around.fresh.contains(&p.name)).cloned().collect();
                 let late = if changes(&around.later, outside) {
                     Some(Late::Refused)
@@ -180,6 +193,7 @@ impl Plan {
     fn round<'a>(&mut self, body: &'a Expr, params: &[Symbol], mut around: Around<'a>) {
         around.later.push(body);
         around.fresh.extend(params.iter().cloned());
+        around.params.extend(params.iter().cloned());
         for stmt in stmts_of(body) {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*stmt.node {
                 around.fresh.insert(name.clone());

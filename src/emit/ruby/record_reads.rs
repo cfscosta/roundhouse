@@ -16,7 +16,7 @@ use crate::span::Span;
 use crate::ty::Ty;
 
 /// The class-level lists of column names a record's reads consult.
-const NAME_LISTS: [&str; 7] = [
+const NAME_LISTS: [&str; 11] = [
     "schema_columns",
     "schema_attribute_api_names",
     "schema_attribute_api_casting_names",
@@ -24,6 +24,16 @@ const NAME_LISTS: [&str; 7] = [
     "schema_time_columns",
     "schema_date_columns",
     "schema_decimal_columns",
+    "schema_coded_columns",
+    "schema_enum_columns",
+    "schema_uuid_query_columns",
+    "schema_json_coder_columns",
+];
+
+/// Class-level schema lookup Hashes whose bodies are pure symbol/literal Hash literals.
+const SCHEMA_HASH_METHODS: [&str; 2] = [
+    "schema_column_types",
+    "schema_integer_query_limits",
 ];
 
 /// `library`: the app's modules and other classes, which may override what a model answers.
@@ -57,6 +67,7 @@ pub(super) fn apply(
         let mut synthesize_snapshot: Option<MethodDef> = None;
         for method in &mut lc.methods {
             freeze_name_list(method);
+            freeze_schema_hash(method);
             compare_a_symbol_by_its_name(method);
             compare_a_symbol_by_its_name_in_decode_plucked(method);
             rewrite_loaded_predicate(method);
@@ -85,6 +96,7 @@ pub(super) fn apply(
             install_direct_hydration(lc, plan);
         }
         install_cruby_preload_tree(lc);
+        install_index_ivar_table(lc);
     }
 }
 
@@ -430,6 +442,112 @@ fn freeze_name_list(method: &mut MethodDef) {
     let freeze = Symbol::from("freeze");
     let frozen = ExprNode::Send { recv: Some(list.clone()), method: freeze, args: vec![], block: None, parenthesized: false };
     method.body = Expr { node: Box::new(frozen), ..list };
+}
+
+/// `{ id: :integer, ... }` -> `{ id: :integer, ... }.freeze`: a literal Hash of
+/// scalar/symbol schema metadata frozen where written is allocated once on CRuby
+/// instead of rebuilding on every `where`/`pluck`/`type_for_attribute` call.
+fn freeze_schema_hash(method: &mut MethodDef) {
+    if method.receiver != MethodReceiver::Class || !SCHEMA_HASH_METHODS.contains(&method.name.as_str()) {
+        return;
+    }
+    let ExprNode::Hash { entries, kwargs: false } = &*method.body.node else { return };
+    let is_const_lit = |e: &Expr| {
+        matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Int { .. } | Literal::Str { .. } | Literal::Bool { .. } | Literal::Nil })
+    };
+    if !entries.iter().all(|(k, v)| is_const_lit(k) && is_const_lit(v)) {
+        return;
+    }
+    let hash = method.body.clone();
+    let freeze = Symbol::from("freeze");
+    let frozen = ExprNode::Send { recv: Some(hash.clone()), method: freeze, args: vec![], block: None, parenthesized: false };
+    method.body = Expr { node: Box::new(frozen), ..hash };
+}
+
+fn extract_simple_ivar_index_arm(body: &Expr) -> Option<Symbol> {
+    let mut stmts = Vec::new();
+    flatten_seq(body, &mut stmts);
+    let mut slice = stmts.as_slice();
+    if let Some((first, rest)) = slice.split_first()
+        && let ExprNode::If { cond, then_branch, else_branch } = &*first.node
+        && matches!(&*cond.node, ExprNode::Ivar { name } if name.as_str() == "__unloaded_columns")
+        && matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+        && matches!(
+            &*then_branch.node,
+            ExprNode::Send { recv: None, method, args, block: None, .. }
+                if method.as_str() == "_missing_attribute" && args.len() == 1
+        )
+    {
+        slice = rest;
+    }
+    let [only] = slice else { return None };
+    if let ExprNode::Ivar { name } = &*only.node {
+        return Some(name.clone());
+    }
+    None
+}
+
+/// Replace linear >8-arm `case name.to_s` lookups in synthetic `Model#[]` with an
+/// O(1) memoized Hash lookup (`_rh_index_ivars`) for pure-ivar arms when no
+/// columns are unloaded (`@__unloaded_columns.nil?`), falling through to the
+/// original `case` for computed/temporal/encrypted arms and unloaded-column guards.
+fn install_index_ivar_table(lc: &mut LibraryClass) {
+    if lc.is_module
+        || lc.methods.iter().any(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "_rh_index_ivars")
+    {
+        return;
+    }
+    let Some(idx_method) = lc.methods.iter_mut().find(|m| {
+        m.receiver == MethodReceiver::Instance && m.name.as_str() == "[]" && m.name_span.is_synthetic()
+    }) else {
+        return;
+    };
+    let [param] = idx_method.params.as_slice() else { return };
+    let param_name = param.name.as_str().to_string();
+    let case_expr = match &*idx_method.body.node {
+        ExprNode::Case { .. } => &idx_method.body,
+        ExprNode::Seq { exprs } if exprs.len() == 2 && matches!(&*exprs[1].node, ExprNode::Case { .. }) => &exprs[1],
+        _ => return,
+    };
+    let ExprNode::Case { arms, .. } = &*case_expr.node else { return };
+    let mut entries: Vec<(String, Symbol)> = Vec::new();
+    for arm in arms {
+        let key_str = match &arm.pattern {
+            crate::expr::Pattern::Lit { value: Literal::Str { value } } => value.clone(),
+            _ => continue,
+        };
+        if let Some(ivar) = extract_simple_ivar_index_arm(&arm.body) {
+            entries.push((key_str, ivar));
+        }
+    }
+    if entries.len() < 8 {
+        return;
+    }
+
+    let lookup_src = format!(
+        "def _k({param_name})\n  {param_name} = {param_name}.name if {param_name}.is_a?(::Symbol)\n  __rh_idx_k = {param_name}.to_s\n  if @__unloaded_columns.nil?\n    __rh_idx_iv = self.class._rh_index_ivars[__rh_idx_k]\n    return instance_variable_get(__rh_idx_iv) unless __rh_idx_iv.nil?\n  end\nend\n"
+    );
+    let mut parsed = crate::runtime_src::parse_methods(&lookup_src)
+        .expect("record_reads: [] ivar fast-path parses");
+    let fast_body = parsed.remove(0).body;
+    let orig_case = case_expr.clone();
+    idx_method.body = Expr::new(orig_case.span, ExprNode::Seq { exprs: vec![fast_body, orig_case] });
+
+    let mut table_src = String::from("def self._rh_index_ivars\n  @_rh_index_ivars ||= {\n");
+    for (col_str, ivar) in entries {
+        let quoted_col = super::expr::ruby_quoted(&col_str);
+        let quoted_iv = super::expr::ruby_quoted(&format!("@{}", ivar.as_str()));
+        table_src.push_str(&format!("    {quoted_col} => :{quoted_iv},\n"));
+    }
+    table_src.push_str("  }.freeze\nend\n");
+    let mut cls_methods = crate::runtime_src::parse_methods(&table_src)
+        .expect("record_reads: _rh_index_ivars parses");
+    for m in &mut cls_methods {
+        m.receiver = MethodReceiver::Class;
+        m.name_span = Span::synthetic();
+        m.enclosing_class = Some(lc.name.0.clone());
+    }
+    lc.methods.extend(cls_methods);
 }
 
 /// `name = name.name if name.is_a?(::Symbol)` before the `case name.to_s` of a model's `[]`: `Symbol#name` is the

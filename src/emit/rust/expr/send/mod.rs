@@ -12,7 +12,7 @@ mod dispatch;
 mod index;
 mod ops;
 
-pub(crate) use coerce::coerce_arg_for_param_ty;
+pub(crate) use coerce::{coerce_arg_for_param_ty, value_container_literal};
 pub(super) use coerce::{cast_via_value_for_union, coerce_arg_for_field_ty, time_into_value};
 
 use coerce::coerce_arg_for_class_method;
@@ -430,21 +430,14 @@ pub(super) fn emit_send(
         // registry), so call sites unknown to the registry retain the
         // existing positional fallback.
         let rich_params = super::global_class_method_params(class, method);
-        let owned_args_storage: Vec<Expr>;
-        let effective_args: &[Expr] = if let Some(rp) = rich_params.as_ref() {
-            if let Some(unpacked) = unpack_trailing_kwargs(args, rp) {
-                owned_args_storage = unpacked;
-                &owned_args_storage
-            } else {
-                args
-            }
-        } else {
-            args
-        };
+        let effective_args: Vec<Option<Expr>> = rich_params
+            .as_ref()
+            .and_then(|rp| unpack_trailing_kwargs(args, rp))
+            .unwrap_or_else(|| args.iter().cloned().map(Some).collect());
         if let Some(param_tys) = param_tys {
             let mut out: Vec<String> = Vec::with_capacity(param_tys.len().max(effective_args.len()));
             for (i, _) in param_tys.iter().enumerate() {
-                match (effective_args.get(i), param_tys.get(i)) {
+                match (effective_args.get(i).and_then(Option::as_ref), param_tys.get(i)) {
                     // Caller-supplied arg: apply per-param coercion.
                     (Some(a), Some(pt)) => out.push(coerce_arg_for_param_ty(a, pt)),
                     // Missing trailing arg: prefer the source-level
@@ -472,7 +465,7 @@ pub(super) fn emit_send(
             }
             // If caller passed MORE args than callee declares (rare —
             // splat / overload patterns), append the extras un-coerced.
-            for a in effective_args.iter().skip(param_tys.len()) {
+            for a in effective_args.iter().skip(param_tys.len()).flatten() {
                 out.push(emit_expr(a));
             }
             out
@@ -703,12 +696,12 @@ fn try_view_helpers_dom_id(
 ///
 /// For each remaining param, look up the matching entry by name in
 /// the Hash; if found, push that value; if missing (kwargs Hash
-/// silently omits optional kwargs), emit nothing for that slot and
-/// let the existing trailing-default loop synthesize the default.
+/// silently omits optional kwargs), leave the slot `None` and let the
+/// caller's loop fill in the default.
 fn unpack_trailing_kwargs(
     args: &[Expr],
     params: &[crate::ty::Param],
-) -> Option<Vec<Expr>> {
+) -> Option<Vec<Option<Expr>>> {
     use crate::expr::{ExprNode, Literal};
     use crate::ty::ParamKind;
     let last = args.last()?;
@@ -740,21 +733,12 @@ fn unpack_trailing_kwargs(
         };
         by_name.insert(name, v);
     }
-    let mut out: Vec<Expr> = args[..positional_count].to_vec();
+    let mut out: Vec<Option<Expr>> = args[..positional_count].iter().cloned().map(Some).collect();
     for p in params.iter().skip(positional_count) {
         match p.kind {
             ParamKind::Keyword { .. } => {
-                if let Some(v) = by_name.get(p.name.as_str()) {
-                    out.push((*v).clone());
-                } else {
-                    // Missing kwarg: stop pushing so the caller's
-                    // trailing-default-synth loop fills in. Required
-                    // kwargs (`required: true`) would surface as a
-                    // missing-arg compile error in Rust, which is the
-                    // right outcome — the Ruby source is missing the
-                    // required keyword.
-                    break;
-                }
+                // Not a stop at the first missing one: the keywords after it were passed too.
+                out.push(by_name.get(p.name.as_str()).map(|v| (*v).clone()));
             }
             ParamKind::Required | ParamKind::Optional => {
                 // Positional param past the supplied count and before
