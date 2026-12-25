@@ -694,7 +694,6 @@ module ActiveRecord
       when :order
         @orders = NO_LIST
         @shared_orders = true
-        @reordering = false
         unload_records
       when :limit, :offset
         unscope_part!(part)
@@ -724,8 +723,12 @@ module ActiveRecord
         @from = nil
         @from_name = nil
         unload_records
-      when :lock, :readonly
-        unscope_part!(part)
+      when :lock
+        @lock_clause = ""
+        unload_records
+      when :readonly
+        @readonly = false
+        unload_records
       else
         raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{part}'"
       end

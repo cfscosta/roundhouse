@@ -385,7 +385,7 @@ class String
     enc = encoding
     if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
       b = getbyte(0)
-      return false if b >= 33 && b <= 126
+      return false if b >= 33 && b <= 126 && valid_encoding?
     end
     match?(/\A[[:space:]]*\z/)
   rescue Encoding::CompatibilityError

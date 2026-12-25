@@ -234,7 +234,7 @@ module ActiveSupport
       enc = value.encoding
       if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
         b = value.getbyte(0)
-        return false if b >= 33 && b <= 126
+        return false if b >= 33 && b <= 126 && value.valid_encoding?
       end
       begin
         /\A[[:space:]]*\z/.match?(value)

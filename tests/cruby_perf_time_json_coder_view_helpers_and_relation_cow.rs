@@ -134,7 +134,7 @@ req.format = :html
 f3 = req.format
 raise "expected format= to invalidate memoized @format_mime" unless f3.html? && f3.equal?(m_html)
 
-# 5. First-byte String#blank? and ActiveSupport.blank?
+# 5. First-byte String#blank? and ActiveSupport.blank? (including invalid encoding rejection)
 ["a", "0", "!", "~", "hello", "  x", "\u00a0x"].each do |s|
   raise "expected #{s.inspect} not blank" if s.blank? || ActiveSupport.blank?(s)
 end
@@ -142,6 +142,21 @@ end
   raise "expected #{s.inspect} blank" unless s.blank? && ActiveSupport.blank?(s)
 end
 raise "expected UTF-16LE non-blank false" if "abc".encode("UTF-16LE").blank? || ActiveSupport.blank?("abc".encode("UTF-16LE"))
+bad_utf8 = "a\xFF".b.force_encoding("UTF-8")
+raised_str_blank = false
+begin
+  bad_utf8.blank?
+rescue ArgumentError
+  raised_str_blank = true
+end
+raise "expected ArgumentError for invalid UTF-8 String#blank?" unless raised_str_blank
+raised_as_blank = false
+begin
+  ActiveSupport.blank?(bad_utf8)
+rescue ArgumentError
+  raised_as_blank = true
+end
+raise "expected ArgumentError for invalid UTF-8 ActiveSupport.blank?" unless raised_as_blank
 
 # 6. Relation CoW @scope_attributes and targeted unscope without own_lists
 Task.create!(title: "A", status: "open", priority: 1)
@@ -154,6 +169,29 @@ unscoped_order = base.unscope(:order)
 assert_eq(1, unscoped_order.to_a.length)
 assert_eq(1, base.instance_variable_get(:@orders).length, "unscope(:order) must not mutate parent orders")
 assert_eq(0, unscoped_order.instance_variable_get(:@orders).length)
+
+# unscope(:order) preserves @reordering flag for subsequent merge
+reordered_scope = Task.reorder(:priority).unscope(:order).order(:title)
+assert_eq(true, reordered_scope.instance_variable_get(:@reordering))
+merged_sql = Task.order(:id).merge(reordered_scope).to_sql
+raise "expected merge to replace ordering with title, got: #{merged_sql}" unless merged_sql.include?("ORDER BY") && !merged_sql.include?("\"id\"")
+
+# unscope(:lock) and unscope(:readonly) clear state without raising
+locked_ro = Task.lock.readonly
+assert_eq("", locked_ro.unscope(:lock).instance_variable_get(:@lock_clause))
+assert_eq(false, locked_ro.unscope(:readonly).instance_variable_get(:@readonly))
+
+# time_json zone-name precedence when zone == "UTC" with non-zero offset
+prev_tz = ENV["TZ"]
+ENV["TZ"] = "UTC-3"
+begin
+  t_utc_name = Time.local(2026, 1, 15, 12, 34, 56, 123456)
+  if t_utc_name.zone == "UTC"
+    assert_eq("2026-01-15T12:34:56.123Z", ActiveSupport::JSON.time_json(t_utc_name))
+  end
+ensure
+  prev_tz.nil? ? ENV.delete("TZ") : (ENV["TZ"] = prev_tz)
+end
 
 unscoped_group = base.unscope(:group)
 assert_eq(1, base.instance_variable_get(:@groups).length, "unscope(:group) must not mutate parent groups")

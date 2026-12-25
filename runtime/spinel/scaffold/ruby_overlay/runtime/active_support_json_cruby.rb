@@ -39,8 +39,12 @@ module ActiveSupport
       # digits, `Z` for UTC or zero-offset under a UTC app zone, `±HH:MM`
       # otherwise).
       def time_json(t)
-        return t.xmlschema(3) if t.utc? || t.utc_offset != 0
-        (t.zone == "UTC" || utc_zone?) ? t.getutc.xmlschema(3) : t.xmlschema(3)
+        return t.xmlschema(3) if t.utc?
+        if t.zone == "UTC"
+          return t.utc_offset == 0 ? t.getutc.xmlschema(3) : "#{t.strftime("%Y-%m-%dT%H:%M:%S.%3N")}Z"
+        end
+        return t.xmlschema(3) if t.utc_offset != 0
+        utc_zone? ? t.getutc.xmlschema(3) : t.xmlschema(3)
       end
 
       # The generated document is fresh and unfrozen, as `gsub`'s copy of it
