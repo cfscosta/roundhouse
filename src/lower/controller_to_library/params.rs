@@ -169,6 +169,10 @@ pub struct ParamsSpec {
 }
 
 impl ParamsSpec {
+    pub(super) fn names_multiparameter(&self) -> bool {
+        self.fields.iter().any(|f| multiparameter_base(f).is_some())
+    }
+
     /// `fields` without the carried nested keys: the String-valued ones.
     pub fn scalar_fields(&self) -> Vec<Symbol> {
         self.fields.iter().filter(|f| !self.nested_fields.contains_key(*f)).cloned().collect()
@@ -870,7 +874,7 @@ fn rewrite_params_writes_with(
         );
         Some(Expr::new(expr.span, ExprNode::Seq { exprs: vec![
             setter(format!("{}=", provided_field(&field).as_str()), provided),
-            setter(format!("{}=", field.as_str()), value),
+            setter(format!("{}=", slot_name(&field).as_str()), value),
         ] }))
     })
 }
@@ -2054,8 +2058,8 @@ fn build_params_object(
         } else {
             field_reads(spec, field, ivar_params(), span)
         };
-        stmts.push(setter(format!("{}_provided=", field.as_str()), provided));
-        stmts.push(setter(format!("{}=", field.as_str()), read));
+        stmts.push(setter(format!("{}=", provided_field(field).as_str()), provided));
+        stmts.push(setter(format!("{}=", slot_name(field).as_str()), read));
     }
     if !from_literal {
         stmts.extend(multiparameter_stmts(spec, var, ivar_params, span));
@@ -2584,7 +2588,27 @@ fn is_bare_params(e: &Expr) -> bool {
 /// every other strict target would need too. A `Bool` beside a `String`
 /// needs nothing from any emitter.
 pub fn provided_field(field: &Symbol) -> Symbol {
-    Symbol::from(format!("{}_provided", field.as_str()))
+    Symbol::from(format!("{}_provided", slot_name(field).as_str()))
+}
+
+pub(crate) fn multiparameter_base(field: &Symbol) -> Option<Symbol> {
+    let (base, position) = field.as_str().strip_suffix(')')?.rsplit_once('(')?;
+    let digits = position.strip_suffix(['i', 'f']).unwrap_or(position);
+    (!base.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| Symbol::from(base))
+}
+
+// Not the key as written: `:"born(1i)"` names no member.
+pub fn slot_name(field: &Symbol) -> Symbol {
+    let name = field.as_str();
+    let plain = |c: char| c == '_' || c.is_alphanumeric();
+    if name.chars().all(plain) && !name.starts_with(|c: char| c.is_ascii_digit()) {
+        return field.clone();
+    }
+    let mut out = String::from("rh_key_");
+    for c in name.chars() {
+        if plain(c) { out.push(c) } else { out.push_str(&format!("_x{:x}_", c as u32)) }
+    }
+    Symbol::from(out)
 }
 
 /// `<Resource>Params` ClassId. e.g. `:article` → `ArticleParams`.
@@ -2812,7 +2836,7 @@ fn synth_params_initialize(spec: &ParamsSpec) -> MethodDef {
         stmts.push(Expr {
             span: Span::synthetic(),
             node: Box::new(ExprNode::Assign {
-                target: LValue::Ivar { name: field.clone() },
+                target: LValue::Ivar { name: slot_name(field) },
                 value: rhs,
             }),
             ty: Some(Ty::Nil),
@@ -2858,7 +2882,7 @@ fn synth_attr_reader(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
     let field_ty = ty;
     let body = Expr {
         span: Span::synthetic(),
-        node: Box::new(ExprNode::Ivar { name: field.clone() }),
+        node: Box::new(ExprNode::Ivar { name: slot_name(field) }),
         ty: Some(field_ty.clone()),
         effects: EffectSet::default(),
         leading_blank_line: false,
@@ -2870,7 +2894,7 @@ fn synth_attr_reader(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: crate::span::Span::synthetic(),
-        name: field.clone(),
+        name: slot_name(field),
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
         body,
@@ -2896,7 +2920,7 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
         id: VarId(1), name: result.clone(),
     }), owner_ty.clone());
     let setter = |field: &Symbol, value: Expr| Expr::new(span, ExprNode::Send {
-        recv: Some(result_read()), method: Symbol::from(format!("{field}=")),
+        recv: Some(result_read()), method: Symbol::from(format!("{}=", slot_name(field))),
         args: vec![value], block: None, parenthesized: false,
     });
     let keys = Symbol::from("keys");
@@ -2916,7 +2940,7 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
     for field in &spec.fields {
         let provided = provided_field(field);
         stmts.push(setter(field, with_ty(
-            Expr::new(span, ExprNode::Ivar { name: field.clone() }), field_ty(spec, field),
+            Expr::new(span, ExprNode::Ivar { name: slot_name(field) }), field_ty(spec, field),
         )));
         stmts.push(setter(&provided, with_ty(
             Expr::new(span, ExprNode::Ivar { name: provided.clone() }), Ty::Bool,
@@ -3127,7 +3151,7 @@ fn synth_field_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: Ty)
     };
     let assign_ivar = expr(
         ExprNode::Assign {
-            target: LValue::Ivar { name: field.clone() },
+            target: LValue::Ivar { name: slot_name(field) },
             value: val_read(),
         },
         Some(field_ty.clone()),
@@ -3159,7 +3183,7 @@ fn synth_field_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: Ty)
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: span,
-        name: Symbol::from(format!("{}=", field.as_str())),
+        name: Symbol::from(format!("{}=", slot_name(field).as_str())),
         receiver: MethodReceiver::Instance,
         params: vec![Param::positional(value.clone())],
         body,
@@ -3207,7 +3231,7 @@ fn synth_provided_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: 
             method: Symbol::from("[]="),
             args: vec![
                 key_lit(),
-                expr(ExprNode::Ivar { name: field.clone() }, Some(ty)),
+                expr(ExprNode::Ivar { name: slot_name(field) }, Some(ty)),
             ],
             block: None,
             parenthesized: false,
@@ -3267,7 +3291,7 @@ fn synth_attr_writer(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
     let body = Expr {
         span: Span::synthetic(),
         node: Box::new(ExprNode::Assign {
-            target: LValue::Ivar { name: field.clone() },
+            target: LValue::Ivar { name: slot_name(field) },
             value: rhs,
         }),
         ty: Some(field_ty.clone()),
@@ -3281,7 +3305,7 @@ fn synth_attr_writer(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: crate::span::Span::synthetic(),
-        name: Symbol::from(format!("{}=", field.as_str())),
+        name: Symbol::from(format!("{}=", slot_name(field).as_str())),
         receiver: MethodReceiver::Instance,
         params: vec![Param::positional(value.clone())],
         body,
@@ -3419,7 +3443,7 @@ fn synth_from_raw(spec: &ParamsSpec) -> MethodDef {
         let (provided, read) =
             field_reads(spec, field, var(&sub, hash_ty.clone()), Span::synthetic());
         stmts.push(setter(Symbol::from(format!("{}=", provided_field(field).as_str())), provided));
-        stmts.push(setter(Symbol::from(format!("{}=", field.as_str())), read));
+        stmts.push(setter(Symbol::from(format!("{}=", slot_name(field).as_str())), read));
     }
     if !spec.value_map() {
         stmts.extend(multiparameter_stmts(
@@ -3492,7 +3516,7 @@ fn synth_from_raw(spec: &ParamsSpec) -> MethodDef {
                 }), params_hash_ty());
                 let field_val = with_ty(Expr::new(Span::synthetic(), ExprNode::Send {
                     recv: Some(var(&instance, owner_ty.clone())),
-                    method: field.clone(),
+                    method: slot_name(field),
                     args: vec![], block: None, parenthesized: false,
                 }), field_ty(spec, field));
                 let write = Expr::new(Span::synthetic(), ExprNode::Send {
@@ -3599,7 +3623,7 @@ pub(super) fn synth_to_attrs(owner: &ClassId, fields: &[Symbol], nested: &BTreeM
             Ty::Sym,
         );
         let value = with_ty(
-            Expr::new(Span::synthetic(), ExprNode::Ivar { name: field.clone() }),
+            Expr::new(Span::synthetic(), ExprNode::Ivar { name: slot_name(field) }),
             if nested.contains_key(field) { Ty::Untyped } else { Ty::Str },
         );
         let write = Expr::new(
@@ -3793,7 +3817,7 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
             } else {
                 Pattern::Lit { value: Literal::Sym { value: field.clone() } }
             };
-            let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
+            let ivar = expr(ExprNode::Ivar { name: slot_name(field) }, Some(field_ty(spec, field)));
             let body = if spec.preserve_nil_index {
                 expr(
                     ExprNode::If {
@@ -3939,7 +3963,7 @@ fn synth_params_delete(spec: &ParamsSpec) -> MethodDef {
                         expr(
                             ExprNode::Assign {
                                 target: LValue::Var { id: VarId(2), name: val_var.clone() },
-                                value: expr(ExprNode::Ivar { name: field.clone() }, Some(f_ty.clone())),
+                                value: expr(ExprNode::Ivar { name: slot_name(field) }, Some(f_ty.clone())),
                             },
                             Some(f_ty.clone()),
                         ),
@@ -3952,7 +3976,7 @@ fn synth_params_delete(spec: &ParamsSpec) -> MethodDef {
                         ),
                         expr(
                             ExprNode::Assign {
-                                target: LValue::Ivar { name: field.clone() },
+                                target: LValue::Ivar { name: slot_name(field) },
                                 value: reset_rhs,
                             },
                             Some(Ty::Nil),
@@ -4085,7 +4109,7 @@ fn synth_index_write(spec: &ParamsSpec) -> MethodDef {
     for field in &spec.fields {
         let assign_val = expr(
             ExprNode::Assign {
-                target: LValue::Ivar { name: field.clone() },
+                target: LValue::Ivar { name: slot_name(field) },
                 value: expr(
                     ExprNode::Var { id: VarId(0), name: value.clone() },
                     Some(Ty::Untyped),
@@ -4357,7 +4381,7 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
             ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
             Some(Ty::Str),
         );
-        let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
+        let ivar = expr(ExprNode::Ivar { name: slot_name(field) }, Some(field_ty(spec, field)));
         // A String hash cannot hold a file: the uploaded NAME stands
         // in, which is what Rails' own `to_s` on one gives.
         let value = if spec.file_fields.contains(field) {
@@ -4439,7 +4463,7 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
         id: VarId(1), name: result.clone(),
     }), owner_ty.clone());
     let setter = |field: &Symbol, value: Expr| Expr::new(span, ExprNode::Send {
-        recv: Some(result_read()), method: Symbol::from(format!("{field}=")),
+        recv: Some(result_read()), method: Symbol::from(format!("{}=", slot_name(field))),
         args: vec![value], block: None, parenthesized: false,
     });
     let keys = Symbol::from("keys");
@@ -4478,7 +4502,7 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
     for field in &spec.fields {
         let provided = provided_field(field);
         stmts.push(setter(field, with_ty(
-            Expr::new(span, ExprNode::Ivar { name: field.clone() }), field_ty(spec, field),
+            Expr::new(span, ExprNode::Ivar { name: slot_name(field) }), field_ty(spec, field),
         )));
         let includes = |value| Expr::new(
             Span::synthetic(),
@@ -4740,7 +4764,7 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
             field_reads(spec, field, values(), spec.span)
         };
         reads.push((provided_field(field), provided, Ty::Bool));
-        reads.push((field.clone(), value, field_ty(spec, field)));
+        reads.push((slot_name(field), value, field_ty(spec, field)));
     }
     let names = with_ty(Expr::new(spec.span, ExprNode::Array {
         elements: spec.scalar_fields().iter().map(|field| with_ty(
@@ -4859,7 +4883,7 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
                 // sent is gone before the defaults go in.
                 let compact = matches!(&*args[0].node, ExprNode::Send { method, args, block: None, .. }
                     if method.as_str() == "compact" && args.is_empty());
-                return Some(build_value_map_defaults(&spec.class_id, entries, &permitted, compact, e.span, arg));
+                return Some(build_value_map_defaults(spec, entries, &permitted, compact, e.span, arg));
             }
             Some(build_from_raw_defaults(&spec.class_id, entries, &permitted, e.span, arg, &|k| typed_write(spec, k)))
         };
@@ -4890,10 +4914,11 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
 /// Rails' `defaults.merge(permitted)`: the defaults first, in order, and
 /// a key the request sent wins, unless the chain does not permit it (the
 /// second argument), which always takes its default and drops the
-/// request's multiparameter keys for it (`k(1i)`). `compact` (the chain
-/// ends in `.compact`) drops the request's nils first.
+/// request's multiparameter keys for it (`k(1i)`), but for those the
+/// chain permits by name (a fourth argument, when it names any).
+/// `compact` (the chain ends in `.compact`) drops the request's nils first.
 fn build_value_map_defaults(
-    class_id: &ClassId,
+    spec: &ParamsSpec,
     entries: &[(Expr, Expr)],
     permitted: &[Symbol],
     compact: bool,
@@ -4910,14 +4935,22 @@ fn build_value_map_defaults(
         }
         defaults.push((str_lit(name.as_str()), v.clone()));
     }
+    let mut args = vec![
+        Expr::new(span, ExprNode::Hash { entries: defaults, kwargs: false }),
+        Expr::new(span, ExprNode::Array { elements: forced, style: Default::default() }),
+        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: compact } }),
+    ];
+    if spec.names_multiparameter() {
+        let named = permitted.iter().filter(|f| multiparameter_base(f).is_some()).map(|f| str_lit(f.as_str())).collect();
+        args.push(with_ty(
+            Expr::new(span, ExprNode::Array { elements: named, style: Default::default() }),
+            Ty::Array { elem: Ty::Str.into() },
+        ));
+    }
     Expr::new(span, ExprNode::Send {
-        recv: Some(build_from_raw_call(class_id, span, arg)),
+        recv: Some(build_from_raw_call(&spec.class_id, span, arg)),
         method: Symbol::from("__rh_reverse_merge"),
-        args: vec![
-            Expr::new(span, ExprNode::Hash { entries: defaults, kwargs: false }),
-            Expr::new(span, ExprNode::Array { elements: forced, style: Default::default() }),
-            Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: compact } }),
-        ],
+        args,
         block: None,
         parenthesized: true,
     })
@@ -5019,7 +5052,7 @@ fn build_from_raw_merge(class_id: &ClassId, entries: &[(Expr, Expr)], span: Span
         stmts.push(Expr::new(
             span,
             ExprNode::Assign {
-                target: LValue::Attr { recv: p(()), name: name.clone() },
+                target: LValue::Attr { recv: p(()), name: slot_name(name) },
                 value: if typed(name) { v.clone() } else { param_string_literal(v).unwrap_or_else(|| v.clone()) },
             },
         ));
@@ -5442,7 +5475,7 @@ fn try_rewrite_typed_bracket(
         span: e.span,
         node: Box::new(ExprNode::Send {
             recv: Some(recv.clone()),
-            method: Symbol::from(key),
+            method: slot_name(&Symbol::from(key)),
             args: Vec::new(),
             block: None,
             parenthesized: false,
