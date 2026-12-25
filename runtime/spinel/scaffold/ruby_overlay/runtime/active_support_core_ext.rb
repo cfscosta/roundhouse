@@ -2087,8 +2087,10 @@ if defined?(ActiveSupport::Notifications)
           @instantiation_listening == true
         end
       end
-      singleton_class.prepend(InstantiationListeningCache)
-      @instantiation_listening = listening?("instantiation.active_record")
+      if respond_to?(:listening?) && respond_to?(:refresh_listening)
+        singleton_class.prepend(InstantiationListeningCache) unless singleton_class.ancestors.include?(InstantiationListeningCache)
+        @instantiation_listening = listening?("instantiation.active_record")
+      end
 
       SqlBind = Struct.new(:name, :value) unless const_defined?(:SqlBind, false)
 

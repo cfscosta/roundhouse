@@ -143,6 +143,10 @@ class PerfQueryCachePluckSanitizeTest < ActiveSupport::TestCase
             assert_equal 401, Entry.where(owner_id: owner.id).pluck(:id).length
           end
 
+          # Wide lowercase SELECT with invalid UTF-8 bytes does not raise ArgumentError
+          bad_utf8_sql = ("select " + ("col_x, " * 320) + "id FROM \"entries\" WHERE title = '\xFF'").force_encoding(Encoding::UTF_8)
+          assert_equal true, Db.stmt_cacheable_sql?(bad_utf8_sql)
+
           # Bounded entry eviction (QC_MAX_ENTRIES) keeps qcache bounded
           (Db::QC_MAX_ENTRIES + 10).times do |k|
             ActiveRecord::Base.connection.select_rows("SELECT #{k} AS v")

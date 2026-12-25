@@ -114,7 +114,7 @@ module Db
     sz = sql.bytesize
     return true if sz <= STMT_CACHE_MAX_SQL_BYTES
     return false if sz > STMT_CACHE_MAX_TOTAL_SQL_BYTES
-    return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(sql)
+    return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(sql.b)
     from_idx = sql.byteindex(" FROM ")
     return false if from_idx.nil?
     (sz - from_idx) <= STMT_CACHE_MAX_SQL_BYTES
