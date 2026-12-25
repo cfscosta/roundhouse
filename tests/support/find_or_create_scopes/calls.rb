@@ -54,3 +54,4 @@ LINES << "the list read on: #{Thing.ids_of(held).size} #{Thing.names_of(held).jo
 fresh = Owner.with_things(kept.id)
 Thing.under_list(fresh, "h4")
 LINES << "a list not read yet: #{fresh.things.map { |t| t.name }.join(",")}"
+LINES << "a batch: #{Thing.batch_sizes(kept).join(",")}"

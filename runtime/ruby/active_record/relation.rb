@@ -2308,7 +2308,6 @@ module ActiveRecord
     # answering the bare Array.
     def preloaded(records, loaded)
       @records = records if loaded
-      @list_target = records if loaded
       self
     end
 
@@ -2375,6 +2374,8 @@ module ActiveRecord
       @inverse_owner = owner
       @inverse_name = name
       @list_seeds = @scope_attributes
+      # Not in `preloaded`: the rows a batch is handed are no list of an owner's.
+      @list_target = @records
       self
     end
 

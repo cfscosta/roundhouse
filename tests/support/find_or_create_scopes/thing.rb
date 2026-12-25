@@ -43,4 +43,14 @@ class Thing < ApplicationRecord
 
   def self.ids_of(o) = o.things.ids
   def self.names_of(o) = o.things.order(:id).map { |t| t.name }
+
+  def self.batch_sizes(o)
+    sizes = []
+    Thing.where(owner_id: o.id).in_batches(of: 100, load: true) do |batch|
+      sizes << batch.to_a.size
+      batch.find_or_create_by!(name: "batched", owner_id: o.id)
+      sizes << batch.to_a.size
+    end
+    sizes
+  end
 end
