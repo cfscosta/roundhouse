@@ -6,6 +6,49 @@
 use roundhouse::emit::typescript::{emit_library_class, emit_method, emit_module};
 use roundhouse::runtime_src::{parse_library_with_rbs, parse_methods_with_rbs};
 
+#[test]
+fn runtime_readers_and_methods_use_the_receivers_own_call_syntax() {
+    let ruby = br#"class Entry
+  attr_reader :label
+  def value = "one"
+  class << self
+    attr_reader :value
+  end
+  def self.label = "shared"
+  def self.current = self.value
+  def self.caption = self.label
+  def current = self.value
+  def caption = self.label
+end
+class Child < Entry
+  def value = "two"
+  def self.inherited = self.value
+end
+"#;
+    let rbs = "class Entry
+  def label: () -> String
+  def value: () -> String
+  def self.value: () -> Integer
+  def self.label: () -> String
+  def self.current: () -> Integer
+  def self.caption: () -> String
+  def current: () -> String
+  def caption: () -> String
+end
+class Child < Entry
+  def value: () -> String
+  def self.inherited: () -> Integer
+end";
+    let classes = parse_library_with_rbs(ruby, rbs, "entry.rb").unwrap();
+    let ts = emit_library_class(&classes[0]).unwrap();
+    assert!(ts.contains("static current(): number {\n    return this.value;"), "{ts}");
+    assert!(ts.contains("static caption(): string {\n    return this.label();"), "{ts}");
+    assert!(ts.contains("current(): string {\n    return this.value();"), "{ts}");
+    assert!(ts.contains("caption(): string {\n    return this.label;"), "{ts}");
+    let child = emit_library_class(&classes[1]).unwrap();
+    assert!(child.contains("return this.value;"), "{child}");
+}
+
 const PLURALIZE_RB: &str = "\
 module Inflector
   def pluralize(count, word)

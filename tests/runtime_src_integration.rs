@@ -26,6 +26,296 @@ use roundhouse::rbs::{parse_app_includes, parse_app_signatures};
 use roundhouse::runtime_src::{parse_methods_with_rbs, parse_methods_with_rbs_in_ctx};
 use roundhouse::ty::Ty;
 
+#[test]
+fn runtime_signatures_match_instance_and_singleton_bodies_independently() {
+    use roundhouse::dialect::MethodReceiver;
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = "class Entry\n  def update(attrs)\n    true\n  end\n  def self.update(id, attrs)\n    id\n  end\nend\n";
+    let instance = "  def update: (String attrs) -> bool\n";
+    let singleton = "  def self.update: (Integer id, String attrs) -> Integer\n";
+    for rbs in [format!("class Entry\n{instance}{singleton}end\n"), format!("class Entry\n{singleton}{instance}end\n")] {
+        let flat = parse_methods_with_rbs(ruby, &rbs).unwrap();
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap();
+        for methods in [&flat, &classes[0].methods] {
+            assert_eq!(methods.len(), 2);
+            for m in methods {
+                let Some(Ty::Fn(sig)) = &m.signature else { panic!("missing signature") };
+                let (arity, result) = match m.receiver {
+                    MethodReceiver::Instance => (1, Ty::Bool),
+                    MethodReceiver::Class => (2, Ty::Int),
+                };
+                assert_eq!(sig.params.len(), arity);
+                assert_eq!(*sig.ret, result);
+            }
+        }
+        let orphan = "class Entry\n  def update(attrs)\n    true\n  end\nend\n";
+        assert!(parse_methods_with_rbs(orphan, &rbs).unwrap_err().contains("no matching Ruby method"));
+        assert!(parse_library_with_rbs(orphan.as_bytes(), &rbs, "entry.rb").unwrap_err().contains("no matching Ruby method"));
+    }
+    let one = "module Helpers\n  def self.label\n    true\n  end\nend\n";
+    let legacy = "module Helpers\n  def label: () -> bool\nend\n";
+    assert!(parse_methods_with_rbs(one, legacy).is_ok());
+    assert!(parse_library_with_rbs(one.as_bytes(), legacy, "helpers.rb").is_ok());
+    let both = "module Helpers\n  def self?.label: () -> bool\nend\n";
+    for body in [one.to_owned(), one.replace("end\nend", "end\n  def label\n    true\n  end\nend")] {
+        parse_methods_with_rbs(&body, both).unwrap();
+        parse_library_with_rbs(body.as_bytes(), both, "helpers.rb").unwrap();
+    }
+    let missing = format!("class Entry\n{instance}end\n");
+    assert!(parse_methods_with_rbs(ruby, &missing).is_err());
+    assert!(parse_library_with_rbs(ruby.as_bytes(), &missing, "entry.rb").is_err());
+}
+
+#[test]
+fn runtime_receiver_collisions_are_reported_by_emitted_dispatch_key() {
+    use roundhouse::{emit, lower, runtime_src::parse_library_with_rbs};
+
+    // Python binds one attribute. Elixir adds a record to the instance
+    // method, so only a class method callable with two arguments collides.
+    for (params, signature, overlaps) in [
+        ("id", "Integer id", false),
+        ("id, attrs", "Integer id, String attrs", true),
+        ("id, attrs, tag = 0", "Integer id, String attrs, ?Integer tag", true),
+    ] {
+        let ruby = format!("class Entry\n def update(attrs) = true\n def self.update({params}) = id\nend\n");
+        let rbs = format!("class Entry\n def update: (String attrs) -> bool\n def self.update: ({signature}) -> Integer\nend\n");
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap();
+        let (py, diagnostics) = emit::diagnostics::scope(|| {
+            emit::python::emit_library_class(&classes[0]).unwrap()
+        });
+        assert!(diagnostics.iter().any(|d| d.message.contains("Entry.update")), "{py}");
+        assert!(!py.contains("def update("));
+
+        let classes = lower::functionalize::functionalize(classes);
+        let (ex, diagnostics) = emit::diagnostics::scope(|| {
+            emit::elixir::emit_library_class(&classes[0]).unwrap()
+        });
+        assert_eq!(diagnostics.iter().any(|d| d.message.contains("Entry.update")), overlaps, "{ex}");
+        assert_eq!(ex.matches("def update(").count(), if overlaps { 0 } else { 2 }, "{ex}");
+    }
+}
+
+#[test]
+fn runtime_body_calls_use_the_enclosing_receiver() {
+    use roundhouse::dialect::MethodReceiver;
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let instance = "  def value: () -> String\n  def copy: () -> String\n  def explicit: () -> String\n";
+    let singleton = instance.replace("def ", "def self.").replace("String", "Integer");
+    let ruby = r#"class Entry
+  def value = "one"
+  def self.value = 1
+  def copy = value
+  def self.copy = value
+  def explicit = self.value
+  def self.explicit = self.value
+end
+"#;
+    for rbs in [format!("class Entry\n{instance}{singleton}end\n"), format!("class Entry\n{singleton}{instance}end\n")] {
+        let flat = parse_methods_with_rbs(ruby, &rbs).unwrap();
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap();
+        // The shared registry merges both receivers by name. Its last
+        // declaration must not win over the local receiver's signature.
+        let mut registry = roundhouse::det::HashMap::<ClassId, ClassInfo>::default();
+        for (owner, methods) in parse_app_signatures(&rbs).unwrap() {
+            registry.entry(owner).or_default().instance_methods.extend(methods);
+        }
+        let seeded = parse_methods_with_rbs_in_ctx(ruby, &rbs, &registry).unwrap();
+        for methods in [&flat, &seeded, &classes[0].methods] {
+            assert_eq!(methods.len(), 6);
+            for m in methods {
+                let ty = if m.receiver == MethodReceiver::Class { Ty::Int } else { Ty::Str };
+                assert_eq!(m.body.ty, Some(ty), "{:?} {}", m.receiver, m.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn runtime_class_factories_have_concrete_body_types() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = r#"class Entry
+  def self.build
+    value = new
+    value
+  end
+  def self.blank = self.allocate
+end
+"#;
+    let rbs = "class Entry\n  def self.build: () -> Entry\n  def self.blank: () -> Entry\nend\n";
+    let flat = parse_methods_with_rbs(ruby, rbs).unwrap();
+    let classes = parse_library_with_rbs(ruby.as_bytes(), rbs, "entry.rb").unwrap();
+    for methods in [&flat, &classes[0].methods] {
+        assert_eq!(methods.len(), 2);
+        for m in methods {
+            assert!(matches!(&m.body.ty, Some(Ty::Class { id, args })
+                if id.0.as_str() == "Entry" && args.is_empty()), "{}: {:?}", m.name, m.body.ty);
+        }
+    }
+}
+
+#[test]
+fn runtime_signatures_keep_same_named_classes_in_separate_namespaces() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = "module Left\n  class Item\n    def one = 1\n  end\nend\nmodule Right\n  class Item\n    def self.one = 'x'\n  end\nend\n";
+    let valid = "module Left\n  class Item\n    def one: () -> Integer\n  end\nend\nmodule Right\n  class Item\n    def self.one: () -> String\n  end\nend\n";
+    let swapped = "module Left\n  class Item\n    def self.one: () -> String\n  end\nend\nmodule Right\n  class Item\n    def one: () -> Integer\n  end\nend\n";
+    assert!(parse_methods_with_rbs("def one = 1\n", valid).unwrap_err().contains("ambiguous RBS owners"));
+    parse_library_with_rbs(ruby.as_bytes(), valid, "item.rb").unwrap();
+    assert!(parse_library_with_rbs(ruby.as_bytes(), &swapped, "item.rb").is_err());
+    for body in [ruby, "class Left::Item\n  def one = 1\nend\nclass Right::Item\n  def self.one = 'x'\nend\n"] {
+        let methods = parse_methods_with_rbs(body, valid).unwrap();
+        assert_eq!(methods.len(), 2);
+        assert!(methods.iter().all(|m| m.enclosing_class.as_ref().unwrap().as_str() == "Item"));
+        assert!(parse_methods_with_rbs(body, &swapped).unwrap_err().contains("no matching RBS signature"));
+    }
+}
+
+#[test]
+fn runtime_library_checks_required_methods_of_missing_owners() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = b"class Entry\nend\n";
+    let rbs = "class Other\n  def value: () -> Integer\nend\n";
+    let err = parse_library_with_rbs(ruby, rbs, "entry.rb").unwrap_err();
+    assert!(err.contains("Other") && err.contains("value"), "{err}");
+    let abstract_rbs = rbs.replace("def value", "%a{abstract}\n  def value");
+    parse_library_with_rbs(ruby, &abstract_rbs, "entry.rb").unwrap();
+}
+
+#[test]
+fn flat_runtime_factory_results_resolve_the_qualified_owner() {
+    let ruby = r#"module Catalog
+  class Item
+    def marker_count = 45
+    def self.build = new
+    def self.read = build.marker_count
+    def self.copy
+      item = self.build
+      item.marker_count
+    end
+    def self.other(item) = item.marker_count
+  end
+end
+"#;
+    let mut registry = roundhouse::det::HashMap::<ClassId, ClassInfo>::default();
+    registry.entry(ClassId("Other::Item".into())).or_default()
+        .instance_methods.insert("marker_count".into(), Ty::Str);
+    for result in ["Item", "Catalog::Item"] {
+        let rbs = format!("module Catalog
+  class Item
+    def marker_count: () -> Integer
+    def self.build: () -> {result}
+    def self.read: () -> Integer
+    def self.copy: () -> Integer
+    def self.other: (::Other::Item item) -> String
+  end
+end");
+        let methods = parse_methods_with_rbs_in_ctx(ruby, &rbs, &registry).unwrap();
+        let method = |name| methods.iter().find(|m| m.name.as_str() == name).unwrap();
+        assert!(matches!(&method("build").signature, Some(Ty::Fn(sig))
+            if matches!(sig.ret.as_ref(), Ty::Class { id, .. } if id.0.as_str() == "Catalog::Item")));
+        assert_eq!(method("read").enclosing_class.as_ref().unwrap().as_str(), "Item");
+        assert_eq!(method("read").body.ty, Some(Ty::Int), "{result}");
+        assert_eq!(method("copy").body.ty, Some(Ty::Int), "{result}");
+        assert_eq!(method("other").body.ty, Some(Ty::Str), "{result}");
+    }
+}
+
+#[test]
+fn flat_runtime_calls_stay_with_their_qualified_owner() {
+    let ruby = r#"module Left
+  class Item
+    def one = 1
+    def copy = one
+  end
+  class ::Right::Item
+    def one = "two"
+    def copy = self.one
+  end
+end
+"#;
+    let rbs = "class Left::Item\n  def one: () -> Integer\n  def copy: () -> Integer\nend\nclass Right::Item\n  def one: () -> String\n  def copy: () -> String\nend\n";
+    let methods = parse_methods_with_rbs(ruby, rbs).unwrap();
+    let copies: Vec<_> = methods.iter().filter(|m| m.name.as_str() == "copy").map(|m| m.body.ty.clone()).collect();
+    assert_eq!(copies, [Some(Ty::Int), Some(Ty::Str)]);
+}
+
+#[test]
+fn legacy_module_signatures_do_not_apply_to_classes() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    for (body, declaration) in [("self.label", "label"), ("label", "self.label")] {
+        let ruby = format!("class Entry\n  def {body}\n    true\n  end\nend\n");
+        let rbs = format!("class Entry\n  def {declaration}: () -> bool\nend\n");
+        for (ruby, rbs) in [
+            (ruby.clone(), rbs.clone()),
+            (format!("module Helpers\n{ruby}end\n"), format!("module Helpers\n{rbs}end\n")),
+        ] {
+            let flat = parse_methods_with_rbs(&ruby, &rbs).unwrap_err();
+            let library = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap_err();
+            for message in [flat, library] {
+                assert!(message.contains("label") && message.contains("no matching RBS signature"), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_named_module_function_does_not_promote_a_nested_class_method() {
+    use roundhouse::dialect::MethodReceiver;
+
+    let ruby = r#"module Helpers
+  def label
+    true
+  end
+  module_function :label
+
+  class Entry
+    def label
+      true
+    end
+  end
+end
+"#;
+    let rbs = r#"module Helpers
+  def self.label: () -> bool
+  class Entry
+    def label: () -> bool
+  end
+end
+"#;
+    let methods = parse_methods_with_rbs(ruby, rbs).unwrap();
+    assert_eq!(methods[0].receiver, MethodReceiver::Class);
+    assert_eq!(methods[1].receiver, MethodReceiver::Instance);
+}
+
+#[test]
+fn singleton_blocks_promote_only_their_own_methods_and_accessors() {
+    use roundhouse::dialect::MethodReceiver::{Class, Instance};
+
+    let ruby = r#"class Registry
+  class << self
+    attr_reader :label
+    def ready
+      true
+    end
+    class Entry
+      def label
+        true
+      end
+    end
+  end
+end
+"#;
+    let methods = roundhouse::runtime_src::parse_methods(ruby).unwrap();
+    let receivers: Vec<_> = methods.iter().map(|m| (m.name.as_str(), m.receiver)).collect();
+    assert_eq!(receivers, [("label", Class), ("ready", Class), ("label", Instance)]);
+}
+
 fn load_typed(name: &str) -> Vec<MethodDef> {
     let ruby = fs::read_to_string(Path::new("runtime/ruby").join(format!("{name}.rb")))
         .expect("runtime/ruby/<name>.rb exists");

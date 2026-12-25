@@ -863,11 +863,11 @@ pub(super) fn module_name_path(m: &ruby_prism::ModuleNode<'_>) -> Option<Vec<Str
 /// does. Ruby defines such a class or module there wherever the
 /// declaration is written, so the enclosing scope is not part of its
 /// name, nor of the scope its body is read in.
-pub(super) fn is_rooted(path: &Node<'_>) -> bool {
+pub(crate) fn is_rooted(path: &Node<'_>) -> bool {
     path.as_constant_path_node().is_some_and(|p| constant_path_is_rooted(&p))
 }
 
-pub(super) fn constant_path_of(node: &Node<'_>) -> Option<Vec<String>> {
+pub(crate) fn constant_path_of(node: &Node<'_>) -> Option<Vec<String>> {
     constant_path_segments_strs(node)
 }
 

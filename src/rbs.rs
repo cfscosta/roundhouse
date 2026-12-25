@@ -81,17 +81,26 @@ pub(crate) fn parse_signatures_with_aliases(
 pub fn parse_app_signatures(
     source: &str,
 ) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
+    let mut out = crate::det::HashMap::<ClassId, crate::det::HashMap<Symbol, Ty>>::default();
+    visit_app_signatures(source, &mut |owner, name, _, ty, _| {
+        out.entry(owner.clone()).or_default().insert(name, ty);
+    })?;
+    Ok(out)
+}
+
+type SignatureVisitor<'a> = dyn FnMut(&ClassId, Symbol, ruby_rbs::node::MethodDefinitionKind, Ty, bool) + 'a;
+
+/// Preserve the receiver and abstract marker for runtime sidecars. The
+/// app-level table above intentionally merges methods by name.
+pub(crate) fn visit_app_signatures(source: &str, visit: &mut SignatureVisitor<'_>) -> Result<(), String> {
     let signature = parse(source)?;
-    let mut out: crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>> =
-        crate::det::HashMap::default();
     let decls: Vec<Node<'_>> = signature.declarations().iter().collect();
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
     for decl in decls {
-        walk_decl(&decl, None, &top_aliases, &mut out)?;
+        walk_decl(&decl, None, &top_aliases, visit)?;
     }
-
-    Ok(out)
+    Ok(())
 }
 
 /// The instance methods each class or module of an RBS source declares, by name only (a class's `def self.x` is
@@ -281,7 +290,7 @@ fn walk_decl(
     decl: &Node<'_>,
     parent: Option<(&str, bool)>,
     aliases: &AliasTable,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    out: &mut SignatureVisitor<'_>,
 ) -> Result<(), String> {
     let (parent, nesting_matches) = parent.map_or((None, true), |(name, matches)| (Some(name), matches));
     match decl {
@@ -376,7 +385,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     class_name: &str,
     nesting_matches: bool,
     outer: &AliasTable,
-    out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
+    out: &mut SignatureVisitor<'_>,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
     let members: Vec<Node<'a>> = members.collect();
@@ -388,7 +397,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                 let name = Symbol::new(method.name().as_str());
                 let (ty, spelled) = spelled(|| method_signature_ty(&method, Some(class_name), aliases));
                 file_spellings(&class_id, &name, spelled, nesting_matches);
-                out.entry(class_id.clone()).or_default().insert(name, ty?);
+                out(&class_id, name, method.kind(), ty?, method_is_abstract(&method));
             }
             // Nested class/module inside this one — recurse with the
             // combined namespace.
