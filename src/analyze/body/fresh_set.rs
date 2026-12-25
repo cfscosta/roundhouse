@@ -124,6 +124,21 @@ fn has_array(ty: &Ty) -> bool {
     }
 }
 
+// A literal or a universal result such as `n.to_s` keeps its type even
+// if the yielded element is untyped. A read of `n` (or an alias) does not.
+fn independent_result(body: &Expr) -> bool {
+    match &*body.node {
+        ExprNode::Lit { .. } => true,
+        ExprNode::Array { elements, .. } => elements.iter().all(independent_result),
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if matches!(&*recv.node, ExprNode::Var { .. }) && args.is_empty() =>
+        {
+            super::send::universal_method(method).is_some_and(|ty| !ty.is_unknown())
+        }
+        _ => false,
+    }
+}
+
 fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option<Ty> {
     // A splat copies elements into the outer array. Widen that array
     // only when it escapes, so [*set.to_a].first stays precise.
@@ -179,6 +194,36 @@ fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option
 }
 
 impl BodyTyper<'_> {
+    // Prove the new array stays local. A bare read can alias it, pass
+    // it to another method, or return it, so admit only known consumers.
+    pub(super) fn read_only_map(&self, value: &Expr, name: &Symbol, scope: &Expr) -> bool {
+        let ExprNode::Send { recv: Some(_), method, args, block: Some(block), .. } = &*value.node else {
+            return false;
+        };
+        matches!(method.as_str(), "map" | "collect" | "filter_map" | "flat_map" | "collect_concat")
+            && args.is_empty()
+            && matches!(&*block.node, ExprNode::Lambda { body, .. } if independent_result(body))
+            && !self.chain_defines(&ClassId("Array".into()), method)
+            && self.only_array_reads(scope, name)
+    }
+
+    fn only_array_reads(&self, expr: &Expr, name: &Symbol) -> bool {
+        let local = |e: &Expr| matches!(&*e.node, ExprNode::Var { name: n, .. } if n == name);
+        if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node {
+            if method.as_str() == "presence_in" && matches!(args.as_slice(), [list] if local(list)) {
+                return self.only_array_reads(recv, name);
+            }
+            if local(recv) && args.is_empty()
+                && matches!(method.as_str(), "first" | "last" | "length" | "size" | "empty?")
+            {
+                return !self.chain_defines(&ClassId("Array".into()), method);
+            }
+        }
+        let mut safe = !local(expr);
+        expr.node.for_each_child(&mut |child| safe = safe && self.only_array_reads(child, name));
+        safe
+    }
+
     // A call can add values from its arguments, or yield the whole array
     // to code that can alias it. Widen before typing such a block, including
     // when the membership check itself is inside the block.

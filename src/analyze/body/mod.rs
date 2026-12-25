@@ -1279,7 +1279,7 @@ impl<'a> BodyTyper<'a> {
         // The outermost call types a whole body: count the locals it binds.
         let root = self.inquirers.is_some() && self.scope_bindings.borrow().is_none();
         if root {
-            *self.scope_bindings.borrow_mut() = Some(active_storage::ScopeBindings::of(expr));
+            *self.scope_bindings.borrow_mut() = Some(active_storage::ScopeBindings::of(expr, self));
         }
         if let ExprNode::If { cond, else_branch, .. } = &*expr.node
             && self.superclass_never_responds(cond, ctx)
@@ -3761,6 +3761,14 @@ impl<'a> BodyTyper<'a> {
                 // Not an app's own `filter_map`, which may answer the false.
                 let owner_ty = if recv.is_some() { recv_ty.as_ref() } else { ctx.self_ty.as_ref() };
                 let block_ret = match block.as_ref().map(|b| &*b.node) {
+                    // A forwarded proc with no known result can transform
+                    // every item. Only a definitely absent block enumerates.
+                    Some(_) if matches!(method.as_str(), "flat_map" | "collect_concat")
+                        && block_ret.is_none()
+                        && !matches!(block.as_ref().and_then(|b| b.ty.as_ref()), Some(Ty::Nil)) =>
+                    {
+                        Some(Ty::Untyped)
+                    }
                     Some(ExprNode::Lambda { body, .. })
                         if method.as_str() == "filter_map"
                             && !self.owns_operator(owner_ty, method, class_object_receiver) =>
@@ -5734,7 +5742,13 @@ impl<'a> BodyTyper<'a> {
                         propagate_expected_to_empty_container(value, &expected);
                     }
                 }
-                let value_ty = self.stored_value_type(value, ctx);
+                let read_only_map = matches!(target, LValue::Var { name, .. }
+                    if self.scope_bindings.borrow().as_ref().is_some_and(|scope| scope.read_only_maps.contains(name)));
+                let value_ty = if read_only_map {
+                    self.analyze_expr(value, ctx)
+                } else {
+                    self.stored_value_type(value, ctx)
+                };
                 if let LValue::Attr { recv, .. } = target {
                     self.analyze_receiver(recv, ctx);
                 }

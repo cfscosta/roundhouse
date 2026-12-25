@@ -4578,9 +4578,9 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         "filter_map" => Ty::Array { elem: std::sync::Arc::new(non_nil_elem(&transformed_elem())) },
         "index_with" => Ty::Hash { key: std::sync::Arc::new(elem.clone()), value: std::sync::Arc::new(transformed_elem()) },
         // Ruby splices arrays one level and appends scalar results as-is.
-        // The input element says nothing about an unknown block result.
+        // With no block the enumerator yields the original items, even arrays.
         "flat_map" | "collect_concat" => Ty::Array {
-            elem: block_ret.map_or(Ty::Untyped, |ret| flatten_levels(ret, 1)).into(),
+            elem: block_ret.map_or_else(|| elem.clone(), |ret| flatten_levels(ret, 1)).into(),
         },
         // `partition { … }` → `[matching, rest]`: two same-element
         // Arrays, so an Array of Array-of-elem. Rails' own
@@ -5765,7 +5765,7 @@ fn flatten_elem(t: &Ty) -> Ty {
     match t {
         Ty::Array { elem } => flatten_elem(elem),
         Ty::Relation { of } => Ty::Class { id: of.clone(), args: vec![].into() },
-        Ty::Union { variants } => variants
+        Ty::Union { variants } | Ty::Tuple { elems: variants } => variants
             .iter()
             .map(flatten_elem)
             .fold(Ty::Bottom, union_of),
@@ -5836,6 +5836,9 @@ fn flatten_levels(t: &Ty, n: usize) -> Ty {
     }
     match t {
         Ty::Array { elem } => flatten_levels(elem, n - 1),
+        // A heterogeneous array returned across a method boundary is
+        // represented by its slots. Splicing it consumes one level.
+        Ty::Tuple { elems } => elems.iter().map(|v| flatten_levels(v, n - 1)).fold(Ty::Bottom, union_of),
         Ty::Relation { of } => Ty::Class { id: of.clone(), args: vec![].into() },
         Ty::Union { variants } => variants
             .iter()
@@ -5848,7 +5851,7 @@ fn flatten_levels(t: &Ty, n: usize) -> Ty {
 /// Whether flattening an element of type `t` one level changes it.
 fn splices(t: &Ty) -> bool {
     match t {
-        Ty::Array { .. } | Ty::Relation { .. } => true,
+        Ty::Array { .. } | Ty::Tuple { .. } | Ty::Relation { .. } => true,
         Ty::Union { variants } => variants.iter().any(splices),
         _ => false,
     }

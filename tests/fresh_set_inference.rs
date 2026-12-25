@@ -43,6 +43,11 @@ class UniqueValues
   def difference(value) = value.presence_in(Set.new(["a"]).to_a - ["b"])
   def intersection(value) = value.presence_in(Set.new(["a"]).to_a & ["a"])
   def as_text(value) = value.presence_in(Set.new([1]).to_a.flat_map { |n| n.to_s })
+  def stored_text(value)
+    items = Set.new([1]).to_a.map { |n| n.to_s }
+    value.presence_in(items)
+  end
+  def enumerated(value) = value.presence_in(["a"].flat_map.to_a)
   def as_symbols(value) = value.presence_in([1].collect_concat { |n| :one })
   def flattened(value) = value.presence_in(Set.new(["a"]).to_a.flatten(1))
 end
@@ -149,6 +154,8 @@ raise unless values.member("b").nil?
 raise unless values.difference("a") == "a" && values.difference("b").nil?
 raise unless values.intersection("a") == "a" && values.intersection("b").nil?
 raise unless values.as_text("1") == "1" && values.as_text("2").nil?
+raise unless values.stored_text("1") == "1" && values.stored_text("2").nil?
+raise unless values.enumerated("a") == "a" && values.enumerated("b").nil?
 raise unless values.as_symbols(:one) == :one && values.as_symbols(:two).nil?
 raise unless values.flattened("a") == "a" && values.flattened("b").nil?
 raise unless values.after_mutation == [1, 2, "other"]
@@ -368,6 +375,11 @@ fn an_aliased_set_conversion_cannot_ground_presence_in() {
         "names.to_a.reverse",
         "names.to_a.to_a",
         "names.to_a.reverse.dup",
+        "names.to_a.map { |s| s }",
+        "names.to_a.collect { |s| copy = s; copy }",
+        "names.to_a.flat_map { |s| [s] }",
+        "Set.new([1]).to_a.map { |n| n.to_s }",
+        "mapped_words",
         r#"[*Set.new(["a"]).to_a]"#,
         r#"["b", *names.to_a.reverse].dup"#,
         r#"Set.new(["a"]).to_a || []"#,
@@ -380,6 +392,7 @@ class Values
   def names = Set.new(["a"])
   def words = names.to_a
   def more_words = words
+  def mapped_words = Set.new([1]).to_a.map {{ |n| n.to_s }}
   def member(value)
     items = {list}
     other = items
@@ -396,6 +409,7 @@ end
 fn a_callee_can_alias_an_array_passed_directly_from_a_set() {
     for (argument, parameter) in [
         ("names.to_a", "items"),
+        ("Set.new([1]).to_a.map { |n| n.to_s }", "items"),
         (r#"Set.new(["a"]).to_a"#, "items"),
         ("[:a].to_set.to_a", "items"),
         ("value ? names.to_a : names.to_a.dup", "items"),
@@ -419,6 +433,75 @@ class Values
 end
 "#
         ));
+    }
+}
+
+#[test]
+fn stored_transformations_can_prove_their_own_element_type() {
+    let app = analyzed(r#"
+class Values
+  def text
+    items = Set.new([1]).to_a.map { |n| n.to_s }
+    items.first
+  end
+  def symbols
+    items = Set.new(["a"]).to_a.collect { |s| :item }
+    items.first
+  end
+  def flat_text
+    items = Set.new([1]).to_a.flat_map { |n| [n.to_s] }
+    items.first
+  end
+end
+"#);
+    for (name, item) in [("text", Ty::Str), ("symbols", Ty::Sym), ("flat_text", Ty::Str)] {
+        let ty = body_type(&app, name);
+        assert!(matches!(&ty, Ty::Union { variants }
+            if variants.len() == 2 && variants.contains(&item) && variants.contains(&Ty::Nil)),
+            "{name}: {ty:?}");
+    }
+}
+
+#[test]
+fn blockless_flat_map_enumerates_the_original_elements() {
+    for method in ["flat_map", "collect_concat"] {
+        let app = analyzed(&format!(r#"
+class Values
+  def names = ["a"].{method}.to_a
+  def rows = [["a"]].{method}.to_a
+  def no_block = ["a"].{method}(&nil).to_a
+  def forwarded = ["a"].{method}(&callback_method).to_a
+end
+"#));
+        let names = Ty::Array { elem: Ty::Str.into() };
+        assert_eq!(body_type(&app, "names"), names, "{method}");
+        assert_eq!(body_type(&app, "no_block"), names, "{method}");
+        assert_eq!(body_type(&app, "forwarded"), Ty::Array { elem: Ty::Untyped.into() }, "{method}");
+        assert_eq!(body_type(&app, "rows"), Ty::Array { elem: names.into() }, "{method}");
+        assert_presence_in_unsupported(&format!(r#"
+class Values
+  def member(value, callback) = value.presence_in(["a"].{method}(&callback).to_a)
+end
+"#));
+    }
+}
+
+#[test]
+fn flat_map_splices_tuple_results_exactly_once() {
+    for method in ["flat_map", "collect_concat"] {
+        let app = analyzed(&format!(r#"
+class Values
+  def pair = [1, "a"]
+  def items = [0].{method} {{ pair }}
+  def pairs = [0].{method} {{ [pair] }}
+end
+"#));
+        let items = body_type(&app, "items");
+        assert!(matches!(&items, Ty::Array { elem } if matches!(&**elem, Ty::Union { variants }
+            if variants.len() == 2 && variants.contains(&Ty::Int) && variants.contains(&Ty::Str))),
+            "{method}: {items:?}");
+        let pair = Ty::Tuple { elems: vec![Ty::Int, Ty::Str].into() };
+        assert_eq!(body_type(&app, "pairs"), Ty::Array { elem: pair.into() }, "{method}");
     }
 }
 

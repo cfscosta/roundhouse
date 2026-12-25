@@ -60,12 +60,23 @@ const ELEMENT_ITERATORS: &[&str] = &[
 pub(super) struct ScopeBindings {
     counts: HashMap<Symbol, u32>,
     dynamic: bool,
+    pub(super) read_only_maps: Vec<Symbol>,
 }
 
 impl ScopeBindings {
-    pub(super) fn of(expr: &Expr) -> Self {
+    pub(super) fn of(expr: &Expr, typer: &BodyTyper<'_>) -> Self {
         let mut out = Self::default();
         out.visit(expr);
+        if !out.dynamic && let ExprNode::Seq { exprs } = &*expr.node {
+            for stmt in exprs.iter().rev().skip(1) {
+                if let ExprNode::Assign { target: crate::expr::LValue::Var { name, .. }, value } = &*stmt.node
+                    && out.counts.get(name) == Some(&1)
+                    && typer.read_only_map(value, name, expr)
+                {
+                    out.read_only_maps.push(name.clone());
+                }
+            }
+        }
         out
     }
 
