@@ -4039,7 +4039,7 @@ end
     super::written_names::resolve(&mut app, &sources, &const_resolver.for_sources(&sources));
     // After the names resolve and before the concern splices copy a module's methods onto its includers: a
     // library body's `Const.class_eval { def … }` defines on `Const` (#2519).
-    super::const_class_eval::lift(&mut app, &sources, &const_resolver.for_sources(&sources));
+    super::const_class_eval::lift(&mut app, &sources, &const_resolver.for_sources(&sources), &mut concern_class_method_spans);
     // Before the concern splices: what a `ClassMethods` body's call defines is copied onto the includers with the rest.
     for (owner, span) in super::configured_superclass::expand_load_time_definers(&mut app, &sources) {
         if let Some(carrier) = concern_class_method_spans.iter_mut().find(|c| c.owner == owner) {
