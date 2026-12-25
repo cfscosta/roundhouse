@@ -2181,8 +2181,13 @@ module ActionView
     # Not a guess at the forms only `DateTime.parse` reads ("Jan 5", "24:00"): those raise, but for CRuby, which has it.
     def self.temporal_bound_text(kind, value)
       return "" if value == ""
-      return value if kind == "month" && value.length == 7 && digit_shape?(value, "0000-00") && calendar_day?(2000, value[5, 2].to_s.to_i, 1)
-      return value if kind == "week" && value.length == 8 && digit_shape?(value, "0000-W00") && value[6, 2].to_s.to_i > 0 && value[6, 2].to_s.to_i < 54
+      # Not the month itself: `DateTime.parse("2026-01")` raises, and Rails leaves the bound out.
+      return "" if value.length == 7 && digit_shape?(value, "0000-00")
+      if kind == "week" && value.length == 8 && digit_shape?(value, "0000-W00")
+        week = value[6, 2].to_s.to_i
+        last = iso_week_text(value[0, 4].to_s.to_i, 12, 28)
+        return week > 0 && week <= last[6, 2].to_s.to_i ? value : ""
+      end
       s = kind == "time" && digit_shape?(value, "00:00") ? "2000-01-01T" + value : value
       raise("a date or time field's bound #{value} is not ISO 8601") unless digit_shape?(s, "0000-00-00")
       return "" unless calendar_day?(s[0, 4].to_s.to_i, s[5, 2].to_s.to_i, s[8, 2].to_s.to_i)
