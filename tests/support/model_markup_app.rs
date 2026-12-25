@@ -111,6 +111,83 @@ const MODEL: &str = r##"  def m_plus = "<b>x</b>".html_safe + title
     a, b = b, a
     a
   end
+  def m_write_into(o, t) = o.insert(0, t)
+  def m_replaced
+    out = "<b>x</b>".html_safe
+    out.insert(0, title)
+    out
+  end
+  def m_sent
+    out = "<b>x</b>".html_safe
+    out.insert(1, title)
+    out
+  end
+  def m_inserted
+    out = "<b>x</b>".html_safe
+    out.insert(0, title)
+    out
+  end
+  def m_prepended
+    out = "<b>x</b>".html_safe
+    out.prepend(title)
+    out
+  end
+  def m_handed
+    out = "<b>x</b>".html_safe
+    m_write_into(out, title)
+    out
+  end
+  def m_listed
+    out = "<b>x</b>".html_safe
+    list = [out]
+    list.each { |o| o.insert(0, title) }
+    out
+  end
+  def m_tapped
+    out = "<b>x</b>".html_safe
+    out.tap { |o| o.insert(0, title) }
+    out
+  end
+  def m_two
+    out = "<b>x</b>".html_safe
+    out.concat(title)
+    out.concat("z")
+    out
+  end
+  def m_aliased
+    out = "<b>x</b>".html_safe
+    other = out
+    other.insert(0, title)
+    out
+  end
+  def m_held
+    out = "<b>x</b>".html_safe
+    @held = out
+    @held.insert(0, title)
+    out
+  end
+  def m_chained
+    out = "<b>x</b>".html_safe
+    out.concat("y").insert(0, title)
+    out
+  end
+  def m_branch_alias
+    out = "<b>x</b>".html_safe
+    (title ? out : nil).insert(0, title)
+    out
+  end
+  def m_either
+    out = "<b>x</b>".html_safe
+    (out || title).insert(0, title)
+    out
+  end
+  def m_two_steps
+    out = "<b>x</b>".html_safe
+    a = out
+    b = a
+    b.insert(0, title)
+    out
+  end
 "##;
 
 const PRESENTER: &str = r##"class ArticlePresenter
@@ -360,6 +437,23 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [empty_text]<%= @article.m_empty_text %>
 [swapped]<%= @article.m_swapped %>
 [reassigned_length]<%= @article.m_reassigned.length %>
+[two]<%= @article.m_two %>
+"##;
+
+/// Ways to put text into a marked local. Rails escapes what goes in and shows the rest; here the whole is escaped.
+const LEAKS: &str = r##"[replaced]<%= @article.m_replaced %>
+[sent]<%= @article.m_sent %>
+[inserted]<%= @article.m_inserted %>
+[prepended]<%= @article.m_prepended %>
+[handed]<%= @article.m_handed %>
+[listed]<%= @article.m_listed %>
+[tapped]<%= @article.m_tapped %>
+[aliased]<%= @article.m_aliased %>
+[held]<%= @article.m_held %>
+[chained]<%= @article.m_chained %>
+[branch_alias]<%= @article.m_branch_alias %>
+[either]<%= @article.m_either %>
+[two_steps]<%= @article.m_two_steps %>
 "##;
 
 const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
@@ -444,6 +538,7 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [empty_text]&lt;u&gt;t&lt;/u&gt;
 [swapped]&lt;u&gt;t&lt;/u&gt;
 [reassigned_length]8
+[two]<b>x</b>&lt;u&gt;t&lt;/u&gt;z
 [plus]<b>x</b>&lt;a
 [shovel]<b>x</b>&lt;a
 [buffer]<i>&lt;a</i>
@@ -526,6 +621,7 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [empty_text]&lt;a
 [swapped]&lt;a
 [reassigned_length]2
+[two]<b>x</b>&lt;az
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
@@ -534,6 +630,7 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/models/article_presenter.rb", PRESENTER)
         .write("app/controllers/markups_controller.rb", CONTROLLER)
         .write("app/views/markups/show.html.erb", VIEW)
+        .write("app/views/markups/leaks.html.erb", LEAKS)
         .write("app/views/markups/note.text.erb", "<%= @article.m_mixed %>\n")
         .edit("config/routes.rb", "Rails.application.routes.draw do\n", "Rails.application.routes.draw do\n  get \"/markups/:id\", to: \"markups#show\"\n")
 }
@@ -543,6 +640,9 @@ pub fn script() -> String {
         "page = [\"<u>t</u>\", \"<a\"].map {{ |title| Views::Markups.show(Article.new(title: title, body: \"\")) }}.join\nwant = {WANT:?}\n\
          page.lines.zip(want.lines).each {{ |got, line| raise \"want #{{line}}got  #{{got}}\" unless got == line }}\n\
          raise \"size\" unless page.lines.size == want.lines.size\n\
+         [\"\", \"z\"].each {{ |body| leaks = Views::Markups.leaks(Article.new(title: \"<u>t</u>\", body: body)); raise leaks if leaks.include?(\"<u>\") }}\n\
+         shown = Views::Markups.show(Article.new(title: \"<u>t</u>\", body: \"z\")).lines.select {{ |line| line.include?(\"<u>\") }}\n\
+         raise shown.inspect unless shown == [\"[interp]<b><u>t</u></b>\\n\"]\n\
          note = Views::Markups.note_text(Article.new(title: \"<a\", body: \"\"))\nraise note unless note == \"<a\\n\"\nputs \"model markup passed\"\n"
     )
 }
