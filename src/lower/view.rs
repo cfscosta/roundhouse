@@ -1562,6 +1562,9 @@ pub fn collection_select_refusal(args: &[Expr], grouped: bool) -> Option<&'stati
     if !literal(&named[0]) || !named[2..].iter().all(literal) {
         return Some("needs its collection, then its value and text methods as literal Symbols or Strings: each option reads them by name, and a method named at render has no lowering");
     }
+    if matches!(&*named[1].node, ExprNode::Hash { .. }) {
+        return Some("a collection written out as a Hash would be read as the select's options");
+    }
     // Symbol keys only: the lowering reads options and attributes by Symbol
     // and would drop a String-keyed one (`"class" => "pick"`) unwritten.
     let keys = |e: &Expr| -> Option<Vec<String>> {

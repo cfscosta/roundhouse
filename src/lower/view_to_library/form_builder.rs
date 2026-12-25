@@ -1890,11 +1890,11 @@ fn grouped_collection_options(
             block_style: crate::expr::BlockStyle::Do,
         },
     );
-    let open = string_interp(vec![
-        InterpPart::Text { value: "<optgroup label=\"".to_string() },
-        InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(read("_group", label_method))]) },
-        InterpPart::Text { value: "\">".to_string() },
-    ]);
+    // Not written into the text: Rails leaves `label` out where the method answers nil.
+    let mut open = vec![InterpPart::Text { value: "<optgroup".to_string() }];
+    append_attr_parts(&mut open, &[(lit_sym(Symbol::from("label")), read("_group", label_method))]);
+    open.push(InterpPart::Text { value: ">".to_string() });
+    let open = string_interp(open);
     let body = super::seq(vec![
         options_append(&var, open),
         send(Some(read("_group", group_method)), "each", Vec::new(), Some(options), false),

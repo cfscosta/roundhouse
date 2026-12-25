@@ -14,6 +14,7 @@ fn a_grouped_collection_select_renders_as_rails() {
 fn a_grouped_collection_select_it_cannot_write_is_refused() {
     for args in [
         "Article.all, :comments, :title, :commenter",
+        "{ \"G\" => [[\"A\", \"ann\"]] }, :last, :first, :last, :first",
         "Article.all, group_of(article), :title, :commenter, :body",
         "Article.all, :comments, :title, :commenter, :body, { disabled: \"bo\" }",
         "Article.all, :comments, :title, :commenter, :body, {}, { multiple: true }",
