@@ -20887,6 +20887,11 @@ fn render_inertia_answers_html_and_json_visits() {
             "config/initializers/inertia_rails.rb",
             "InertiaRails.configure do |config|\n  config.use_script_element_for_initial_page = true\nend\n",
         )
+        // The page inside `<script>` is escaped all the same.
+        .write(
+            "config/initializers/json.rb",
+            "Rails.application.config.active_support.escape_html_entities_in_json = false\n",
+        )
         .write(
             "app/controllers/pages_controller.rb",
             r#"class PagesController < ApplicationController
