@@ -135,9 +135,10 @@ COMPARED = 200
 
 
 def plain(line):
-    # Not every word with a slash in it: `GET /users/1/edit` and `GET /users/2/edit` are two failures, and only a file's directory is the run's own.
+    # Not every word with a slash in it: `GET /users/new` and `GET /accounts/new` are two failures, and only a file's directory is the run's own.
     # Not to the end either: a quote is cut at 300 characters with its directory still in it, so two runs keep different lengths of one long sentence.
-    return re.sub(r"\S*/(?=[\w.+-]+:\d+)", "", line)[:COMPARED]
+    # Not its numbers: a line added to this repository's runtime moves `relation.rb:4220` to `:4251` and every node after it, and the refusal is the same one.
+    return re.sub(r"\d+", "0", re.sub(r"\S*/(?=[\w.+-]+:\d+)", "", line)[:COMPARED])
 
 
 def both_said(candidate, baseline):
@@ -404,6 +405,8 @@ def next_starts(state, result):
             continue
         if item["heading"] == "regressions":
             kept, line = [dict(entry) for entry in state["starts"].get(key, [])], item.get("line", "")
+            # Not every entry an issue holds: one written while numbers counted as a change has the same sentence twice, and the first is where it started.
+            kept = [entry for at, entry in enumerate(kept) if at == 0 or not entry["line"] or plain(entry["line"]) != plain(kept[at - 1]["line"])]
             if not kept:
                 # Not from the pin: the roll before this one ran the test on its candidate and did not hold it.
                 kept = [{"good": state["unknown"].get(key, state["whole"]), "bad": candidate, "line": line, "seen": candidate}]

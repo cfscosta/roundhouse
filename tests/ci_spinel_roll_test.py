@@ -693,6 +693,24 @@ class Starts(unittest.TestCase):
         self.assertEqual(len(state["starts"]["toolchain:x"]), roll.KEPT_STARTS)
         self.assertEqual(state["starts"]["toolchain:x"][0]["bad"], self.A)
 
+    def test_a_sentence_whose_numbers_moved_is_the_same_sentence(self):
+        first = "spinel: runtime/active_record/relation.rb:4220: unsupported call: node 395753 (CallNode `find`) recv=ConstantReadNode/ty48 argc=0"
+        moved = "spinel: runtime/active_record/relation.rb:4251: unsupported call: node 396829 (CallNode `find`) recv=ConstantReadNode/ty48 argc=0"
+        state = self.after(self.fresh(), self.A, ("toolchain:x", "regressions", first), ("toolchain:y", "regressions", moved.replace("396829", "1")))
+        state = self.after(state, self.B, ("toolchain:x", "regressions", moved), ("toolchain:y", "regressions", moved))
+        self.assertEqual([(e["good"], e["bad"]) for e in state["starts"]["toolchain:x"]], [(self.PIN, self.A)])
+        report = roll.starts_report(state, commits=lambda good, bad: None)
+        self.assertIn("- 2 tests: spinel: runtime/active_record/relation.rb:4220: unsupported call: node 395753 (CallNode `find`)", report)
+        self.assertEqual(roll.both_said("/tmp/spinel_out_6802_0.c:29859: error: use of undeclared identifier 'gv___spinel_ver_3074'", "/tmp/spinel_out_7238_0.c:29908: error: use of undeclared identifier 'gv___spinel_ver_3092'")[1], False)
+        self.assertEqual(roll.both_said(first, first.replace("find", "warn"))[1], True)
+        # An issue written while the numbers counted keeps the same sentence twice: the second goes, and the first range stays.
+        twice = {"pin": self.PIN, "whole": self.B, "unknown": {}, "starts": {"toolchain:x": [
+            {"good": self.PIN, "bad": self.A, "line": first, "seen": self.A},
+            {"good": self.A, "bad": self.B, "line": moved, "seen": self.B},
+        ]}}
+        again = self.after(twice, self.C, ("toolchain:x", "regressions", moved.replace("4251", "4260")))
+        self.assertEqual([(e["good"], e["bad"], e["seen"]) for e in again["starts"]["toolchain:x"]], [(self.PIN, self.A, self.C)])
+
     def test_what_a_roll_could_not_decide_keeps_the_last_roll_that_could(self):
         state = self.after(self.fresh(), self.A, ("toolchain:x", "undetermined", ""))
         self.assertEqual((state["unknown"], state["whole"]), ({"toolchain:x": self.PIN}, self.A))
@@ -743,14 +761,15 @@ class Starts(unittest.TestCase):
         self.assertEqual(len(self.after(kept, self.B, *items)["starts"]["toolchain:t05"]), 1)
 
     def test_what_is_kept_and_what_is_written_fit_an_issue(self):
-        many = [(f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:{i}: a sentence of its own, {'x' * 200}") for i in range(40)]
+        word = lambda i: "".join(chr(97 + int(digit)) for digit in str(i))
+        many = [(f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:1: a sentence of its own, {word(i)} {'x' * 200}") for i in range(40)]
         unknown = [(f"toolchain:{'u' * 60}{i:04d}", "undetermined", "") for i in range(400)]
         state = self.after(self.fresh(), self.A, *many, *unknown)
         self.assertEqual((len(state["starts"]), len(state["unknown"])), (40, 400))
         kept = roll.read_starts(roll.starts_report(state, commits=lambda good, bad: None), self.PIN)
         # What was not decided is let go first: its tests start again from the last whole roll.
         self.assertEqual((kept["starts"], kept["unknown"], kept["whole"]), (state["starts"], {}, self.A))
-        huge = self.after(self.fresh(), self.A, *((f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:{i}: {'x' * 250}") for i in range(300)))
+        huge = self.after(self.fresh(), self.A, *((f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:1: {word(i)} {'x' * 250}") for i in range(300)))
         self.assertLessEqual(len(roll.kept_starts(huge)), roll.KEPT_CHARACTERS)
         self.assertEqual(roll.read_starts(roll.starts_report(huge, commits=lambda good, bad: None), self.PIN)["starts"], {})
         tail = roll.starts_report(self.after(self.fresh(), self.A, ("toolchain:x", "regressions", "spinel: a.rb:1: no")), commits=lambda good, bad: None) + "\n[The run](https://example.com/run)\n"
@@ -828,7 +847,7 @@ class Campfire(unittest.TestCase):
             self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=seed.replace("/tmp/a/", "/tmp/b/"))
             self.assertEqual(roll.campfire_judged(directory), ("shared", f"Campfire's build: {seed}", False))
             # A path that is the program's own word, not a file's directory, still tells two failures apart.
-            self.assertEqual(roll.both_said("FAIL S#c: GET /users/1/edit returned 500", "FAIL S#c: GET /users/2/edit returned 500")[1], True)
+            self.assertEqual(roll.both_said("FAIL S#c: GET /users/new/edit returned 500", "FAIL S#c: GET /accounts/new/edit returned 500")[1], True)
             self.assertEqual(roll.both_said("/tmp/a/set.rb:637: error: x", "/home/b/set.rb:637: error: x")[1], False)
             # One long sentence under two directories is cut at two places, and is still one sentence.
             long = "set.rb:637: error: " + "a general Array is passed " * 20
