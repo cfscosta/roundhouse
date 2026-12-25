@@ -58,9 +58,14 @@ module Rails
     # Depth cap for zero-copy immutable / plain-graph copy fast-paths; deeper or
     # cyclic/custom graphs fall back cleanly to Marshal.
     FAST_PATH_MAX_DEPTH = 32
+    # Default 32 MiB process-local cache budget (matching ActiveSupport::Cache::MemoryStore),
+    # overridable via `MemoryStore.new(size: bytes)` or `ENV["ROUNDHOUSE_CACHE_BYTES"]`.
+    DEFAULT_MAX_BYTES = 32 * 1024 * 1024
+    # Cap node traversal when estimating byte size of structured cache graphs.
+    ESTIMATE_MAX_NODES = 256
 
-    # Wrapper for deeply-immutable values (primitives, frozen Strings/Times/Dates,
-    # deeply frozen plain Arrays/Hashes/Data) returned zero-copy on read.
+    # Wrapper for deeply-immutable values (primitives, frozen Strings/SafeStrings/
+    # Times/Dates, deeply frozen plain Arrays/Hashes/Data/Structs) returned zero-copy on read.
     class ImmutableBox
       attr_reader :value
       def initialize(value)
@@ -68,8 +73,8 @@ module Rails
       end
     end
 
-    # Wrapper for acyclic plain mutable Ruby graphs (Array/Hash/String/Time/Date/primitives)
-    # duplicated directly without Marshal.dump/Marshal.load overhead.
+    # Wrapper for acyclic plain mutable Ruby graphs (Array/Hash/String/SafeString/
+    # Time/Date/Data/Struct/primitives) duplicated directly without Marshal overhead.
     class CopyBox
       attr_reader :value
       def initialize(value)
@@ -77,15 +82,33 @@ module Rails
       end
     end
 
-    def initialize
+    def initialize(options = nil)
+      raw_size = if options.is_a?(Hash)
+        options.key?(:size) ? options[:size] : options["size"]
+      end
+      raw_size = ENV["ROUNDHOUSE_CACHE_BYTES"] if raw_size.nil?
+      parsed = raw_size.nil? ? DEFAULT_MAX_BYTES : raw_size.to_i
+      @max_bytes = parsed > 0 ? parsed : DEFAULT_MAX_BYTES
+      @max_bytes_per_shard = [@max_bytes / SHARD_COUNT, 1].max
       @shards = []
       @mutexes = []
+      @shard_bytes = Array.new(SHARD_COUNT, 0)
       i = 0
       while i < SHARD_COUNT
         @shards.push({})
         @mutexes.push(Mutex.new)
         i += 1
       end
+    end
+
+    def _rh_total_bytes
+      total = 0
+      s = 0
+      while s < SHARD_COUNT
+        @mutexes[s].synchronize { total += @shard_bytes[s] }
+        s += 1
+      end
+      total
     end
 
     def fetch(key, opts = {})
@@ -144,7 +167,7 @@ module Rails
       k = key.to_s
       shard = shard_of(k)
       @mutexes[shard].synchronize do
-        store_in_shard(@shards[shard], k, [s_val, expires_at])
+        store_in_shard(shard, k, s_val, expires_at)
       end
       s_val
     end
@@ -162,10 +185,13 @@ module Rails
         entry = @shards[s][k]
         if entry && !expired?(entry) && entry[0].is_a?(String)
           n = entry[0].to_i + amount
-          @shards[s][k] = [n.to_s.freeze, entry[1]]
+          new_val = n.to_s.freeze
+          new_bytes = estimate_entry_bytes(k, new_val)
+          @shard_bytes[s] = [@shard_bytes[s] + new_bytes - entry[2].to_i, 0].max
+          @shards[s][k] = [new_val, entry[1], new_bytes]
           n
         else
-          store_in_shard(@shards[s], k, [amount.to_s.freeze, ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil])
+          store_in_shard(s, k, amount.to_s.freeze, ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil)
           amount
         end
       end
@@ -190,10 +216,11 @@ module Rails
       expires_at = nil
       ttl = opts[:expires_in]
       expires_at = monotonic_now + ttl.to_f if ttl
-      # Freeze plain Strings so `read_str` can hand them back without a copy
-      # while `read` still dups. Deeply immutable graphs avoid Marshal and
-      # read zero-copy; plain mutable graphs copy directly without Marshal;
-      # records and custom classes stay on Marshal for full fidelity.
+      # Freeze plain Strings and SafeStrings so `read_str` can hand them back
+      # without a copy while `read` still dups. Deeply immutable graphs avoid
+      # Marshal and read zero-copy; plain mutable graphs (including Data and
+      # Struct) copy directly without Marshal; records and custom classes stay
+      # on Marshal for full fidelity.
       encoded = encode(value)
       k = key.to_s
       s = shard_of(k)
@@ -202,30 +229,54 @@ module Rails
         @mutexes[s].synchronize do
           entry = @shards[s][k]
           if entry.nil? || expired?(entry)
-            store_in_shard(@shards[s], k, [encoded, expires_at])
-            stored = true
+            stored = store_in_shard(s, k, encoded, expires_at)
           end
         end
         return stored
       end
-      @mutexes[s].synchronize { store_in_shard(@shards[s], k, [encoded, expires_at]) }
+      @mutexes[s].synchronize { store_in_shard(s, k, encoded, expires_at) }
       value
     end
 
-    def store_in_shard(bucket, key, entry)
-      if !bucket.key?(key) && bucket.size >= MAX_ENTRIES_PER_SHARD
-        now = monotonic_now
-        bucket.delete_if { |_k, v| !v[1].nil? && now >= v[1] }
-        bucket.shift while bucket.size >= MAX_ENTRIES_PER_SHARD
+    def store_in_shard(shard, key, encoded, expires_at)
+      bucket = @shards[shard]
+      entry_bytes = estimate_entry_bytes(key, encoded)
+      if (old = bucket.delete(key))
+        @shard_bytes[shard] = [@shard_bytes[shard] - old[2].to_i, 0].max
       end
-      bucket[key] = entry
+      return false if entry_bytes > @max_bytes
+      if bucket.size >= MAX_ENTRIES_PER_SHARD ||
+         (@shard_bytes[shard] + entry_bytes > @max_bytes_per_shard && !bucket.empty?)
+        now = monotonic_now
+        bucket.delete_if do |_k, v|
+          if !v[1].nil? && now >= v[1]
+            @shard_bytes[shard] -= v[2].to_i
+            true
+          else
+            false
+          end
+        end
+        while bucket.size >= MAX_ENTRIES_PER_SHARD ||
+              (@shard_bytes[shard] + entry_bytes > @max_bytes_per_shard && !bucket.empty?)
+          _ek, ev = bucket.shift
+          @shard_bytes[shard] -= ev[2].to_i
+        end
+        @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+      end
+      bucket[key] = [encoded, expires_at, entry_bytes]
+      @shard_bytes[shard] += entry_bytes
+      true
     end
     private :store_in_shard
 
     def delete(key, opts = {})
       k = key.to_s
       s = shard_of(k)
-      @mutexes[s].synchronize { @shards[s].delete(k) }
+      @mutexes[s].synchronize do
+        if (removed = @shards[s].delete(k))
+          @shard_bytes[s] = [@shard_bytes[s] - removed[2].to_i, 0].max
+        end
+      end
       nil
     end
 
@@ -279,7 +330,10 @@ module Rails
     def clear
       s = 0
       while s < SHARD_COUNT
-        @mutexes[s].synchronize { @shards[s].clear }
+        @mutexes[s].synchronize do
+          @shards[s].clear
+          @shard_bytes[s] = 0
+        end
         s += 1
       end
     end
@@ -303,6 +357,7 @@ module Rails
         entry = @shards[s][k]
         if entry && expired?(entry)
           @shards[s].delete(k)
+          @shard_bytes[s] = [@shard_bytes[s] - entry[2].to_i, 0].max
         elsif entry
           encoded = entry[0]
         end
@@ -312,15 +367,22 @@ module Rails
 
     FAST_PATH_MAX_NODES = 20_000
 
-    # Entry = [encoded_value, expires_at_or_nil].
-    # - Plain String: frozen String copy (shared zero-copy by `read_str`, dup'd by `read`).
+    # Entry = [encoded_value, expires_at_or_nil, estimated_bytes].
+    # - Plain String / SafeString: frozen copy (shared zero-copy by `read_str`,
+    #   dup'd by `read`, preserving `SafeString#html_safe?` without Marshal).
     # - ImmutableBox: deeply frozen/primitive value returned zero-copy.
-    # - CopyBox: acyclic plain Ruby graph copied on write and on read (preserving
-    #   shared-reference identity within each copied graph).
+    # - CopyBox: acyclic plain Ruby graph (Array/Hash/String/SafeString/Time/
+    #   Date/Data/Struct) copied on write and on read (preserving DAG identity).
     # - 1-elem Array: Marshal'd payload for records, custom classes, ivar-bearing
     #   objects, cycles, and oversized graphs.
     def encode(value)
-      return value.dup.freeze if value.instance_of?(String) && value.instance_variables.empty?
+      if value.instance_of?(String)
+        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods(false).empty?
+      elsif plain_safe_string?(value)
+        copy = ::SafeString.new(::String.new(value))
+        copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
+        return copy.freeze
+      end
       return ImmutableBox.new(value) if deeply_immutable?(value, 0, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
       if plain_copyable?(value, 0, {}.compare_by_identity, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
         return CopyBox.new(deep_copy_plain(value, {}.compare_by_identity))
@@ -340,10 +402,116 @@ module Rails
       end
     end
 
+    def estimate_entry_bytes(key, encoded)
+      base = 64 + key.bytesize
+      if encoded.is_a?(String)
+        base + 40 + encoded.bytesize
+      elsif encoded.is_a?(Array)
+        base + 40 + encoded[0].bytesize
+      elsif encoded.is_a?(ImmutableBox) || encoded.is_a?(CopyBox)
+        base + estimate_graph_bytes(encoded.value, 0, [ESTIMATE_MAX_NODES])
+      else
+        base + 64
+      end
+    end
+
+    def estimate_graph_bytes(val, depth, budget)
+      return 8 if val.nil? || val.equal?(true) || val.equal?(false) ||
+                  val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+      if val.is_a?(String)
+        return 40 + val.bytesize
+      end
+      if val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+        return 64
+      end
+      return 64 if depth >= FAST_PATH_MAX_DEPTH
+      budget[0] -= 1
+      return 64 if budget[0] < 0
+      if val.instance_of?(Array)
+        n = val.length
+        total = 40 + n * 8
+        i = 0
+        while i < n && budget[0] > 0
+          total += estimate_graph_bytes(val[i], depth + 1, budget)
+          i += 1
+        end
+        total += (n - i) * 32 if i < n
+        return total
+      end
+      if val.instance_of?(Hash)
+        n = val.size
+        total = 168 + n * 32
+        counted = 0
+        val.each do |k, v|
+          break if budget[0] <= 0
+          total += estimate_graph_bytes(k, depth + 1, budget) + estimate_graph_bytes(v, depth + 1, budget)
+          counted += 1
+        end
+        total += (n - counted) * 64 if counted < n
+        return total
+      end
+      if defined?(::Data) && val.is_a?(::Data)
+        vals = val.deconstruct
+        n = vals.length
+        total = 40 + n * 8
+        i = 0
+        while i < n && budget[0] > 0
+          total += estimate_graph_bytes(vals[i], depth + 1, budget)
+          i += 1
+        end
+        return total
+      end
+      if val.is_a?(::Struct)
+        n = val.size
+        total = 40 + n * 8
+        i = 0
+        while i < n && budget[0] > 0
+          total += estimate_graph_bytes(val[i], depth + 1, budget)
+          i += 1
+        end
+        return total
+      end
+      64
+    end
+
     def plain_time?(val)
-      return false unless val.instance_variables.empty?
+      return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
       z = val.zone
       z.nil? || (z.instance_of?(String) && z.instance_variables.empty?)
+    end
+
+    def plain_safe_string?(val)
+      return false unless defined?(::SafeString) && val.instance_of?(::SafeString)
+      ivars = val.instance_variables
+      (ivars.empty? || (ivars.length == 1 && ivars[0] == :@html_safe)) &&
+        val.singleton_methods(false).empty?
+    end
+
+    def plain_data?(val)
+      return false unless defined?(::Data) && val.is_a?(::Data)
+      cls = val.class
+      return false if cls.equal?(::Data) || cls.name.nil?
+      return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+      return false if cls.method_defined?(:marshal_dump) || cls.private_method_defined?(:marshal_dump) ||
+                      cls.method_defined?(:_dump) || cls.private_method_defined?(:_dump)
+      cls.method(:new).source_location.nil? &&
+        cls.instance_method(:initialize).owner == ::Data &&
+        cls.instance_method(:deconstruct).owner == ::Data
+    end
+
+    def plain_struct?(val)
+      return false unless val.is_a?(::Struct)
+      cls = val.class
+      return false if cls.equal?(::Struct) || cls.name.nil?
+      return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+      return false if cls.method_defined?(:marshal_dump) || cls.private_method_defined?(:marshal_dump) ||
+                      cls.method_defined?(:_dump) || cls.private_method_defined?(:_dump)
+      init_copy_owner = cls.instance_method(:initialize_copy).owner
+      cls.instance_method(:dup).owner == ::Kernel &&
+        (init_copy_owner == ::Struct || init_copy_owner == ::Kernel) &&
+        cls.instance_method(:[]).owner == ::Struct &&
+        cls.instance_method(:[]=).owner == ::Struct &&
+        cls.instance_method(:size).owner == ::Struct
     end
 
     def deeply_immutable?(val, depth, seen, budget)
@@ -355,7 +523,11 @@ module Rails
       budget[0] -= 1
       return false if budget[0] < 0
       if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
-        return false unless val.instance_variables.empty?
+        return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+        seen[val] = true
+        return true
+      end
+      if plain_safe_string?(val)
         seen[val] = true
         return true
       end
@@ -365,7 +537,7 @@ module Rails
         return true
       end
       if val.instance_of?(Array)
-        return false unless val.instance_variables.empty?
+        return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
         seen[val] = true
         i = 0
         n = val.length
@@ -376,7 +548,8 @@ module Rails
         return true
       end
       if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil? || !val.instance_variables.empty?
+        return false if val.compare_by_identity? || !val.default_proc.nil? ||
+                        !val.instance_variables.empty? || !val.singleton_methods(false).empty?
         seen[val] = true
         return false unless deeply_immutable?(val.default, depth + 1, seen, budget)
         val.each do |k, v|
@@ -384,11 +557,24 @@ module Rails
         end
         return true
       end
-      if defined?(::Data) && val.is_a?(::Data)
-        return false unless val.instance_variables.empty?
+      if plain_data?(val)
         seen[val] = true
-        val.to_h.each_value do |v|
-          return false unless deeply_immutable?(v, depth + 1, seen, budget)
+        vals = val.deconstruct
+        i = 0
+        n = vals.length
+        while i < n
+          return false unless deeply_immutable?(vals[i], depth + 1, seen, budget)
+          i += 1
+        end
+        return true
+      end
+      if plain_struct?(val)
+        seen[val] = true
+        i = 0
+        n = val.size
+        while i < n
+          return false unless deeply_immutable?(val[i], depth + 1, seen, budget)
+          i += 1
         end
         return true
       end
@@ -399,7 +585,10 @@ module Rails
       return true if val.nil? || val.equal?(true) || val.equal?(false) ||
                      val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
       if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
-        return val.instance_variables.empty?
+        return val.instance_variables.empty? && val.singleton_methods(false).empty?
+      end
+      if plain_safe_string?(val)
+        return true
       end
       if val.instance_of?(Time)
         return plain_time?(val)
@@ -410,7 +599,7 @@ module Rails
       budget[0] -= 1
       return false if budget[0] < 0
       if val.instance_of?(Array)
-        return false unless val.instance_variables.empty?
+        return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
         visiting[val] = true
         i = 0
         n = val.length
@@ -426,7 +615,8 @@ module Rails
         return true
       end
       if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil? || !val.instance_variables.empty?
+        return false if val.compare_by_identity? || !val.default_proc.nil? ||
+                        !val.instance_variables.empty? || !val.singleton_methods(false).empty?
         visiting[val] = true
         unless plain_copyable?(val.default, depth + 1, visiting, verified, budget)
           visiting.delete(val)
@@ -443,6 +633,37 @@ module Rails
         verified[val] = true
         return true
       end
+      if plain_data?(val)
+        visiting[val] = true
+        vals = val.deconstruct
+        i = 0
+        n = vals.length
+        while i < n
+          unless plain_copyable?(vals[i], depth + 1, visiting, verified, budget)
+            visiting.delete(val)
+            return false
+          end
+          i += 1
+        end
+        visiting.delete(val)
+        verified[val] = true
+        return true
+      end
+      if plain_struct?(val)
+        visiting[val] = true
+        i = 0
+        n = val.size
+        while i < n
+          unless plain_copyable?(val[i], depth + 1, visiting, verified, budget)
+            visiting.delete(val)
+            return false
+          end
+          i += 1
+        end
+        visiting.delete(val)
+        verified[val] = true
+        return true
+      end
       false
     end
 
@@ -450,7 +671,8 @@ module Rails
       return val if val.nil? || val.equal?(true) || val.equal?(false) ||
                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
       return memo[val] if memo.key?(val)
-      if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+      if val.instance_of?(String) || (defined?(::SafeString) && val.instance_of?(::SafeString)) ||
+         val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
         copy = val.frozen? ? val : val.dup
         memo[val] = copy
         return copy
@@ -470,6 +692,33 @@ module Rails
         out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default, memo))
         memo[val] = out
         val.each { |k, v| out[deep_copy_plain(k, memo)] = deep_copy_plain(v, memo) }
+        return val.frozen? ? out.freeze : out
+      end
+      if defined?(::Data) && val.is_a?(::Data)
+        orig = val.deconstruct
+        n = orig.length
+        copied = Array.new(n)
+        changed = false
+        i = 0
+        while i < n
+          c = deep_copy_plain(orig[i], memo)
+          changed = true unless c.equal?(orig[i])
+          copied[i] = c
+          i += 1
+        end
+        out = changed ? val.class.new(*copied) : val
+        memo[val] = out
+        return out
+      end
+      if val.is_a?(::Struct)
+        out = val.dup
+        memo[val] = out
+        i = 0
+        n = val.size
+        while i < n
+          out[i] = deep_copy_plain(val[i], memo)
+          i += 1
+        end
         return val.frozen? ? out.freeze : out
       end
       val

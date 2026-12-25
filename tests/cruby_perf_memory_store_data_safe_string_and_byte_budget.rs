@@ -1,0 +1,192 @@
+//! CRuby Rails::MemoryStore zero-Marshal fast paths for SafeString, Data, and
+//! Struct graphs, plus per-shard byte budget eviction.
+
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn cruby_memory_store_safe_string_data_struct_and_byte_budget() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = r#"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/active_support_core_ext"
+require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/rails_cache"
+
+MetricRow = Data.define(:name, :items) do
+  def total
+    items.length
+  end
+end
+
+FrozenPoint = Data.define(:x, :y)
+CustomInitData = Data.define(:a) do
+  def initialize(a:)
+    super(a: a.to_i + 1)
+  end
+end
+
+EntryStruct = Struct.new(:label, :tags)
+CustomAssignStruct = Struct.new(:label) do
+  def []=(k, v)
+    super(k, "wrapped:#{v}")
+  end
+end
+
+marshal_dumps = 0
+marshal_loads = 0
+orig_dump = Marshal.method(:dump)
+orig_load = Marshal.method(:load)
+Marshal.define_singleton_method(:dump) do |*args|
+  marshal_dumps += 1
+  orig_dump.call(*args)
+end
+Marshal.define_singleton_method(:load) do |*args|
+  marshal_loads += 1
+  orig_load.call(*args)
+end
+
+begin
+  store = Rails::MemoryStore.new
+
+  # 1. SafeString bypasses Marshal, preserves html_safe? (true and false), and isolates mutations
+  safe = SafeString.new("<b>ok</b>")
+  store.write("frag_safe", safe)
+  safe.safe_concat("<i>mut</i>")
+  hit = store.read("frag_safe")
+  raise "expected SafeString, got #{hit.class}" unless hit.instance_of?(SafeString)
+  raise "expected html_safe?" unless hit.html_safe?
+  raise "mutation leaked: #{hit.inspect}" unless hit == "<b>ok</b>"
+  hit.safe_concat("<em>local</em>")
+  raise "read mutation leaked" unless store.read("frag_safe") == "<b>ok</b>"
+
+  raw_str_hit = store.read_str("frag_safe")
+  raise "read_str should share frozen SafeString" unless raw_str_hit.instance_of?(SafeString) && raw_str_hit.frozen? && raw_str_hit.html_safe?
+
+  unsafe_ss = SafeString.new("<span>x</span>")
+  unsafe_ss.squish!
+  raise "expected unsafe SafeString" if unsafe_ss.html_safe?
+  store.write("frag_unsafe", unsafe_ss)
+  unsafe_hit = store.read("frag_unsafe")
+  raise "expected unsafe SafeString back" unless unsafe_hit.instance_of?(SafeString) && !unsafe_hit.html_safe?
+
+  # 2. Data containing mutable Arrays/Hashes bypasses Marshal and isolates mutations
+  row = MetricRow.new(name: +"alpha", items: [1, 2])
+  store.write("metric_row", { rows: [row, row], title: SafeString.new("<em>M</em>") })
+  row.items << 99
+  m1 = store.read("metric_row")
+  raise "expected MetricRow" unless m1[:rows][0].instance_of?(MetricRow)
+  raise "expected DAG identity preserved" unless m1[:rows][0].equal?(m1[:rows][1])
+  raise "write mutation leaked into Data" unless m1[:rows][0].items == [1, 2]
+  raise "expected nested SafeString safe" unless m1[:title].instance_of?(SafeString) && m1[:title].html_safe?
+  m1[:rows][0].items << 3
+  m2 = store.read("metric_row")
+  raise "read mutation leaked into Data" unless m2[:rows][0].items == [1, 2]
+
+  # 3. Deeply immutable Data returns zero-copy
+  fp = FrozenPoint.new(x: 10, y: 20)
+  store.write("frozen_point", [fp, fp].freeze)
+  fp_hit = store.read("frozen_point")
+  raise "expected zero-copy immutable Data" unless fp_hit[0].equal?(fp)
+
+  # 4. Mutable and frozen Structs bypass Marshal and isolate mutations
+  st = EntryStruct.new(+"card", ["a", "b"])
+  store.write("entry_struct", [st, st])
+  st.tags << "c"
+  s1 = store.read("entry_struct")
+  raise "expected EntryStruct" unless s1[0].instance_of?(EntryStruct)
+  raise "expected Struct DAG identity" unless s1[0].equal?(s1[1])
+  raise "write mutation leaked into Struct" unless s1[0].tags == ["a", "b"]
+  s1[0].tags << "d"
+  s2 = store.read("entry_struct")
+  raise "read mutation leaked into Struct" unless s2[0].tags == ["a", "b"]
+
+  frozen_st = EntryStruct.new("fixed".freeze, ["k".freeze].freeze).freeze
+  store.write("frozen_struct", frozen_st)
+  raise "expected zero-copy immutable Struct" unless store.read("frozen_struct").equal?(frozen_st)
+
+  raise "expected 0 Marshal dumps/loads for SafeString/Data/Struct fast paths, got #{marshal_dumps}/#{marshal_loads}" unless marshal_dumps == 0 && marshal_loads == 0
+
+  # 5. Custom initialize Data, custom []= Struct, and singleton-method objects fall back to Marshal
+  cid = CustomInitData.new(a: 5)
+  store.write("custom_init_data", cid)
+  raise "expected Marshal fallback for custom initialize Data" unless marshal_dumps >= 1
+  raise "expected custom Data value" unless store.read("custom_init_data").a == 6
+
+  before_cs = marshal_dumps
+  cs = CustomAssignStruct.new
+  cs[:label] = "x"
+  store.write("custom_struct", cs)
+  raise "expected Marshal fallback for custom []= Struct" unless marshal_dumps > before_cs
+  raise "expected custom Struct value without double-wrapping" unless store.read("custom_struct").label == "wrapped:x"
+
+  before_sm = marshal_dumps
+  sm_str = +"plain"
+  sm_str.define_singleton_method(:tag) { :hi }
+  begin
+    store.write("singleton_str", sm_str)
+  rescue TypeError
+    # Marshal refuses objects with singleton methods, matching Rails MemoryStore
+  end
+  raise "expected singleton-method String to bypass fast path" unless marshal_dumps > before_sm
+
+  # 6. Cyclic Data/Struct graphs safely fall back to Marshal instead of looping
+  before_cyc = marshal_dumps
+  cyc_arr = []
+  cyc_data = MetricRow.new(name: "loop", items: cyc_arr)
+  cyc_arr << cyc_data
+  store.write("cyclic_data", cyc_data)
+  raise "expected cyclic Data to fall back to Marshal" unless marshal_dumps > before_cyc
+  cyc_hit = store.read("cyclic_data")
+  raise "expected cyclic identity after Marshal" unless cyc_hit.items[0].equal?(cyc_hit)
+
+  # 7. Per-shard byte budget evicts expired entries first, then FIFO oldest entries,
+  #    and skips entries larger than total store size
+  small = Rails::MemoryStore.new(size: 32 * 1024) # 1024 B/shard
+  # Find keys that hash to the same shard
+  shard_keys = []
+  i = 0
+  while shard_keys.length < 6
+    k = "k_#{i}"
+    shard_keys << k if small.send(:shard_of, k) == 0
+    i += 1
+  end
+
+  small.write(shard_keys[0], "a" * 300, expires_in: 0.001)
+  sleep 0.01
+  small.write(shard_keys[1], "b" * 400)
+  small.write(shard_keys[2], "c" * 400)
+  # Writing key 2 should evict expired key 0 first and keep key 1
+  raise "expired key should be evicted" if small.exist?(shard_keys[0])
+  raise "live key 1 should remain after evicting expired key 0" unless small.read(shard_keys[1]) == "b" * 400
+  raise "live key 2 should be stored" unless small.read(shard_keys[2]) == "c" * 400
+
+  # Writing key 3 overflows 1024 B shard budget and FIFO-evicts key 1
+  small.write(shard_keys[3], "d" * 500)
+  raise "oldest key 1 should be FIFO-evicted on byte budget overflow" if small.exist?(shard_keys[1])
+  raise "newest key 3 should be stored" unless small.read(shard_keys[3]) == "d" * 500
+  raise "total bytes should stay bounded" unless small._rh_total_bytes <= 2048
+
+  # Oversized entry (> total store size) is skipped without corrupting shard byte tracking
+  small.write(shard_keys[3], "z" * (40 * 1024))
+  raise "oversized write should clear previous key and not store" if small.exist?(shard_keys[3])
+  small.clear
+  raise "clear must reset byte tracking to 0" unless small._rh_total_bytes == 0
+
+  puts "ALL OK"
+ensure
+  Marshal.define_singleton_method(:dump, orig_dump)
+  Marshal.define_singleton_method(:load, orig_load)
+end
+"#;
+    let out = Command::new("ruby")
+        .arg("-e")
+        .arg(script)
+        .current_dir(root)
+        .output()
+        .expect("ruby is on PATH");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("ALL OK"),
+        "cruby_memory_store_safe_string_data_struct_and_byte_budget failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
