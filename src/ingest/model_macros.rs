@@ -349,7 +349,7 @@ fn macro_provider<'a>(
     hook_macros.get(method).map(|(id, def)| (id, def))
 }
 
-fn include_closure(app: &App, id: ClassId, included: &mut HashSet<ClassId>) {
+pub(super) fn include_closure(app: &App, id: ClassId, included: &mut HashSet<ClassId>) {
     if !included.insert(id.clone()) {
         return;
     }
@@ -473,7 +473,7 @@ fn supported_source_call(expr: &Expr, sources: &[SourceFile]) -> bool {
         })
 }
 
-fn has_definition(body: &Expr) -> bool {
+pub(super) fn has_definition(body: &Expr) -> bool {
     if matches!(&*body.node, ExprNode::Send { method, .. }
         if matches!(method.as_str(), "define_method" | "class_eval"))
     {

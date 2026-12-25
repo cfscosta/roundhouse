@@ -910,6 +910,48 @@ fn substitute_vars(e: &Expr, binding: &crate::det::HashMap<&Symbol, &Expr>) -> E
     out
 }
 
+/// Append the return value of a Ruby capture block (when the block does not
+/// write to `_buf`) into `ctx`'s capture accumulator. Unlike ERB template text
+/// chunks, a plain `Literal::Str` returned by a Ruby block is NOT HTML-safe and
+/// must be escaped, matching Rails' `ActionView::Helpers::CaptureHelper#capture`.
+fn emit_capture_return_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
+    if let ExprNode::Lit { value: Literal::Str { .. } } = &*arg.node {
+        return vec![accumulator_append_call(
+            view_helpers_call("html_escape", vec![arg.clone()]),
+            ctx,
+        )];
+    }
+    if let ExprNode::If { cond, then_branch, else_branch } = &*arg.node {
+        let is_empty = |e: &Expr| {
+            matches!(&*e.node, ExprNode::Lit { value: Literal::Nil })
+                || matches!(&*e.node, ExprNode::Seq { exprs } if exprs.is_empty())
+        };
+        let live = if is_empty(else_branch) {
+            Some(false)
+        } else if is_empty(then_branch) {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(live_is_else) = live {
+            let branch = if live_is_else { else_branch } else { then_branch };
+            let stmts = seq(emit_capture_return_append(branch, ctx));
+            let dead = Expr::new(arg.span, ExprNode::Lit { value: Literal::Nil });
+            let (then_branch, else_branch) =
+                if live_is_else { (dead, stmts) } else { (stmts, dead) };
+            return vec![Expr::new(
+                arg.span,
+                ExprNode::If {
+                    cond: rewrite_predicates_in(&rewrite_helpers_in_expr(cond, ctx), ctx),
+                    then_branch,
+                    else_branch,
+                },
+            )];
+        }
+    }
+    emit_io_append(arg, ctx)
+}
+
 /// Emit the IR for `io << <argument>` given the argument expression
 /// from a `_buf = _buf + ARG` step. Splits into text-chunk vs.
 /// output-interpolation handling — the latter goes through the
@@ -1311,10 +1353,20 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                 super::helpers::turbo_stream_block_method(method.as_str(), sa),
                 block.as_ref().map(|b| &*b.node),
             ) {
-                let target_sym = Symbol::from("_ts_target");
-                let cap = "_ts_cap";
+                let seq_id = ctx.temp_seq.get();
+                ctx.temp_seq.set(seq_id + 1);
+                let target_sym = Symbol::from(if seq_id == 0 {
+                    "_ts_target".to_string()
+                } else {
+                    format!("_ts_target_{seq_id}")
+                });
+                let cap = if seq_id == 0 {
+                    "_ts_cap".to_string()
+                } else {
+                    format!("_ts_cap_{seq_id}")
+                };
                 let cap_ctx = ViewCtx {
-                    accumulator: cap.to_string(),
+                    accumulator: cap.clone(),
                     ..ctx.with_locals(
                         params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()),
                     )
@@ -1327,7 +1379,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                             value: super::helpers::turbo_stream_target(&sa[0], ctx),
                         },
                     ),
-                    assign_accumulator_string_new(cap),
+                    assign_accumulator_string_new(&cap),
                 ];
                 if body_writes_erb_buf(body) {
                     out.extend(walk_body(body, &cap_ctx));
@@ -1338,16 +1390,16 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                             for s in lead {
                                 out.extend(walk_stmt(s, &cap_ctx));
                             }
-                            out.extend(emit_io_append(last, &cap_ctx));
+                            out.extend(emit_capture_return_append(last, &cap_ctx));
                         }
-                        _ => out.extend(emit_io_append(body, &cap_ctx)),
+                        _ => out.extend(emit_capture_return_append(body, &cap_ctx)),
                     }
                 }
                 out.push(accumulator_append_call(
                     super::helpers::turbo_stream_fragment_with_method_call(
                         method.as_str(),
                         var_ref(target_sym),
-                        accumulator_result_ref(cap),
+                        accumulator_result_ref(&cap),
                         turbo_method,
                     ),
                     ctx,
@@ -1934,9 +1986,20 @@ fn turbo_stream_collection_fragment(
         Some(var_ref(var.clone())),
         &ctx.in_formats(&["html"]),
     )?;
-    let cap = "_ts_cap";
+    let seq_id = ctx.temp_seq.get();
+    ctx.temp_seq.set(seq_id + 1);
+    let target_sym = Symbol::from(if seq_id == 0 {
+        "_ts_target".to_string()
+    } else {
+        format!("_ts_target_{seq_id}")
+    });
+    let cap = if seq_id == 0 {
+        "_ts_cap".to_string()
+    } else {
+        format!("_ts_cap_{seq_id}")
+    };
     let cap_ctx = ViewCtx {
-        accumulator: cap.to_string(),
+        accumulator: cap.clone(),
         ..ctx.clone()
     };
     // Rails treats a nil collection as empty, not as `nil.each`.
@@ -1972,7 +2035,6 @@ fn turbo_stream_collection_fragment(
         )),
         false,
     );
-    let target_sym = Symbol::from("_ts_target");
     let mut out = vec![Expr::new(
         Span::synthetic(),
         ExprNode::Assign {
@@ -1981,13 +2043,13 @@ fn turbo_stream_collection_fragment(
         },
     )];
     out.extend(prelude);
-    out.push(assign_accumulator_string_new(cap));
+    out.push(assign_accumulator_string_new(&cap));
     out.push(each);
     out.push(accumulator_append_call(
         super::helpers::turbo_stream_fragment_with_method_call(
             action,
             var_ref(target_sym),
-            accumulator_result_ref(cap),
+            accumulator_result_ref(&cap),
             turbo_method,
         ),
         ctx,

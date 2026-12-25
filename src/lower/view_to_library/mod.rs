@@ -1237,7 +1237,10 @@ fn build_library_class(view: &View, lx: &ViewLowerCtx, type_body: bool) -> Libra
         ivar_params = closure;
     }
 
-    let reserved_io = collect_view_local_bindings(&rewritten);
+    let mut reserved_io = collect_view_local_bindings(&rewritten);
+    if let Some(binding) = form_binding {
+        reserved_io.insert(binding.form_local.clone());
+    }
     let mut accumulator = "io".to_string();
     while locals.iter().any(|l| l == &accumulator) || reserved_io.contains(&accumulator) {
         accumulator = format!("_{accumulator}");

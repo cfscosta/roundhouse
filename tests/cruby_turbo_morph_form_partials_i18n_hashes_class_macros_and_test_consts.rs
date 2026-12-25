@@ -177,13 +177,19 @@ const WIDGET_UPDATE_TURBO_STREAM: &str = r##"<%= turbo_stream.replace "widget_pa
   <span>Banner: <%= @widget.title %></span>
 <% end %>
 <%= turbo_stream.update("widget_inline_text", method: :morph) { "Quick" } %>
+<%= turbo_stream.update("widget_escaped_text", method: :morph) { "<b>hello</b>" } %>
+<%= turbo_stream.update("widget_safe_text", method: :morph) { "<b>safe</b>".html_safe } %>
+<%= turbo_stream.replace("outer_box", method: :morph) do %>before<%= turbo_stream.update("inner_box") do %>inside<% end %>after<% end %>
 <% slot = "before" %><%= turbo_stream.update("widget_#{slot}", method: :morph) do %><% slot = "after" %><span><%= slot %></span><% end %>
 "##;
 
 const WIDGET_NEW_HTML: &str = r#"<%= form_with model: @widget, scope: :custom_widget, namespace: :editor, url: widgets_path do |f| %>
   <%= render "widgets/fields", f: f, widget: @widget %>
+  <%= render "widgets/static_note", io: f, widget: @widget %>
 <% end %>
 "#;
+
+const WIDGET_STATIC_NOTE_PARTIAL: &str = r#"<p class="static-note">Read-only</p>"#;
 
 const WIDGET_FIELDS_PARTIAL: &str = r#"<%# locals: (f:, widget:) -%>
 <%= render "shared/field_row", form: f, attribute: :title %>
@@ -227,6 +233,9 @@ class ParityBatchHTest < ActionDispatch::IntegrationTest
     assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_banner">'
     assert_includes response.body, "<span>Banner: Gear</span>"
     assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_inline_text"><template>Quick</template></turbo-stream>'
+    assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_escaped_text"><template>&lt;b&gt;hello&lt;/b&gt;</template></turbo-stream>'
+    assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_safe_text"><template><b>safe</b></template></turbo-stream>'
+    assert_includes response.body, '<turbo-stream method="morph" action="replace" target="outer_box"><template>before<turbo-stream action="update" target="inner_box"><template>inside</template></turbo-stream>after</template></turbo-stream>'
     assert_includes response.body, '<turbo-stream method="morph" action="update" target="widget_before"><template><span>after</span></template></turbo-stream>'
 
     post inline_morph_widget_path(widget), as: :turbo_stream
@@ -241,6 +250,7 @@ class ParityBatchHTest < ActionDispatch::IntegrationTest
     assert_includes response.body, 'name="custom_widget[title]"'
     assert_includes response.body, 'name="custom_widget[price]"'
     assert_includes response.body, 'id="editor_custom_widget_title"'
+    assert_includes response.body, '<p class="static-note">Read-only</p>'
   end
 
   test "I18n YAML sequence of mappings returns symbolized Hashes with typed values" do
@@ -315,6 +325,7 @@ fn cruby_turbo_morph_form_partials_i18n_hashes_class_macros_and_test_consts() {
             .write("app/views/widgets/update.turbo_stream.erb", WIDGET_UPDATE_TURBO_STREAM)
             .write("app/views/widgets/new.html.erb", WIDGET_NEW_HTML)
             .write("app/views/widgets/_fields.html.erb", WIDGET_FIELDS_PARTIAL)
+            .write("app/views/widgets/_static_note.html.erb", WIDGET_STATIC_NOTE_PARTIAL)
             .write("app/views/shared/_field_row.html.erb", SHARED_FIELD_ROW_PARTIAL)
             .write("test/test_helper.rb", TEST_HELPER_RB)
             .write("test/models/parity_batch_h_test.rb", SUITE_TEST_RB)
@@ -359,4 +370,145 @@ end
         errors.iter().any(|e| e.contains("reassigns `flag`")),
         "expected reassigned capture diagnostic for block validate, got: {errors:#?}"
     );
+}
+
+#[test]
+fn class_macro_rejects_writes_inside_deferred_block_and_captured_collection_mutations() {
+    // 1. Write to captured binding inside deferred validate block
+    let write_errors = emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/concerns/inner_write_rule.rb",
+            r#"
+module InnerWriteRule
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def install_rule(flag)
+      validate do
+        flag = true
+        errors.add(:base, :invalid) if flag
+      end
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  include InnerWriteRule\n  install_rule false\nend\n",
+        )
+        .check_errors();
+    assert!(
+        write_errors.iter().any(|e| e.contains("changes a local it captures")),
+        "expected inner write capture diagnostic, got: {write_errors:#?}"
+    );
+
+    // 2. In-place mutation of collection captured by deferred validate block (direct + alias)
+    for body in [
+        "validate { errors.add(:base, :invalid) if flags.include?(:invalid) }\n      flags << :invalid",
+        "other = flags\n      validate { errors.add(:base, :invalid) if flags.include?(:invalid) }\n      other << :invalid",
+    ] {
+        let mut_errors = emit_and_run::empty_app()
+            .write("db/schema.rb", SCHEMA)
+            .write(
+                "app/models/application_record.rb",
+                "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+            )
+            .write(
+                "app/models/concerns/mutated_flags_rule.rb",
+                &format!(
+                    "module MutatedFlagsRule\n  extend ActiveSupport::Concern\n  class_methods do\n    def install_rule(flags)\n      {body}\n    end\n  end\nend\n"
+                ),
+            )
+            .write(
+                "app/models/widget.rb",
+                "class Widget < ApplicationRecord\n  include MutatedFlagsRule\n  install_rule [:allowed]\nend\n",
+            )
+            .check_errors();
+        assert!(
+            mut_errors.iter().any(|e| e.contains("changes an Array another name holds")),
+            "expected deferred collection mutation diagnostic for `{body}`, got: {mut_errors:#?}"
+        );
+    }
+
+    // 3. No-mutation captured collection still expands cleanly
+    let ok_errors = emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write(
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+        )
+        .write(
+            "app/models/concerns/clean_flags_rule.rb",
+            r#"
+module CleanFlagsRule
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def install_rule(flags)
+      validate { errors.add(:base, :invalid) if flags.include?(:invalid) }
+    end
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/widget.rb",
+            "class Widget < ApplicationRecord\n  include CleanFlagsRule\n  install_rule [:allowed]\nend\n",
+        )
+        .check_errors();
+    assert!(ok_errors.is_empty(), "clean captured collection should expand: {ok_errors:#?}");
+}
+
+#[test]
+fn class_macro_applies_model_helper_override_only_after_its_definition() {
+    let app = emit_and_run::empty_app()
+        .write("db/schema.rb", SCHEMA)
+        .write(
+            "app/models/application_record.rb",
+            r#"class ApplicationRecord < ActiveRecord::Base
+  primary_abstract_class
+
+  def self.install
+    rules
+  end
+
+  def self.rules
+    validates :title, length: { minimum: 99 }
+  end
+end
+"#,
+        )
+        .write(
+            "app/models/widget.rb",
+            r#"class Widget < ApplicationRecord
+  install
+
+  def self.rules
+    validates :title, length: { minimum: 2 }
+  end
+end
+"#,
+        )
+        .write("test/test_helper.rb", TEST_HELPER_RB)
+        .write(
+            "test/models/override_order_test.rb",
+            r#"require "test_helper"
+
+class OverrideOrderTest < ActiveSupport::TestCase
+  test "macro call before model override uses ancestor helper" do
+    w = Widget.new(title: "TenChars12")
+    refute w.valid?, "expected ancestor minimum: 99 to apply before model override"
+    assert w.errors[:title].any?
+  end
+end
+"#,
+        );
+    app.run_tests(&["test/models/override_order_test.rb"])
+        .assert_passes();
 }

@@ -121,8 +121,14 @@ impl OpaqueValue {
         match value {
             Value::Null => Some(OpaqueValue::Nil),
             Value::Bool(b) => Some(OpaqueValue::Bool(*b)),
-            Value::Number(n) if n.is_f64() => n.as_f64().filter(|f| f.is_finite()).map(OpaqueValue::Float),
-            Value::Number(n) => n.as_i64().map(OpaqueValue::Int),
+            Value::Number(n) if n.is_f64() => n
+                .as_f64()
+                .filter(|f| f.is_finite() && !colons.ambiguous_plain_floats.contains(&f.to_bits()))
+                .map(OpaqueValue::Float),
+            Value::Number(n) => n
+                .as_i64()
+                .filter(|i| !colons.ambiguous_plain_ints.contains(i))
+                .map(OpaqueValue::Int),
             Value::String(s) if s.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)) => None,
             Value::String(s) if s.chars().count() > 1 && s.starts_with(':') => {
                 match (colons.quoted.contains(s), colons.plain.contains(s)) {
@@ -131,7 +137,17 @@ impl OpaqueValue {
                     _ => Some(OpaqueValue::Sym(s[1..].to_string())),
                 }
             }
-            Value::String(s) => Some(OpaqueValue::Str(s.clone())),
+            Value::String(s) => {
+                if colons.plain.contains(s) {
+                    if let Some(b) = psych_plain_bool(s) {
+                        return if colons.quoted.contains(s) { None } else { Some(OpaqueValue::Bool(b)) };
+                    }
+                    if is_psych_divergent_plain_scalar(s) {
+                        return None;
+                    }
+                }
+                Some(OpaqueValue::Str(s.clone()))
+            }
             Value::Sequence(items) => items
                 .iter()
                 .map(|i| Self::from_yaml(i, colons))
@@ -153,7 +169,14 @@ impl OpaqueValue {
                         _ => return None,
                     }
                 }
-                Value::String(s) => s.clone(),
+                Value::String(s) => {
+                    if colons.plain.contains(s)
+                        && (psych_plain_bool(s).is_some() || is_psych_divergent_plain_scalar(s))
+                    {
+                        return None;
+                    }
+                    s.clone()
+                }
                 _ => return None,
             };
             entries.push((key, Self::from_yaml(v, colons)?));
@@ -270,12 +293,100 @@ impl Opaque {
     }
 }
 
-/// The `:`-led scalars a file writes quoted, which Psych loads as
-/// Strings, and those it writes plain, which it loads as Symbols.
+/// YAML 1.1 boolean spellings that Psych resolves to `true`/`false` while
+/// `serde_yaml_ng` (YAML 1.2) keeps as strings.
+fn psych_plain_bool(s: &str) -> Option<bool> {
+    match s {
+        "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Some(true),
+        "no" | "No" | "NO" | "off" | "Off" | "OFF" => Some(false),
+        _ => None,
+    }
+}
+
+/// Plain scalar shapes whose YAML 1.1 (Psych) resolution diverges from
+/// `serde_yaml_ng`'s YAML 1.2 typing (octals, binary, hex, underscored numbers,
+/// sexagesimals, ISO dates/timestamps, non-finite float spellings, nulls).
+fn is_psych_divergent_plain_scalar(s: &str) -> bool {
+    let trimmed = s.strip_prefix('+').or_else(|| s.strip_prefix('-')).unwrap_or(s);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case(".inf") || trimmed.eq_ignore_ascii_case(".nan") {
+        return true;
+    }
+    if matches!(s, "~" | "null" | "Null" | "NULL") {
+        return true;
+    }
+    // Leading-zero octal (`012`, `0_12`), YAML 1.2 octal (`0o12`), binary (`0b101`),
+    // or hex (`0x10`) plain scalars.
+    if let Some(rest) = trimmed.strip_prefix('0') {
+        if let Some(b) = rest.as_bytes().first() {
+            if matches!(b, b'0'..=b'9' | b'_' | b'o' | b'O' | b'b' | b'B' | b'x' | b'X') {
+                return true;
+            }
+        }
+    }
+    // Underscored integers/floats (`1_000`, `1_000.5`) that Psych parses as numbers.
+    if trimmed.contains('_')
+        && trimmed.as_bytes()[0].is_ascii_digit()
+        && trimmed.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        return true;
+    }
+    // Sexagesimal integers/floats (`1:20`, `1:20:30.5`).
+    if trimmed.contains(':') && trimmed.as_bytes()[0].is_ascii_digit() {
+        let mut parts = trimmed.split(':');
+        if let Some(first) = parts.next()
+            && !first.is_empty()
+            && first.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+        {
+            let rest: Vec<&str> = parts.collect();
+            if !rest.is_empty()
+                && rest.iter().enumerate().all(|(idx, p)| {
+                    let p = if idx + 1 == rest.len() {
+                        p.split_once('.').map(|(i, f)| if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit() || b == b'_') { i } else { "" }).unwrap_or(p)
+                    } else {
+                        p
+                    };
+                    !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit())
+                })
+            {
+                return true;
+            }
+        }
+    }
+    // ISO-8601 dates/timestamps (`2026-01-01`, `2026-01-01T10:00:00Z`) that Psych loads as Date/Time.
+    let bytes = s.as_bytes();
+    if bytes.len() >= 8
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+    {
+        let after_year = &s[5..];
+        if let Some((month, rest)) = after_year.split_once('-')
+            && (1..=2).contains(&month.len())
+            && month.bytes().all(|b| b.is_ascii_digit())
+        {
+            let day_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if (1..=2).contains(&day_len)
+                && (day_len == rest.len() || matches!(rest.as_bytes()[day_len], b'T' | b't' | b' '))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scalar style tracking for YAML files so `Opaque` / `OpaqueValue` can
+/// preserve Psych's plain-vs-quoted typing (symbols, YAML 1.1 booleans,
+/// and rejecting plain scalars whose YAML 1.1 resolution diverges from
+/// `serde_yaml_ng`'s YAML 1.2 output).
 #[derive(Default)]
 struct Colons {
     quoted: crate::det::HashSet<String>,
     plain: crate::det::HashSet<String>,
+    ambiguous_plain_ints: crate::det::HashSet<i64>,
+    ambiguous_plain_floats: crate::det::HashSet<u64>,
 }
 
 impl Colons {
@@ -287,11 +398,47 @@ impl Colons {
         while let Ok((event, _)) = parser.next_token() {
             match event {
                 Event::StreamEnd => break,
-                Event::Scalar(text, style, ..) if text.starts_with(':') => {
+                Event::Scalar(text, style, ..) => {
                     match style {
-                        TScalarStyle::Plain => out.plain.insert(text),
-                        _ => out.quoted.insert(text),
-                    };
+                        TScalarStyle::Plain => {
+                            if is_psych_divergent_plain_scalar(&text) {
+                                let (neg, body) = match text.strip_prefix('-') {
+                                    Some(b) => (true, b),
+                                    None => (false, text.strip_prefix('+').unwrap_or(&text)),
+                                };
+                                let clean = body.replace('_', "");
+                                let mut record_int = |v: i64| {
+                                    let signed = if neg { v.wrapping_neg() } else { v };
+                                    out.ambiguous_plain_ints.insert(signed);
+                                };
+                                if let Ok(v) = clean.parse::<i64>() {
+                                    record_int(v);
+                                }
+                                if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+                                    if let Ok(v) = i64::from_str_radix(oct, 8) {
+                                        record_int(v);
+                                    }
+                                }
+                                if let Some(oct) = clean.strip_prefix('0') {
+                                    if !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                                        if let Ok(v) = i64::from_str_radix(oct, 8) {
+                                            record_int(v);
+                                        }
+                                    }
+                                }
+                                if let Ok(f) = clean.parse::<f64>() {
+                                    let signed = if neg { -f } else { f };
+                                    if signed.is_finite() {
+                                        out.ambiguous_plain_floats.insert(signed.to_bits());
+                                    }
+                                }
+                            }
+                            out.plain.insert(text);
+                        }
+                        _ => {
+                            out.quoted.insert(text);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1827,6 +1974,32 @@ mod tests {
         for key in ["both", "big", "split"] {
             assert!(c.opaque.contains(key) && !c.values.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn opaque_hashes_respect_psych_scalar_typing() {
+        let c = catalog(&[(
+            "config/locales/en.yml",
+            "en:\n  good:\n    - active: yes\n      disabled: off\n      quoted_bool: \"no\"\n      quoted_octal: \"014\"\n      count: 3\n  octal:\n    - count: 012\n  yaml12_octal:\n    - count: 0o12\n  underscored:\n    - count: 1_000\n  sexagesimal:\n    - duration: 1:20\n  iso_date:\n    - day: 2026-01-01\n",
+        )]);
+        assert_eq!(
+            c.values.get("good"),
+            Some(&Opaque::Hashes(vec![vec![
+                ("active".into(), OpaqueValue::Bool(true)),
+                ("disabled".into(), OpaqueValue::Bool(false)),
+                ("quoted_bool".into(), OpaqueValue::Str("no".into())),
+                ("quoted_octal".into(), OpaqueValue::Str("014".into())),
+                ("count".into(), OpaqueValue::Int(3)),
+            ]]))
+        );
+        for key in ["octal", "yaml12_octal", "underscored", "sexagesimal", "iso_date"] {
+            assert!(c.opaque.contains(key) && !c.values.contains_key(key), "{key}");
+        }
+        let mixed = catalog(&[(
+            "config/locales/en.yml",
+            "en:\n  ambig:\n    - a: yes\n      b: \"yes\"\n",
+        )]);
+        assert!(mixed.opaque.contains("ambig") && !mixed.values.contains_key("ambig"));
     }
 
     #[test]
