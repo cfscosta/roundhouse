@@ -40,6 +40,7 @@ class UniqueValues
   def member(value)
     value.presence_in(Set.new(["a"]).to_a.tap { |items| items.first })
   end
+  def concatenated(value) = value.presence_in(Set.new([1]).to_a.map { |n| n.to_s } + ["x"])
   def difference(value) = value.presence_in(Set.new(["a"]).to_a - ["b"])
   def intersection(value) = value.presence_in(Set.new(["a"]).to_a & ["a"])
   def as_text(value) = value.presence_in(Set.new([1]).to_a.flat_map { |n| n.to_s })
@@ -157,6 +158,7 @@ raise unless values.numbers.to_a == [2, 1]
 raise unless values.keys == [:a, :b]
 raise unless values.member("a") == "a"
 raise unless values.member("b").nil?
+raise unless values.concatenated("1") == "1" && values.concatenated("x") == "x" && values.concatenated("2").nil?
 raise unless values.difference("a") == "a" && values.difference("b").nil?
 raise unless values.intersection("a") == "a" && values.intersection("b").nil?
 raise unless values.as_text("1") == "1" && values.as_text("2").nil?
@@ -259,12 +261,17 @@ end
 fn descendant_mixins_can_override_inherited_factories() {
     for (receiver, mixin) in [
         ("", "include Replacement"),
+        ("", "prepend Replacement"),
+        ("", "prepend Wrapper"),
         ("self.", "extend Replacement"),
         ("self.", "include Installer"),
     ] {
         let source = format!(r#"
 module Replacement
   def numbers = Set.new(["other"])
+end
+module Wrapper
+  prepend Replacement
 end
 module Installer
   def self.included(base) = base.extend(Replacement)
@@ -418,6 +425,7 @@ fn an_aliased_set_conversion_cannot_ground_presence_in() {
         "names.to_a.collect { |s| copy = s; copy }",
         "names.to_a.flat_map { |s| [s] }",
         "Set.new([1]).to_a.map { |n| n.to_s }",
+        r#"Set.new([1]).to_a.map { |n| n.to_s } + ["x"]"#,
         "mapped_words",
         r#"[*Set.new(["a"]).to_a]"#,
         r#"["b", *names.to_a.reverse].dup"#,
@@ -694,6 +702,7 @@ fn a_mixed_set_conversion_cannot_ground_presence_in() {
         r#"Set.new(["a"]).to_a << 7"#,
         "[:a].to_set.to_a.push(7)",
         r#"Set.new(["a"]).to_a + [7]"#,
+        r#"Set.new([1]).to_a.map { |n| n.to_s } + ["x", 7]"#,
         r#"Set.new(["a"]).to_a.reverse.dup.push(7).reverse"#,
         r#"Set.new(["a"]).to_a.then { |items| other = items; other << 7; items }"#,
         r#"(case value; in Integer then Set.new(["a"]).to_a; else Set.new(["b"]).to_a; end) << 7"#,

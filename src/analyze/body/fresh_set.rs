@@ -314,7 +314,7 @@ impl BodyTyper<'_> {
     // A call can add values from its arguments, or yield the whole array
     // to code that can alias it. Widen before typing such a block, including
     // when the membership check itself is inside the block.
-    pub(super) fn reads_array(&self, method: &Symbol, args: &[Expr], block: Option<&Expr>) -> bool {
+    pub(super) fn reads_array(&self, receiver: &Ty, method: &Symbol, args: &[Expr], block: Option<&Expr>) -> bool {
         let array = ClassId("Array".into());
         if self.chain_defines(&array, method) {
             return false;
@@ -325,6 +325,15 @@ impl BodyTyper<'_> {
             || (args.len() == 1 && block.is_none() && matches!(method.as_str(), "-" | "&" | "flatten"))
         {
             return true;
+        }
+        // Array#+ copies both sides but dispatch keeps the left element type.
+        // Arguments are not typed yet. Only trust matching literal elements.
+        if method.as_str() == "+" && block.is_none()
+            && let (Ty::Array { elem }, [other]) = (receiver, args)
+            && let ExprNode::Array { elements, .. } = &*other.node
+        {
+            return elements.iter().all(|e| matches!(&*e.node,
+                ExprNode::Lit { value } if super::lit_ty(value) == **elem));
         }
         // A tap consisting solely of a direct read cannot leak its parameter.
         if method.as_str() == "tap" && args.is_empty()
@@ -402,10 +411,16 @@ impl BodyTyper<'_> {
     // contain the methods its mixins and their hooks install.
     fn overridden_below(&self, id: &ClassId, side: MethodReceiver, method: &Symbol) -> bool {
         let supplies = |module: &ClassId| {
-            self.classes.get(module).is_none_or(|m| m.unresolved_include)
+            self.classes.get(module).is_none_or(|m| m.unresolved_include || !m.instance_prepends.is_empty())
                 || self.declares_instance_method(module, method)
                 || self.lookup_in_module(module, method).is_some()
         };
+        let prepended = |info: &ClassInfo| {
+            info.instance_prepends.iter().any(|module| module.as_ref().is_none_or(supplies))
+        };
+        if side == MethodReceiver::Instance && self.classes.get(id).is_some_and(prepended) {
+            return true;
+        }
         self.strict_descendants(id).iter().any(|child| {
             self.classes.get(child).is_none_or(|info| match side {
                 MethodReceiver::Class => {
@@ -419,6 +434,7 @@ impl BodyTyper<'_> {
                     info.source_instance_methods.contains(method)
                         || info.instance_methods.contains_key(method)
                         || info.unresolved_include
+                        || prepended(info)
                         || info.includes.iter().any(supplies)
                 }
             })

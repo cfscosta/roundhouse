@@ -1686,7 +1686,7 @@ impl Analyzer {
 
         Self {
             materialized_associations: crate::lower::assoc_pluck::materialized_assoc_names(app),
-            module_self_types: Self::module_self_types(&classes, app, &const_resolver),
+            module_self_types: Self::module_self_types(&mut classes, app, &const_resolver),
             classes,
             upload_array_fields: None,
             inferred_params: HashMap::default(),
@@ -5837,8 +5837,7 @@ impl Analyzer {
         }
     }
 
-    fn module_self_types(classes: &HashMap<ClassId, ClassInfo>, app: &App, resolver: &ConstResolver) -> HashMap<ClassId, (ClassId, Ty)> {
-        let mut includes: HashMap<_, _> = classes.iter().map(|(id, c)| (id, c.includes.clone())).collect();
+    fn module_self_types(classes: &mut HashMap<ClassId, ClassInfo>, app: &App, resolver: &ConstResolver) -> HashMap<ClassId, (ClassId, Ty)> {
         // Library prepends are retained calls; membership shares the instance lookup side.
         let bodies = app.library_classes.iter().map(|c| (&c.name, c.unknown_calls.iter().collect::<Vec<_>>()))
             .chain(app.models.iter().map(|m| (&m.name, m.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None }).collect())));
@@ -5847,19 +5846,22 @@ impl Analyzer {
                 if let ExprNode::Send { recv, method, args, .. } = &*call.node {
                     if method.as_str() != "prepend" || !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) { continue; }
                     for arg in args {
-                        if let ExprNode::Const { path } = &*arg.node {
+                        let module = if let ExprNode::Const { path } = &*arg.node {
                             // Not by its span alone: a top-level mixin's opening writes the module rooted, at a span no reference is indexed at.
                             let rooted = (path.first().is_some_and(|p| p.as_str().is_empty()) && arg.decisions & crate::expr::GENERATED_CONST_REF != 0)
                                 .then(|| ClassId(Symbol::from(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::"))))
                                 .filter(|id| classes.contains_key(id));
-                            if let Some(id) = resolver.namespace(arg.span, path).cloned().or(rooted) { includes.entry(owner).or_default().push(id); }
+                            resolver.namespace(arg.span, path).cloned().or(rooted)
+                        } else { None };
+                        if let Some(info) = classes.get_mut(owner) {
+                            info.instance_prepends.push(module);
                         }
                     }
                 }
             }
         }
         let mut hosts: HashMap<ClassId, Vec<Ty>> = HashMap::default();
-        for (host, info) in classes {
+        for (host, info) in classes.iter() {
             for class_side in [false, true] {
                 if !class_side && info.is_module { continue; }
                 let value = Ty::Class { id: host.clone(), args: vec![].into() };
@@ -5871,8 +5873,11 @@ impl Analyzer {
                     let Some(class) = classes.get(id) else { continue };
                     if !side && class.is_module && id != host { hosts.entry(id.clone()).or_default().push(value.clone()); }
                     pending.extend(class.parent.iter().map(|p| (p, side)));
-                    let mixins = if side { &class.class_method_extensions } else { &includes[id] };
+                    let mixins = if side { &class.class_method_extensions } else { &class.includes };
                     pending.extend(mixins.iter().map(|m| (m, false)));
+                    if !side {
+                        pending.extend(class.instance_prepends.iter().flatten().map(|m| (m, false)));
+                    }
                 }
             }
         }

@@ -337,6 +337,9 @@ pub struct ClassInfo {
     /// Instance methods a model, library class or controller defines in
     /// source, known before the first harvest registers their returns.
     pub source_instance_methods: crate::det::HashSet<Symbol>,
+    /// Retained instance prepends can override even the owner's methods.
+    /// An unresolved argument leaves the supplied names unknown.
+    pub instance_prepends: Vec<Option<ClassId>>,
     /// Fresh Set factories and their direct, independently mapped arrays.
     pub fresh_set_factories: HashMap<(crate::dialect::MethodReceiver, Symbol), Option<Ty>>,
     /// Required positional list slot of a direct membership-only helper.
@@ -3423,7 +3426,7 @@ impl<'a> BodyTyper<'a> {
                     recv_ty = Some(mapped);
                 } else if let (Some(r), Some(ty)) = (recv.as_mut(), recv_ty.as_ref())
                     && let Some(open) = fresh_set::stored_set_array(self.classes, r, ty, false)
-                    && !self.reads_array(method, args, block.as_ref())
+                    && !self.reads_array(ty, method, args, block.as_ref())
                 {
                     r.ty = Some(open.clone());
                     recv_ty = Some(open);
