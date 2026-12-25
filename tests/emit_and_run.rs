@@ -24819,3 +24819,7 @@ mod base_helpers;
 mod literal_hash_labels_app;
 #[path = "emit_and_run/literal_hash_labels.rs"]
 mod literal_hash_labels;
+#[path = "support/repeated_model_macro_app.rs"]
+mod repeated_model_macro_app;
+#[path = "emit_and_run/repeated_model_macro.rs"]
+mod repeated_model_macro;

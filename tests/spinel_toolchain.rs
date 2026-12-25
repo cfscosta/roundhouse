@@ -1467,3 +1467,7 @@ mod base_helpers;
 mod literal_hash_labels_app;
 #[path = "spinel_toolchain/literal_hash_labels.rs"]
 mod literal_hash_labels;
+#[path = "support/repeated_model_macro_app.rs"]
+mod repeated_model_macro_app;
+#[path = "spinel_toolchain/repeated_model_macro.rs"]
+mod repeated_model_macro;
