@@ -53,9 +53,15 @@ class Project < ApplicationRecord
 end
 "#;
 
-const ENTRY_RB: &str = r#"
-class Entry < ApplicationRecord
+const OWNED_RECORD_RB: &str = r#"
+class OwnedRecord < ApplicationRecord
+  self.abstract_class = true
   belongs_to :project
+end
+"#;
+
+const ENTRY_RB: &str = r#"
+class Entry < OwnedRecord
 end
 "#;
 
@@ -73,6 +79,19 @@ class VirtualRecord
   include AlwaysPersisted
 
   attr_accessor :label
+end
+"#;
+
+const ALIASED_PERSISTED_RECORD_RB: &str = r#"
+class AliasedPersistedRecord
+  include ActiveModel::Model
+  include AlwaysPersisted
+
+  def saved_locally?
+    false
+  end
+
+  alias persisted? saved_locally?
 end
 "#;
 
@@ -142,9 +161,34 @@ namespace :internal do
 end
 "#;
 
+const INFLECTIONS_RB: &str = r#"
+ActiveSupport::Inflector.inflections(:en) do |inflect|
+  inflect.acronym "API"
+end
+"#;
+
+const API_KEYS_CONTROLLER_RB: &str = r#"
+class APIKeysController < ApplicationController
+  def index
+    render plain: "keys"
+  end
+end
+"#;
+
 const ROUTES_RB: &str = r#"
 Rails.application.routes.draw do
-  resources :projects, only: [:index, :update]
+  resources :projects, only: [:index, :update] do
+    member do
+      patch :refresh
+      patch :stream_plain
+      get :nonliteral_formats
+      get :fallback_format
+      get :stream_locals
+    end
+  end
+  get "/api_keys", to: "api_keys#index", as: :api_keys
+  get "/raw/:id", to: "projects#index", as: :raw_project, format: false
+  get "/admin_only", to: "projects#index", as: :admin_only, constraints: ->(req) { req.subdomain == "admin" }
   post "/sessions", to: "sessions#create", as: :sessions
   post "/sessions/ping", to: "sessions#ping", as: :ping_session
 end
@@ -165,6 +209,42 @@ class ProjectsController < ApplicationController
       format.json { render json: { form: @was_form } }
     end
   end
+
+  def refresh
+    @project = Project.find(params[:id])
+    @was_form = request.form_data?
+    respond_to do |format|
+      format.turbo_stream { render "projects/updated", formats: [:turbo_stream] }
+    end
+  end
+
+  def stream_plain
+    respond_to do |format|
+      format.turbo_stream { render plain: "<turbo-stream action=\"remove\" target=\"x\"></turbo-stream>", formats: [:turbo_stream] }
+    end
+  end
+
+  def nonliteral_formats
+    @attempted = false
+    render :show, formats: [:html, mark_format_attempt]
+  end
+
+  def fallback_format
+    @attempted = false
+    render :show, formats: [:js, :html]
+  end
+
+  def stream_locals
+    render :show, formats: [:turbo_stream], locals: { slug: "secret-42" }
+  end
+
+  private
+
+  def mark_format_attempt
+    @attempted = true
+    response.set_header("X-Format-Attempt", "1")
+    :text
+  end
 end
 "##;
 
@@ -184,6 +264,10 @@ end
 "#;
 
 const UPDATED_TURBO_STREAM_ERB: &str = r#"<turbo-stream action="replace" target="project_<%= @project.id %>"><template>Updated <%= @project.name %> (<%= @was_form %>)</template></turbo-stream>"#;
+
+const SHOW_HTML_ERB: &str = r#"<div>shown:<%= @attempted %></div>"#;
+
+const SHOW_TURBO_STREAM_ERB: &str = r#"<turbo-stream action="update" target="slug_box"><template><%= slug %></template></turbo-stream>"#;
 
 const FAKE_GATEWAY_HELPER_RB: &str = r#"
 require Rails.root.join("db/migrate/20260102000001_add_notes_to_projects")
@@ -214,6 +298,32 @@ end
 const PARITY_TEST_RB: &str = r##"
 require "test_helper"
 
+class WriteSqlMigration < ActiveRecord::Migration
+  def change
+    update("UPDATE counters SET n = n + 1 WHERE id = 1")
+  end
+end
+
+class ReplaceParentMigration < ActiveRecord::Migration
+  def change
+    execute("DELETE FROM fk_parents WHERE id = 1")
+    execute("INSERT INTO fk_parents (id) VALUES (1)")
+  end
+end
+
+class AddOwnerReferencesMigration < ActiveRecord::Migration
+  def change
+    add_reference(:ref_items, :owner, foreign_key: { on_delete: :cascade }, default: 7, null: false)
+    add_belongs_to(:ref_items, :backup_owner, foreign_key: { to_table: :owners }, default: 7)
+  end
+end
+
+class AddInvalidOwnerReferenceMigration < ActiveRecord::Migration
+  def change
+    add_reference(:ref_items, :broken_owner, foreign_key: { to_table: :owners }, default: 999)
+  end
+end
+
 class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
   class TimedGateway < FakeGateway
     def tick
@@ -228,6 +338,29 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_response :success
     assert_includes response.body, "<turbo-stream"
     assert_includes response.body, "Updated Alpha (true)"
+
+    patch refresh_project_path(project), params: { project: { name: "Alpha" } }, as: :turbo_stream
+    assert_response :success
+    assert_includes response.body, "<turbo-stream"
+    assert_includes response.body, "Updated Alpha (true)"
+
+    patch stream_plain_project_path(project), as: :turbo_stream
+    assert_response :success
+    assert_equal "text/vnd.turbo-stream.html", response.media_type
+    assert_includes response.body, "<turbo-stream"
+
+    get nonliteral_formats_project_path(project)
+    assert_response :success
+    assert_equal "1", response.headers["X-Format-Attempt"]
+    assert_includes response.body, "shown:true"
+
+    get fallback_format_project_path(project)
+    assert_response :success
+    assert_includes response.body, "shown:false"
+
+    get stream_locals_project_path(project)
+    assert_response :success
+    assert_includes response.body, "<template>secret-42</template>"
 
     patch project_path(project), params: { project: { name: "Alpha" } }, as: :json
     assert_response :success
@@ -273,6 +406,9 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
 
     rec = VirtualRecord.new(label: "kept")
     assert_equal true, rec.persisted?
+
+    aliased = AliasedPersistedRecord.new
+    assert_equal false, aliased.persisted?
   end
 
   test "carried test helper retains migration require, qualified consts, and superclass" do
@@ -288,6 +424,55 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_equal "ThrottledJob/7:default", ThrottledJob.new(7).concurrency_key
     assert_equal "ThrottledJob/7:fast", ThrottledJob.new(7, mode: :fast).concurrency_key
     assert ThrottledJob.new(7).concurrency_limited?
+
+    restored = ThrottledJob.new.deserialize({
+      "job_class" => "ThrottledJob",
+      "job_id" => "job-1",
+      "queue_name" => "default",
+      "executions" => 0,
+      "arguments" => [
+        7,
+        {
+          "mode" => { "_aj_serialized" => "ActiveJob::Serializers::SymbolSerializer", "value" => "fast" },
+          "_aj_ruby2_keywords" => ["mode"]
+        }
+      ]
+    })
+    assert_equal "ThrottledJob/7:fast", restored.concurrency_key
+    refute_nil restored.arguments_json
+    refute restored.arguments_json.empty?
+
+    # Re-deserializing a different payload invalidates cached hydrated arguments
+    restored.deserialize({
+      "job_class" => "ThrottledJob",
+      "job_id" => "job-2",
+      "queue_name" => "default",
+      "executions" => 0,
+      "arguments" => [8]
+    })
+    assert_equal [8], restored.arguments
+    assert_equal "ThrottledJob/8:default", restored.concurrency_key
+
+    # Re-deserializing the same payload preserves in-place edits and explicit assignments
+    restored.arguments << 99
+    restored.deserialize({
+      "job_class" => "ThrottledJob",
+      "job_id" => "job-2b",
+      "queue_name" => "default",
+      "executions" => 0,
+      "arguments" => [8]
+    })
+    assert_equal [8, 99], restored.arguments
+
+    restored.arguments = [11]
+    restored.deserialize({
+      "job_class" => "ThrottledJob",
+      "job_id" => "job-2c",
+      "queue_name" => "default",
+      "executions" => 0,
+      "arguments" => [8]
+    })
+    assert_equal [11], restored.arguments
   end
 
   test "Array#+ across distinct classes keeps union type without breaking non-model receiver" do
@@ -362,6 +547,15 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_equal "/projects(.:format)", projects_desc.path.spec.to_s
     assert_equal({ controller: "projects", action: "index" }, projects_desc.defaults)
 
+    api_desc = Rails.application.routes.named_routes[:api_keys]
+    assert_equal "api_keys", api_desc.defaults[:controller]
+    raw_desc = Rails.application.routes.named_routes[:raw_project]
+    assert_equal "/raw/:id", raw_desc.path.spec.to_s
+    admin_desc = Rails.application.routes.named_routes[:admin_only]
+    assert_equal "GET", admin_desc.verb
+    assert_equal "/admin_only(.:format)", admin_desc.path.spec.to_s
+    assert_equal({ controller: "projects", action: "index" }, admin_desc.defaults)
+
     set = ActionDispatch::Routing::RouteSet.new
     set.draw_paths = Rails.application.routes.draw_paths
     set.draw { get "/old", to: "legacy#index", as: :old }
@@ -379,8 +573,8 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
         end
       end
       resources :items, module: :catalog, only: [:index]
-      resources :articles, only: [], concerns: :commentable
-      resource :profile, only: [] do
+      resources :articles, only: [], concerns: :commentable, defaults: { format: :json }
+      resource :profile, only: [], concerns: :commentable, defaults: { format: :json } do
         get :stats
       end
     end
@@ -394,6 +588,10 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_includes actions, ["/items(.:format)", "catalog/items", "index"]
     assert_includes actions, ["/articles/:article_id/comments(.:format)", "comments", "index"]
     assert_includes actions, ["/profile/stats(.:format)", "profiles", "stats"]
+    article_comments = set.routes.find { |r| r.path.spec.to_s == "/articles/:article_id/comments(.:format)" }
+    assert_equal :json, article_comments.defaults[:format]
+    profile_comments = set.routes.find { |r| r.path.spec.to_s == "/profile/comments(.:format)" }
+    assert_equal :json, profile_comments.defaults[:format]
 
     process :get, projects_path
     assert_response :success
@@ -405,6 +603,10 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     assert_equal [:entries], all.map(&:name)
     assert_equal [:entries], Project.reflect_on_all_associations(:has_many).map(&:name)
     assert_equal [], Project.reflect_on_all_associations(:belongs_to)
+
+    assert_equal :project, Entry.reflect_on_association(:project)&.name
+    assert_equal [:project], Entry.reflect_on_all_associations.map(&:name)
+    assert_equal [:project], Entry.reflect_on_all_associations(:belongs_to).map(&:name)
 
     conn = ActiveRecord::Base.connection
     entry_indexes = conn.indexes(:entries)
@@ -450,7 +652,79 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
     end
     assert_equal [[7]], conn.select_rows("SELECT n FROM compact_items")
 
+    # Self-referencing FK table is guarded against rebuild inside an open transaction
+    conn.execute("CREATE TABLE tree_nodes (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES tree_nodes(id) ON DELETE CASCADE)")
+    conn.execute("INSERT INTO tree_nodes (id, parent_id) VALUES (1, NULL), (2, 1)")
+    ActiveRecord::Base.transaction do
+      assert_raises(ActiveRecord::StatementInvalid) do
+        conn.add_check_constraint(:tree_nodes, "id > 0", name: "chk_tree_pos")
+      end
+    end
+    assert_equal [[1, nil], [2, 1]], conn.select_rows("SELECT id, parent_id FROM tree_nodes ORDER BY id")
+
+    # Recording SQL write (`update`) during `change` rollback raises IrreversibleMigration without executing
+    conn.execute("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)")
+    conn.execute("INSERT INTO counters (id, n) VALUES (1, 10)")
+    write_mig = WriteSqlMigration.new
+    write_mig.migrate(:up)
+    assert_equal 11, conn.select_value("SELECT n FROM counters WHERE id = 1").to_i
+    assert_raises(ActiveRecord::IrreversibleMigration) { write_mig.migrate(:down) }
+    assert_equal 11, conn.select_value("SELECT n FROM counters WHERE id = 1").to_i
+
+    # Transactional migrations preserve ON DELETE CASCADE behavior
+    conn.execute("CREATE TABLE fk_parents (id INTEGER PRIMARY KEY)")
+    conn.execute("CREATE TABLE fk_children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES fk_parents(id) ON DELETE CASCADE)")
+    conn.execute("INSERT INTO fk_parents (id) VALUES (1)")
+    conn.execute("INSERT INTO fk_children (id, parent_id) VALUES (10, 1)")
+    cascade_proxy = ActiveRecord::MigrationProxy.new("ReplaceParentMigration", 20260103000001, nil)
+    cascade_proxy.define_singleton_method(:migration) { ReplaceParentMigration.new }
     pool = ActiveRecord::Base.connection_pool
+    pool.migration_context.send(:run_one, cascade_proxy, :up)
+    assert_equal [], conn.select_rows("SELECT id FROM fk_children")
+
+    # add_reference / add_belongs_to with non-NULL default and foreign_key inside transactional migration
+    conn.execute("CREATE TABLE owners (id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO owners (id) VALUES (7)")
+    conn.execute("CREATE TABLE ref_items (id INTEGER PRIMARY KEY, label TEXT)")
+    conn.execute("INSERT INTO ref_items (id, label) VALUES (1, 'existing')")
+    ref_proxy = ActiveRecord::MigrationProxy.new("AddOwnerReferencesMigration", 20260103000002, nil)
+    ref_proxy.define_singleton_method(:migration) { AddOwnerReferencesMigration.new }
+    pool.migration_context.send(:run_one, ref_proxy, :up)
+    assert_equal [[1, "existing", 7, 7]], conn.select_rows("SELECT id, label, owner_id, backup_owner_id FROM ref_items")
+    assert_includes pool.migration_context.get_all_versions, 20260103000002
+    assert_equal 2, conn.foreign_keys(:ref_items).length
+
+    bad_ref_proxy = ActiveRecord::MigrationProxy.new("AddInvalidOwnerReferenceMigration", 20260103000003, nil)
+    bad_ref_proxy.define_singleton_method(:migration) { AddInvalidOwnerReferenceMigration.new }
+    assert_raises(StandardError) { pool.migration_context.send(:run_one, bad_ref_proxy, :up) }
+    refute_includes conn.column_names(:ref_items), "broken_owner_id"
+    refute_includes pool.migration_context.get_all_versions, 20260103000003
+
+    conn.execute("UPDATE ref_items SET backup_owner_id = NULL")
+    conn.execute("DELETE FROM owners WHERE id = 7")
+    assert_equal [], conn.select_rows("SELECT id FROM ref_items")
+
+    # add_reference with table-level CHECK constraint, dependent VIEW, case-variant name, and non-ASCII table names
+    conn.execute("INSERT INTO owners (id) VALUES (7)")
+    conn.execute("CREATE TABLE checked_items (id INTEGER PRIMARY KEY, label TEXT, CHECK (id > 0))")
+    conn.execute("INSERT INTO checked_items (id, label) VALUES (1, 'ok')")
+    conn.execute("CREATE VIEW checked_items_view AS SELECT id, label FROM checked_items")
+    ActiveRecord::Base.transaction do
+      conn.add_reference(:CHECKED_ITEMS, :owner, foreign_key: true, default: 7)
+    end
+    assert_equal [[1, "ok", 7]], conn.select_rows("SELECT id, label, owner_id FROM checked_items")
+    assert_equal [[1, "ok"]], conn.select_rows("SELECT id, label FROM checked_items_view")
+    assert_equal 1, conn.check_constraints(:checked_items).length
+
+    conn.execute('CREATE TABLE "ä" (id INTEGER PRIMARY KEY)')
+    conn.execute('INSERT INTO "ä" (id) VALUES (7)')
+    conn.execute('CREATE TABLE "Ä" (id INTEGER PRIMARY KEY, note TEXT)')
+    conn.execute('INSERT INTO "Ä" (id, note) VALUES (1, \'row\')')
+    ActiveRecord::Base.transaction do
+      conn.add_reference("Ä", :owner, foreign_key: { to_table: "ä" }, default: 7)
+    end
+    assert_raises(StandardError) { conn.execute('DELETE FROM "ä" WHERE id = 7') }
+
     ActiveRecord::Migration.suppress_messages do
       pool.migration_context.run(:up, 20260102000001)
     end
@@ -525,17 +799,23 @@ fn cruby_collection_proxy_turbo_render_active_model_jobs_and_test_helpers() {
                 "class ApplicationJob < ActiveJob::Base\nend\n",
             )
             .write("app/models/project.rb", PROJECT_RB)
+            .write("app/models/owned_record.rb", OWNED_RECORD_RB)
             .write("app/models/entry.rb", ENTRY_RB)
             .write("app/models/concerns/always_persisted.rb", PERSISTED_CONCERN_RB)
             .write("app/models/virtual_record.rb", VIRTUAL_RECORD_RB)
+            .write("app/models/aliased_persisted_record.rb", ALIASED_PERSISTED_RECORD_RB)
             .write("app/models/draft_form.rb", DRAFT_FORM_RB)
             .write("app/models/unassigned_group.rb", UNASSIGNED_GROUP_RB)
             .write("app/models/group_lookup.rb", GROUP_LOOKUP_RB)
             .write("app/jobs/throttled_job.rb", THROTTLED_JOB_RB)
             .write("app/helpers/notices_helper.rb", NOTICES_HELPER_RB)
             .write("app/controllers/projects_controller.rb", PROJECTS_CONTROLLER_RB)
+            .write("app/controllers/api_keys_controller.rb", API_KEYS_CONTROLLER_RB)
             .write("app/controllers/sessions_controller.rb", SESSIONS_CONTROLLER_RB)
             .write("app/views/projects/updated.turbo_stream.erb", UPDATED_TURBO_STREAM_ERB)
+            .write("app/views/projects/show.html.erb", SHOW_HTML_ERB)
+            .write("app/views/projects/show.turbo_stream.erb", SHOW_TURBO_STREAM_ERB)
+            .write("config/initializers/inflections.rb", INFLECTIONS_RB)
             .write("config/locales/en.yml", LOCALE_EN_YML)
             .write("config/routes/extra.rb", EXTRA_ROUTES_RB)
             .write("config/routes.rb", ROUTES_RB)
@@ -549,4 +829,35 @@ fn cruby_collection_proxy_turbo_render_active_model_jobs_and_test_helpers() {
     app()
         .run_tests(&["test/models/cruby_parity_suite_test.rb"])
         .assert_passes();
+}
+
+#[test]
+fn named_routes_omits_controller_and_action_for_endpoint_refused_routes() {
+    let app_dir = emit_and_run::empty_app()
+        .write(
+            "db/schema.rb",
+            "ActiveRecord::Schema.define(version: 1) do\nend\n",
+        )
+        .write(
+            "app/controllers/application_controller.rb",
+            "class ApplicationController < ActionController::Base\nend\n",
+        )
+        .write(
+            "config/routes.rb",
+            r#"Rails.application.routes.draw do
+  get "/health_proc", to: ->(_env) { [200, {}, ["ok"]] }, as: :health_proc
+  get "/:endpoint", to: "projects#index", as: :endpoint_seg, constraints: { endpoint: /(\d)\1/ }
+end
+"#,
+        );
+    let (out, _errors) = app_dir.emit(roundhouse::project::BuildTarget::Ruby);
+    let routes_rb = std::fs::read_to_string(out.join("config/routes.rb")).unwrap();
+    assert!(
+        routes_rb.contains(r#""health_proc" => ["GET", "/health_proc(.:format)", "", ""]"#),
+        "expected empty controller/action for endpoint-refused route, got:\n{routes_rb}"
+    );
+    assert!(
+        routes_rb.contains(r#""endpoint_seg" => ["GET", "/:endpoint(.:format)", "projects", "index"]"#),
+        "expected controller/action preserved for :endpoint segment route, got:\n{routes_rb}"
+    );
 }

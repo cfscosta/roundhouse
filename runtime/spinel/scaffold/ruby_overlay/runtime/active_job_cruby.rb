@@ -498,6 +498,16 @@ module ActiveJob
       !key.nil? && !key.empty?
     end
 
+    def deserialize(job_data)
+      prev_json = defined?(@arguments_json) ? @arguments_json : nil
+      res = super
+      if defined?(@arguments_json) && @arguments_json != prev_json
+        @arguments = nil
+        @_rh_arguments_hydrated_from = nil
+      end
+      res
+    end
+
     private
 
     def _rh_compute_concurrency_parameter(option)
@@ -505,14 +515,23 @@ module ActiveJob
       when String, Symbol
         option.to_s
       when Proc
-        args = @arguments || []
-        instance_exec(*args, &option)
+        args = arguments
+        last = args.last
+        is_kw = !args.empty? && last.is_a?(Hash) && (
+          (Hash.respond_to?(:ruby2_keywords_hash?) && Hash.ruby2_keywords_hash?(last)) ||
+          (defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:ruby2_keywords_hash?) && ActiveJob::Arguments.ruby2_keywords_hash?(last))
+        )
+        if is_kw
+          instance_exec(*args[0...-1], **last, &option)
+        else
+          instance_exec(*args, &option)
+        end
       end
     end
   end
 
   class Base
-    attr_accessor :arguments, :exception_executions
+    attr_accessor :exception_executions
     attr_writer :executions
     singleton_class.prepend(ActiveJob::ClassErrorHandling)
     prepend ActiveJob::ConcurrencyControls
@@ -527,6 +546,31 @@ module ActiveJob
       @exception_executions = {}
     end
     ruby2_keywords(:initialize)
+
+    def arguments
+      hydrated_stale = defined?(@_rh_arguments_hydrated_from) &&
+                       !@_rh_arguments_hydrated_from.nil? &&
+                       @_rh_arguments_hydrated_from != :explicit &&
+                       defined?(@arguments_json) &&
+                       @_rh_arguments_hydrated_from != @arguments_json
+      if (@arguments.nil? || @arguments.empty? || hydrated_stale) &&
+         defined?(@arguments_json) &&
+         @arguments_json.is_a?(String) &&
+         !@arguments_json.empty? &&
+         (!defined?(@_rh_arguments_hydrated_from) || @_rh_arguments_hydrated_from != @arguments_json)
+        parsed = JSON.parse(@arguments_json)
+        if parsed.is_a?(Array)
+          @arguments = defined?(ActiveJob::Arguments) && ActiveJob::Arguments.respond_to?(:deserialize) ? ActiveJob::Arguments.deserialize(parsed) : parsed
+          @_rh_arguments_hydrated_from = @arguments_json
+        end
+      end
+      @arguments || []
+    end
+
+    def arguments=(values)
+      @arguments = values
+      @_rh_arguments_hydrated_from = defined?(@arguments_json) ? @arguments_json : :explicit
+    end
 
     def executions
       @executions.nil? ? 0 : @executions
