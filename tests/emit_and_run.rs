@@ -22120,6 +22120,9 @@ mod string_prepend;
 mod parameterized_mailer;
 #[path = "emit_and_run/change_table_migrations.rs"]
 mod change_table_migrations;
+
+#[path = "emit_and_run/rebuild_with_old_violations.rs"]
+mod rebuild_with_old_violations;
 #[path = "emit_and_run/model_delegate_to_reader.rs"]
 mod model_delegate_to_reader;
 #[path = "emit_and_run/private_calls.rs"]
