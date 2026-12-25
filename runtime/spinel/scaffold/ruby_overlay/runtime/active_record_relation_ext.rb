@@ -101,6 +101,7 @@ module ActiveRecord
     # shared escape_list feeds values straight to the adapter, which only
     # knows scalars — so the record→id cast happens here, on the overlay.
     def escape_list(vals, separator = ", ")
+      return vals.join(separator) if vals.is_a?(Array) && vals.all?(Integer)
       out = []
       vals.each do |v|
         v = v._primary_key_value if v.is_a?(ActiveRecord::Base)
@@ -125,7 +126,7 @@ module ActiveRecord
       unless vals.empty?
         max = limit == 4 ? 2147483647 : 9223372036854775807
         min = -max - 1
-        return "#{qcol} IN (#{escape_list(vals)})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+        return "#{qcol} IN (#{vals.join(", ")})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
       end
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
