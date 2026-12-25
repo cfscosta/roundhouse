@@ -259,6 +259,25 @@ takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that
 changes the roll (`spinel-roll.yml`, `scripts/ci-spinel-roll*`) runs it as
 a dry run: nothing is pushed and no issue is touched.
 
+### A failure on the pinned Spinel
+
+The Spinel lanes are advisory on main and in Full validation: a failure
+there does not turn the run red. With the compiler pinned, the merges
+between two runs are the first place to look for a test that starts to
+fail (not the only one: each run also takes the packages and the runner
+image of its day), so the last job of Full validation (`spinel-pinned`,
+`scripts/ci-spinel-pinned.sh`) writes the issue "Spinel lanes fail on the
+pinned revision": each failing test, what the compiler said in the shard's
+log, the commit of the run before and of this one, and the pull requests
+merged between the two. It rewrites the one issue while anything fails,
+keeps a test the limit stopped or whose shard left no record, and closes
+the issue when every test that ran passes. Where the pin moved inside a
+range the issue says so, since the change may then be Spinel's. A run
+whose commit is older than the one the issue was last written for (a run
+started again by hand) leaves the issue as it is. Nothing else runs for
+it, and neither a failing test nor a failure of the job itself changes the
+run's conclusion.
+
 ### Spinel binaries kept between runs
 
 On one Spinel revision, an emitted tree that did not change compiles to the
