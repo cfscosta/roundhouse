@@ -104,7 +104,7 @@ fn a_collection_select_it_cannot_write_is_refused() {
         // A String-keyed attribute the lowering would drop.
         ("form.collection_select :title, Article.all, :title, :title, {}, { \"class\" => \"pick\" }", true),
         // A blank option decided at render.
-        ("form.collection_select :title, Article.all, :title, :title, { include_blank: article.persisted? }", true),
+        ("form.collection_select :title, Article.all, :title, :title, { include_blank: article.persisted? }", false),
         ("form.collection_select :title, Article.all, :title, :title, { include_blank: \"None\" }", false),
     ] {
         let errors = emit_and_run::real_blog().edit(form, anchor, &format!("  <%= {call} %>\n{anchor}")).check_errors();

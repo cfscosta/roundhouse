@@ -104,6 +104,10 @@ mod broadcasts_to_record;
 mod grouped_aggregates;
 #[path = "emit_and_run/grouped_calculation_types.rs"]
 mod grouped_calculation_types;
+#[path = "support/grouped_collection_select_app.rs"]
+mod grouped_collection_select_app;
+#[path = "emit_and_run/grouped_collection_select.rs"]
+mod grouped_collection_select;
 #[path = "support/form_choice_fields_app.rs"]
 mod form_choice_fields_app;
 #[path = "emit_and_run/form_choice_fields.rs"]

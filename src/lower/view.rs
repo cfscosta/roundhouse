@@ -1122,6 +1122,9 @@ pub enum FormBuilderMethod {
     /// whose options are `options_from_collection_for_select` over the
     /// collection, selected by the record's value (or `selected:`).
     CollectionSelect,
+    /// `grouped_collection_select(field, collection, group_method, group_label_method, value_method, text_method,
+    /// options, html_options)`: the same, each element of the collection an `<optgroup>` of its own options.
+    GroupedCollectionSelect,
     /// `collection_check_boxes(field, collection, value_method,
     /// text_method)`, with or without a block: `Tags::CollectionCheckBoxes`.
     /// The forms it lowers are `collection_check_boxes_refusal`'s.
@@ -1428,6 +1431,7 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "radio_button" => Some(FormBuilderMethod::RadioButton),
         "select" => Some(FormBuilderMethod::Select),
         "collection_select" => Some(FormBuilderMethod::CollectionSelect),
+        "grouped_collection_select" => Some(FormBuilderMethod::GroupedCollectionSelect),
         "collection_check_boxes" | "collection_checkboxes" => Some(FormBuilderMethod::CollectionCheckBoxes),
         "button" => Some(FormBuilderMethod::Button),
         "url_field" => Some(FormBuilderMethod::UrlField),
@@ -1548,12 +1552,14 @@ pub fn collection_check_boxes_refusal(args: &[Expr], block: Option<&Expr>) -> Op
 /// lowering does not model), a `multiple:` select (its selection compares
 /// as a collection), and options passed in a variable (the split between
 /// the two hashes is positional).
-pub fn collection_select_refusal(args: &[Expr]) -> Option<&'static str> {
+pub fn collection_select_refusal(args: &[Expr], grouped: bool) -> Option<&'static str> {
     let literal = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
-    let [field, _collection, value_method, text_method, rest @ ..] = args else {
-        return Some("it needs the field, the collection, and the value and text methods");
-    };
-    if !literal(field) || !literal(value_method) || !literal(text_method) {
+    let methods = if grouped { 4 } else { 2 };
+    if args.len() < 2 + methods {
+        return Some("it needs the field, the collection, and each method that reads it");
+    }
+    let (named, rest) = args.split_at(2 + methods);
+    if !literal(&named[0]) || !named[2..].iter().all(literal) {
         return Some("needs its collection, then its value and text methods as literal Symbols or Strings: each option reads them by name, and a method named at render has no lowering");
     }
     // Symbol keys only: the lowering reads options and attributes by Symbol
@@ -1579,23 +1585,13 @@ pub fn collection_select_refusal(args: &[Expr]) -> Option<&'static str> {
         if keys.iter().any(|k| !matches!(k.as_str(), "include_blank" | "prompt" | "selected")) {
             return Some("an option other than `include_blank:`, `prompt:` or `selected:` (`disabled:` disables options) is not modeled");
         }
-        // The lowering writes the blank option for a literal; one decided
-        // at render it would leave out.
-        if let ExprNode::Hash { entries, .. } = &*options.node
-            && entries.iter().any(|(k, v)| {
-                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "include_blank")
-                    && !matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { .. } | Literal::Str { .. } | Literal::Nil })
-            })
-        {
-            return Some("an `include_blank:` that is not a literal true, false or String is decided at render, which the lowering does not model");
-        }
     }
     if let Some(html) = html {
         let Some(keys) = keys(html) else {
             return Some("its HTML attributes must be a literal Hash with Symbol keys");
         };
-        if keys.iter().any(|k| matches!(k.as_str(), "multiple" | "include_blank" | "prompt" | "selected" | "include_hidden")) {
-            return Some("a `multiple:` select (its selection compares as a collection) is not modeled");
+        if keys.iter().any(|k| matches!(k.as_str(), "multiple" | "include_blank" | "prompt" | "include_hidden")) {
+            return Some("a `multiple:` select (its selection compares as a collection), or an option among its HTML attributes, is not modeled");
         }
     }
     None
@@ -1685,6 +1681,7 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::RadioButton
                 | FormBuilderMethod::Select
                 | FormBuilderMethod::CollectionSelect
+                | FormBuilderMethod::GroupedCollectionSelect
                 | FormBuilderMethod::UrlField
                 | FormBuilderMethod::EmailField
                 | FormBuilderMethod::NumberField

@@ -159,8 +159,9 @@ pub(super) fn emit_form_builder_inline(
             _ => emit_select(positional.first().copied(), positional.get(1).copied(), opts.as_slice(), binding, ctx),
         },
         FormBuilderMethod::CollectionSelect => {
-            emit_collection_select(args, &positional, opts.as_slice(), binding, ctx)
+            emit_collection_select(args, false, opts.as_slice(), binding, ctx)
         }
+        FormBuilderMethod::GroupedCollectionSelect => emit_collection_select(args, true, opts.as_slice(), binding, ctx),
         FormBuilderMethod::CollectionCheckBoxes => emit_collection_check_boxes(args, None, binding, ctx)
             .unwrap_or_else(|| vec![accumulator_append_call(lit_str(String::new()), ctx)]),
         FormBuilderMethod::Button => {
@@ -221,7 +222,7 @@ pub(super) fn emit_form_builder_inline(
         FormBuilderMethod::TimeSelect => emit_time_select(args, binding, ctx),
     };
     // A collection select is a select to Rails' `field_error_proc` too.
-    let wrap_kind = if kind == FormBuilderMethod::CollectionSelect { FormBuilderMethod::Select } else { kind };
+    let wrap_kind = if matches!(kind, FormBuilderMethod::CollectionSelect | FormBuilderMethod::GroupedCollectionSelect) { FormBuilderMethod::Select } else { kind };
     wrap_field_errors(out, wrap_kind, positional.first().copied(), binding, ctx)
 }
 
@@ -418,25 +419,33 @@ fn emit_collection_check_boxes(
 /// given and the record's value otherwise. The value and text methods
 /// must be literals (`analyze::diagnostics` refuses others), which is
 /// what lets each option read them by name.
+///
+/// `grouped`: `grouped_collection_select`, whose group and label methods come ahead of those two.
 fn emit_collection_select(
     args: &[Expr],
-    positional: &[&Expr],
+    grouped: bool,
     opts: &[(Expr, Expr)],
     binding: &FormBuilderBinding,
     ctx: &ViewCtx,
 ) -> Vec<Expr> {
     let declined = || vec![accumulator_append_call(lit_str(String::new()), ctx)];
-    if crate::lower::view::collection_select_refusal(args).is_some() {
+    if crate::lower::view::collection_select_refusal(args, grouped).is_some() {
         return declined();
     }
-    let [field, collection, value_method, text_method, ..] = positional else { return declined() };
+    let methods = if grouped { 4 } else { 2 };
+    let (field, collection) = (&args[0], &args[1]);
+    // The HTML attributes follow the options in `opts`: a `selected:` among them is an attribute of the select.
+    let optioned = match args.get(2 + methods).map(|options| &*options.node) {
+        Some(ExprNode::Hash { entries, .. }) => entries.len().min(opts.len()),
+        _ => 0,
+    };
     let Some(field_sym) = field_symbol(Some(field)) else { return declined() };
     let is_key = |k: &Expr, name: &str| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == name);
     // Rails' `select_content_tag`: `options.fetch(:selected) { value }`, the
     // record's value read as `Tags::Base#value` reads it, through its
     // reader. One read, written to a local: each option compares against
     // it, and so does the prompt's "only while blank".
-    let selection = opts
+    let selection = opts[..optioned]
         .iter()
         .find(|(k, _)| is_key(k, "selected"))
         .map(|(_, v)| v.clone())
@@ -454,14 +463,13 @@ fn emit_collection_select(
         Span::synthetic(),
         ExprNode::Assign { target: crate::expr::LValue::Var { id: VarId(0), name: local }, value: selection },
     );
-    let opts: Vec<(Expr, Expr)> = opts.iter().filter(|(k, _)| !is_key(k, "selected")).cloned().collect();
-    let choices = send(
-        None,
-        "options_from_collection_for_select",
-        vec![(*collection).clone(), (*value_method).clone(), (*text_method).clone(), local_var.clone()],
-        None,
-        false,
-    );
+    let opts: Vec<(Expr, Expr)> =
+        opts.iter().enumerate().filter(|(i, (k, _))| *i >= optioned || !is_key(k, "selected")).map(|(_, opt)| opt.clone()).collect();
+    let helper = if grouped { "option_groups_from_collection_for_select" } else { "options_from_collection_for_select" };
+    let mut read = vec![collection.clone()];
+    read.extend_from_slice(&args[2..2 + methods]);
+    read.push(local_var.clone());
+    let choices = send(None, helper, read, None, false);
     let mut out = vec![bind];
     out.extend(emit_select_reading(Some(field), Some(&choices), &opts, binding, ctx, Some(local_var)));
     out
@@ -1023,7 +1031,9 @@ fn emit_select_reading(
         ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "selected" => Some(v.clone()),
         _ => None,
     });
-    let explicit_selected = selected_opt.is_some();
+    // Where the caller has read the selection (`current`), a `selected:` left here is an HTML attribute.
+    let selected_attr = current.is_some();
+    let explicit_selected = selected_opt.is_some() && !selected_attr;
     let listed = opt_value(opts, "multiple").is_some_and(|v| matches!(&*v.node, ExprNode::Lit { value: Literal::Bool { value: true } }));
     let value_read = current.or(selected_opt).unwrap_or_else(|| {
         let read = if listed { listed_value_read } else { field_value_read };
@@ -1067,7 +1077,7 @@ fn emit_select_reading(
         .iter()
         .filter(|(k, _)| {
             !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
-                if matches!(value.as_str(), "include_blank" | "multiple" | "include_hidden" | "prompt" | "selected"))
+                if matches!(value.as_str(), "include_blank" | "multiple" | "include_hidden" | "prompt") || value.as_str() == "selected" && !selected_attr)
         })
         .cloned()
         .collect();
@@ -1458,6 +1468,16 @@ fn emit_select_options(
             (args[0].clone(), sel, mult)
         }
         ExprNode::Send { recv: None, method, args, block: None, .. }
+            if method.as_str() == "option_groups_from_collection_for_select" && args.len() >= 5 =>
+        {
+            let names: Vec<String> = args[1..5].iter().map(str_or_sym_lit).collect::<Option<_>>()?;
+            let [group, label, value, text] = names.as_slice() else { return None };
+            let (sel, mult) = helper_owned_selection(args.get(5).cloned(), multiple, field_str, &mut sel_setup);
+            let (setup, expr) = grouped_collection_options(&args[0], [group, label, value, text], sel, blank, mult, field_str, ctx);
+            sel_setup.extend(setup);
+            return Some((sel_setup, expr));
+        }
+        ExprNode::Send { recv: None, method, args, block: None, .. }
             if method.as_str() == "options_from_collection_for_select" && args.len() >= 3 =>
         {
             let (Some(v), Some(t)) = (str_or_sym_lit(&args[1]), str_or_sym_lit(&args[2]))
@@ -1839,6 +1859,48 @@ fn collection_options(
         ctx,
     );
     Some((setup, var))
+}
+
+/// `option_groups_from_collection_for_select(coll, "group", "label", "v", "t"[, sel])`: each element an `<optgroup>`
+/// of the options its group method answers.
+fn grouped_collection_options(
+    coll: &Expr,
+    [group_method, label_method, value_method, text_method]: [&str; 4],
+    selected: Option<Expr>,
+    blank: &[InterpPart],
+    multiple: bool,
+    field_str: &str,
+    ctx: &ViewCtx,
+) -> (Vec<Expr>, Expr) {
+    let read = |of: &str, method: &str| {
+        send(Some(Expr::new(Span::synthetic(), ExprNode::Var { id: VarId(0), name: Symbol::from(of) })), method, Vec::new(), None, false)
+    };
+    let var = Symbol::from(format!("_options_{field_str}"));
+    let mut option = Vec::new();
+    push_dynamic_option(&mut option, to_s(read("_choice", text_method)), to_s(read("_choice", value_method)), &[], selected.as_ref(), multiple);
+    let options = Expr::new(
+        Span::synthetic(),
+        ExprNode::Lambda {
+            extra_params: Vec::new(),
+            rest_param: None,
+            params: vec![Symbol::from("_choice")],
+            block_param: None,
+            block_locals: Vec::new(),
+            body: options_append(&var, string_interp(option)),
+            block_style: crate::expr::BlockStyle::Do,
+        },
+    );
+    let open = string_interp(vec![
+        InterpPart::Text { value: "<optgroup label=\"".to_string() },
+        InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(read("_group", label_method))]) },
+        InterpPart::Text { value: "\">".to_string() },
+    ]);
+    let body = super::seq(vec![
+        options_append(&var, open),
+        send(Some(read("_group", group_method)), "each", Vec::new(), Some(options), false),
+        options_append(&var, lit_str("</optgroup>".to_string())),
+    ]);
+    each_loop_with_body(coll, Symbol::from("_group"), body, field_str, blank.to_vec(), ctx)
 }
 
 /// Whether a block's last expression is an array literal (`[text, value]`).
@@ -5310,6 +5372,7 @@ fn dynamic_form_field_method(kind: FormBuilderMethod) -> Option<&'static str> {
         | FormBuilderMethod::Button
         | FormBuilderMethod::FieldsFor
         | FormBuilderMethod::CollectionSelect
+        | FormBuilderMethod::GroupedCollectionSelect
         | FormBuilderMethod::CollectionCheckBoxes
         | FormBuilderMethod::TimeSelect => None,
     }

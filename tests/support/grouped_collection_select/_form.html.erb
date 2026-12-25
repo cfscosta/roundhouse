@@ -1,0 +1,12 @@
+<%= form_with(model: article, url: "/x") do |form| %>
+<label>plain</label><%= form.grouped_collection_select :title, Article.order(:id), :comments, :title, :commenter, :body %>
+<label>prompt</label><%= form.grouped_collection_select :title, Article.order(:id), :comments, :title, :commenter, :body, { prompt: "Pick <one>" }, { class: "pick" } %>
+<label>prompt, nothing selected</label><%= form.grouped_collection_select :title, Article.order(:id), :comments, :title, :commenter, :body, { prompt: "Pick", selected: nil } %>
+<label>selected</label><%= form.grouped_collection_select :title, Article.order(:id), :comments, :title, :commenter, :body, { selected: "bo" } %>
+<label>an expression</label><%= form.grouped_collection_select :title, Article.order(:id), :comments, :title, :commenter, :body, { include_blank: article.title.upcase }, { selected: article.title, class: "pick" } %>
+<label>blank</label><%= form.grouped_collection_select :title, Article.order(:id), :comments, :title, :commenter, :body, include_blank: true %>
+<label>pairs</label><%= form.grouped_collection_select :title, [["G & H", [["A", "ann"], ["B", "bo"]]], ["Empty", []]], :last, :first, :last, :first, { prompt: nil } %>
+<label>one collection</label><%= form.collection_select :title, Comment.order(:id), :commenter, :body, { include_blank: article.title.upcase }, { selected: nil, class: "pick" } %>
+<label>a flag</label><%= form.collection_select :title, Comment.order(:id), :commenter, :body, { include_blank: article.persisted? } %>
+<label>a flag off</label><%= form.grouped_collection_select :title, Article.order(:id), :comments, :title, :commenter, :body, { include_blank: article.new_record? } %>
+<% end %>
