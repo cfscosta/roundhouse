@@ -144,7 +144,7 @@ raise unless values.forwarded == [2, 1]
         .assert_passes();
 }
 
-fn inferred(source: &str, name: &str) -> Ty {
+fn analyzed(source: &str) -> roundhouse::App {
     let mut app = ingest_app_from_tree(
         [
             ("db/schema.rb", "ActiveRecord::Schema.define do\nend\n"),
@@ -156,7 +156,12 @@ fn inferred(source: &str, name: &str) -> Ty {
     )
     .unwrap();
     Analyzer::new(&app).analyze(&mut app);
-    app.library_classes
+    app
+}
+
+fn inferred(source: &str, name: &str) -> Ty {
+    analyzed(source)
+        .library_classes
         .iter()
         .flat_map(|c| &c.methods)
         .find(|m| m.name.as_str() == name)
@@ -224,6 +229,76 @@ end
         matches!(&ty, Ty::Class { id, args } if id.0.as_str()=="Set" && args.is_empty()),
         "{ty:?}"
     );
+}
+
+#[test]
+fn an_aliased_set_conversion_cannot_ground_presence_in() {
+    use roundhouse::{analyze::diagnose, diagnostic::DiagnosticKind};
+
+    for list in [
+        "names.to_a",
+        "[:a].to_set.to_a",
+        "more_words",
+        "names.to_a.dup",
+        "names.to_a.reverse",
+        "names.to_a.to_a",
+        "names.to_a.reverse.dup",
+    ] {
+        let app = analyzed(&format!(
+            r#"
+class Values
+  def names = Set.new(["a"])
+  def words = names.to_a
+  def more_words = words
+  def member(value)
+    items = {list}
+    other = items
+    other << 7
+    value.presence_in(items)
+  end
+end
+"#
+        ));
+        // Rails returns 7 for member(7). Neither the String nor Symbol
+        // implementation of presence_in can answer that mixed list.
+        let diagnostics = diagnose(&app);
+        assert!(
+            diagnostics.iter().any(|d| matches!(&d.kind,
+                DiagnosticKind::Unsupported { construct, detail, .. }
+                    if construct.as_str() == "Object extension" && detail.contains("presence_in"))),
+            "{list}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn immediate_set_array_reads_and_ordinary_array_storage_stay_typed() {
+    let source = r#"
+class Values
+  def first_name = Set.new(["a"]).to_a.first
+  def ordinary
+    items = ["a"]
+    items
+  end
+  def ordinary_chain
+    items = ["a"].reverse.dup
+    items
+  end
+  def memo = @items ||= Set.new(["a"]).to_a
+end
+"#;
+    let first = inferred(source, "first_name");
+    assert!(
+        matches!(&first, Ty::Union { variants } if variants.contains(&Ty::Str)),
+        "{first:?}"
+    );
+    for (name, item) in [
+        ("ordinary", Ty::Str),
+        ("ordinary_chain", Ty::Str),
+        ("memo", Ty::Untyped),
+    ] {
+        assert_eq!(inferred(source, name), Ty::Array { elem: item.into() });
+    }
 }
 
 #[test]

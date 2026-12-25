@@ -7077,8 +7077,16 @@ impl Analyzer {
         if let Some(Ty::Fn(fn_ty)) = &method.signature {
             return Some((*fn_ty.ret).clone());
         }
-        tuple_return_ty(&method.body)
-            .or_else(|| effective_return_ty_with(&method.body, Self::class_object_return_ty))
+        let ty = tuple_return_ty(&method.body)
+            .or_else(|| effective_return_ty_with(&method.body, Self::class_object_return_ty))?;
+        // A caller can store the returned array, including through another helper.
+        if matches!(&ty, Ty::Array { elem } if **elem != Ty::Untyped)
+            && let Some(array) = return_leaves(&method.body).into_iter()
+                .find_map(|leaf| body::fresh_set::stored_set_array(&self.classes, leaf))
+        {
+            return Some(array);
+        }
+        Some(ty)
     }
 
     /// A return value that is a class constant is the CLASS, not an

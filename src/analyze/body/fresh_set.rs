@@ -1,6 +1,6 @@
 //! Refine Sets only at a direct return or conversion to an array. An
 //! element type alone cannot prove freshness after a Set has been stored.
-use super::{BodyTyper, ClassInfo, Ctx, Expr, ExprNode, Ty};
+use super::{BodyTyper, ClassId, ClassInfo, Ctx, Expr, ExprNode, HashMap, Ty};
 use crate::dialect::{MethodDef, MethodReceiver};
 
 fn literal_source(expr: &Expr) -> Option<&Expr> {
@@ -63,6 +63,41 @@ impl ClassInfo {
     }
 }
 
+// The element proof describes the newly allocated array at the conversion.
+// Once a binding or caller can alias it, use Set#to_a's registered result.
+// A declared typed result and conversions on other receivers stay intact.
+pub(in crate::analyze) fn stored_set_array(
+    classes: &HashMap<ClassId, ClassInfo>,
+    mut value: &Expr,
+) -> Option<Ty> {
+    // An array operation can copy the elements or return the receiver.
+    // In either case the same inferred element type can reach storage.
+    while let ExprNode::Send {
+        recv: Some(recv),
+        method,
+        args,
+        block,
+        ..
+    } = &*value.node
+    {
+        match recv.ty.as_ref()? {
+            Ty::Array { .. } if recv.ty == value.ty => value = recv,
+            Ty::Class { id, .. }
+                if id.0.as_str() == "Set"
+                    && method.as_str() == "to_a"
+                    && args.is_empty()
+                    && block.is_none() =>
+            {
+                let registered = classes.get(id)?.instance_methods.get(method)?;
+                return matches!(registered, Ty::Array { elem } if **elem == Ty::Untyped)
+                    .then(|| registered.clone());
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
 impl BodyTyper<'_> {
     // A caller can mutate a stored Set through any alias. Erase the
     // inferred type on the value too, since ivar harvesting reads it.
@@ -73,6 +108,13 @@ impl BodyTyper<'_> {
             && !args.is_empty()
         {
             *args = vec![].into();
+            value.ty = Some(ty.clone());
+        } else if matches!(&ty, Ty::Array { elem } if **elem != Ty::Untyped)
+            && let Some(array) = super::super::value_leaves(value, false)
+                .into_iter()
+                .find_map(|leaf| stored_set_array(self.classes, leaf))
+        {
+            ty = array;
             value.ty = Some(ty.clone());
         }
         ty
