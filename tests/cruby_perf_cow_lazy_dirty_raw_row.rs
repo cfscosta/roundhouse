@@ -27,6 +27,18 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
   create_table :direct_ivar_tasks do |t|
     t.string :title, null: false
   end
+  create_table :dynamic_ivar_tasks do |t|
+    t.string :title, null: false
+  end
+  create_table :reopened_tasks do |t|
+    t.string :title, null: false
+  end
+  create_table :param_default_tasks do |t|
+    t.string :title, null: false
+  end
+  create_table :dup_hook_tasks do |t|
+    t.string :title, null: false
+  end
 end
 "#;
 
@@ -40,12 +52,60 @@ end
 
 const TASK_MODEL: &str = r#"class Task < ApplicationRecord
   belongs_to :board
+  attribute :scratch, :integer
+  attribute :bonus, :integer, default: 5
+
+  def cached_note
+    return @cached_note if defined?(@cached_note)
+    instance_variable_set(:@cached_note, "note:#{title}")
+  end
+
+  def clear_cached_note
+    remove_instance_variable(:@cached_note) if instance_variable_defined?(:@cached_note)
+  end
 end
 "#;
 
 const DIRECT_IVAR_MODEL: &str = r#"class DirectIvarTask < ApplicationRecord
   def sneak_overwrite(new_title)
     @title = new_title
+  end
+end
+"#;
+
+const DYNAMIC_IVAR_MODEL: &str = r#"class DynamicIvarTask < ApplicationRecord
+  def sneak_set(ivar, val)
+    instance_variable_set(ivar, val)
+  end
+end
+"#;
+
+const REOPENED_TASK_MODEL: &str = r#"class ReopenedTask < ApplicationRecord
+end
+"#;
+
+const REOPENED_TASK_EXT: &str = r#"class ReopenedTask
+  def sneak_reopen(new_title)
+    @title = new_title
+  end
+end
+"#;
+
+const PARAM_DEFAULT_TASK_MODEL: &str = r#"class ParamDefaultTask < ApplicationRecord
+  def overwrite(value = (@title = "FromDefault"))
+    value
+  end
+end
+"#;
+
+const DUP_HOOK_TASK_MODEL: &str = r#"class DupHookTask < ApplicationRecord
+  attr_reader :seen_id_was_in_after_init, :seen_id_changed_in_after_init
+
+  after_initialize do
+    if id.nil? && !@seen_id_was_in_after_init
+      @seen_id_was_in_after_init = attribute_was("id")
+      @seen_id_changed_in_after_init = attribute_changed?("id")
+    end
   end
 end
 "#;
@@ -59,6 +119,11 @@ fn cruby_perf_cow_lazy_dirty_raw_row() {
         .write("app/models/board.rb", BOARD_MODEL)
         .write("app/models/task.rb", TASK_MODEL)
         .write("app/models/direct_ivar_task.rb", DIRECT_IVAR_MODEL)
+        .write("app/models/dynamic_ivar_task.rb", DYNAMIC_IVAR_MODEL)
+        .write("app/models/reopened_task.rb", REOPENED_TASK_MODEL)
+        .write("lib/reopened_task_ext.rb", REOPENED_TASK_EXT)
+        .write("app/models/param_default_task.rb", PARAM_DEFAULT_TASK_MODEL)
+        .write("app/models/dup_hook_task.rb", DUP_HOOK_TASK_MODEL)
         .write(
             "test/models/perf_cow_lazy_dirty_test.rb",
             r##"require "test_helper"
@@ -137,13 +202,46 @@ class PerfCowLazyDirtyTest < ActiveSupport::TestCase
     assert copy.new_record?
     refute src.changed?
 
-    # 8. `reload` resets cleanly
+    # 8. Non-column `attribute` writers capture baseline before mutating
+    attr_rec = Task.find(task.id)
+    assert_equal true, attr_rec.instance_variable_get(:@__rh_raw_row)
+    attr_rec.scratch = 7
+    assert_nil attr_rec.instance_variable_get(:@__rh_raw_row)
+    assert_equal({ "scratch" => [nil, 7] }, attr_rec.changes)
+
+    attr_rec2 = Task.find(task.id)
+    assert_equal true, attr_rec2.instance_variable_get(:@__rh_raw_row)
+    attr_rec2.bonus = 9
+    assert_nil attr_rec2.instance_variable_get(:@__rh_raw_row)
+    assert_equal({ "bonus" => [5, 9] }, attr_rec2.changes)
+
+    attr_rec3 = Task.find(task.id)
+    assert_equal 5, attr_rec3.bonus
+    attr_rec3.bonus = 11
+    assert_equal({ "bonus" => [5, 11] }, attr_rec3.changes)
+
+    # 9. `dup` preserves original primary-key Dirty baseline through `after_initialize`
+    dh_orig = DupHookTask.find(DupHookTask.create!(title: "DupOrig").id)
+    assert DupHookTask._rh_cow_lazy_dirty?
+    assert_equal true, dh_orig.instance_variable_get(:@__rh_raw_row)
+    dh_copy = dh_orig.dup
+    assert_equal true, dh_orig.instance_variable_get(:@__rh_raw_row)
+    assert_equal dh_orig.id, dh_copy.seen_id_was_in_after_init
+    assert_equal true, dh_copy.seen_id_changed_in_after_init
+    assert_nil dh_copy.instance_variable_get(:@__rh_raw_row)
+    assert_nil dh_copy.instance_variable_get(:@__last_saved_attributes)
+    assert dh_copy.new_record?
+    refute dh_orig.changed?
+
+    # 10. `reload` resets cleanly; non-column memoization ivar_set does not disqualify CoW
+    assert_equal "note:Orig", loaded.cached_note
+    loaded.clear_cached_note
     loaded3.reload
     refute loaded3.changed?
     assert_equal b1.id, loaded3.board_id
   end
 
-  test "model with non-synthetic direct ivar write falls back cleanly to raw row Array" do
+  test "model with non-synthetic, reopened, param-default, or dynamic column ivar write falls back cleanly to raw row Array" do
     rec = DirectIvarTask.create!(title: "Start")
     refute DirectIvarTask._rh_cow_lazy_dirty?
 
@@ -152,6 +250,31 @@ class PerfCowLazyDirtyTest < ActiveSupport::TestCase
     loaded.sneak_overwrite("Sneaky")
     assert loaded.changed?
     assert_equal ["Start", "Sneaky"], loaded.changes["title"]
+
+    drec = DynamicIvarTask.create!(title: "DynStart")
+    refute DynamicIvarTask._rh_cow_lazy_dirty?
+    dloaded = DynamicIvarTask.find(drec.id)
+    assert_instance_of Array, dloaded.instance_variable_get(:@__rh_raw_row)
+    dloaded.sneak_set(:@title, "DynEdited")
+    assert dloaded.changed?
+    assert_equal ["DynStart", "DynEdited"], dloaded.changes["title"]
+
+    require "reopened_task_ext"
+    rrec = ReopenedTask.create!(title: "ReopenStart")
+    refute ReopenedTask._rh_cow_lazy_dirty?
+    rloaded = ReopenedTask.find(rrec.id)
+    refute_equal true, rloaded.instance_variable_get(:@__rh_raw_row)
+    rloaded.sneak_reopen("ReopenEdited")
+    assert rloaded.changed?
+    assert_equal ["ReopenStart", "ReopenEdited"], rloaded.changes["title"]
+
+    prec = ParamDefaultTask.create!(title: "ParamStart")
+    refute ParamDefaultTask._rh_cow_lazy_dirty?
+    ploaded = ParamDefaultTask.find(prec.id)
+    assert_instance_of Array, ploaded.instance_variable_get(:@__rh_raw_row)
+    ploaded.overwrite
+    assert ploaded.changed?
+    assert_equal ["ParamStart", "FromDefault"], ploaded.changes["title"]
   end
 end
 "##,

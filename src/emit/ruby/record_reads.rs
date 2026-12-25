@@ -9,7 +9,7 @@
 //! CRuby and JRuby trees only, last of the model passes: the strict targets and Spinel keep the shared shape.
 
 use crate::det::{HashMap, HashSet};
-use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
+use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue, Literal};
 use crate::ident::{ClassId, Symbol};
 use crate::span::Span;
@@ -1253,6 +1253,47 @@ fn collect_read_ivars(expr: &Expr, out: &mut HashSet<Symbol>) {
     expr.node.for_each_child(&mut |child| collect_read_ivars(child, out));
 }
 
+fn collect_lvalue_written_ivars(target: &LValue, out: &mut HashSet<Symbol>) {
+    match target {
+        LValue::Ivar { name } => {
+            if !name.as_str().starts_with("__") {
+                out.insert(name.clone());
+            }
+        }
+        LValue::Attr { recv, .. } => collect_written_ivars(recv, out),
+        LValue::Index { recv, index } => {
+            collect_written_ivars(recv, out);
+            collect_written_ivars(index, out);
+        }
+        LValue::Var { .. } | LValue::Const { .. } => {}
+    }
+}
+
+fn collect_written_ivars(expr: &Expr, out: &mut HashSet<Symbol>) {
+    match &*expr.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+            collect_lvalue_written_ivars(target, out);
+        }
+        ExprNode::MultiAssign { targets, .. } => {
+            for t in targets {
+                collect_lvalue_written_ivars(t, out);
+            }
+        }
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| collect_written_ivars(child, out));
+}
+
+fn collect_self_zero_arg_calls(expr: &Expr, out: &mut HashSet<Symbol>) {
+    if let ExprNode::Send { recv, method, args, block: None, .. } = &*expr.node
+        && args.is_empty()
+        && (recv.is_none() || matches!(recv.as_ref().map(|r| &*r.node), Some(ExprNode::SelfRef)))
+    {
+        out.insert(method.clone());
+    }
+    expr.node.for_each_child(&mut |child| collect_self_zero_arg_calls(child, out));
+}
+
 fn lvalue_writes_any_ivar(target: &LValue, ivars: &HashSet<Symbol>) -> bool {
     match target {
         LValue::Ivar { name } => ivars.contains(name),
@@ -1283,18 +1324,49 @@ fn expr_writes_any_ivar(expr: &Expr, ivars: &HashSet<Symbol>) -> bool {
     writes
 }
 
-fn expr_calls_dynamic_ivar_write(expr: &Expr) -> bool {
-    let mut found = matches!(
-        &*expr.node,
-        ExprNode::Send { method, .. }
-            if matches!(method.as_str(), "instance_variable_set" | "remove_instance_variable")
-    );
+fn ivar_arg_touches_baseline(arg: Option<&Expr>, baseline_ivars: &HashSet<Symbol>) -> bool {
+    match arg.map(|a| &*a.node) {
+        Some(ExprNode::Lit { value: Literal::Sym { value } }) => {
+            let name = value.as_str().strip_prefix('@').unwrap_or(value.as_str());
+            name.starts_with("__") || baseline_ivars.contains(&Symbol::from(name))
+        }
+        Some(ExprNode::Lit { value: Literal::Str { value } }) => {
+            let name = value.strip_prefix('@').unwrap_or(value.as_str());
+            name.starts_with("__") || baseline_ivars.contains(&Symbol::from(name))
+        }
+        _ => true,
+    }
+}
+
+fn expr_calls_dynamic_ivar_write(expr: &Expr, baseline_ivars: &HashSet<Symbol>) -> bool {
+    let mut found = match &*expr.node {
+        ExprNode::Send { method, args, .. }
+            if matches!(method.as_str(), "instance_variable_set" | "remove_instance_variable") =>
+        {
+            ivar_arg_touches_baseline(args.first(), baseline_ivars)
+        }
+        ExprNode::Send { method, args, .. }
+            if matches!(method.as_str(), "send" | "public_send" | "__send__") =>
+        {
+            let target_is_dyn_ivar = match args.first().map(|a| &*a.node) {
+                Some(ExprNode::Lit { value: Literal::Sym { value } }) => {
+                    matches!(value.as_str(), "instance_variable_set" | "remove_instance_variable")
+                }
+                Some(ExprNode::Lit { value: Literal::Str { value } }) => {
+                    matches!(value.as_str(), "instance_variable_set" | "remove_instance_variable")
+                }
+                _ => false,
+            };
+            target_is_dyn_ivar && ivar_arg_touches_baseline(args.get(1), baseline_ivars)
+        }
+        _ => false,
+    };
     if found {
         return true;
     }
     expr.node.for_each_child(&mut |child| {
         if !found {
-            found = expr_calls_dynamic_ivar_write(child);
+            found = expr_calls_dynamic_ivar_write(child, baseline_ivars);
         }
     });
     found
@@ -1358,12 +1430,49 @@ fn models_eligible_for_cow_lazy_dirty(
                 baseline_ivars.insert(iv.clone());
             }
         }
+        let mut snapshot_readers: HashSet<Symbol> = HashSet::default();
         for m in &lc.methods {
             if m.receiver == MethodReceiver::Instance
                 && m.name_span.is_synthetic()
                 && matches!(m.name.as_str(), "_attributes_snapshot" | "attributes")
             {
                 collect_read_ivars(&m.body, &mut baseline_ivars);
+                collect_self_zero_arg_calls(&m.body, &mut snapshot_readers);
+            }
+        }
+        // Include storage ivars of non-column ActiveModel `attribute` declarations
+        // referenced by `attributes` / `_attributes_snapshot` (via synthetic readers
+        // or synthetic `AccessorKind::AttributeWriter` setters) so their writers
+        // receive the `_dirty_baseline` guard and direct writes to them disqualify CoW.
+        if !snapshot_readers.is_empty() {
+            let mut snapshot_writers: HashSet<Symbol> = HashSet::default();
+            for r in &snapshot_readers {
+                snapshot_writers.insert(Symbol::from(format!("{}=", r.as_str())));
+                if let Some(stripped) = r.as_str().strip_prefix("_stored_") {
+                    snapshot_writers.insert(Symbol::from(format!("{stripped}=")));
+                }
+            }
+            let mut chain_cur = Some(lc.name.clone());
+            for _ in 0..32 {
+                let Some(id) = chain_cur else { break };
+                if let Some(defs) = by_name.get(&id) {
+                    for def in defs {
+                        for m in &def.methods {
+                            if m.receiver != MethodReceiver::Instance || !m.name_span.is_synthetic() {
+                                continue;
+                            }
+                            if snapshot_readers.contains(&m.name) {
+                                collect_read_ivars(&m.body, &mut baseline_ivars);
+                                collect_written_ivars(&m.body, &mut baseline_ivars);
+                            } else if m.kind == AccessorKind::AttributeWriter
+                                && snapshot_writers.contains(&m.name)
+                            {
+                                collect_written_ivars(&m.body, &mut baseline_ivars);
+                            }
+                        }
+                    }
+                }
+                chain_cur = parent_of_in(&by_name, &id);
             }
         }
         if baseline_ivars.is_empty() {
@@ -1373,7 +1482,11 @@ fn models_eligible_for_cow_lazy_dirty(
             continue;
         };
         let mut related: Vec<&LibraryClass> = Vec::new();
-        related.push(lc);
+        if let Some(defs) = by_name.get(&lc.name) {
+            related.extend(defs.iter().copied());
+        } else {
+            related.push(lc);
+        }
         let mut above = parent_of_in(&by_name, &lc.name);
         for _ in 0..32 {
             let Some(id) = above else { break };
@@ -1391,20 +1504,34 @@ fn models_eligible_for_cow_lazy_dirty(
         let mut blocked = false;
         for rel in related {
             if rel.unknown_calls.iter().any(|u| {
-                unknown_call_mentions(u, "instance_variable_set")
+                expr_writes_any_ivar(u, &baseline_ivars)
+                    || expr_calls_dynamic_ivar_write(u, &baseline_ivars)
+                    || unknown_call_mentions(u, "instance_variable_set")
                     || unknown_call_mentions(u, "remove_instance_variable")
             }) {
                 blocked = true;
                 break;
             }
             for m in &rel.methods {
-                let own_synthetic_inst = rel.name == lc.name
+                let default_writes = m.params.iter().any(|p| {
+                    p.default.as_ref().is_some_and(|d| {
+                        expr_writes_any_ivar(d, &baseline_ivars)
+                            || expr_calls_dynamic_ivar_write(d, &baseline_ivars)
+                    })
+                });
+                if default_writes {
+                    blocked = true;
+                    break;
+                }
+                let own_synthetic_inst = std::ptr::eq(rel, lc)
                     && m.receiver == MethodReceiver::Instance
                     && m.name_span.is_synthetic();
                 if own_synthetic_inst {
                     continue;
                 }
-                if expr_writes_any_ivar(&m.body, &baseline_ivars) || expr_calls_dynamic_ivar_write(&m.body) {
+                if expr_writes_any_ivar(&m.body, &baseline_ivars)
+                    || expr_calls_dynamic_ivar_write(&m.body, &baseline_ivars)
+                {
                     blocked = true;
                     break;
                 }
@@ -1433,7 +1560,6 @@ fn is_cow_lifecycle_method(name: &str) -> bool {
             | "reload"
             | "initialize_dup"
             | "_clear_for_dup"
-            | "_clear_key_for_dup"
             | "_detach_for_dup"
             | "_restore_attribute_and_unloaded"
     )
@@ -1513,6 +1639,7 @@ fn instrument_cow_lazy_dirty_writers(lc: &mut LibraryClass, baseline_ivars: &Has
     for m in &mut lc.methods {
         if m.receiver != MethodReceiver::Instance
             || !m.name_span.is_synthetic()
+            || m.kind == AccessorKind::AttributeReader
             || is_cow_lifecycle_method(m.name.as_str())
         {
             continue;
