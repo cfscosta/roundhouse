@@ -2934,9 +2934,10 @@ impl<'a> BodyTyper<'a> {
                 }
                 let mut key_ty: Option<Ty> = None;
                 let mut value_ty: Option<Ty> = None;
+                // Keyword arguments and **packets also store their values here.
                 for (k, v) in entries.iter_mut() {
-                    let kt = self.analyze_expr(k, ctx);
-                    let vt = self.analyze_expr(v, ctx);
+                    let kt = self.stored_value_type(k, ctx);
+                    let vt = self.stored_value_type(v, ctx);
                     let kt = super::Analyzer::class_object_expr_ty(k).unwrap_or(kt);
                     let vt = super::Analyzer::class_object_expr_ty(v).unwrap_or(vt);
                     key_ty = Some(match key_ty.take() {
@@ -2966,7 +2967,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 let mut elem_ty: Option<Ty> = None;
                 for e in elements.iter_mut() {
-                    let et = self.analyze_expr(e, ctx);
+                    let et = self.stored_value_type(e, ctx);
                     // A stored value keeps its class-object alternatives;
                     // the flat nominal type is only for receiver lookup.
                     let et = super::Analyzer::class_object_expr_ty(e).unwrap_or(et);
@@ -5818,7 +5819,7 @@ impl<'a> BodyTyper<'a> {
             ExprNode::ForwardKeywordsWithPairs { entries } => {
                 for (key, value) in entries.iter_mut() {
                     self.analyze_expr(key, ctx);
-                    self.analyze_expr(value, ctx);
+                    self.stored_value_type(value, ctx);
                 }
                 Ty::Untyped
             }

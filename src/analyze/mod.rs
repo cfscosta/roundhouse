@@ -7091,13 +7091,7 @@ impl Analyzer {
             return Some(Ty::Class { id: id.clone(), args: vec![].into() });
         }
         // A caller can store the returned array, including through another helper.
-        if matches!(&ty, Ty::Array { elem } if **elem != Ty::Untyped)
-            && let Some(array) = return_leaves(&method.body).into_iter()
-                .find_map(|leaf| body::fresh_set::stored_set_array(&self.classes, leaf))
-        {
-            return Some(array);
-        }
-        Some(ty)
+        body::fresh_set::stored_set_array(&self.classes, &method.body, &ty, true).or(Some(ty))
     }
 
     /// A return value that is a class constant is the CLASS, not an
@@ -8512,6 +8506,9 @@ impl Analyzer {
                                 return Ty::Untyped;
                             }
                             let t = a.ty.clone().unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
+                            // The callee can alias a parameter. Widen only its evidence,
+                            // preserving the expression type for immediate reads.
+                            let t = body::fresh_set::stored_set_array(&self.classes, a, &t, false).unwrap_or(t);
                             let t = at_caller(class_object_arg_ty(a, t));
                             // Template call sites are evidence of what
                             // callers pass; an `Untyped` arg there

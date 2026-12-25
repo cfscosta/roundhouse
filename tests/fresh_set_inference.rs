@@ -329,10 +329,22 @@ end
     }
 }
 
-#[test]
-fn an_aliased_set_conversion_cannot_ground_presence_in() {
+fn assert_presence_in_unsupported(source: &str) {
     use roundhouse::{analyze::diagnose, diagnostic::DiagnosticKind};
 
+    // Rails returns 7 for member(7). Neither the String nor Symbol
+    // implementation of presence_in can answer that mixed list.
+    let diagnostics = diagnose(&analyzed(source));
+    assert!(
+        diagnostics.iter().any(|d| matches!(&d.kind,
+            DiagnosticKind::Unsupported { construct, detail, .. }
+                if construct.as_str() == "Object extension" && detail.contains("presence_in"))),
+        "{source}: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn an_aliased_set_conversion_cannot_ground_presence_in() {
     for list in [
         "names.to_a",
         "[:a].to_set.to_a",
@@ -342,7 +354,7 @@ fn an_aliased_set_conversion_cannot_ground_presence_in() {
         "names.to_a.to_a",
         "names.to_a.reverse.dup",
     ] {
-        let app = analyzed(&format!(
+        assert_presence_in_unsupported(&format!(
             r#"
 class Values
   def names = Set.new(["a"])
@@ -357,15 +369,57 @@ class Values
 end
 "#
         ));
-        // Rails returns 7 for member(7). Neither the String nor Symbol
-        // implementation of presence_in can answer that mixed list.
-        let diagnostics = diagnose(&app);
-        assert!(
-            diagnostics.iter().any(|d| matches!(&d.kind,
-                DiagnosticKind::Unsupported { construct, detail, .. }
-                    if construct.as_str() == "Object extension" && detail.contains("presence_in"))),
-            "{list}: {diagnostics:?}"
-        );
+    }
+}
+
+#[test]
+fn a_callee_can_alias_an_array_passed_directly_from_a_set() {
+    for (argument, parameter) in [
+        ("names.to_a", "items"),
+        (r#"Set.new(["a"]).to_a"#, "items"),
+        ("[:a].to_set.to_a", "items"),
+        ("value ? names.to_a : names.to_a.dup", "items"),
+        ("items: names.to_a", "items:"),
+        ("**{items: [:a].to_set.to_a}", "items:"),
+    ] {
+        assert_presence_in_unsupported(&format!(
+            r#"
+class Values
+  def names = Set.new(["a"])
+  def member(value) = include_item(value, {argument})
+  def include_item(value, {parameter})
+    other = items
+    other << 7
+    value.presence_in(items)
+  end
+end
+"#
+        ));
+    }
+}
+
+#[test]
+fn ordinary_and_declared_array_arguments_keep_their_element_types() {
+    let app = analyzed_with_signature(
+        r#"
+class Values
+  def ordinary(items) = items
+  def keyword(items:) = items
+  def declared(items) = items
+  def names = Set.new(["a"]).to_a
+  def call_ordinary = ordinary(["a"])
+  def call_keyword = keyword(items: ["a"])
+  def call_declared = declared(names)
+end
+"#,
+        r#"
+class Values
+  def names: () -> Array[String]
+end
+"#,
+    );
+    for name in ["ordinary", "keyword", "declared"] {
+        assert_eq!(body_type(&app, name), Ty::Array { elem: Ty::Str.into() }, "{name}");
     }
 }
 

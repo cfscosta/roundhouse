@@ -87,8 +87,19 @@ pub(in crate::analyze) fn refines_set(body: &Expr) -> bool {
 // A declared typed result and conversions on other receivers stay intact.
 pub(in crate::analyze) fn stored_set_array(
     classes: &HashMap<ClassId, ClassInfo>,
-    mut value: &Expr,
+    value: &Expr,
+    ty: &Ty,
+    include_returns: bool,
 ) -> Option<Ty> {
+    if !matches!(ty, Ty::Array { elem } if **elem != Ty::Untyped) {
+        return None;
+    }
+    super::super::value_leaves(value, include_returns)
+        .into_iter()
+        .find_map(|leaf| set_array_leaf(classes, leaf))
+}
+
+fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, mut value: &Expr) -> Option<Ty> {
     // An array operation can copy the elements or return the receiver.
     // In either case the same inferred element type can reach storage.
     while let ExprNode::Send {
@@ -120,11 +131,7 @@ pub(in crate::analyze) fn stored_set_array(
 impl BodyTyper<'_> {
     pub(super) fn stored_value_type(&self, value: &mut Expr, ctx: &Ctx) -> Ty {
         let mut ty = self.analyze_expr(value, ctx);
-        if matches!(&ty, Ty::Array { elem } if **elem != Ty::Untyped)
-            && let Some(array) = super::super::value_leaves(value, false)
-                .into_iter()
-                .find_map(|leaf| stored_set_array(self.classes, leaf))
-        {
+        if let Some(array) = stored_set_array(self.classes, value, &ty, false) {
             ty = array;
             value.ty = Some(ty.clone());
         }
