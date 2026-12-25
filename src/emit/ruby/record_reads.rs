@@ -1357,7 +1357,11 @@ fn expr_calls_dynamic_ivar_write(expr: &Expr, baseline_ivars: &HashSet<Symbol>) 
                 }
                 _ => false,
             };
-            target_is_dyn_ivar && ivar_arg_touches_baseline(args.get(1), baseline_ivars)
+            let dynamic_target = !matches!(args.first().map(|a| &*a.node), Some(ExprNode::Lit { .. }));
+            let has_ivar_arg = args.len() >= 2
+                || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
+            (target_is_dyn_ivar || (dynamic_target && has_ivar_arg))
+                && ivar_arg_touches_baseline(args.get(1), baseline_ivars)
         }
         _ => false,
     };
@@ -1834,12 +1838,51 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     // 1. Instance method: `_hydrate_from_row_cols(row)`
     let mut cols_src = String::from("def _hydrate_from_row_cols(row)\n  @persisted = true\n  @destroyed = false\n");
     for col in &plan.columns {
-        let decoded = col.read_kind.inline_decode_expr("__v");
         match &col.write {
+            ColumnWrite::DirectIvar(ivar) if plan.cow_lazy_dirty => match col.read_kind {
+                ReadKind::Text => {
+                    cols_src.push_str(&format!(
+                        "  __v = row[{}]\n  if __v.is_a?(::String) && __v.encoding != ::Encoding::BINARY\n    @{} = __v\n  else\n    @{} = ::Db._row_text(__v)\n    @__rh_raw_row = row\n  end\n",
+                        col.idx,
+                        ivar.as_str(),
+                        ivar.as_str(),
+                    ));
+                }
+                ReadKind::TextOpt => {
+                    cols_src.push_str(&format!(
+                        "  __v = row[{}]\n  if __v.nil?\n    @{} = nil\n  elsif __v.is_a?(::String) && __v.encoding != ::Encoding::BINARY\n    @{} = __v\n  else\n    @{} = ::Db._row_text_opt(__v)\n    @__rh_raw_row = row\n  end\n",
+                        col.idx,
+                        ivar.as_str(),
+                        ivar.as_str(),
+                        ivar.as_str(),
+                    ));
+                }
+                ReadKind::Binary => {
+                    cols_src.push_str(&format!(
+                        "  __v = row[{}]\n  @{} = ::Db._row_binary(__v)\n  @__rh_raw_row = row\n",
+                        col.idx,
+                        ivar.as_str(),
+                    ));
+                }
+                ReadKind::BinaryOpt => {
+                    cols_src.push_str(&format!(
+                        "  __v = row[{}]\n  if __v.nil?\n    @{} = nil\n  else\n    @{} = ::Db._row_binary_opt(__v)\n    @__rh_raw_row = row\n  end\n",
+                        col.idx,
+                        ivar.as_str(),
+                        ivar.as_str(),
+                    ));
+                }
+                _ => {
+                    let decoded = col.read_kind.inline_decode_expr("__v");
+                    cols_src.push_str(&format!("  __v = row[{}]\n  @{} = {}\n", col.idx, ivar.as_str(), decoded));
+                }
+            },
             ColumnWrite::DirectIvar(ivar) => {
+                let decoded = col.read_kind.inline_decode_expr("__v");
                 cols_src.push_str(&format!("  __v = row[{}]\n  @{} = {}\n", col.idx, ivar.as_str(), decoded));
             }
             ColumnWrite::ArrayRaw(setter) | ColumnWrite::SetterCall(setter) => {
+                let decoded = col.read_kind.inline_decode_expr("__v");
                 cols_src.push_str(&format!("  __v = row[{}]\n  self.{}({})\n", col.idx, setter.as_str(), decoded));
             }
         }
@@ -1849,7 +1892,7 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     // 2. Instance method: `_hydrate_from_row(row)`
     let mut row_src = String::from("def _hydrate_from_row(row)\n  _hydrate_from_row_cols(row)\n");
     if plan.cow_lazy_dirty {
-        row_src.push_str("  @__rh_raw_row = true\n");
+        row_src.push_str("  @__rh_raw_row = true if @__rh_raw_row.nil?\n");
     } else if plan.lazy_dirty {
         row_src.push_str("  @__rh_raw_row = row\n");
     } else if plan.keeps_the_row {

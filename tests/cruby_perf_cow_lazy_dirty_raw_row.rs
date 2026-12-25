@@ -39,6 +39,9 @@ const SCHEMA: &str = r#"ActiveRecord::Schema.define(version: 1) do
   create_table :dup_hook_tasks do |t|
     t.string :title, null: false
   end
+  create_table :dynamic_send_tasks do |t|
+    t.string :title, null: false
+  end
 end
 "#;
 
@@ -110,6 +113,13 @@ const DUP_HOOK_TASK_MODEL: &str = r#"class DupHookTask < ApplicationRecord
 end
 "#;
 
+const DYNAMIC_SEND_TASK_MODEL: &str = r#"class DynamicSendTask < ApplicationRecord
+  def overwrite(writer)
+    send(writer, :@title, "ViaDynamicSend")
+  end
+end
+"#;
+
 #[test]
 fn cruby_perf_cow_lazy_dirty_raw_row() {
     let run = emit_and_run::empty_app()
@@ -124,6 +134,7 @@ fn cruby_perf_cow_lazy_dirty_raw_row() {
         .write("lib/reopened_task_ext.rb", REOPENED_TASK_EXT)
         .write("app/models/param_default_task.rb", PARAM_DEFAULT_TASK_MODEL)
         .write("app/models/dup_hook_task.rb", DUP_HOOK_TASK_MODEL)
+        .write("app/models/dynamic_send_task.rb", DYNAMIC_SEND_TASK_MODEL)
         .write(
             "test/models/perf_cow_lazy_dirty_test.rb",
             r##"require "test_helper"
@@ -233,7 +244,21 @@ class PerfCowLazyDirtyTest < ActiveSupport::TestCase
     assert dh_copy.new_record?
     refute dh_orig.changed?
 
-    # 10. `reload` resets cleanly; non-column memoization ivar_set does not disqualify CoW
+    # 10. Coerced text (SQLite BLOB or selected Integer under text column) falls back to retained row so in-place edits stay tracked
+    ActiveRecord::Base.connection.execute("UPDATE tasks SET body = CAST('BlobText' AS BLOB) WHERE id = #{task.id}")
+    blob_rec = Task.find(task.id)
+    assert_instance_of Array, blob_rec.instance_variable_get(:@__rh_raw_row)
+    blob_rec.body << "!"
+    assert blob_rec.changed?
+    assert_equal ["BlobText", "BlobText!"], blob_rec.changes["body"]
+
+    int_text_rec = Task.select("id, 42 AS title").find(task.id)
+    assert_instance_of Array, int_text_rec.instance_variable_get(:@__rh_raw_row)
+    int_text_rec.title << "x"
+    assert int_text_rec.changed?
+    assert_equal ["42", "42x"], int_text_rec.changes["title"]
+
+    # 11. `reload` resets cleanly; non-column memoization ivar_set does not disqualify CoW
     assert_equal "note:Orig", loaded.cached_note
     loaded.clear_cached_note
     loaded3.reload
@@ -258,6 +283,14 @@ class PerfCowLazyDirtyTest < ActiveSupport::TestCase
     dloaded.sneak_set(:@title, "DynEdited")
     assert dloaded.changed?
     assert_equal ["DynStart", "DynEdited"], dloaded.changes["title"]
+
+    srec = DynamicSendTask.create!(title: "SendStart")
+    refute DynamicSendTask._rh_cow_lazy_dirty?
+    sloaded = DynamicSendTask.find(srec.id)
+    assert_instance_of Array, sloaded.instance_variable_get(:@__rh_raw_row)
+    sloaded.overwrite(:instance_variable_set)
+    assert sloaded.changed?
+    assert_equal ["SendStart", "ViaDynamicSend"], sloaded.changes["title"]
 
     require "reopened_task_ext"
     rrec = ReopenedTask.create!(title: "ReopenStart")
