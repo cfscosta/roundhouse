@@ -99,18 +99,16 @@ module Db
   # few MB per connection.
   STMT_CACHE_CAP = 512
   # Skip caching SQL strings with very large post-FROM tails (e.g., wide transient
-  # `IN (...)` lists) or non-SELECT statements past this byte threshold, as well
-  # as multi-element inlined integer `IN (1, 2, ...)` lists whose permutations
-  # thrash per-connection C statement memory. Wide-table `SELECT` projections
-  # remain cacheable up to `STMT_CACHE_MAX_TOTAL_SQL_BYTES` while the post-`FROM`
-  # tail stays within `STMT_CACHE_MAX_SQL_BYTES`, and total retained SQLite C
-  # statement memory (`stmt.memused`) per connection is bounded by
-  # `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
+  # `IN (...)` lists) or non-SELECT statements past this byte threshold so one-off
+  # multi-kilobyte statements do not bloat per-connection C memory. Wide-table
+  # `SELECT` projections remain cacheable up to `STMT_CACHE_MAX_TOTAL_SQL_BYTES`
+  # while the post-`FROM` tail stays within `STMT_CACHE_MAX_SQL_BYTES`, and total
+  # retained SQLite C statement memory (`stmt.memused`) per connection is bounded
+  # by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
   STMT_CACHE_MAX_SQL_BYTES = 2048
   STMT_CACHE_MAX_TOTAL_SQL_BYTES = 24_576
   STMT_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
   STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
-  MULTI_IN_LITERAL_RE = /\bIN\s*\(\s*-?\d+\s*,\s*-?\d+/i.freeze
 
   class StmtHandle
     attr_accessor :stmt, :row, :cached, :capture, :open, :sql, :sql_spent,
@@ -162,11 +160,9 @@ module Db
 
   def self.stmt_cacheable_sql?(sql)
     sz = sql.bytesize
-    return false if sz > STMT_CACHE_MAX_TOTAL_SQL_BYTES
-    bytes = sql.b
-    return false if bytes.include?("(") && bytes.include?(",") && MULTI_IN_LITERAL_RE.match?(bytes)
     return true if sz <= STMT_CACHE_MAX_SQL_BYTES
-    return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(bytes)
+    return false if sz > STMT_CACHE_MAX_TOTAL_SQL_BYTES
+    return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(sql.b)
     from_idx = sql.byteindex(" FROM ")
     return false if from_idx.nil?
     (sz - from_idx) <= STMT_CACHE_MAX_SQL_BYTES
