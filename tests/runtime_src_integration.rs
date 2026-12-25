@@ -97,6 +97,30 @@ end
 }
 
 #[test]
+fn runtime_class_factories_have_concrete_body_types() {
+    use roundhouse::runtime_src::parse_library_with_rbs;
+
+    let ruby = r#"class Entry
+  def self.build
+    value = new
+    value
+  end
+  def self.blank = self.allocate
+end
+"#;
+    let rbs = "class Entry\n  def self.build: () -> Entry\n  def self.blank: () -> Entry\nend\n";
+    let flat = parse_methods_with_rbs(ruby, rbs).unwrap();
+    let classes = parse_library_with_rbs(ruby.as_bytes(), rbs, "entry.rb").unwrap();
+    for methods in [&flat, &classes[0].methods] {
+        assert_eq!(methods.len(), 2);
+        for m in methods {
+            assert!(matches!(&m.body.ty, Some(Ty::Class { id, args })
+                if id.0.as_str() == "Entry" && args.is_empty()), "{}: {:?}", m.name, m.body.ty);
+        }
+    }
+}
+
+#[test]
 fn runtime_signatures_keep_same_named_classes_in_separate_namespaces() {
     use roundhouse::runtime_src::parse_library_with_rbs;
 

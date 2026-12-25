@@ -652,6 +652,7 @@ pub(crate) fn lexical_class<T>(
 /// repeated `analyze_expr` calls reuse the same lookup structures
 /// without cloning.
 pub struct BodyTyper<'a> {
+    fixed_runtime_owner: bool,
     classes: &'a HashMap<ClassId, ClassInfo>,
     module_self_types: Option<&'a HashMap<ClassId, (ClassId, Ty)>>,
     materialized_associations: Option<&'a crate::det::HashSet<Symbol>>,
@@ -981,6 +982,7 @@ impl<'a> BodyTyper<'a> {
             native_object_extend: false,
             app_defines_as_json: false,
             inquirers: None,
+            fixed_runtime_owner: false,
             i18n: None,
             helper_modules: None,
             helper_index: None,
@@ -1217,6 +1219,14 @@ impl<'a> BodyTyper<'a> {
     pub(super) fn with_predicate_bodies(mut self, bodies: &'a HashMap<(ClassId, Symbol), (Vec<Symbol>, Expr)>) -> Self {
         self.predicate_bodies = Some(bodies);
         self
+    }
+
+    /// Standalone runtime bodies are emitted once for their declared owner.
+    /// Their RBS signatures supply the result at call sites.
+    pub(crate) fn for_runtime(classes: &'a HashMap<ClassId, ClassInfo>) -> Self {
+        let mut typer = Self::new(classes);
+        typer.fixed_runtime_owner = true;
+        typer
     }
 
     /// Name the app's inquirer-returning methods, so their predicates
@@ -3540,6 +3550,9 @@ impl<'a> BodyTyper<'a> {
                 {
                     for a in args.iter_mut() {
                         self.analyze_expr(a, ctx);
+                    }
+                    if self.fixed_runtime_owner && let Some(owner) = recv_ty {
+                        return owner;
                     }
                     return Ty::SelfInstance;
                 }

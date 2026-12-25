@@ -706,7 +706,7 @@ pub fn parse_library_with_rbs(
     // files. Their constant values use owner-first lookup with the
     // legacy bare-name fallback; other class reads keep exact paths without a
     // partial Rubydex graph that would misreport them as missing.
-    let typer = crate::analyze::BodyTyper::new(&class_registry);
+    let typer = crate::analyze::BodyTyper::for_runtime(&class_registry);
     for lc in &mut library_classes {
         let scope_constants = class_constants.get(&lc.name).unwrap_or(&constants);
         let build_ctx = |m: &MethodDef,
@@ -1025,7 +1025,7 @@ pub fn parse_methods_with_rbs_in_ctx(
     // the assignment (e.g. `@cache ||= compute` lowers to a `BoolOp`
     // whose left arm reads the unset ivar).
     let typing_classes = typing_classes_with_local_block_contracts(classes, &methods);
-    let typer = crate::analyze::BodyTyper::new(&typing_classes);
+    let typer = crate::analyze::BodyTyper::for_runtime(&typing_classes);
 
     // Extract module-level constants from the .rb so dispatch on
     // `STATUS_CODES.fetch(...)` etc. resolves through the constant's
