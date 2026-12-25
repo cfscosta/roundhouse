@@ -20892,9 +20892,10 @@ fn render_inertia_answers_html_and_json_visits() {
             "InertiaRails.configure do |config|\n  config.use_script_element_for_initial_page = true\nend\n",
         )
         // The page inside `<script>` is escaped all the same.
-        .write(
-            "config/initializers/json.rb",
-            "Rails.application.config.active_support.escape_html_entities_in_json = false\n",
+        .edit(
+            "config/application.rb",
+            "config.load_defaults 8.1\n",
+            "config.load_defaults 8.1\n    config.active_support.escape_html_entities_in_json = false\n",
         )
         .write(
             "app/controllers/pages_controller.rb",
@@ -20915,6 +20916,7 @@ end
 
 class PagesControllerTest < ActionDispatch::IntegrationTest
   test "a first visit renders the page object inside the layout" do
+    assert_equal "\"<\"", "<".to_json
     get "/pages/show"
     assert_response :success
     page = %({"component":"pages/show","props":{"title":"Hello \\u003c/script\\u003e","count":#{Article.count},"label":"eager-lambda"},) +
