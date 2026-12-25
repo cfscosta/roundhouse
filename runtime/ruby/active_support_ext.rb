@@ -1633,7 +1633,7 @@ module ActiveSupport
         value.to_i
       end
     elsif value.is_a?(String)
-      ActiveSupport.integer_from_string(value)
+      ActiveSupport.integer_from_string(value, 16)
     elsif value.is_a?(Time)
       value.to_i
     elsif value.is_a?(ActiveSupport::Duration)
@@ -1643,6 +1643,11 @@ module ActiveSupport
     else
       nil
     end
+  end
+
+  # Not `cast_integer`: Rails reads `limit * 4` bytes of a String, 32 for an 8-byte column.
+  def self.cast_bigint(value)
+    value.is_a?(String) ? ActiveSupport.integer_from_string(value, 32) : ActiveSupport.cast_integer(value)
   end
 
   # `Helpers::Numeric#cast`'s `value.presence` for a value that is not
@@ -1767,9 +1772,9 @@ module ActiveSupport
   # string walks from the start, so the loop stops at the first
   # character that is not space by moving `i` to the end, then taking
   # the required `i = i + 1` step. A string that is not blank is `to_i`
-  # of its first 16 bytes. The first 16 characters are enough: `to_i`
-  # reads only an ASCII prefix, and 16 characters are at least 16 bytes.
-  def self.integer_from_string(value)
+  # of its first `width` bytes. As many characters are enough: `to_i`
+  # reads only an ASCII prefix, and a character is at least one byte.
+  def self.integer_from_string(value, width)
     i = 0
     n = value.length
     blank = true
@@ -1779,19 +1784,19 @@ module ActiveSupport
       i = i + 1
     end
     return nil if blank
-    prefix = n > 16 ? value[0, 16] : value
-    ActiveSupport.integer_from_bytes(prefix.bytes)
+    prefix = n > width ? value[0, width] : value
+    ActiveSupport.integer_from_bytes(prefix.bytes, width)
   end
 
-  # `byteslice(0, 16).to_i`. Strict targets lower `String#bytes`, not
+  # `byteslice(0, width).to_i`. Strict targets lower `String#bytes`, not
   # `byteslice`. For a string `blank?` accepted, the two slices' `to_i`
   # are the same integer: `to_i` reads only an ASCII prefix, and a
   # non-ASCII byte stops it. Underscores between digits count, as
   # Ruby's `to_i` does (`"1_0"` is 10, `"1__0"` is 1). `phase` 3 ignores
   # the rest of the window so the loop stays a counter (`i = i + 1`).
-  def self.integer_from_bytes(raw)
+  def self.integer_from_bytes(raw, width)
     limit = raw.length
-    limit = 16 if limit > 16
+    limit = width if limit > width
     i = 0
     phase = 0
     sign = 1
@@ -2083,11 +2088,12 @@ module ActiveSupport
   end
 
   def self.seconds_since_midnight(t)
-    t.to_i - beginning_of_day(t).to_i + t.usec / 1_000_000.0
+    # Not from midnight's epoch: Rails counts by the clock, also on a day it was moved.
+    t.hour * 3600 + t.min * 60 + t.sec + t.usec / 1_000_000.0
   end
 
   def self.seconds_until_end_of_day(t)
-    end_of_day(t).to_i - t.to_i
+    86_399 - t.hour * 3600 - t.min * 60 - t.sec
   end
 
   # Not one shift of months: Rails moves the years first, so Feb 29 + 1 year + 1 month is Mar 28.
@@ -2301,13 +2307,38 @@ module ActiveSupport
   class TimeZoneData
     attr_reader :name
 
-    def initialize(name, transitions, offsets, initial_offset, rule, dsts)
+    def initialize(name, transitions, offsets, initial_offset, rule, dsts, names, initial_name, rule_names)
       @name = name
       @transitions = transitions
       @offsets = offsets
       @initial_offset = initial_offset
       @rule = rule
       @dsts = dsts
+      @names = names
+      @initial_name = initial_name
+      @rule_names = rule_names
+    end
+
+    # The clock's name then: `EST`, `EDT`.
+    def abbreviation_at(epoch)
+      n = @transitions.length
+      return @rule_names[rule_dst?(epoch) ? 1 : 0].to_s if !@rule_names.empty? && (n == 0 || epoch >= @transitions[n - 1])
+      i = last_transition(epoch)
+      i < 0 ? @initial_name : @names[i].to_s
+    end
+
+    def dst_at?(epoch)
+      n = @transitions.length
+      return rule_dst?(epoch) if !@rule.empty? && (n == 0 || epoch >= @transitions[n - 1])
+      i = last_transition(epoch)
+      i >= 0 && @dsts[i]
+    end
+
+    # The index of the transition in force, -1 before the first.
+    def last_transition(epoch)
+      i = @transitions.length - 1
+      i = i - 1 while i >= 0 && @transitions[i] > epoch
+      i
     end
 
     # Not `offset_at`: Rails' `TimeZone#utc_offset` is the period's BASE offset, the standard time without daylight saving.
@@ -2342,14 +2373,17 @@ module ActiveSupport
     # Past the last transition a slim TZif file leaves DST to its POSIX footer: [std, dst, m, w, d, secs, m, w, d, secs].
     def rule_or(epoch, fallback)
       return fallback if @rule.empty?
-      return @rule[0] if @rule.length == 1
+      rule_dst?(epoch) ? @rule[1] : @rule[0]
+    end
+
+    def rule_dst?(epoch)
+      return false if @rule.length < 2
       std = @rule[0]
       dst = @rule[1]
       year = Time.at(epoch + std).utc.year
       start_at = ActiveSupport.rule_instant(year, @rule[2], @rule[3], @rule[4], @rule[5]) - std
       end_at = ActiveSupport.rule_instant(year, @rule[6], @rule[7], @rule[8], @rule[9]) - dst
-      in_dst = start_at < end_at ? (epoch >= start_at && epoch < end_at) : !(epoch >= end_at && epoch < start_at)
-      in_dst ? dst : std
+      start_at < end_at ? (epoch >= start_at && epoch < end_at) : !(epoch >= end_at && epoch < start_at)
     end
   end
 
@@ -2397,18 +2431,43 @@ module ActiveSupport
     types_at = idx_at + timecnt
     offsets = []
     dsts = []
+    names = []
+    chars_at = types_at + typecnt * 6
     i = 0
     while i < timecnt
       offsets << be32(b, types_at + b[idx_at + i] * 6)
       dsts << (b[types_at + b[idx_at + i] * 6 + 4] == 1)
+      names << tz_name(b, chars_at + b[types_at + b[idx_at + i] * 6 + 5])
       i = i + 1
     end
     rule = []
+    rule_names = []
     if width == 8
       footer_at = types_at + typecnt * 6 + charcnt + leapcnt * 12 + be32(b, base + 24) + be32(b, base + 20)
-      rule = parse_tz_rule(File.binread(path)[footer_at..].to_s.strip)
+      spec = File.binread(path)[footer_at..].to_s.strip
+      rule = parse_tz_rule(spec)
+      rule_names = rule.empty? ? [] : tz_rule_names(spec)
     end
-    TimeZoneData.new(iana, transitions, offsets, be32(b, types_at), rule, dsts)
+    TimeZoneData.new(iana, transitions, offsets, be32(b, types_at), rule, dsts, names, tz_name(b, chars_at + b[types_at + 5]), rule_names)
+  end
+
+  # A zone file's names are bytes, each ended by a zero.
+  def self.tz_name(b, at)
+    out = ""
+    i = at
+    while b[i] != 0
+      out = out + b[i].chr
+      i = i + 1
+    end
+    out
+  end
+
+  # `EST5EDT,…` names both clocks, `<+09>-9` one.
+  def self.tz_rule_names(spec)
+    m = /\A(<[^>]+>|[A-Za-z]+)[+-]?[\d:]+(<[^>]+>|[A-Za-z]+)?/.match(spec)
+    return [] if m.nil?
+    std = m[1].to_s.delete("<>")
+    m[2].nil? ? [std] : [std, m[2].to_s.delete("<>")]
   end
 
   # Only the `Mm.w.d` rule form: a `Jn` / `n` footer yields no rule, and the last transition's offset stands.
@@ -2448,7 +2507,7 @@ module ActiveSupport
     iana = ZONE_NAMES[name.to_s] || name.to_s
     DEFAULT_ZONE.clear
     if iana == "UTC" || iana == "Etc/UTC" || iana == "Etc/UCT" || iana == "GMT" || iana == "Etc/GMT"
-      DEFAULT_ZONE << TimeZoneData.new(name.to_s, [], [], 0, [], [])
+      DEFAULT_ZONE << TimeZoneData.new(name.to_s, [], [], 0, [], [], [], "UTC", [])
     else
       DEFAULT_ZONE << find_zone!(name)
     end
@@ -2462,11 +2521,14 @@ module ActiveSupport
 
   def self.use_zone(zone)
     previous = Thread.current[:rh_time_zone]
+    previous_label = Thread.current[:rh_time_zone_label]
     Thread.current[:rh_time_zone] = zone.nil? ? nil : find_zone!(zone)
+    Thread.current[:rh_time_zone_label] = zone.nil? ? nil : zone.to_s
     begin
       yield
     ensure
       Thread.current[:rh_time_zone] = previous
+      Thread.current[:rh_time_zone_label] = previous_label
     end
   end
 
@@ -2478,6 +2540,28 @@ module ActiveSupport
   def self.present_in_zone(t, zone)
     return t.getutc if ActiveSupport::JSON.utc_zone_name?(zone.name)
     t.getlocal(zone.offset_at(t.to_i))
+  end
+
+  def self.zone_of(t)
+    current_zone
+  end
+
+  # A presented time carries only its offset, so its clock's name is asked of the current zone, where the two agree.
+  def self.zone_abbreviation(t)
+    zone = zone_of(t)
+    return t.zone.to_s if zone.nil? || t.zone == "UTC" || zone.offset_at(t.to_i) != t.utc_offset
+    zone.abbreviation_at(t.to_i)
+  end
+
+  def self.dst?(t)
+    zone = zone_of(t)
+    return t.dst? if zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
+    zone.dst_at?(t.to_i)
+  end
+
+  # `strftime`, for a format with a `%Z` in it.
+  def self.strftime_named(t, format)
+    t.strftime(format.gsub("%Z", zone_abbreviation(t)))
   end
 
   def self.present_db(t)
@@ -2510,6 +2594,28 @@ module ActiveSupport
     new = guess - zone.offset_at(guess + 86_400)
     epoch = old != new && old + zone.offset_at(old) != guess && new + zone.offset_at(new) == guess ? new : old
     present_in_zone(Time.at(epoch, nsec, :nsec), zone)
+  end
+
+  # Not in `format_db_time`: a `t.time` column's text goes through that and is not read in `Time.zone`.
+  def self.cast_db_time(value)
+    value.is_a?(String) ? ActiveSupport.db_time_from_text(value) : ActiveSupport.format_db_time(value)
+  end
+
+  def self.db_time_from_text(text)
+    # Not converted: the runtime writes a column's own text back through `[]=` (`self[:updated_at] = now`), already UTC.
+    return text if ActiveSupport.stored_db_time?(text)
+    begin
+      ActiveSupport.format_db_time(ActiveSupport.zone_parse(text))
+    rescue ArgumentError => e
+      # Not nil for a form this tree cannot read: Rails may read a time there.
+      raise if e.message.start_with?("unsupported time format")
+      nil
+    end
+  end
+
+  # Not a form a browser sends: only `db_now` and `format_db_time` write a space and six digits of fraction.
+  def self.stored_db_time?(text)
+    text.length == 26 && text[10, 1] == " " && text[19, 1] == "." && text.match?(/\A[-0-9 :.]+\z/)
   end
 
   # Not `number.to_s` with commas everywhere: only an all-digit integer part takes them, so `1.0e+20` and `Infinity` pass through.

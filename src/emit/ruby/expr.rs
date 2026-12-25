@@ -1420,7 +1420,7 @@ fn emit_hash(entries: &[(Expr, Expr)], kwargs: bool) -> String {
                 if is_simple_ident(name) {
                     format!("{name}: {}", emit_arg(v))
                 } else {
-                    format!("{}: {}", ruby_quoted(name), emit_arg(v))
+                    format!("{}: {}", ruby_str_literal(name), emit_arg(v))
                 }
             } else {
                 format!("{} => {}", emit_expr(k), emit_arg(v))
@@ -1725,7 +1725,7 @@ fn holds_indifferent_params_for_splat(recv: &Expr) -> bool {
 /// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
+        ExprNode::Lit { value: Literal::Sym { value } } => ruby_str_literal(value.as_str()),
         ExprNode::Lit {
             value:
                 Literal::Str { .. }
@@ -1756,7 +1756,7 @@ fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
 /// index a nested value whose key type we don't know here.
 fn coerce_str_sym_key(key: &Expr) -> String {
     match &*key.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
+        ExprNode::Lit { value: Literal::Sym { value } } => ruby_str_literal(value.as_str()),
         _ => emit_arg(key),
     }
 }

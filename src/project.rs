@@ -1237,7 +1237,8 @@ fn report_replayed_class_bodies(app: &App, target: BuildTarget) {
 ///   `self.mode ||= :live` through an accessor an app ancestor defines),
 ///   on a target outside the Ruby library emit. Spinel, Roda and
 ///   Futamura ledger such a write as a dropped class-body call
-///   (`emit::ruby::library`); the rest have no class body at all.
+///   (`emit::ruby::library`); the rest have no class body at all;
+/// * `singleton_class.prepend M`, as such a write is.
 ///
 /// Other body statements, `delegate` among them, reach those targets
 /// through their own lowering.
@@ -1265,7 +1266,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
     let refused = |call: &&crate::expr::Expr| {
         call.decisions & crate::expr::BODY_STATEMENT != 0
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
-                || (!ruby_library_emit && class_side_write(call)))
+                || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
     for lc in &app.library_classes {
         for call in lc.unknown_calls.iter().filter(refused) {
@@ -4009,6 +4010,33 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     });
 }
 
+/// The gems whose rules, not only their API, change between releases, and the release Spinel's port follows.
+const SPINEL_PORTED_RELEASES: &[(&str, &str, &str)] = &[("surfguard", "Surfguard", "0.3.0")];
+
+/// An app that locks another release than the port's runs other rules on Spinel than on Ruby: a warning, at the
+/// first place the app names the gem.
+fn report_spinel_ported_release(app: &App, target: BuildTarget) {
+    let Some(lock) = app.gem_lock.as_ref().filter(|_| matches!(target, BuildTarget::Spinel)) else { return };
+    for (gem, namespace, ported) in SPINEL_PORTED_RELEASES {
+        let Some(locked) = lock.version_of(gem).filter(|locked| locked != ported) else { continue };
+        let mut first = None;
+        for_each_app_constant(app, &mut |span, path| {
+            if first.is_none() && path.split("::").next() == Some(*namespace) {
+                first = Some(span);
+            }
+        });
+        let Some(span) = first else { continue };
+        let mut warning = crate::diagnostic::Diagnostic::unsupported(
+            span,
+            Some(crate::ident::Symbol::from("spinel")),
+            "gem release",
+            format!("the app locks {gem} {locked}; the Spinel tree carries a port of {ported}, whose rules may differ"),
+        );
+        warning.severity = crate::diagnostic::Severity::Warning;
+        crate::emit::diagnostics::push(warning);
+    }
+}
+
 /// Every constant the app's classes name that the app does not define itself:
 /// superclasses, and each `Const` in an emitted body.
 fn for_each_app_constant(app: &App, f: &mut dyn FnMut(crate::span::Span, &str)) {
@@ -4795,6 +4823,7 @@ fn target_files_inner(
     report_url_helpers_includes(app, target);
     report_partial_binops(app, target);
     report_spinel_unknown_gem_constants(app, target);
+    report_spinel_ported_release(app, target);
     report_spinel_gem_package_settings(app, target);
     report_model_attribute_defaults(app, target);
     report_builtin_aliases(app, target);
@@ -11582,6 +11611,8 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // The deprecator's stderr line, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "deprecation_line"),
     ("ActiveSupport", "cast_integer"),
+    ("ActiveSupport", "cast_bigint"),
+    ("ActiveSupport", "cast_db_time"),
     ("ActiveSupport", "cast_float"),
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),
@@ -19935,6 +19966,29 @@ mod tests {
             "attributes_before_type_cast",
             &app,
         ));
+    }
+
+    #[test]
+    fn an_app_that_locks_another_surfguard_than_the_port_is_warned_on_spinel() {
+        let warned = |locked: &str, body: &str, target: BuildTarget| {
+            let lock = format!("GEM\n  remote: https://rubygems.org/\n  specs:\n    surfguard ({locked})\n\nDEPENDENCIES\n  surfguard\n");
+            let tree = [("app/models/guard.rb", body), ("Gemfile.lock", lock.as_str())]
+                .into_iter()
+                .map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec()))
+                .collect();
+            let mut app = crate::ingest::ingest_app_from_tree(tree).unwrap();
+            crate::analyze::Analyzer::new(&app).analyze(&mut app);
+            let ((), diags) = emit::diagnostics::scope(|| report_spinel_ported_release(&app, target));
+            assert!(diags.iter().all(|d| d.severity == crate::diagnostic::Severity::Warning));
+            diags.into_iter().map(|d| d.message).collect::<Vec<_>>()
+        };
+        let guard = "class Guard\n  def self.a(ip) = Surfguard.blocked_address?(ip)\n\n  def self.b(ip) = Surfguard.blocked_address?(ip)\nend\n";
+        let found = warned("0.2.0", guard, BuildTarget::Spinel);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("locks surfguard 0.2.0; the Spinel tree carries a port of 0.3.0"), "{found:#?}");
+        assert!(warned("0.3.0", guard, BuildTarget::Spinel).is_empty());
+        assert!(warned("0.2.0", guard, BuildTarget::Ruby).is_empty());
+        assert!(warned("0.2.0", "class Guard\n  def self.a = 1\nend\n", BuildTarget::Spinel).is_empty());
     }
 
     #[test]

@@ -7257,6 +7257,7 @@ fn mass_assigned_column(model: &Model, col: &Column, value: Expr) -> Option<(Str
         value
     } else {
         let cast = match ty_of_column(&col.col_type) {
+            Ty::Int if matches!(col.col_type, crate::schema::ColumnType::BigInt) => "cast_bigint",
             Ty::Int => "cast_integer",
             Ty::Float => "cast_float",
             Ty::Bool => "cast_boolean",
