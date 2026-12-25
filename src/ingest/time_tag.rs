@@ -24,6 +24,7 @@
 //! a literal hash. A rewritten call's span is kept (`App::time_tag_calls`)
 //! for the targets that refuse it.
 
+use super::helper_method_scope::{Answer, Exposing, Templates};
 use crate::App;
 use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
@@ -35,11 +36,30 @@ pub(crate) fn app_defines_time_tag(app: &App) -> bool {
     app.helper_method_index.contains_key(&name) || app.view_visible_controller_methods.contains(&name)
 }
 
+pub(crate) fn answers(app: &App) -> Option<Vec<Answer>> {
+    let name = Symbol::from("time_tag");
+    let in_helpers = app.helper_method_index.get(&name).is_some_and(|owner| !app.controllers.iter().any(|c| c.name == *owner));
+    if in_helpers || !app.view_visible_controller_methods.contains(&name) {
+        return None;
+    }
+    let exposing = Exposing::of(app, &name);
+    if !exposing.is_partial(app) {
+        return None;
+    }
+    let templates = Templates::of(app);
+    Some(app.views.iter().map(|view| templates.answer(view.name.as_str(), &exposing)).collect())
+}
+
 pub fn lower_time_tags(app: &mut App) {
+    let mut calls = Vec::new();
     if app_defines_time_tag(app) {
+        let answers = answers(app).unwrap_or_default();
+        for (view, _) in app.views.iter_mut().zip(answers).filter(|(_, answer)| *answer == Answer::Other) {
+            rewrite(&mut view.body, &mut calls);
+        }
+        app.time_tag_calls.extend(calls);
         return;
     }
-    let mut calls = Vec::new();
     for view in &mut app.views {
         rewrite(&mut view.body, &mut calls);
     }

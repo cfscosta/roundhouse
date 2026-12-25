@@ -1524,3 +1524,8 @@ mod singleton_mixins;
 mod tag_argument_order_app;
 #[path = "spinel_toolchain/tag_argument_order.rs"]
 mod tag_argument_order;
+
+#[path = "support/helper_method_scope_app.rs"]
+mod helper_method_scope_app;
+#[path = "spinel_toolchain/helper_method_scope.rs"]
+mod helper_method_scope;

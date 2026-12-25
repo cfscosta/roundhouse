@@ -24880,3 +24880,8 @@ mod singleton_mixins;
 mod tag_argument_order_app;
 #[path = "emit_and_run/tag_argument_order.rs"]
 mod tag_argument_order;
+
+#[path = "support/helper_method_scope_app.rs"]
+mod helper_method_scope_app;
+#[path = "emit_and_run/helper_method_scope.rs"]
+mod helper_method_scope;

@@ -257,6 +257,7 @@ fn tiny_blog_round_trips() {
         content_helper_allowed_tags: Vec::new(),
         helper_method_index: roundhouse::det::HashMap::default(),
         view_visible_controller_methods: std::collections::BTreeSet::new(),
+        helper_method_declarers: std::collections::BTreeMap::new(),
         global_id_locate_models: std::collections::BTreeSet::new(),
         global_id_locate_signed_models: std::collections::BTreeSet::new(),
         unreachable_views: std::collections::BTreeSet::new(),

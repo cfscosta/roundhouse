@@ -1455,6 +1455,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                         unwrap_or_record(super::library_class::ingest_app_library_classes(&source, &path_str))?
                     {
                         append_marker_concerns(&mut classes, &source, &path_str);
+                        let declarers: Vec<crate::ident::ClassId> = classes.iter().map(|lc| lc.name.clone()).collect();
                         app.library_classes.extend(classes);
                         // After the file is registered, so the spans name it.
                         sti_validations.extend(super::sti_validations::harvest(&source, &path_str));
@@ -1471,8 +1472,7 @@ fn ingest_rails_app<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gems: &[St
                             app.concern_included_redefs.entry(id).or_default().push(name);
                         }
                         concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
-                        app.view_visible_controller_methods
-                            .extend(ingest_helper_method_names(&source));
+                        app.declare_helper_methods(ingest_helper_method_names(&source), &declarers);
                     }
                 }
             }
@@ -2798,8 +2798,7 @@ end
                     // `helper_method :platform` written directly in a
                     // controller class body — the concern spelling is
                     // picked up at the module branch below.
-                    app.view_visible_controller_methods
-                        .extend(ingest_helper_method_names(&source));
+                    let mut declarers = vec![controller.name.clone()];
                     let outer = controller.name.clone();
                     app.controllers.push(controller);
                     // Same as the models above: a class nested in the
@@ -2808,8 +2807,11 @@ end
                     if let Some(classes) =
                         unwrap_or_record(ingest_library_classes(&source, &path_str))?
                     {
-                        app.library_classes.extend(nested_under(&source, &outer, classes));
+                        let nested: Vec<_> = nested_under(&source, &outer, classes).into_iter().collect();
+                        declarers.extend(nested.iter().map(|lc| lc.name.clone()));
+                        app.library_classes.extend(nested);
                     }
+                    app.declare_helper_methods(ingest_helper_method_names(&source), &declarers);
                     // A concern nested in the controller, here or in a
                     // `cache_controller/versioning.rb` opening, declares
                     // its `included do` filters as one in the concerns
@@ -2834,6 +2836,7 @@ end
                         unwrap_or_record(ingest_library_classes(&source, &path_str))?
                     {
                         append_marker_concerns(&mut classes, &source, &path_str);
+                        let declarers: Vec<crate::ident::ClassId> = classes.iter().map(|lc| lc.name.clone()).collect();
                         app.library_classes.extend(classes);
                         record_concern_filters(&mut app, ingest_concern_filters(&source, &path_str), |_| true);
                         let scan =
@@ -2844,8 +2847,7 @@ end
                             app.concern_included_redefs.entry(id).or_default().push(name);
                         }
                         concern_enums.extend(append_concern_items(&mut app, scan, |_| true));
-                        app.view_visible_controller_methods
-                            .extend(ingest_helper_method_names(&source));
+                        app.declare_helper_methods(ingest_helper_method_names(&source), &declarers);
                     }
                 }
             }
@@ -4446,6 +4448,7 @@ end
     super::queue_adapter_reader::synthesize(&mut app);
     super::container_specialize::specialize(&mut app);
     super::unreachable_views::mark(&mut app);
+    super::helper_method_scope::report(&app);
     mime_extension_lookups(&mut app);
     super::option_merger::expand(&mut app);
     for d in crate::controller_layout::diagnostics(&app.controllers, &app.views) {
