@@ -197,6 +197,9 @@ module ActiveRecord
       # association's name (`_inversed_from`); nil for any other relation.
       @inverse_owner = nil
       @inverse_name = nil
+      # The owner's own rows of it, when they were loaded, and what the list gives each of its records.
+      @list_target = nil
+      @list_seeds = @scope_attributes
       names = @model._sti_type_names
       where!(type: names) unless names.empty?
       @inherited_scope = false
@@ -748,17 +751,23 @@ module ActiveRecord
 
     # Equality predicates from `where(hash)` that a new record can carry.
     # Later keys win. Arrays / ranges / nested hashes / relations and
-    # qualified `table.col` keys are filters only, but for the Array or Hash
+    # another table's `table.col` keys are filters only, but for an Array of
+    # one, which Rails compares with `=`, and the Array or Hash
     # a coded column compares whole (`where(options: ["a"])` under
     # `type: Array`): that is an equality, and Rails seeds it as given.
     # No list is written: `@scope_attributes` is replaced, never changed.
     def merge_seedable_scope(hash)
       hash.each do |key, val|
         name = key.is_a?(Symbol) ? key.to_s : key.to_s
+        name = name.delete_prefix("#{@table}.") if name.start_with?("#{@table}.")
         whole = coded_column?(name) && @model._coded_forces_equality(name, val)
         next if val.is_a?(Relation) || val.is_a?(Range)
-        next if (val.is_a?(Hash) || val.is_a?(Array)) && !whole
         next if name.include?(".")
+        if val.is_a?(Array) && !whole
+          merge_seedable_scope({ name => val[0] }) if val.length == 1 && !val[0].is_a?(Array)
+          next
+        end
+        next if val.is_a?(Hash) && !whole
         # Not the record itself: the key was renamed to the foreign key at lower time (`where(story: s)` → `story_id`), so the column wants its id.
         seed = val.is_a?(Base) ? val._primary_key_value : val
         @scope_attributes = @scope_attributes.merge({ name.to_sym => seed })
@@ -828,10 +837,21 @@ module ActiveRecord
       other_wheres = other.where_clauses
       theirs = other_wheres.length > 0 ? other_wheres.join(" AND ") : "1=1"
       @opaque_wheres = true
+      @scope_attributes = common_seeds(other.scope_attributes)
       @wheres = ["((#{mine}) OR (#{theirs}))"]
       @where_cols = [[]]
       @where_null = [false]
       self
+    end
+
+    # What both sides of an `or` hold: Rails seeds a record from the conditions it factors out of the two, and from the
+    # list itself (its owner's key and type) whatever they say.
+    def common_seeds(theirs)
+      kept = {}
+      @scope_attributes.each do |name, value|
+        kept[name] = value if @list_seeds.key?(name) || (theirs.key?(name) && theirs[name] == value)
+      end
+      kept
     end
 
     # `rel.and(other)` — Rails' Relation#and: the intersection, this
@@ -2278,6 +2298,13 @@ module ActiveRecord
     # answering the bare Array.
     def preloaded(records, loaded)
       @records = records if loaded
+      @list_target = records if loaded
+      self
+    end
+
+    # Not `preloaded`: a batch's rows are no list of an owner's, to which a record made through the batch would go.
+    def take_rows(rows)
+      @records = rows
       self
     end
 
@@ -2316,9 +2343,22 @@ module ActiveRecord
     def save_in_list(record, bang)
       owner = list_owner
       name = list_name
-      return owner._save_in_list(name, record, bang) if !owner.nil? && !name.nil?
-      record.save! if bang
-      bang || record.save
+      saved = bang
+      if !owner.nil? && !name.nil?
+        saved = owner._save_in_list(name, record, bang)
+      elsif bang
+        record.save!
+      else
+        saved = record.save
+      end
+      hold_in_list(record) if saved
+      saved
+    end
+
+    # Not left to the next read: rows already loaded are not read again.
+    def hold_in_list(record)
+      target = @list_target
+      target << record unless target.nil?
     end
 
     # A relation built off `owner`'s has_many `name` (`owner.items.where(…)`)
@@ -2330,6 +2370,7 @@ module ActiveRecord
     def _inversed_from(owner, name)
       @inverse_owner = owner
       @inverse_name = name
+      @list_seeds = @scope_attributes
       self
     end
 
@@ -2938,7 +2979,7 @@ module ActiveRecord
         end
         batch = where({ column => slice })
         # Not read again from the database: a loaded relation's records may hold changes not saved yet.
-        batch.preloaded(rows, true) if loaded
+        batch.take_rows(rows) if loaded
         yield batch
         i = j
       end
@@ -4702,8 +4743,8 @@ module ActiveRecord
     # Reading `scope_attributes` AFTER the find is safe: `find_by`
     # appends to `@wheres`, and only `where_scope` ever writes the
     # create-seed slot.
-    def find_or_create_by(conditions, &block)
-      record = find_by(conditions)
+    def find_or_create_by(conditions, lookup_keys = {}, &block)
+      record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
@@ -4730,8 +4771,8 @@ module ActiveRecord
     # Rails' `find_or_create_by!`: `find_by(attributes) ||
     # create!(attributes)`. A block is the lowering's statement form
     # (`lower::first_or_create`); the runtime method takes none.
-    def find_or_create_by!(conditions, &block)
-      record = find_by(conditions)
+    def find_or_create_by!(conditions, lookup_keys = {}, &block)
+      record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       refuse_unsaved_owner
       created = @model.new(scope_attributes.merge(conditions))
@@ -4744,12 +4785,21 @@ module ActiveRecord
     # Rails' `find_or_initialize_by`: `find_by(attributes) ||
     # new(attributes)`, the new record unsaved and carrying the
     # relation's scope attributes and the given ones.
-    def find_or_initialize_by(conditions, &block)
-      record = find_by(conditions)
+    def find_or_initialize_by(conditions, lookup_keys = {}, &block)
+      record = find_by(lookup_conditions(conditions, lookup_keys))
       return record if !record.nil?
       built = @model.new(scope_attributes.merge(conditions))
       yield built if block_given?
       built
+    end
+
+    # `lookup_keys`: the column of each association key (`owner: :owner_id`). The record is built of the conditions as
+    # written, whose association writer keeps the record given.
+    def lookup_conditions(conditions, lookup_keys)
+      return conditions if lookup_keys.empty?
+      renamed = {}
+      conditions.each { |key, value| renamed[lookup_keys.fetch(key, key)] = value }
+      renamed
     end
 
     def build(conditions)

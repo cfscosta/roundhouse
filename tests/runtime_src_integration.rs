@@ -1629,7 +1629,9 @@ fn every_runtime_method_body_concretely_typed() {
     // `blank?` saves Rails from asking. The ceiling is the measure.
     // MEASURED 1405 with the rows of an eager load asked of the relation that joins them (`Relation#eager_rows_loaded?`, +2 in
     // active_record/relation.rb): the mark a row carries is connection.rb's, whose signatures relation.rb is typed without here.
-    const CEILING: usize = 1405;
+    // MEASURED 1414 with `lookup_conditions`, `common_seeds` and the one-element condition (+9, relation.rb): a condition's
+    // value is of any class, as `merge_seedable_scope` beside them reads it.
+    const CEILING: usize = 1414;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
