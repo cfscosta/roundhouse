@@ -406,8 +406,10 @@ class Time
   unless method_defined?(:time_zone)
     def time_zone
       z = ActiveSupport.const_defined?(:RH_TIME_ZONES) ? ActiveSupport::RH_TIME_ZONES[self] : nil
-      name = if !z.nil?
-        z.is_a?(String) ? z : z.name
+      zname = z.nil? ? nil : (z.is_a?(String) ? z : z.name)
+      zname = nil if !zname.nil? && utc? && !ActiveSupport::JSON.utc_zone_name?(zname)
+      name = if !zname.nil?
+        zname
       elsif utc?
         "UTC"
       elsif ActiveSupport.respond_to?(:current_zone) && (cur = ActiveSupport.current_zone)
@@ -415,7 +417,13 @@ class Time
       else
         "UTC"
       end
-      ActiveSupport::TimeZone.lookup(name || "UTC") || ActiveSupport::TimeZone.lookup("UTC")
+      zone_name = name || "UTC"
+      tz = ActiveSupport::TimeZone.lookup(zone_name)
+      if tz.nil? && ActiveSupport.respond_to?(:resolve_stored_zone)
+        data = (ActiveSupport.resolve_stored_zone(zone_name) rescue nil)
+        tz = ActiveSupport::TimeZone.new(zone_name, data) unless data.nil?
+      end
+      tz || ActiveSupport::TimeZone.lookup("UTC")
     end
   end
 end

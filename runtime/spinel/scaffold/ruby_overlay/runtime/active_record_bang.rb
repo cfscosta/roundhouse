@@ -2245,9 +2245,34 @@ if defined?(ActiveSupport)
       present_in_zone(t, resolved)
     end
 
+    def self.resolve_stored_zone(zone)
+      return nil if zone.nil?
+      return zone unless zone.is_a?(String)
+      cz = current_zone
+      return cz if !cz.nil? && cz.name == zone
+      dz = DEFAULT_ZONE[0]
+      return dz if !dz.nil? && dz.name == zone
+      iana = ZONE_NAMES[zone] || zone
+      if iana == "UTC" || iana == "Etc/UTC" || iana == "Etc/UCT" || iana == "GMT" || iana == "Etc/GMT" ||
+         ActiveSupport::JSON.utc_zone_name?(zone)
+        return TimeZoneData.new(zone, [], [], 0, [], [])
+      end
+      find_zone!(zone)
+    end
+
+    def self.stored_zone_for_time(t)
+      z = RH_TIME_ZONES[t]
+      return nil if z.nil?
+      if t.utc?
+        zname = z.is_a?(String) ? z : z.name
+        return nil unless ActiveSupport::JSON.utc_zone_name?(zname)
+      end
+      resolve_stored_zone(z)
+    end
+    private_class_method :stored_zone_for_time
+
     def self.time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
-      zone = RH_TIME_ZONES[t]
-      zone = find_zone!(zone) if zone.is_a?(String)
+      zone = stored_zone_for_time(t)
       return local_time_in_zone(zone, y, mo, d, h, mi, s, nsec) unless zone.nil?
       if t.utc?
         return Time.at(Time.utc(y, mo, d, h, mi, s).to_i, nsec, :nsec).getutc
@@ -2266,8 +2291,7 @@ if defined?(ActiveSupport)
     def self.elapsed(t, seconds)
       return t if seconds == 0
       moved = t + seconds
-      zone = RH_TIME_ZONES[t]
-      zone = find_zone!(zone) if zone.is_a?(String)
+      zone = stored_zone_for_time(t)
       return present_in_zone(moved, zone) unless zone.nil?
       zone = current_zone
       return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
@@ -2631,6 +2655,16 @@ module ActiveRecord
         super
       end
 
+      def method_removed(method_name)
+        _rh_bump_assoc_slots_epoch!
+        super
+      end
+
+      def method_undefined(method_name)
+        _rh_bump_assoc_slots_epoch!
+        super
+      end
+
       def _rh_prepend_epoch
         ActiveRecord::Base.instance_variable_get(:@__rh_prepend_epoch)
       end
@@ -2710,6 +2744,21 @@ module ActiveRecord
 
     def prepend_features(base)
       ActiveRecord::Base._rh_bump_prepend_epoch!
+      super
+    end
+
+    def method_added(method_name)
+      ActiveRecord::Base._rh_bump_assoc_slots_epoch!
+      super
+    end
+
+    def method_removed(method_name)
+      ActiveRecord::Base._rh_bump_assoc_slots_epoch!
+      super
+    end
+
+    def method_undefined(method_name)
+      ActiveRecord::Base._rh_bump_assoc_slots_epoch!
       super
     end
   end

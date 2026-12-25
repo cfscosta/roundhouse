@@ -130,6 +130,20 @@ class PerfPhase4Test < ActiveSupport::TestCase
       assert_equal false, store.read("false_key")
       assert_equal false, store.fetch("false_key") { :miss }
 
+      store.write("nil_key", nil)
+      assert store.exist?("nil_key")
+      assert_nil store.read("nil_key")
+      assert_nil store.fetch("nil_key") { :miss }
+
+      # Deeply frozen shared-reference graphs return zero-copy and preserve identity
+      f_leaf = [10, "x".freeze].freeze
+      f_graph = [f_leaf, f_leaf].freeze
+      store.write("frozen_shared_key", f_graph)
+      f_hit = store.read("frozen_shared_key")
+      assert_same f_graph, f_hit
+      assert_same f_hit[0], f_hit[1]
+      assert_equal 0, marshal_loads, "expected frozen shared-reference graph to stay zero-Marshal"
+
       # ActiveRecord models still round-trip through Marshal
       g = Group.create!(name: "MarshalGroup")
       store.write("record_key", g)
@@ -233,6 +247,8 @@ class PerfPhase4Test < ActiveSupport::TestCase
     assert_equal [:@notes_loaded, :@notes_cache, "notes"], sub_cls._rh_assoc_proxy_slots(:notes)
     base_cls.define_method(:rich_text_notes_loaded?) { false }
     assert_equal [:@__rich_text_notes_loaded, :@__rich_text_notes, "rich_text_notes"], sub_cls._rh_assoc_proxy_slots(:notes)
+    base_cls.remove_method(:rich_text_notes_loaded?)
+    assert_equal [:@notes_loaded, :@notes_cache, "notes"], sub_cls._rh_assoc_proxy_slots(:notes)
   end
 
   test "present_db and time_in_zone_of avoid FL_EXIVAR ivars on Time while preserving non-UTC zones" do
@@ -280,6 +296,34 @@ class PerfPhase4Test < ActiveSupport::TestCase
       roundtripped = store.read("ny_nested")[:when_at]
       assert_equal "America/New_York", roundtripped.time_zone.name
       assert_equal(-14400, ActiveSupport.days_since(roundtripped, 1).utc_offset)
+
+      # In-place `.utc` overrides stale non-UTC registry entry on time_zone, elapsed, and days_since
+      mut_ny = ny_pre_dst.dup
+      mut_ny.utc
+      assert mut_ny.utc?
+      assert_equal "UTC", mut_ny.time_zone.name
+      assert ActiveSupport.elapsed(mut_ny, 3600).utc?
+      assert ActiveSupport.days_since(mut_ny, 1).utc?
+
+      # Synthesized default zone ("Etc/UTC") resolves in elapsed/days_since even without tzdata files
+      prev_default = ActiveSupport::DEFAULT_ZONE.first
+      prev_tzdir = ENV["TZDIR"]
+      begin
+        ENV["TZDIR"] = "/nonexistent-tzdir-roundhouse-test"
+        ActiveSupport.set_default_zone("Etc/UTC")
+        t_etc = ActiveSupport.present_db(Time.utc(2026, 6, 15, 12, 0, 0))
+        assert_equal "Etc/UTC", t_etc.time_zone.name
+        assert ActiveSupport.elapsed(t_etc, 60).utc?
+        assert ActiveSupport.days_since(t_etc, 1).utc?
+      ensure
+        if prev_tzdir.nil?
+          ENV.delete("TZDIR")
+        else
+          ENV["TZDIR"] = prev_tzdir
+        end
+        ActiveSupport::DEFAULT_ZONE.clear
+        ActiveSupport::DEFAULT_ZONE << prev_default if prev_default
+      end
 
       # Custom native Ruby timezone objects bypass both fast paths so mutations do not leak
       custom_zone_cls = Struct.new(:label)
