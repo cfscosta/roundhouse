@@ -2038,9 +2038,12 @@ impl AssocRegistry {
     /// `boosts`, so an owner typed one that reads them was typed wrong, and its name is the better guess.
     fn owner_has_non_model_type(&self, owner: &Expr, assoc: &Symbol) -> bool {
         use crate::ty::Ty;
-        let built_in_answers = || {
-            !crate::ruby_core::instance_methods::core_value_definers(assoc.as_str()).is_empty()
-                || !super::active_support_instance_methods::core_value_definers(assoc.as_str()).is_empty()
+        let answers = |class: &str| {
+            let name = assoc.as_str();
+            crate::ruby_core::instance_methods::object_answers(name)
+                || super::active_support_instance_methods::emitted_object_answers(name)
+                || crate::ruby_core::instance_methods::core_value_definers(name).contains(&class)
+                || super::active_support_instance_methods::core_value_definers(name).contains(&class)
         };
         let is_non_model_class = |id: &ClassId| {
             !self.is_model(id)
@@ -2053,7 +2056,13 @@ impl AssocRegistry {
                 self.non_model_classes.contains(id)
                     || (in_mixed_union && is_non_model_class(id))
             }
-            Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Bool | Ty::Array { .. } | Ty::Hash { .. } => built_in_answers(),
+            // Beside a model, the value may be that model, and the name could pick another.
+            Ty::Str => in_mixed_union || answers("String"),
+            Ty::Sym => in_mixed_union || answers("Symbol"),
+            Ty::Int => in_mixed_union || answers("Integer"),
+            Ty::Float => in_mixed_union || answers("Float"),
+            Ty::Array { .. } => in_mixed_union || answers("Array"),
+            Ty::Hash { .. } => in_mixed_union || answers("Hash"),
             _ => true,
         };
         match owner.ty.as_ref() {
@@ -8202,6 +8211,8 @@ mod tests {
         let text = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
         assert!(!ruled_out(text(), "boosts"));
         assert!(ruled_out(text(), "lines"));
+        assert!(!ruled_out(text(), "values"));
+        assert!(ruled_out(text(), "itself"));
         assert!(ruled_out(Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Str) }, "values"));
     }
 
