@@ -2522,6 +2522,8 @@ module ActiveRecord
         @_rh_load_name ||= "#{n} Load".freeze
       end
 
+      RH_KERNEL_PUBLIC_SEND = ::Kernel.instance_method(:public_send)
+
       # Table-driven O(1) mass-attribute dispatch backing CRuby models'
       # `_assign_mass_attribute(name, value)`. Each table entry maps a String
       # attribute name to `[setter_sym, cast_kind]`. Returns true when `name`
@@ -2543,7 +2545,7 @@ module ActiveRecord
         when :bool then ActiveSupport.cast_boolean(value)
         else value
         end
-        record.public_send(setter, val)
+        RH_KERNEL_PUBLIC_SEND.bind_call(record, setter, val)
         true
       end
 
@@ -2551,17 +2553,100 @@ module ActiveRecord
         ActiveRecord::Base.instance_variable_get(:@__rh_prepend_epoch)
       end
 
-      def prepend(*mods)
+      def _rh_bump_direct_hydration_epoch!
         ActiveRecord::Base.instance_variable_set(:@__rh_prepend_epoch, _rh_prepend_epoch + 1)
+      end
+
+      def method_added(method_name)
+        _rh_bump_direct_hydration_epoch!
         super
+      end
+
+      def method_removed(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def method_undefined(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def singleton_method_removed(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def singleton_method_undefined(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def _rh_record_direct_hydration_baseline
+        @__rh_dh_baseline_recorded = true
+        @__rh_dh_synth_init = instance_method(:initialize)
+        @__rh_dh_synth_after_init = (instance_method(:after_initialize) rescue nil)
+        @__rh_dh_synth_attrs = instance_method(:attributes) if method_defined?(:attributes)
+        @__rh_dh_synth_snap = instance_method(:_attributes_snapshot) if method_defined?(:_attributes_snapshot)
+        @__rh_dh_synth_instantiate = method(:instantiate).unbind if respond_to?(:instantiate)
+        @__rh_dh_synth_writers = if respond_to?(:_rh_direct_hydration_writers)
+          _rh_direct_hydration_writers.map do |w|
+            m = (instance_method(w) rescue nil)
+            [w, (m && m.owner.equal?(self)) ? m : nil].freeze
+          end.freeze
+        else
+          [].freeze
+        end
+        _rh_bump_direct_hydration_epoch!
+        nil
       end
 
       def _rh_direct_hydration_blocked?
         epoch = ActiveRecord::Base._rh_prepend_epoch
         return @__rh_direct_blocked if @__rh_direct_epoch == epoch
+        blocked = _rh_compute_direct_hydration_blocked?
+        @__rh_direct_blocked = blocked
         @__rh_direct_epoch = epoch
-        @__rh_direct_blocked = !ancestors.first.equal?(self)
+        blocked
       end
+
+      def _rh_compute_direct_hydration_blocked?
+        if respond_to?(:_rh_direct_hydration_owner) && !_rh_direct_hydration_owner.equal?(self)
+          return true
+        end
+        # Allow ActiveRecord::RuntimeCallbacks' own prepended module as long as
+        # it does not intercept `initialize` (i.e. only save/commit/validation
+        # runtime callbacks were added, not `after_initialize`).
+        rc_mod = instance_variable_defined?(:@__runtime_callbacks_module) ? @__runtime_callbacks_module : nil
+        ancestors.each do |anc|
+          break if anc.equal?(self)
+          return true unless rc_mod && anc.equal?(rc_mod) && !rc_mod.method_defined?(:initialize, false)
+        end
+        if respond_to?(:__resolved_runtime_callbacks_for) && !__resolved_runtime_callbacks_for(:after_initialize).empty?
+          return true
+        end
+        new_owner = (method(:new).owner rescue nil)
+        return true unless new_owner == Class || new_owner == ActiveRecord::Base.singleton_class
+        if respond_to?(:_rh_direct_hydration_writers) && !@__rh_dh_baseline_recorded
+          return true
+        end
+        if @__rh_dh_baseline_recorded
+          return true unless (instance_method(:initialize) rescue nil) == @__rh_dh_synth_init
+          return true if @__rh_dh_synth_after_init && (instance_method(:after_initialize) rescue nil) != @__rh_dh_synth_after_init
+          return true if @__rh_dh_synth_attrs && (instance_method(:attributes) rescue nil) != @__rh_dh_synth_attrs
+          return true if @__rh_dh_synth_snap && (instance_method(:_attributes_snapshot) rescue nil) != @__rh_dh_synth_snap
+          return true if @__rh_dh_synth_instantiate && (method(:instantiate).unbind rescue nil) != @__rh_dh_synth_instantiate
+          return true unless (instance_method(:mark_persisted!).owner rescue nil) == ActiveRecord::Base
+          return true unless (instance_method(:_note_hydrated).owner rescue nil) == ActiveRecord::Base
+          @__rh_dh_synth_writers.each do |pair|
+            return true if pair[1].nil?
+            m = (instance_method(pair[0]) rescue nil)
+            return true unless m == pair[1] && m.owner.equal?(self)
+          end
+        end
+        false
+      end
+      private :_rh_compute_direct_hydration_blocked?
 
       def _cruby_subclasses
         ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
@@ -2606,6 +2691,7 @@ module ActiveRecord
       end
 
       def singleton_method_added(method_name)
+        _rh_bump_direct_hydration_epoch!
         super
         if method_name == :_hydrate_all && !@_cruby_hydrate_all_hooked
           @_cruby_hydrate_all_hooked = true
@@ -2619,6 +2705,43 @@ module ActiveRecord
       end
     end
   end
+
+  # Hook Module#append_features / #prepend_features / #extend_object instead of
+  # overriding ActiveRecord::Base.include / .prepend / .extend directly so
+  # Module-level observers (such as RoundhouseShapeObserver::Recorder) still
+  # observe the real caller frame on `include` and `extend`.
+  module DirectHydrationMixinHook
+    def append_features(base)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def prepend_features(base)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def extend_object(obj)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch! if obj.is_a?(Module)
+      super
+    end
+
+    def method_added(method_name)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def method_removed(method_name)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def method_undefined(method_name)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+  end
+  ::Module.prepend(DirectHydrationMixinHook) unless ::Module.ancestors.include?(DirectHydrationMixinHook)
 
   class Connection
     # Rails' `DatabaseStatements#select_rows(sql, name = nil, binds = [])`:
@@ -2978,10 +3101,13 @@ module RoundhouseJsonColumn
   class RawBaseline
     attr_reader :raw
 
-    def initialize(raw, mode, coder = nil)
+    def initialize(raw, mode, coder = nil, deterministic = false, support_unencrypted = nil, json_mode = nil)
       @raw = raw.is_a?(String) ? raw.dup : raw
       @mode = mode
       @coder = coder
+      @deterministic = deterministic
+      @support_unencrypted = support_unencrypted
+      @json_mode = json_mode
     end
 
     def decode
@@ -2992,6 +3118,28 @@ module RoundhouseJsonColumn
         RoundhouseJsonColumn.load_store(@raw)
       when :load_coded
         RoundhouseJsonColumn.load_coded(@coder, @raw)
+      when :decrypt
+        begin
+          ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
+        rescue ActiveRecord::Encryption::Errors::Base
+          @raw
+        end
+      when :decrypt_json
+        plain = begin
+          ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
+        rescue ActiveRecord::Encryption::Errors::Base
+          return @raw
+        end
+        case @json_mode
+        when :load
+          RoundhouseJsonColumn.load(plain)
+        when :load_store
+          RoundhouseJsonColumn.load_store(plain)
+        when :load_coded
+          RoundhouseJsonColumn.load_coded(@coder, plain)
+        else
+          plain
+        end
       end
     end
   end
@@ -3007,6 +3155,15 @@ module RoundhouseJsonColumn
 
   def self.raw_coded_baseline(coder, raw)
     RawBaseline.new(raw, :load_coded, coder)
+  end
+
+  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted)
+    return nil if raw.nil?
+    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted)
+  end
+
+  def self.raw_encrypted_json_baseline(raw, deterministic, support_unencrypted, json_mode, coder = nil)
+    RawBaseline.new(raw, :decrypt_json, coder, deterministic, support_unencrypted, json_mode)
   end
 
   def self.snap_value(value)

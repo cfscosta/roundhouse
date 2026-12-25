@@ -147,7 +147,7 @@ assert_eq("Beta", Widget.find(w.id).title)
 assert_eq(70, Widget.find(w.id).count)
 
 ret_bang = w.update!(title: "Gamma", count: 105)
-raise "update! should return truthy / self" unless ret_bang
+raise "update! should return self" unless ret_bang.equal?(w)
 assert_eq("Gamma", Widget.find(w.id).title)
 
 assert_eq(false, w.update(code: ""))

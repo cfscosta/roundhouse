@@ -27,21 +27,29 @@ const NAME_LISTS: [&str; 7] = [
 ];
 
 /// `library`: the app's modules and other classes, which may override what a model answers.
-/// `keeps_defaults`: models whose hydration must still run through `new` (prepends, subclasses, custom `new`, aliases, etc.).
-pub(super) fn apply(lcs: &mut [LibraryClass], library: &[LibraryClass], keeps_defaults: &HashSet<ClassId>) {
+/// `keeps_defaults`: models whose `from_stmt` kept `new` (including `REPLAYED_CLASS_BODY` models).
+/// `keeps_defaults_hard`: models with structural blockers (prepends, subclasses, custom `new`, aliases, dynamic default scope).
+pub(super) fn apply(
+    lcs: &mut [LibraryClass],
+    library: &[LibraryClass],
+    keeps_defaults: &HashSet<ClassId>,
+    keeps_defaults_hard: &HashSet<ClassId>,
+) {
     let builds_its_table = models_building_their_table(lcs, library);
     let lazy_json_models = models_eligible_for_lazy_json_snapshot(lcs, library);
-    let direct_hydration = models_eligible_for_direct_hydration(lcs, library, keeps_defaults);
+    let direct_hydration = models_eligible_for_direct_hydration(lcs, library, keeps_defaults_hard);
     let lazy_dirty = models_eligible_for_lazy_dirty(lcs, library);
     let custom_instantiate = models_with_custom_instantiate(lcs, library);
     for lc in lcs.iter_mut() {
         let keeps_the_row = builds_its_table.contains(&lc.name);
+        let needs_runtime_guard = keeps_defaults.contains(&lc.name);
         let direct_plan = if direct_hydration.contains(&lc.name) {
             build_direct_hydration_plan(
                 lc,
                 keeps_the_row,
                 lazy_dirty.contains(&lc.name),
                 !custom_instantiate.contains(&lc.name),
+                needs_runtime_guard,
             )
         } else {
             None
@@ -62,11 +70,6 @@ pub(super) fn apply(lcs: &mut [LibraryClass], library: &[LibraryClass], keeps_de
                 rewrite_json_loads_to_raw_baselines(&mut method.body);
             }
         }
-        if let Some(plan) = direct_plan {
-            install_direct_hydration(lc, plan);
-        }
-        compact_mass_attribute_writer(lc);
-        dedup_update_methods(lc);
         if lazy_json_models.contains(&lc.name)
             && !lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "_attributes_snapshot")
             && let Some(attrs) = lc.methods.iter().find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "attributes")
@@ -76,6 +79,12 @@ pub(super) fn apply(lcs: &mut [LibraryClass], library: &[LibraryClass], keeps_de
         if let Some(snap) = synthesize_snapshot {
             lc.methods.push(snap);
         }
+        if let Some(plan) = direct_plan {
+            install_direct_hydration(lc, plan);
+        }
+        install_cruby_preload_tree(lc);
+        compact_mass_attribute_writer(lc);
+        dedup_update_methods(lc);
     }
 }
 
@@ -175,8 +184,40 @@ fn json_baseline_method(e: &Expr) -> Option<&'static str> {
     }
 }
 
+fn is_encryption_decrypt_call(e: &Expr) -> bool {
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*e.node else {
+        return false;
+    };
+    let ExprNode::Const { path } = &*recv.node else { return false };
+    path.iter().map(|s| s.as_str()).eq(["ActiveRecord", "Encryption"])
+        && method.as_str() == "decrypt_column"
+        && args.len() == 3
+}
+
+fn extract_encryption_decrypt_args(e: &Expr) -> Option<[Expr; 3]> {
+    if is_encryption_decrypt_call(e)
+        && let ExprNode::Send { args, .. } = &*e.node
+    {
+        return Some([args[0].clone(), args[1].clone(), args[2].clone()]);
+    }
+    if let ExprNode::BeginRescue { body, rescues, else_branch: None, ensure: None, .. } = &*e.node
+        && rescues.len() == 1
+        && is_encryption_decrypt_call(body)
+        && rescues[0].classes.len() == 1
+        && matches!(
+            &*rescues[0].classes[0].node,
+            ExprNode::Const { path }
+                if path.iter().map(|s| s.as_str()).eq(["ActiveRecord", "Encryption", "Errors", "Base"])
+        )
+        && let ExprNode::Send { args, .. } = &*body.node
+    {
+        return Some([args[0].clone(), args[1].clone(), args[2].clone()]);
+    }
+    None
+}
+
 fn has_json_load_call(e: &Expr) -> bool {
-    if json_baseline_method(e).is_some() {
+    if json_baseline_method(e).is_some() || extract_encryption_decrypt_args(e).is_some() {
         return true;
     }
     let mut found = false;
@@ -186,9 +227,59 @@ fn has_json_load_call(e: &Expr) -> bool {
 
 fn rewrite_json_loads_to_raw_baselines(e: &mut Expr) -> bool {
     if let Some(replacement) = json_baseline_method(e) {
+        // Check for JSON load wrapping an encrypted column decrypt call.
+        let nested_enc = if let ExprNode::Send { method, args, .. } = &*e.node {
+            match (method.as_str(), args.as_slice()) {
+                ("load", [inner]) => extract_encryption_decrypt_args(inner).map(|a| (a, "load", None)),
+                ("load_store", [inner]) => extract_encryption_decrypt_args(inner).map(|a| (a, "load_store", None)),
+                ("load_coded", [coder, inner]) => extract_encryption_decrypt_args(inner).map(|a| (a, "load_coded", Some(coder.clone()))),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(([raw, det, support_unencrypted], json_mode, coder)) = nested_enc {
+            let span = e.span;
+            let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
+            let mut new_args = vec![
+                raw,
+                det,
+                support_unencrypted,
+                Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(json_mode) } }),
+            ];
+            if let Some(c) = coder {
+                new_args.push(c);
+            }
+            *e = Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(recv),
+                    method: Symbol::from("raw_encrypted_json_baseline"),
+                    args: new_args,
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            return true;
+        }
         if let ExprNode::Send { method, .. } = &mut *e.node {
             *method = Symbol::from(replacement);
         }
+        return true;
+    }
+    if let Some([raw, det, support_unencrypted]) = extract_encryption_decrypt_args(e) {
+        let span = e.span;
+        let recv = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("RoundhouseJsonColumn")] });
+        *e = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(recv),
+                method: Symbol::from("raw_encrypted_baseline"),
+                args: vec![raw, det, support_unencrypted],
+                block: None,
+                parenthesized: true,
+            },
+        );
         return true;
     }
     let mut changed = false;
@@ -304,6 +395,12 @@ fn where_attributes_is_as_written(body: Expr) -> Expr {
     let cond = ask(ask(Expr::new(span, ExprNode::SelfRef), "class"), "_attributes_as_written?");
     let copy = Expr::new(span, ExprNode::Super { args: None, block: None });
     Expr::new(span, ExprNode::If { cond, then_branch: body, else_branch: copy })
+}
+
+pub(super) fn marks_direct_hydration_baseline(method: &MethodDef) -> bool {
+    method.receiver == MethodReceiver::Class
+        && method.name.as_str() == "_rh_direct_hydration_writers"
+        && method.name_span.is_synthetic()
 }
 
 /// Whether `method` is the `attributes` that a row of `lc` takes its baseline from: the class marks it where it writes
@@ -517,6 +614,8 @@ struct DirectHydrationPlan {
     has_after_initialize: bool,
     keeps_the_row: bool,
     lazy_dirty: bool,
+    needs_runtime_guard: bool,
+    bypassed_writers: Vec<Symbol>,
     specs: Option<Vec<(Symbol, &'static str, String)>>,
 }
 
@@ -678,7 +777,7 @@ fn models_eligible_for_direct_hydration(
     eligible
 }
 
-fn models_with_custom_instantiate(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
+pub(super) fn models_with_custom_instantiate(lcs: &[LibraryClass], library: &[LibraryClass]) -> HashSet<ClassId> {
     let by_name = build_class_index(lcs, library);
     let mut custom = HashSet::default();
     let has_custom = |c: &LibraryClass| {
@@ -824,7 +923,12 @@ fn is_fresh_instance_noop_ivar_reset(e: &Expr) -> bool {
     let n = name.as_str();
     match &*value.node {
         ExprNode::Lit { value: Literal::Nil } => {
-            n.starts_with("__t_") || n.ends_with("_before_type_cast") || n.ends_with("_cache")
+            n.starts_with("__t_")
+                || n.ends_with("_before_type_cast")
+                || n.ends_with("_cache")
+                || n.ends_with("_held")
+                || n.starts_with("__enc_key_")
+                || n.starts_with("__enc_plain_")
         }
         ExprNode::Lit { value: Literal::Bool { value: false } } => n.ends_with("_loaded"),
         _ => false,
@@ -1005,14 +1109,17 @@ fn build_direct_hydration_plan(
     keeps_the_row: bool,
     lazy_dirty: bool,
     allow_specs: bool,
+    needs_runtime_guard: bool,
 ) -> Option<DirectHydrationPlan> {
-    const RESERVED: [&str; 6] = [
+    const RESERVED: [&str; 8] = [
         "_from_stmt_fallback",
         "_hydrate_from_row_cols",
         "_hydrate_from_row",
         "_rh_hydrate_specs",
         "_rh_lazy_dirty_eligible?",
         "_rh_hydrate_after_initialize?",
+        "_rh_direct_hydration_owner",
+        "_rh_direct_hydration_writers",
     ];
     if lc.methods.iter().any(|m| RESERVED.contains(&m.name.as_str())) {
         return None;
@@ -1026,7 +1133,8 @@ fn build_direct_hydration_plan(
         return None;
     }
 
-    // 1. `instance = <Owner>.new` (or `<Owner>.new(ActiveRecord::Base::HYDRATE_ATTRS)`)
+    // 1. `instance = <Owner>.new(ActiveRecord::Base::HYDRATE_ATTRS)` or
+    // `<Owner>.new` (for models kept on bare `new` solely due to `REPLAYED_CLASS_BODY`).
     // STI and plain-subclass bases were rewritten to `case ...` or `self.new`, so they do not match here.
     let ExprNode::Assign { target: LValue::Var { name: inst_var, .. }, value: ctor } = &*exprs[0].node else {
         return None;
@@ -1034,15 +1142,18 @@ fn build_direct_hydration_plan(
     let ExprNode::Send { recv: Some(ctor_recv), method: ctor_method, args: ctor_args, block: None, .. } = &*ctor.node else {
         return None;
     };
+    let valid_ctor_args = (ctor_args.len() == 1 && is_hydrate_attrs_const(&ctor_args[0]))
+        || (needs_runtime_guard && ctor_args.is_empty());
     if ctor_method.as_str() != "new"
         || !matches!(&*ctor_recv.node, ExprNode::Const { path } if const_path_matches_class(path, &lc.name))
-        || !(ctor_args.len() == 1 && is_hydrate_attrs_const(&ctor_args[0]))
+        || !valid_ctor_args
     {
         return None;
     }
 
     // 2. Column hydration statements: `instance.<setter>(Db.column_*(stmt, i))`
     let mut columns = Vec::new();
+    let mut bypassed_writers = Vec::new();
     let mut pos = 1usize;
     while pos < exprs.len() {
         let ExprNode::Send { recv: Some(recv), method: setter, args, block: None, .. } = &*exprs[pos].node else {
@@ -1070,6 +1181,9 @@ fn build_direct_hydration_plan(
         }
         let read_kind = ReadKind::from_db_method(db_method.as_str())?;
         let write = classify_hydration_setter(lc, setter, read_kind)?;
+        if matches!(write, ColumnWrite::DirectIvar(_)) {
+            bypassed_writers.push(setter.clone());
+        }
         columns.push(ParsedColumn { idx: columns.len(), read_kind, write });
         pos += 1;
     }
@@ -1130,7 +1244,15 @@ fn build_direct_hydration_plan(
         None
     };
 
-    Some(DirectHydrationPlan { columns, has_after_initialize, keeps_the_row, lazy_dirty, specs })
+    Some(DirectHydrationPlan {
+        columns,
+        has_after_initialize,
+        keeps_the_row,
+        lazy_dirty,
+        needs_runtime_guard,
+        bypassed_writers,
+        specs,
+    })
 }
 
 fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
@@ -1179,9 +1301,10 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     }
     lc.methods.extend(inst_methods);
 
-    // 3. Class methods: `from_stmt(stmt)` + optional `_rh_hydrate_specs` / flags
-    let mut cls_src = String::from(
-        "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\n",
+    // 3. Class methods: `from_stmt(stmt)`, owner/runtime-guard metadata, + optional `_rh_hydrate_specs` / flags
+    let owner_path = lc.name.0.as_str();
+    let mut cls_src = format!(
+        "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\ndef self._rh_direct_hydration_owner\n  {owner_path}\nend\n",
     );
     if let Some(specs) = plan.specs {
         cls_src.push_str("def self._rh_hydrate_specs\n  @_rh_hydrate_specs ||= {\n");
@@ -1199,6 +1322,17 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
             if plan.has_after_initialize { "true" } else { "false" }
         ));
     }
+    if plan.needs_runtime_guard {
+        cls_src.push_str("def self._rh_direct_hydration_writers\n  [");
+        for (idx, w) in plan.bypassed_writers.iter().enumerate() {
+            if idx > 0 {
+                cls_src.push_str(", ");
+            }
+            cls_src.push(':');
+            cls_src.push_str(&super::expr::ruby_quoted(w.as_str()));
+        }
+        cls_src.push_str("].freeze\nend\n");
+    }
     let mut cls_methods = crate::runtime_src::parse_methods(&cls_src)
         .expect("record_reads: direct hydration class methods parse");
     for m in &mut cls_methods {
@@ -1207,6 +1341,130 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
         m.enclosing_class = Some(lc.name.0.clone());
     }
     lc.methods.extend(cls_methods);
+}
+
+fn find_preload_target_const(e: &Expr) -> Option<String> {
+    if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
+        && method.as_str() == "preload_associations"
+        && let ExprNode::Const { path } = &*recv.node
+    {
+        return Some(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::"));
+    }
+    let mut found = None;
+    e.node.for_each_child(&mut |child| {
+        if found.is_none() {
+            found = find_preload_target_const(child);
+        }
+    });
+    found
+}
+
+fn collect_case_sym_arms(e: &Expr, out: &mut Vec<(Symbol, Option<String>)>) {
+    if let ExprNode::Case { arms, .. } = &*e.node {
+        for arm in arms {
+            let target = find_preload_target_const(&arm.body);
+            match &arm.pattern {
+                crate::expr::Pattern::Lit { value: Literal::Sym { value } } => {
+                    out.push((value.clone(), target));
+                }
+                crate::expr::Pattern::Expr { expr }
+                    if matches!(&*expr.node, ExprNode::Lit { value: Literal::Sym { .. } }) =>
+                {
+                    if let ExprNode::Lit { value: Literal::Sym { value } } = &*expr.node {
+                        out.push((value.clone(), target));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+    e.node.for_each_child(&mut |child| collect_case_sym_arms(child, out));
+}
+
+/// On CRuby, enable level-wise cross-branch preloader batching for nested/array
+/// `preload_associations` specs via `ActiveRecord::PreloaderBatch.run`, while
+/// keeping flat symbol preloads on the zero-overhead inline loop.
+fn install_cruby_preload_tree(lc: &mut LibraryClass) {
+    if lc.is_module
+        || lc.methods.iter().any(|m| {
+            m.receiver == MethodReceiver::Class
+                && matches!(m.name.as_str(), "_rh_preload_targets" | "_rh_preload_bt_groups")
+        })
+    {
+        return;
+    }
+    let Some(dispatch) = lc.methods.iter().find(|m| {
+        m.receiver == MethodReceiver::Class && m.name.as_str() == "_preload_dispatch" && m.name_span.is_synthetic()
+    }) else {
+        return;
+    };
+    let mut targets = Vec::new();
+    collect_case_sym_arms(&dispatch.body, &mut targets);
+    if targets.is_empty() {
+        return;
+    }
+
+    let mut bt_groups: Vec<(Symbol, usize)> = Vec::new();
+    for m in &lc.methods {
+        if m.receiver == MethodReceiver::Class
+            && m.name_span.is_synthetic()
+            && let Some(suffix) = m.name.as_str().strip_prefix("_preload_batch_bt_group_")
+            && let Ok(idx) = suffix.parse::<usize>()
+        {
+            let mut arms = Vec::new();
+            collect_case_sym_arms(&m.body, &mut arms);
+            let mut seen = HashSet::default();
+            for (sym, _) in arms {
+                if seen.insert(sym.clone()) {
+                    bt_groups.push((sym, idx));
+                }
+            }
+        }
+    }
+
+    let Some(preload_assoc) = lc.methods.iter_mut().find(|m| {
+        m.receiver == MethodReceiver::Class
+            && m.name.as_str() == "preload_associations"
+            && m.name_span.is_synthetic()
+            && m.params.len() == 2
+    }) else {
+        return;
+    };
+
+    let owner_const = format!("::{}", lc.name.0.as_str());
+    let guard_src = format!(
+        "def self._g(records, specs)\n  return nil if records.length == 0\n  return ActiveRecord::PreloaderBatch.run(self, records, specs) if equal?({owner_const}) && specs.any? {{ |s| s.is_a?(Hash) || s.is_a?(Array) }}\nend\n"
+    );
+    let mut parsed_guard = crate::runtime_src::parse_methods(&guard_src)
+        .expect("record_reads: preload_associations tree guard parses");
+    let guard_expr = parsed_guard.remove(0).body;
+    let orig_body = preload_assoc.body.clone();
+    preload_assoc.body = Expr::new(orig_body.span, ExprNode::Seq { exprs: vec![guard_expr, orig_body] });
+
+    let mut meta_src = String::from("def self._rh_preload_targets\n  @_rh_preload_targets ||= {\n");
+    for (sym, target_opt) in targets {
+        let key = super::expr::ruby_quoted(sym.as_str());
+        let val = target_opt.as_deref().unwrap_or("nil");
+        meta_src.push_str(&format!("    :{key} => {val},\n"));
+    }
+    meta_src.push_str("  }.freeze\nend\n");
+    if !bt_groups.is_empty() {
+        meta_src.push_str("def self._rh_preload_bt_groups\n  @_rh_preload_bt_groups ||= {\n");
+        for (sym, idx) in bt_groups {
+            let key = super::expr::ruby_quoted(sym.as_str());
+            meta_src.push_str(&format!("    :{key} => {idx},\n"));
+        }
+        meta_src.push_str("  }.freeze\nend\n");
+    }
+    let mut meta_methods = crate::runtime_src::parse_methods(&meta_src)
+        .expect("record_reads: preload metadata methods parse");
+    for m in &mut meta_methods {
+        m.receiver = MethodReceiver::Class;
+        m.name_span = Span::synthetic();
+        m.enclosing_class = Some(lc.name.0.clone());
+    }
+    lc.methods.extend(meta_methods);
 }
 
 fn classify_mass_attr_cast(arg: &Expr, value_param: &Symbol) -> Option<&'static str> {

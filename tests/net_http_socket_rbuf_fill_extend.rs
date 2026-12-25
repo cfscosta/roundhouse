@@ -190,7 +190,7 @@ end
     );
     let (ssl_branch, plain_branch) = connect_src
         .split_once("if @use_ssl")
-        .and_then(|(_, rest)| rest.split_once("else"))
+        .and_then(|(_, rest)| rest.split_once("elsif ").or_else(|| rest.split_once("else")))
         .unwrap_or_else(|| panic!("expected if @use_ssl / else branches in connect:\n{connect_src}"));
     assert!(
         ssl_branch.contains("@_rh_rbuf_fill_call_log_tag = 1")
