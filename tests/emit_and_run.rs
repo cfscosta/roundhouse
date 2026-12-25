@@ -215,6 +215,10 @@ mod previewer_open_tempfile_app;
 mod previewer_open_tempfile;
 #[path = "emit_and_run/framework_surface_rest.rs"]
 mod framework_surface_rest;
+#[path = "support/time_zone_readers_app.rs"]
+mod time_zone_readers_app;
+#[path = "emit_and_run/time_zone_readers.rs"]
+mod time_zone_readers;
 #[path = "support/time_current_zone_app.rs"]
 mod time_current_zone_app;
 #[path = "emit_and_run/time_current_zone.rs"]
@@ -335,6 +339,18 @@ mod human_attribute_name_dynamic;
 mod params_symbol_key_nul;
 #[path = "emit_and_run/boot_with_options.rs"]
 mod boot_with_options;
+#[path = "support/params_inherited_json_app.rs"]
+mod params_inherited_json_app;
+#[path = "emit_and_run/params_inherited_json.rs"]
+mod params_inherited_json;
+#[path = "support/params_splat_lists_app.rs"]
+mod params_splat_lists_app;
+#[path = "emit_and_run/params_splat_lists.rs"]
+mod params_splat_lists;
+#[path = "support/controller_build_hash_var_app.rs"]
+mod controller_build_hash_var_app;
+#[path = "emit_and_run/controller_build_hash_var.rs"]
+mod controller_build_hash_var;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "emit_and_run/class_param_or_assign.rs"]
@@ -840,6 +856,26 @@ mod format_js;
 mod format_js_app;
 #[path = "emit_and_run/string_in_time_zone.rs"]
 mod string_in_time_zone;
+#[path = "support/zoned_datetime_input_app.rs"]
+mod zoned_datetime_input_app;
+#[path = "emit_and_run/zoned_datetime_input.rs"]
+mod zoned_datetime_input;
+#[path = "support/bigint_string_app.rs"]
+mod bigint_string_app;
+#[path = "emit_and_run/bigint_string.rs"]
+mod bigint_string;
+#[path = "support/inline_batch_walks_app.rs"]
+mod inline_batch_walks_app;
+#[path = "emit_and_run/inline_batch_walks.rs"]
+mod inline_batch_walks;
+#[path = "support/has_many_find_or_create_bang_app.rs"]
+mod has_many_find_or_create_bang_app;
+#[path = "emit_and_run/has_many_find_or_create_bang.rs"]
+mod has_many_find_or_create_bang;
+#[path = "support/rich_text_markup_app.rs"]
+mod rich_text_markup_app;
+#[path = "emit_and_run/rich_text_markup.rs"]
+mod rich_text_markup;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]
@@ -17418,6 +17454,10 @@ mod preload_scope_order_app;
 mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
+#[path = "support/model_markup_app.rs"]
+mod model_markup_app;
+#[path = "emit_and_run/model_markup.rs"]
+mod model_markup;
 #[path = "support/data_attribute_app.rs"]
 mod data_attribute_app;
 #[path = "emit_and_run/data_attribute_values.rs"]
@@ -17430,6 +17470,10 @@ mod helper_escaping_app;
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
+#[path = "support/json_separators_app.rs"]
+mod json_separators_app;
+#[path = "emit_and_run/json_separators.rs"]
+mod json_separators;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "emit_and_run/to_json_escapes.rs"]
@@ -20887,6 +20931,12 @@ fn render_inertia_answers_html_and_json_visits() {
             "config/initializers/inertia_rails.rb",
             "InertiaRails.configure do |config|\n  config.use_script_element_for_initial_page = true\nend\n",
         )
+        // The page inside `<script>` is escaped all the same.
+        .edit(
+            "config/application.rb",
+            "config.load_defaults 8.1\n",
+            "config.load_defaults 8.1\n    config.active_support.escape_html_entities_in_json = false\n",
+        )
         .write(
             "app/controllers/pages_controller.rb",
             r#"class PagesController < ApplicationController
@@ -20906,6 +20956,7 @@ end
 
 class PagesControllerTest < ActionDispatch::IntegrationTest
   test "a first visit renders the page object inside the layout" do
+    assert_equal "\"<\"", "<".to_json
     get "/pages/show"
     assert_response :success
     page = %({"component":"pages/show","props":{"title":"Hello \\u003c/script\\u003e","count":#{Article.count},"label":"eager-lambda"},) +
@@ -22044,6 +22095,11 @@ mod module_protocol_receivers;
 mod module_protocol_block_self;
 #[path = "emit_and_run/ipaddr_include.rs"]
 mod ipaddr_include;
+
+#[path = "support/surfguard_app.rs"]
+mod surfguard_app;
+#[path = "emit_and_run/surfguard_policy.rs"]
+mod surfguard_policy;
 #[path = "emit_and_run/pp_require.rs"]
 mod pp_require;
 #[path = "emit_and_run/weakref_observable.rs"]
@@ -24115,6 +24171,8 @@ mod validation_reads_singleton_reader;
 mod has_one_autosave_validates;
 #[path = "emit_and_run/nested_built_child_errors.rs"]
 mod nested_built_child_errors;
+#[path = "emit_and_run/nested_save_leaves_list.rs"]
+mod nested_save_leaves_list;
 #[path = "emit_and_run/nested_validate_new_children.rs"]
 mod nested_validate_new_children;
 
@@ -24826,3 +24884,19 @@ mod temporal_bounds;
 mod base_helpers_app;
 #[path = "emit_and_run/base_helpers.rs"]
 mod base_helpers;
+#[path = "support/literal_hash_labels_app.rs"]
+mod literal_hash_labels_app;
+#[path = "emit_and_run/literal_hash_labels.rs"]
+mod literal_hash_labels;
+#[path = "support/repeated_model_macro_app.rs"]
+mod repeated_model_macro_app;
+#[path = "emit_and_run/repeated_model_macro.rs"]
+mod repeated_model_macro;
+#[path = "support/splat_constants_app.rs"]
+mod splat_constants_app;
+#[path = "emit_and_run/splat_constants.rs"]
+mod splat_constants;
+#[path = "support/singleton_mixins_app.rs"]
+mod singleton_mixins_app;
+#[path = "emit_and_run/singleton_mixins.rs"]
+mod singleton_mixins;

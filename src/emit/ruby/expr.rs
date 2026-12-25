@@ -701,11 +701,26 @@ fn emit_node(n: &ExprNode) -> String {
             } else if else_empty {
                 format!("if {cond_s}\n{}\nend", indent_lines(&then_s, 1))
             } else {
-                format!(
-                    "if {cond_s}\n{}\nelse\n{}\nend",
-                    indent_lines(&then_s, 1),
-                    indent_lines(&emit_expr(else_branch), 1),
-                )
+                let mut out = format!("if {cond_s}\n{}\n", indent_lines(&then_s, 1));
+                let mut cur: &Expr = else_branch;
+                loop {
+                    if let ExprNode::If { cond: ec, then_branch: et, else_branch: ee } = &*cur.node
+                        && super::source_markers::marker_for(&cur.span).is_none()
+                    {
+                        let ec_s = emit_arg(ec);
+                        let et_s = emit_expr(et);
+                        out.push_str(&format!("elsif {ec_s}\n{}\n", indent_lines(&et_s, 1)));
+                        if is_empty_branch(ee) {
+                            break;
+                        }
+                        cur = ee;
+                    } else {
+                        out.push_str(&format!("else\n{}\n", indent_lines(&emit_expr(cur), 1)));
+                        break;
+                    }
+                }
+                out.push_str("end");
+                out
             }
         }
         ExprNode::Case { scrutinee, arms } => {
@@ -1420,7 +1435,7 @@ fn emit_hash(entries: &[(Expr, Expr)], kwargs: bool) -> String {
                 if is_simple_ident(name) {
                     format!("{name}: {}", emit_arg(v))
                 } else {
-                    format!("{}: {}", ruby_quoted(name), emit_arg(v))
+                    format!("{}: {}", ruby_str_literal(name), emit_arg(v))
                 }
             } else {
                 format!("{} => {}", emit_expr(k), emit_arg(v))
@@ -1725,7 +1740,7 @@ fn holds_indifferent_params_for_splat(recv: &Expr) -> bool {
 /// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
+        ExprNode::Lit { value: Literal::Sym { value } } => ruby_str_literal(value.as_str()),
         ExprNode::Lit {
             value:
                 Literal::Str { .. }
@@ -1756,7 +1771,7 @@ fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
 /// index a nested value whose key type we don't know here.
 fn coerce_str_sym_key(key: &Expr) -> String {
     match &*key.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
+        ExprNode::Lit { value: Literal::Sym { value } } => ruby_str_literal(value.as_str()),
         _ => emit_arg(key),
     }
 }

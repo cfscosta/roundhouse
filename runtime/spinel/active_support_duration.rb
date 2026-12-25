@@ -172,27 +172,27 @@ module ActiveSupport
     # `travel_to` in a test moves what `70.days.ago` means. See the
     # TEST CLOCK block in active_support_time_parsing.rb.
     def ago
-      moved(ActiveSupport.now, -1).utc
+      ActiveSupport.present(moved(ActiveSupport.now, -1))
     end
 
     def until
-      moved(ActiveSupport.now, -1).utc
+      ActiveSupport.present(moved(ActiveSupport.now, -1))
     end
 
     def before
-      moved(ActiveSupport.now, -1).utc
+      ActiveSupport.present(moved(ActiveSupport.now, -1))
     end
 
     def from_now
-      moved(ActiveSupport.now, 1).utc
+      ActiveSupport.present(moved(ActiveSupport.now, 1))
     end
 
     def since
-      moved(ActiveSupport.now, 1).utc
+      ActiveSupport.present(moved(ActiveSupport.now, 1))
     end
 
     def after
-      moved(ActiveSupport.now, 1).utc
+      ActiveSupport.present(moved(ActiveSupport.now, 1))
     end
 
     def to_i

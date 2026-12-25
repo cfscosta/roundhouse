@@ -649,6 +649,9 @@ pub(crate) fn rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
     // runtime Relation path.
     let mut refined = RefinedNames::default();
     collect_relation_refined_names(expr, registry, scopes, &mut refined);
+    if ruby_read_values.is_some() {
+        collect_batch_walked_names(expr, &mut refined.always);
+    }
     HOIST_TEMPORARIES.with(|c| c.set(0));
     let mut changed = rewrite_arel_inner(
         expr,
@@ -726,6 +729,21 @@ fn builds_from_conditions(method: &str) -> bool {
 /// the relation stays.
 fn is_column_calculation(method: &str, args: &[Expr]) -> bool {
     matches!(method, "maximum" | "minimum" | "count" | "count_of" | "sum" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
+}
+
+/// The query a batch walk reads, which is not left to hydrated rows: an Array answers none of these, nor walks by
+/// primary key as Rails does.
+/// Not without a block, but for a bulk write on `in_batches`: the runtime makes no Enumerator of the batches.
+fn batch_walked(expr: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: Some(recv), method, block, .. } = &*expr.node else { return None };
+    match method.as_str() {
+        "find_each" | "find_in_batches" | "in_batches" => block.as_ref().map(|_| recv),
+        "update_all" | "delete_all" | "destroy_all" | "touch_all" => match &*recv.node {
+            ExprNode::Send { recv: Some(query), method, block: None, .. } if method.as_str() == "in_batches" => Some(query),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `find(id)` / `find(ids)`, the primary-key finder, is a finder in the
@@ -1203,6 +1221,33 @@ fn collect_relation_refined_names(
         .for_each_child(&mut |c| collect_relation_refined_names(c, registry, scopes, out));
 }
 
+fn collect_batch_walked_names(expr: &Expr, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+    fn name_of(e: &Expr) -> Option<&crate::ident::Symbol> {
+        match &*e.node {
+            ExprNode::Ivar { name } | ExprNode::Var { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+    fn walk<'e>(e: &'e Expr, walked: &mut Vec<crate::ident::Symbol>, copies: &mut Vec<(&'e crate::ident::Symbol, &'e crate::ident::Symbol)>) {
+        match &*e.node {
+            ExprNode::Send { .. } => walked.extend(batch_walked(e).and_then(name_of).cloned()),
+            ExprNode::Assign { target: crate::expr::LValue::Var { name, .. } | crate::expr::LValue::Ivar { name }, value } => {
+                copies.extend(name_of(value).map(|from| (name, from)));
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, walked, copies));
+    }
+    let (mut walked, mut copies) = (Vec::new(), Vec::new());
+    walk(expr, &mut walked, &mut copies);
+    // Not the walked name alone: `kept = entries` leaves the query under `entries`.
+    while let Some(name) = walked.pop() {
+        // Not after the copies: `entries = entries` would walk its own name again.
+        out.insert(name.clone());
+        walked.extend(copies.iter().filter(|(to, from)| **to == name && !out.contains(*from)).map(|(_, from)| (*from).clone()));
+    }
+}
+
 /// What a relation's `from` reads from: a relation, or an SQL String. A
 /// `from` the app writes itself is no query, whatever it answers.
 /// `on_self` says so of one called on self.
@@ -1372,7 +1417,8 @@ fn rewrite_arel_inner(
                     || is_column_calculation(method.as_str(), args))
                 || builds_from_conditions(method.as_str())
     );
-    if unlifted_relation_consumer || typed_from_source(expr, registry).is_some() {
+    let walks_batches = ruby_read_values.is_some() && batch_walked(expr).is_some();
+    if unlifted_relation_consumer || walks_batches || typed_from_source(expr, registry).is_some() {
         return normalized | rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
     }
     // Conditional expressions mixing a liftable query (`Card.all`) with an

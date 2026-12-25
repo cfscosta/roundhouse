@@ -13,6 +13,7 @@
 
 use ruby_rbs::node::{Node, parse};
 
+use crate::dialect::MethodReceiver;
 use crate::effect::EffectSet;
 use crate::ident::{ClassId, Symbol};
 use crate::ty::{FnTy, Param, ParamKind, Ty};
@@ -81,6 +82,14 @@ pub(crate) fn parse_signatures_with_aliases(
 pub fn parse_app_signatures(
     source: &str,
 ) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
+    parse_signatures_on(source, None)
+}
+
+/// [`parse_app_signatures`] of one side alone: the methods a class answers, or the ones its instances do.
+pub fn parse_signatures_on(
+    source: &str,
+    side: Option<MethodReceiver>,
+) -> Result<crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>, String> {
     let signature = parse(source)?;
     let mut out: crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>> =
         crate::det::HashMap::default();
@@ -88,7 +97,7 @@ pub fn parse_app_signatures(
     let top_aliases = resolve_aliases(&decls, None, &AliasTable::default());
 
     for decl in decls {
-        walk_decl(&decl, None, &top_aliases, &mut out)?;
+        walk_decl(&decl, None, &top_aliases, side, &mut out)?;
     }
 
     Ok(out)
@@ -281,21 +290,22 @@ fn walk_decl(
     decl: &Node<'_>,
     parent: Option<(&str, bool)>,
     aliases: &AliasTable,
+    side: Option<MethodReceiver>,
     out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
 ) -> Result<(), String> {
     let (parent, nesting_matches) = parent.map_or((None, true), |(name, matches)| (Some(name), matches));
     match decl {
         Node::Class(class) => {
             let name = declared_path(parent, &class.name());
-            collect_class_methods(class.members().iter(), &name, nesting_matches && !class.name().namespace().absolute() && !declared_name(&class.name()).contains("::"), aliases, out)?;
+            collect_class_methods(class.members().iter(), &name, nesting_matches && !class.name().namespace().absolute() && !declared_name(&class.name()).contains("::"), aliases, side, out)?;
         }
         Node::Module(module) => {
             let name = declared_path(parent, &module.name());
-            collect_class_methods(module.members().iter(), &name, nesting_matches && !module.name().namespace().absolute() && !declared_name(&module.name()).contains("::"), aliases, out)?;
+            collect_class_methods(module.members().iter(), &name, nesting_matches && !module.name().namespace().absolute() && !declared_name(&module.name()).contains("::"), aliases, side, out)?;
         }
         Node::Interface(iface) => {
             let name = declared_path(parent, &iface.name());
-            collect_class_methods(iface.members().iter(), &name, nesting_matches && !iface.name().namespace().absolute() && !declared_name(&iface.name()).contains("::"), aliases, out)?;
+            collect_class_methods(iface.members().iter(), &name, nesting_matches && !iface.name().namespace().absolute() && !declared_name(&iface.name()).contains("::"), aliases, side, out)?;
         }
         _ => {}
     }
@@ -376,6 +386,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     class_name: &str,
     nesting_matches: bool,
     outer: &AliasTable,
+    side: Option<MethodReceiver>,
     out: &mut crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, Ty>>,
 ) -> Result<(), String> {
     let class_id = ClassId(Symbol::new(class_name));
@@ -385,6 +396,10 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
     for member in members {
         match member {
             Node::MethodDefinition(method) => {
+                let on_class = matches!(method.kind(), ruby_rbs::node::MethodDefinitionKind::Singleton);
+                if side.is_some_and(|side| (side == MethodReceiver::Class) != on_class) {
+                    continue;
+                }
                 let name = Symbol::new(method.name().as_str());
                 let (ty, spelled) = spelled(|| method_signature_ty(&method, Some(class_name), aliases));
                 file_spellings(&class_id, &name, spelled, nesting_matches);
@@ -393,7 +408,7 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
             // Nested class/module inside this one — recurse with the
             // combined namespace.
             Node::Class(_) | Node::Module(_) | Node::Interface(_) => {
-                walk_decl(&member, Some((class_name, nesting_matches)), aliases, out)?;
+                walk_decl(&member, Some((class_name, nesting_matches)), aliases, side, out)?;
             }
             _ => {}
         }

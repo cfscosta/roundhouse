@@ -753,6 +753,9 @@ fn stringify_safe_nav_param_reads(expr: &mut Expr) {
 }
 
 fn rewrite(expr: &mut Expr, lists: &HelperLists) {
+    if matches!(&*expr.node, ExprNode::Send { recv: Some(r), block: Some(_), .. } if is_parameters_chain(r)) {
+        drop_merge_block(expr);
+    }
     rewrite_element_block(expr, lists);
     expr.node.for_each_child_mut(&mut |c| rewrite(c, lists));
     stringify_safe_nav_param_reads(expr);
@@ -865,6 +868,9 @@ fn from_permitted(e: &Expr, helpers: &crate::det::HashSet<Symbol>) -> bool {
     let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node else { return false };
     match method.as_str() {
         "permitted" => matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Params"),
+        "merge" if e.decisions & crate::expr::REVERSE_MERGE != 0 => {
+            is_symbol_keyed_hash(r) && matches!(args.as_slice(), [x] if from_permitted(x, helpers))
+        }
         // Any other merged Hash may bring String keys, which a String key argument names in Ruby, so the walk
         // stops at a `merge` that takes anything but Hash literals with Symbol literal keys.
         "merge" | "reverse_merge" | "with_defaults" => args.iter().all(is_symbol_keyed_hash) && from_permitted(r, helpers),
@@ -892,13 +898,18 @@ fn is_helper_call(e: &Expr, helpers: &crate::det::HashSet<Symbol>) -> bool {
 /// their result names its Symbol keys (#2279). Only a straight-line body whose last statement is the permit: a body
 /// with a `return` may answer something else, and a memoized `@x ||= params.permit(...)` answers whatever the ivar
 /// already holds, so neither counts.
-pub(crate) fn permitted_helpers(privs: &[crate::dialect::Action]) -> crate::det::HashSet<Symbol> {
+pub(crate) fn permitted_helpers<'a>(privs: impl IntoIterator<Item = &'a crate::dialect::Action>) -> crate::det::HashSet<Symbol> {
     let none = crate::det::HashSet::default();
     privs
-        .iter()
+        .into_iter()
         .filter(|a| a.params.fields.is_empty() && !has_return(&a.body) && from_permitted(value_tail(&a.body), &none))
         .map(|a| a.name.clone())
         .collect()
+}
+
+// Not `Untyped`: the emit then writes the keys read on the helper's result as the Strings of the request's own Hash.
+pub(crate) fn permitted_helper_ty(helper: &crate::dialect::Action) -> Option<Ty> {
+    (!permitted_helpers([helper]).is_empty() && permitted_chain(value_tail(&helper.body)).is_some()).then(permitted_ty)
 }
 
 /// What a body answers: its last statement.
@@ -932,67 +943,152 @@ pub(crate) fn symbolize_permitted_helper_reads(expr: &mut Expr, helpers: &crate:
 /// `params.permit(%w[a b]).except("a")` → `.except(:a)`. Rails' Parameters take a String key as they take a Symbol,
 /// and the Hash `permit` lowered to holds Symbol keys, so a String key name on it is its Symbol: a String literal
 /// becomes the Symbol, `*%w[a]` becomes `*%i[a]`, another String `key.to_sym`, another splatted String Array
-/// `*keys.map { |x| x.to_sym }` (#2279). A Hash literal `merge` takes keeps its keys as written.
+/// `*keys.map { |x| x.to_sym }` (#2279). A Hash literal `merge` takes keeps its
+/// keys as written.
 fn symbolize_permitted_key_args(expr: &mut Expr, helpers: &crate::det::HashSet<Symbol>) {
-    let ExprNode::Send { recv: Some(r), method, args, .. } = &mut *expr.node else { return };
+    let span = expr.span;
+    if let ExprNode::Send { recv: Some(r), block: Some(_), .. } = &*expr.node
+        && from_permitted(r, helpers)
+    {
+        drop_merge_block(expr);
+    }
+    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &mut *expr.node else { return };
     if !from_permitted(r, helpers) {
         return;
     }
     match method.as_str() {
         "except" | "slice" | "values_at" => args.iter_mut().for_each(symbolize_key),
         // One key: a splatted list may carry more than the key (`fetch(*%w[a default])`), so only its first element is
-        // the key (#2293). `dig` walks nested values, whose keys this Hash does not hold, so its splat stays as written.
-        "[]" | "fetch" | "key?" | "has_key?" | "include?" | "member?" | "delete" | "dig" => {
-            let splat_list = method.as_str() != "dig" && args.first().is_some_and(|a| matches!(&*a.node, ExprNode::Splat { .. }));
-            if splat_list {
-                symbolize_first_of_splat(args);
-            } else if let Some(first) = args.first_mut()
-                && !matches!(&*first.node, ExprNode::Splat { .. })
-            {
-                symbolize_key(first);
+        // the key (#2293).
+        "[]" | "fetch" | "key?" | "has_key?" | "include?" | "member?" | "delete" | "dig" => match key_args(args) {
+            KeyArgs::Written(mut spread) => {
+                if let Some(first) = spread.first_mut() {
+                    symbolize_key(first);
+                }
+                *args = spread;
             }
-        }
+            KeyArgs::List(_) if method.as_str() == "dig" => {}
+            KeyArgs::List(list) => {
+                let params = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Params")] });
+                if method.as_str() == "fetch" && block.is_none() {
+                    *expr.node = ExprNode::Send {
+                        recv: Some(params),
+                        method: Symbol::from("fetch_listed"),
+                        args: vec![r.clone(), list],
+                        block: None,
+                        parenthesized: true,
+                    };
+                    return;
+                }
+                let one = if method.as_str() == "fetch" { "first_key" } else { "only_key" };
+                let mut key = send(span, Some(params), one, vec![list]);
+                key.ty = Some(Ty::Sym);
+                *args = vec![key];
+            }
+            KeyArgs::Symbols | KeyArgs::Unknown => {}
+        },
         _ => {}
     }
 }
 
-/// A one-key lookup whose arguments start with a splatted list: the list's first element is the key, the rest the
-/// default. A literal list is written out, its first String the Symbol (`fetch(*%w[a b])` → `fetch(:a, "b")`); a
-/// String Array variable reads its first element as the key (`fetch(*keys)` → `fetch(keys[0].to_sym, *keys.drop(1))`).
-/// Any other splat stays as written.
-fn symbolize_first_of_splat(args: &mut Vec<Expr>) {
-    let ExprNode::Splat { value } = &*args[0].node else { return };
-    let value = value.clone();
-    let span = args[0].span;
-    if let ExprNode::Array { elements, .. } = &*value.node {
-        // A nested splat first (`fetch(*[*%w[a b]])`) holds the default too, which must not become a Symbol: as written.
-        if elements.is_empty() || matches!(&*elements[0].node, ExprNode::Splat { .. }) {
-            return;
+// Not left on the call: `Parameters#merge` runs no block, and the `Hash#merge` it lowers to does (#2293).
+fn drop_merge_block(expr: &mut Expr) {
+    let ExprNode::Send { recv: Some(r), method, args, block, .. } = &mut *expr.node else { return };
+    if !matches!(method.as_str(), "merge" | "reverse_merge" | "with_defaults") {
+        return;
+    }
+    // Not dropped where making the block runs code, which Rails runs too.
+    if !block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::Lit { .. })) {
+        return;
+    }
+    *block = None;
+    if method.as_str() == "reverse_merge"
+        && let [defaults] = args.as_mut_slice()
+        && let ExprNode::Hash { kwargs, .. } = &mut *defaults.node
+    {
+        *kwargs = false;
+        std::mem::swap(r, defaults);
+        *method = Symbol::from("merge");
+        expr.decisions |= crate::expr::REVERSE_MERGE;
+    }
+}
+
+// Not by type alone: `to_h` has the same type here, and the Hash it answers in Rails does run a `merge` block.
+fn is_parameters_chain(e: &Expr) -> bool {
+    if matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "to_h" | "to_hash" | "to_unsafe_h" | "to_unsafe_hash")) {
+        return false;
+    }
+    is_request_params(e)
+        || is_non_nil_parameters(e.ty.as_ref())
+        || matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. }
+            if matches!(method.as_str(), "permit" | "permit!" | "require" | "expect" | "except" | "slice" | "merge" | "compact")
+                && is_parameters_chain(r))
+}
+
+enum KeyArgs {
+    Written(Vec<Expr>),
+    List(Expr),
+    Symbols,
+    Unknown,
+}
+
+fn key_args(args: &[Expr]) -> KeyArgs {
+    fn spread(args: &[Expr], out: &mut Vec<Expr>) {
+        for arg in args {
+            match &*arg.node {
+                ExprNode::Splat { value } if let ExprNode::Array { elements, .. } = &*value.node => spread(elements, out),
+                _ => out.push(arg.clone()),
+            }
         }
-        let mut spread: Vec<Expr> = elements.clone();
-        symbolize_key(&mut spread[0]);
-        args.splice(0..1, spread);
-        return;
     }
-    // Only a variable that is the whole argument list: with more arguments after it (`fetch(*keys, :body)`) an empty
-    // list leaves the key to them, which `keys[0]` would not, so it stays as written.
-    let pure = matches!(&*value.node, ExprNode::Var { .. } | ExprNode::Ivar { .. });
-    if args.len() != 1 || !pure || !matches!(&value.ty, Some(Ty::Array { elem }) if **elem == Ty::Str) {
-        return;
+    let mut flat = Vec::new();
+    spread(args, &mut flat);
+    let Some(ExprNode::Splat { value }) = flat.first().map(|a| &*a.node) else {
+        return KeyArgs::Written(flat);
+    };
+    if is_list_of(value, &Ty::Sym) {
+        let symbols = flat.iter().all(|a| !matches!(&*a.node, ExprNode::Splat { value } if !is_list_of(value, &Ty::Sym)));
+        return if symbols { KeyArgs::Symbols } else { KeyArgs::Unknown };
     }
-    let mut zero = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } });
-    zero.ty = Some(Ty::Int);
-    let mut first = send(span, Some(value.clone()), "[]", vec![zero]);
-    first.ty = Some(Ty::Str);
-    let mut key = send(span, Some(first), "to_sym", vec![]);
-    key.ty = Some(Ty::Sym);
-    let mut one = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 1 } });
-    one.ty = Some(Ty::Int);
-    let mut rest = send(span, Some(value.clone()), "drop", vec![one]);
-    rest.ty = value.ty.clone();
-    let mut splat = Expr::new(span, ExprNode::Splat { value: rest });
-    splat.ty = args[0].ty.clone();
-    args.splice(0..1, [key, splat]);
+    let mut parts: Vec<Expr> = Vec::new();
+    for arg in flat {
+        match *arg.node {
+            ExprNode::Splat { value } if is_list_of(&value, &Ty::Str) => parts.push(value),
+            node if arg.ty == Some(Ty::Str) => {
+                let mut one = Expr::new(arg.span, node);
+                one.ty = Some(Ty::Str);
+                let mut list = Expr::new(arg.span, ExprNode::Array { elements: vec![one], style: Default::default() });
+                list.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+                parts.push(list);
+            }
+            _ => return KeyArgs::Unknown,
+        }
+    }
+    let joined = parts.into_iter().reduce(|left, right| {
+        let mut sum = send(left.span, Some(left), "+", vec![right]);
+        sum.ty = Some(Ty::Array { elem: std::sync::Arc::new(Ty::Str) });
+        sum
+    });
+    joined.map_or(KeyArgs::Unknown, KeyArgs::List)
+}
+
+fn is_list_of(e: &Expr, of: &Ty) -> bool {
+    matches!(&e.ty, Some(Ty::Array { elem }) if **elem == *of)
+}
+
+pub(super) fn unread_splat_keys(expr: &Expr, helpers: &crate::det::HashSet<Symbol>) -> bool {
+    let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node else { return false };
+    let unread = |arg: &Expr| {
+        matches!(&*arg.node, ExprNode::Splat { value }
+            if !matches!(&*value.node, ExprNode::Array { .. }) && !is_list_of(value, &Ty::Str) && !is_list_of(value, &Ty::Sym))
+    };
+    let unread = match method.as_str() {
+        "except" | "slice" | "values_at" => args.iter().any(unread),
+        "[]" | "fetch" | "key?" | "has_key?" | "include?" | "member?" | "delete" => matches!(key_args(args), KeyArgs::Unknown),
+        "dig" => matches!(key_args(args), KeyArgs::Unknown | KeyArgs::List(_)),
+        _ => false,
+    };
+    unread && from_permitted(r, helpers)
 }
 
 /// A String literal → its Symbol; false for anything else.
@@ -1013,19 +1109,17 @@ fn symbolize_key(arg: &mut Expr) {
     let sym_array = || Some(Ty::Array { elem: std::sync::Arc::new(Ty::Sym) });
     if let ExprNode::Splat { value } = &mut *arg.node {
         if let ExprNode::Array { elements, style } = &mut *value.node {
-            if !elements.is_empty() && elements.iter().all(|e| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } })) {
-                for element in elements.iter_mut() {
-                    symbolize_literal(element);
-                }
-                if *style == crate::expr::ArrayStyle::PercentW {
-                    *style = crate::expr::ArrayStyle::PercentI;
-                }
+            if *style == crate::expr::ArrayStyle::PercentW {
+                *style = crate::expr::ArrayStyle::PercentI;
+            }
+            elements.iter_mut().for_each(symbolize_key);
+            if !elements.is_empty() && elements.iter().all(|e| e.ty == Some(Ty::Sym)) {
                 value.ty = sym_array();
                 arg.ty = Some(Ty::Sym);
             }
             return;
         }
-        if !matches!(&value.ty, Some(Ty::Array { elem }) if **elem == Ty::Str) {
+        if !is_list_of(value, &Ty::Str) {
             return;
         }
         // `*keys` → `*keys.map { |x| x.to_sym }`.
@@ -1464,7 +1558,7 @@ fn parameters_on_hash(expr: &mut Expr) -> bool {
         }
         // Not a literal key: the emit's coercion writes those as Rails reads them. Not a splatted list either, which
         // is the key and the default (`fetch(*%w[a b])`), not one key, nor a Symbol key on a `permit` result, which
-        // the permit lowering already named as its Hash's Symbol key (`fetch(*keys)`'s `keys[0].to_sym`, #2293).
+        // the permit lowering already named as its Hash's Symbol key (`key?(*keys)`'s `Params.only_key(keys)`, #2293).
         ("[]" | "fetch" | "key?" | "has_key?", [key, ..])
             if !matches!(key.ty, Some(Ty::Str))
                 && !matches!(&*key.node, ExprNode::Lit { .. } | ExprNode::Splat { .. })

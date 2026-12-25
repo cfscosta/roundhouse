@@ -43,8 +43,9 @@ struct CreationModel {
     fields: Option<crate::det::HashMap<Symbol, Ty>>,
     foreign_keys: crate::det::HashMap<Symbol, Symbol>,
     primary_key: Symbol,
-    /// The has_many associations, whose reader answers as a relation for these calls.
-    lists: Vec<Symbol>,
+    /// The has_many associations and the column that names their owner. `None` where the owner's key alone does not make
+    /// the row: creating through a `through:` one writes the join row too, and a scope's conditions are the record's.
+    lists: crate::det::HashMap<Symbol, Option<Symbol>>,
     initialization_hook: bool,
     /// The hook is only this model's own callbacks, which its synthesized
     /// `initialize` lets a caller defer (`DEFER_INITIALIZE_CALLBACKS`).
@@ -93,12 +94,13 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
                 model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
             }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
                 || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
+        let lists = model.associations().filter_map(|assoc| match assoc {
+            crate::dialect::Association::HasMany { name, foreign_key, through, scope, .. } =>
+                Some((name.clone(), (through.is_none() && scope.is_none()).then(|| foreign_key.clone()))),
+            _ => None,
+        }).collect();
         (model.name.clone(), CreationModel {
-            fields: (!unsupported_initializer).then_some(fields), foreign_keys, primary_key, initialization_hook,
-            lists: model.associations().filter_map(|assoc| match assoc {
-                crate::dialect::Association::HasMany { name, .. } => Some(name.clone()),
-                _ => None,
-            }).collect(),
+            fields: (!unsupported_initializer).then_some(fields), foreign_keys, primary_key, lists, initialization_hook,
             deferred_hook: own_hook && !other_hook,
         })
     }).collect();
@@ -610,15 +612,15 @@ fn scoped_statement_model(
 /// the record before it is saved.
 fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
     let ExprNode::Send { recv: Some(recv), method: _, args, block, .. } = &*e.node else { return false };
+    let mut owner_keys: Vec<Symbol> = Vec::new();
     let id = match (recv.ty.as_ref(), &*recv.node) {
         (_, ExprNode::Const { path }) => ClassId(Symbol::from(path.iter().map(|p| p.as_str()).collect::<Vec<_>>().join("::"))),
         (Some(Ty::Relation { of }), _) => of.clone(),
         // Not any Array of records: one that is no association's reader, nor a scope of one, has no such method.
         (Some(Ty::Array { elem }), _) => {
             let Ty::Class { id, .. } = &**elem else { return false };
-            if !reads_list(recv, models) {
-                return false;
-            }
+            let Some(keys) = list_keys(recv, models) else { return false };
+            owner_keys = keys;
             id.clone()
         }
         _ => return false,
@@ -635,7 +637,8 @@ fn runtime_answers(e: &Expr, models: &ModelColumns) -> bool {
     let keys_fit = entries.iter().all(|(key, _)| {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*key.node else { return false };
         let column = model.foreign_keys.get(key).unwrap_or(key);
-        (columns.contains_key(key) || *key == model.primary_key) && seen.insert(column.clone())
+        // Not the owner's own key: Rails gives the record the list's owner whatever the condition says.
+        (columns.contains_key(key) || *key == model.primary_key) && !owner_keys.contains(column) && seen.insert(column.clone())
     });
     keys_fit
         && match block.as_ref().map(|block| &*block.node) {
@@ -664,16 +667,22 @@ pub(crate) fn needs_ruby_runtime(e: &Expr, is_model: &dyn Fn(&ClassId) -> bool) 
         }
 }
 
-fn reads_list(e: &Expr, models: &ModelColumns) -> bool {
-    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return false };
-    let listed = args.is_empty()
-        && match recv.as_ref().map(|owner| (owner.ty.as_ref(), &*owner.node)) {
-            // `self` is a model only where the reader is one of its own.
-            None | Some((_, ExprNode::SelfRef)) => models.values().any(|m| m.lists.contains(method)),
-            Some((Some(Ty::Class { id, .. }), _)) => models.get(id).is_some_and(|m| m.lists.contains(method)),
-            _ => false,
+/// The owner's column of the has_many `e` reads, itself or under a scope: of each it may be, where the owner's class is
+/// not known. `None` for any other list.
+fn list_keys(e: &Expr, models: &ModelColumns) -> Option<Vec<Symbol>> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
+    if args.is_empty() {
+        let declared: Vec<&Option<Symbol>> = match recv.as_ref().map(|owner| (owner.ty.as_ref().map(Ty::peel_nilable), &*owner.node)) {
+            Some((Some(Ty::Class { id, .. }), _)) if models.get(id).is_some_and(|m| m.lists.contains_key(method)) => vec![&models[id].lists[method]],
+            // The class is the body's own, which is not at hand.
+            None | Some((_, ExprNode::SelfRef)) => models.values().filter_map(|m| m.lists.get(method)).collect(),
+            _ => Vec::new(),
         };
-    listed || super::scope_chain::is_relation_chain_method(method.as_str()) && recv.as_ref().is_some_and(|r| reads_list(r, models))
+        if !declared.is_empty() {
+            return declared.into_iter().cloned().collect();
+        }
+    }
+    super::scope_chain::is_relation_chain_method(method.as_str()).then(|| recv.as_ref().and_then(|r| list_keys(r, models))).flatten()
 }
 
 fn chain_calls(e: &Expr, name: &str) -> bool {

@@ -2169,6 +2169,9 @@ fn emit_turbo_frame_tag_value(e: &Expr, ctx: &ViewCtx) -> Option<(Vec<Expr>, Exp
 /// safe-string type); a call to a recorded producer yields itself, when
 /// its receiver is one of the classes that have the marked definition.
 pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    if let Some(markup) = rendered_rich_text(e) {
+        return Some(markup);
+    }
     let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else {
         return None;
     };
@@ -2180,10 +2183,44 @@ pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         return None;
     }
     let (classes, singleton) = receiver_classes(r)?;
-    classes
-        .iter()
-        .all(|c| ctx.html_safe_methods.resolves_marked(c, method.as_str(), singleton))
-        .then(|| e.clone())
+    let marks = &ctx.html_safe_methods;
+    if classes.iter().all(|c| marks.resolves_marked(c, method.as_str(), singleton)) {
+        return Some(e.clone());
+    }
+    if !classes.iter().all(|c| marks.resolves_to_twin(c, method.as_str(), singleton, !args.is_empty())) {
+        return None;
+    }
+    let mut shown = e.clone();
+    if let ExprNode::Send { method, .. } = &mut *shown.node {
+        *method = Symbol::from(crate::lower::markup_text::twin_name(method.as_str()));
+    }
+    Some(shown)
+}
+
+/// Not `to_plain_text`, `to_html` or a value that may be anything else: only an Action Text value's own `to_s` is sanitized.
+fn rendered_rich_text(e: &Expr) -> Option<Expr> {
+    fn rich(ty: Option<&crate::ty::Ty>) -> bool {
+        match ty {
+            Some(crate::ty::Ty::Class { id, .. }) => matches!(id.0.as_str(), "ActionText::RichText" | "ActionText::Content"),
+            Some(crate::ty::Ty::Union { variants }) => {
+                variants.iter().any(|v| rich(Some(v))) && variants.iter().all(|v| matches!(v, crate::ty::Ty::Nil) || rich(Some(v)))
+            }
+            _ => false,
+        }
+    }
+    if rich(e.ty.as_ref()) {
+        let mut markup = coerce_to_s(e.clone());
+        markup.ty = Some(crate::ty::Ty::Str);
+        return Some(markup);
+    }
+    match &*e.node {
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "to_s" && args.is_empty() && rich(r.ty.as_ref()) =>
+        {
+            Some(e.clone())
+        }
+        _ => None,
+    }
 }
 
 /// Not [`html_safe_value`], which takes a method with one marked branch: another branch's text may be a user's.
@@ -3875,6 +3912,7 @@ mod tests {
                 .collect(),
             whole: Default::default(),
             marked: [("Hat".to_string(), "to_html_label".to_string(), false)].into_iter().collect(),
+            twins: Default::default(),
         });
         ctx
     }
