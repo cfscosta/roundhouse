@@ -6282,29 +6282,19 @@ fn concern_dependencies(
         .map(|c| c.name.0.as_str())
         .collect();
     let include_after_concern_ext = |owner: &crate::ident::ClassId, inc_span: crate::span::Span| -> bool {
-        let mut seen_ext = false;
-        for c in carriers.iter().filter(|c| &c.owner == owner) {
-            let earliest_ext = c
-                .concern_extensions
-                .iter()
-                .filter(|s| !s.is_synthetic())
-                .min_by_key(|s| s.start)
-                .copied();
-            if !inc_span.is_synthetic() {
-                let matches_opening = c.concern_calls.iter().any(|s| *s == inc_span || s.file == inc_span.file)
-                    || earliest_ext.is_some_and(|e| e.file == inc_span.file);
-                if matches_opening {
-                    if seen_ext {
-                        return true;
-                    }
-                    return earliest_ext.is_some_and(|e| inc_span.start > e.start);
-                }
-            }
-            if !c.concern_extensions.is_empty() {
-                seen_ext = true;
-            }
+        let mut openings = carriers.iter().filter(|c| &c.owner == owner);
+        if inc_span.is_synthetic() {
+            return openings.any(|c| !c.concern_extensions.is_empty());
         }
-        seen_ext
+        // Not by opening: a file may open the module twice, and Ruby runs both in the order written.
+        if carriers.iter().filter(|c| &c.owner == owner).flat_map(|c| &c.concern_extensions).any(|e| {
+            !e.is_synthetic() && e.file == inc_span.file && e.start < inc_span.start
+        }) {
+            return true;
+        }
+        openings
+            .take_while(|c| !c.concern_calls.iter().chain(&c.concern_extensions).any(|s| !s.is_synthetic() && s.file == inc_span.file))
+            .any(|c| !c.concern_extensions.is_empty())
     };
     let mut out: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module && concerns.contains(lc.name.0.as_str())) {

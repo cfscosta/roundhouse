@@ -30,3 +30,20 @@ fn a_later_accessor_or_alias_reads_the_marker_as_ruby_does() {
             .assert_passes();
     }
 }
+
+/// One file that opens the module twice, the Concern in the second: Ruby
+/// runs both in order, so an `include` there comes after the `extend`, and
+/// its hook runs on the model.
+#[test]
+fn an_include_in_a_second_opening_of_the_file_is_the_concerns() {
+    emit_and_run::real_blog()
+        .write("app/models/concerns/plain.rb", "module Plain\n  def plain = 1\nend\n")
+        .write("app/models/concerns/hooked.rb", "module Hooked\n  extend ActiveSupport::Concern\n\n  included do\n    has_many :remarks, class_name: \"Comment\"\n  end\nend\n")
+        .write(
+            "app/models/concerns/wrapper.rb",
+            "module Wrapper\n  module ClassMethods\n    def marker = 1\n  end\n  include Plain\nend\n\nmodule Wrapper\n  extend ActiveSupport::Concern\n  include Hooked\nend\n",
+        )
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", "class Article < ApplicationRecord\n  include Wrapper\n")
+        .run_ruby("raise 'remarks' unless Article.method_defined?(:remarks)\nraise 'plain' unless Article.method_defined?(:plain)\n")
+        .assert_passes();
+}
