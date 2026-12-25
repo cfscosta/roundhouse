@@ -2401,7 +2401,11 @@ impl<'a> BodyTyper<'a> {
         match ty {
             Some(Ty::Union { variants }) => !variants.is_empty()
                 && variants.iter().all(|ty| self.owns_operator(Some(ty), method, class_object)),
-            Some(Ty::Class { id, .. }) => {
+            Some(class_ty @ Ty::Class { id, .. }) => {
+                // Comparable's operator, over the instance's own `<=>`.
+                if !class_object && self.comparable_owner(Some(class_ty), method) {
+                    return true;
+                }
                 let mut current = Some(id);
                 for _ in 0..32 {
                     let Some(id) = current else { break };

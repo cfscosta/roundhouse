@@ -2095,6 +2095,22 @@ pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
     Some(shown)
 }
 
+/// Not [`html_safe_value`], which takes a method with one marked branch: another branch's text may be a user's.
+pub(super) fn truncate_safe_text(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
+    let Some(r) = recv else {
+        return (method.as_str() == "raw" && args.len() == 1 && !ctx.is_local("raw") && !ctx.app_helper_names.contains("raw")).then(|| args[0].clone());
+    };
+    if method.as_str() == "html_safe" && args.is_empty() {
+        return Some(r.clone());
+    }
+    let (classes, singleton) = receiver_classes(r)?;
+    classes
+        .iter()
+        .all(|c| ctx.html_safe_methods.resolves_whole(c, method.as_str(), singleton))
+        .then(|| e.clone())
+}
+
 /// The classes a receiver can be, when they are all known, and whether
 /// the call is on the class itself: a constant (`Formatting.label`) is
 /// that class, singleton; a typed receiver is its class, or the non-nil
@@ -2130,6 +2146,14 @@ fn receiver_classes(r: &Expr) -> Option<(Vec<String>, bool)> {
 /// String on the left (`"!" + truncate(x)`) is a plain String in Rails,
 /// so it isn't one.
 pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    // Not the whole `||` escaped: the text of a `time_tag` before its default (`lower::time_tag_text`) may be marked.
+    if let ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface, left, right } = &*e.node
+        && matches!(&*right.node, ExprNode::Send { recv: Some(_), method, .. } if method.as_str() == "localize")
+    {
+        let left = safe_buffer_value(left, ctx)?;
+        let right = view_helpers_call("html_escape", vec![right.clone()]);
+        return Some(Expr::new(e.span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: *surface, left, right }));
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*e.node else {
         return None;
     };
@@ -2137,7 +2161,7 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         return Some(marked);
     }
     match (method.as_str(), args.len()) {
-        ("html_escape", 1) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
+        ("html_escape", 1) | ("truncate_safe", _) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
             Some(e.clone())
         }
         // `simple_format`'s `sanitize: false` form, the one it lowers to,
@@ -3757,6 +3781,7 @@ mod tests {
             classes: [("Hat".to_string(), class(&["to_html_label"])), ("Badge".to_string(), class(&["to_html_label"]))]
                 .into_iter()
                 .collect(),
+            whole: Default::default(),
             marked: [("Hat".to_string(), "to_html_label".to_string(), false)].into_iter().collect(),
             twins: Default::default(),
         });

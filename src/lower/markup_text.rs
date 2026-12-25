@@ -120,11 +120,6 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         e.node.for_each_child(&mut |c| found = found || calls_super(c));
         found
     }
-    // Anywhere, not in the class alone: one under it, or a text template's call of another class's, would meet it too.
-    let defines = |app: &App, name: &str| {
-        app.library_classes.iter().flat_map(|lc| &lc.methods).any(|m| m.name.as_str() == name)
-            || app.models.iter().flat_map(|m| m.methods()).any(|m| m.name.as_str() == name)
-    };
     let mut sites = Vec::new();
     // Those of one class that mark, and those that call one of them (`linked_name + title`).
     let mut class_sites = |methods: Vec<(Site, &MethodDef)>| {
@@ -195,7 +190,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         let name = method.name.as_str();
         let copy = twin_name(name);
         let (_, shown) = whole(site, true);
-        (name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.ends_with('=') && !calls_super(&shown) && !defines(app, &copy))
+        (name.starts_with(|c: char| c.is_alphabetic() || c == '_') && !name.ends_with('=') && !calls_super(&shown) && !resolver.names_anywhere(&copy))
             .then(|| MethodDef { name: Symbol::from(copy), body: shown, ..method.clone() })
     };
     let mut answers = Vec::new();
@@ -278,7 +273,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
             } else if base.params.is_empty()
                 // An override that takes arguments would not get them.
                 && defs_of(definer_name.as_deref().unwrap_or(&class), &key.1, key.2).iter().all(|m| m.params.is_empty() && m.block_param.is_none())
-                && !defines(app, &twin_name(&key.1)) && !escaping.iter().any(|(k, _)| *k == own) {
+                && !resolver.names_anywhere(&twin_name(&key.1)) && !escaping.iter().any(|(k, _)| *k == own) {
                 // Whatever answers there (an `attr_reader`, a module's method): its answer, escaped.
                 let span = base.body.span;
                 let send = |recv: Option<Expr>, name: &str| {
@@ -329,6 +324,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
 }
 
 /// One helper body (or template), read top to bottom: `vars` is what each local holds at the point reached.
+#[derive(Clone)]
 struct Body<'a> {
     app: &'a App,
     summaries: &'a HashMap<Key, Kind>,
@@ -652,7 +648,8 @@ impl<'a> Body<'a> {
                     }
                     let kind = self.kind(value);
                     if let ExprNode::Lambda { body, .. } = &*value.node {
-                        self.lambdas.insert(name.clone(), self.kind(body));
+                        let kind = if self.outside_helpers() && leaves_early(body) { Kind::Text } else { self.kind(body) };
+                        self.lambdas.insert(name.clone(), kind);
                     }
                     self.vars.insert(name, kind);
                 }
@@ -714,6 +711,7 @@ impl<'a> Body<'a> {
                         self.escape(body);
                     }
                     if accumulates.is_some()
+                        && (!self.outside_helpers() || self.markup)
                         && method.as_str() != "each_with_object"
                         && let ExprNode::Lambda { body, .. } = &mut *block.node
                     {
@@ -872,6 +870,17 @@ impl<'a> Body<'a> {
     }
 
     fn kind(&self, e: &Expr) -> Kind {
+        if self.outside_helpers()
+            && let ExprNode::Send { recv: Some(_), method, args, block: Some(block), .. } = &*e.node
+            && let ExprNode::Lambda { params, body, .. } = &*block.node
+            && let Some(at) = accumulator(method.as_str())
+            && args.first().is_some_and(|a| self.kind(a) == Kind::Markup)
+        {
+            // What the block answers is the result, the accumulator only where it is handed back.
+            let mut inner = self.clone();
+            inner.vars.extend(params.get(at).map(|p| (p.clone(), Kind::Markup)));
+            return if method.as_str() == "each_with_object" || !leaves_early(body) && inner.kind(body) == Kind::Markup { Kind::Markup } else { Kind::Text };
+        }
         match &*e.node {
             ExprNode::Lit { value: Literal::Nil } => Kind::Empty,
             ExprNode::Lit { value: Literal::Str { value } } if value.is_empty() => Kind::Empty,
@@ -905,6 +914,7 @@ impl<'a> Body<'a> {
                 }
             }
             ExprNode::Send { recv: Some(_), method, block: Some(block), .. } if answers_block(method.as_str()) => match &*block.node {
+                ExprNode::Lambda { body, .. } if self.outside_helpers() && leaves_early(body) => Kind::Text,
                 ExprNode::Lambda { body, .. } if self.outside_helpers() && self.kind(body) == Kind::Mixed => Kind::Mixed,
                 ExprNode::Lambda { body, .. } if matches!(self.kind(body), Kind::Markup | Kind::Mixed) => Kind::Markup,
                 _ => Kind::Text,
@@ -1302,6 +1312,17 @@ fn joined_locals(e: &Expr, out: &mut HashSet<Symbol>) {
         out.insert(name.clone());
     }
     e.node.for_each_child(&mut |c| joined_locals(c, out));
+}
+
+/// Whether a block or lambda hands a value back before its end, which its last expression does not tell.
+fn leaves_early(e: &Expr) -> bool {
+    let mut found = match &*e.node {
+        ExprNode::Next { value } | ExprNode::Break { value } => value.is_some(),
+        ExprNode::Return { .. } => true,
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || leaves_early(c));
+    found
 }
 
 /// Whether a branch ends the method, so nothing after it reads what it left.

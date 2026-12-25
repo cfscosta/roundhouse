@@ -128,3 +128,22 @@ func RhFloorMod[A ~int | ~int64, B ~int | ~int64](a A, b B) int64 {
 	}
 	return m
 }
+
+func RhTruthy(v interface{}) bool {
+	return v != nil && v != false
+}
+
+func RhOr(left, right interface{}) interface{} {
+	if RhTruthy(left) {
+		return left
+	}
+	return right
+}
+
+// Not `%v` on the value alone: it prints a nil as `<nil>`, where Ruby's `to_s` is ""
+func RhNilBlank(v interface{}) interface{} {
+	if v == nil {
+		return ""
+	}
+	return v
+}

@@ -55,6 +55,10 @@ mod rack_mounts;
 mod time_change_usec_contract;
 #[path = "spinel_toolchain/time_change_usec.rs"]
 mod time_change_usec;
+#[path = "support/comparable_view.rs"]
+mod comparable_view_contract;
+#[path = "spinel_toolchain/comparable_view.rs"]
+mod comparable_view;
 #[path = "support/option_dsl.rs"]
 mod option_dsl;
 #[path = "spinel_toolchain/option_dsl.rs"]
@@ -1432,3 +1436,14 @@ mod json_render_writer_escape;
 mod filter_ivar_type_app;
 #[path = "spinel_toolchain/filter_ivar_type.rs"]
 mod filter_ivar_type;
+#[path = "support/jbuilder_cases.rs"]
+#[allow(dead_code)]
+mod jbuilder_cases;
+#[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
+mod jbuilder_blocks_and_values;
+#[path = "support/time_tag_text_app.rs"]
+mod time_tag_text_app;
+#[path = "support/truncate_html_safe_app.rs"]
+mod truncate_html_safe_app;
+#[path = "spinel_toolchain/view_text_values.rs"]
+mod view_text_values;

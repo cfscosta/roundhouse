@@ -54,6 +54,8 @@ pub(super) struct RecordShapes {
     columns: HashMap<String, Option<Vec<Symbol>>>,
     /// Each model's own public instance methods.
     methods: HashMap<String, Vec<Symbol>>,
+    // Not in `methods`: `extract_names` reads those as the model's own.
+    inherited: HashMap<String, Vec<Symbol>>,
 }
 
 impl RecordShapes {
@@ -87,6 +89,7 @@ impl RecordShapes {
                 })
                 .map(|d| d.name.clone())
                 .collect();
+            out.inherited.insert(name.clone(), inherited_methods(app, m));
             out.methods.insert(name, methods);
         }
         for m in &app.models {
@@ -193,6 +196,10 @@ impl RecordShapes {
         Some((names, others))
     }
 
+    pub(super) fn defines(&self, model: &str, name: &Symbol) -> bool {
+        [&self.methods, &self.inherited].iter().any(|t| t.get(model).is_some_and(|m| m.contains(name)))
+    }
+
     pub(super) fn attributes(&self, model: &str) -> Result<&[Symbol], &'static str> {
         match self.attributes.get(model) {
             Some(Ok(a)) => Ok(a),
@@ -200,6 +207,31 @@ impl RecordShapes {
             None => Err("not a model of the app"),
         }
     }
+}
+
+fn inherited_methods(app: &App, model: &crate::dialect::Model) -> Vec<Symbol> {
+    use crate::dialect::MethodReceiver::Instance;
+    let mut out = Vec::new();
+    let mut modules = crate::analyze::model_mixins(model);
+    let mut seen = vec![model.name.clone()];
+    let mut parent = model.parent.clone();
+    while let Some(m) = parent.take().filter(|p| !seen.contains(p)).and_then(|p| app.models.iter().find(|m| m.name == p)) {
+        out.extend(m.methods().filter(|d| d.receiver == Instance).map(|d| d.name.clone()));
+        modules.extend(crate::analyze::model_mixins(m));
+        seen.push(m.name.clone());
+        parent = m.parent.clone();
+    }
+    while let Some(module) = modules.pop() {
+        if seen.contains(&module) {
+            continue;
+        }
+        for lc in app.library_classes.iter().filter(|lc| lc.name == module) {
+            out.extend(lc.methods.iter().filter(|d| d.receiver == Instance).map(|d| d.name.clone()));
+            modules.extend(lc.includes.iter().cloned());
+        }
+        seen.push(module);
+    }
+    out
 }
 
 /// The analyzer's type of each expression of a template as written,

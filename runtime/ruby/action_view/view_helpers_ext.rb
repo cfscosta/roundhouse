@@ -237,9 +237,17 @@ module ActionView
         if !found.start_with?("Translation missing:")
           found
         elsif object.is_a?(Time)
-          format.to_s == "short" ? "%d %b %H:%M" : "%Y-%m-%d %H:%M:%S %z"
+          case format.to_s
+          when "short" then "%d %b %H:%M"
+          when "long" then "%B %d, %Y %H:%M"
+          else "%a, %d %b %Y %H:%M:%S %z"
+          end
         else
-          format.to_s == "short" ? "%b %d" : "%Y-%m-%d"
+          case format.to_s
+          when "short" then "%b %d"
+          when "long" then "%B %d, %Y"
+          else "%Y-%m-%d"
+          end
         end
       end
       object.strftime(fmt)

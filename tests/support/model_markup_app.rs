@@ -63,6 +63,14 @@ const MODEL: &str = r##"  def m_plus = "<b>x</b>".html_safe + title
     safe_join([title])
   end
   def m_block = self.then { body.present? ? "<b>x</b>".html_safe : title }
+  def m_next
+    self.then do
+      next title if body.blank?
+      "<b>x</b>".html_safe
+    end
+  end
+  def m_reduce = [title].reduce("".html_safe) { |acc, x| x }
+  def m_joined = [title, "z"].inject("".html_safe) { |acc, x| acc + x }
 "##;
 
 const PRESENTER: &str = r##"class ArticlePresenter
@@ -204,6 +212,23 @@ class IconPresenter
 
   def icon = @article.title.empty? ? "<b>".html_safe : content_tag(:i, "x")
 end
+
+class PlainBadgePresenter
+  def initialize(article)
+    @article = article
+  end
+
+  def badge = @article.title.empty? ? "<b>b</b>".html_safe : @article.title
+end
+
+class AccessorPresenter < PlainBadgePresenter
+  attr_accessor :rh_markup_badge
+
+  def initialize(article)
+    super
+    @rh_markup_badge = "<other>"
+  end
+end
 "##;
 
 const CONTROLLER: &str = r##"class MarkupsController < ApplicationController
@@ -278,6 +303,12 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [own_join]<%= @article.m_own_join.length %>
 [block]<%= @article.m_block %>
 [block_json]<%= raw(@article.m_block.to_json) %>
+[next]<%= @article.m_next %>
+[next_length]<%= @article.m_next.length %>
+[reduce]<%= @article.m_reduce %>
+[reduce_length]<%= @article.m_reduce.length %>
+[joined_list]<%= @article.m_joined %>
+[accessor]<%= AccessorPresenter.new(@article).badge %>
 "##;
 
 const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
@@ -345,6 +376,12 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [own_join]8
 [block]&lt;u&gt;t&lt;/u&gt;
 [block_json]"\u003cu\u003et\u003c/u\u003e"
+[next]&lt;u&gt;t&lt;/u&gt;
+[next_length]8
+[reduce]&lt;u&gt;t&lt;/u&gt;
+[reduce_length]8
+[joined_list]&lt;u&gt;t&lt;/u&gt;z
+[accessor]&lt;u&gt;t&lt;/u&gt;
 [plus]<b>x</b>&lt;a
 [shovel]<b>x</b>&lt;a
 [buffer]<i>&lt;a</i>
@@ -410,6 +447,12 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [own_join]2
 [block]&lt;a
 [block_json]"\u003ca"
+[next]&lt;a
+[next_length]2
+[reduce]&lt;a
+[reduce_length]2
+[joined_list]&lt;az
+[accessor]&lt;a
 "##;
 
 pub fn app() -> emit_and_run::Overlay {

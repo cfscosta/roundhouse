@@ -511,6 +511,13 @@ fn plain_text(view: &View, marks: &HtmlSafeMarks, mut lc: LibraryClass) -> Libra
         }
         let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node else { return };
         let helpers = matches!(&*recv.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"]));
+        if helpers && method.as_str() == "truncate_safe" {
+            let mut cut = view_helpers_call("truncate", args.clone());
+            cut.span = e.span;
+            cut.ty = Some(crate::ty::Ty::Str);
+            *e = cut;
+            return;
+        }
         if !helpers || method.as_str() != "html_escape" || args.len() != 1 {
             return;
         }
@@ -2289,6 +2296,7 @@ pub(crate) fn insert_framework_stubs(
         "builder_text",
         "builder_attr",
         "truncate",
+        "truncate_safe",
         "word_wrap",
         "dom_id",
         "dom_class",
@@ -7886,6 +7894,7 @@ pub(crate) struct HtmlSafeMarks {
     marked: crate::det::HashSet<(String, String, bool)>,
     /// The ones a view calls through their escaped copy (`App::html_safe_twins`).
     twins: crate::det::HashSet<(String, String, bool)>,
+    whole: crate::det::HashSet<(String, String, bool)>,
 }
 
 #[derive(Default)]
@@ -8221,6 +8230,7 @@ impl HtmlSafeMarks {
             classes,
             marked: app.html_safe_method_defs.iter().cloned().collect(),
             twins: app.html_safe_twins.iter().cloned().collect(),
+            whole: app.html_safe_whole_defs.iter().cloned().collect(),
         }
     }
 
@@ -8293,6 +8303,11 @@ impl HtmlSafeMarks {
         found
     }
 
+    /// Whether any class or module has `name`, by a `def` or by what a class-body call defines (`attr_accessor`).
+    pub(crate) fn names_anywhere(&self, name: &str) -> bool {
+        self.classes.values().any(|k| k.shadows.contains(name) || k.defines.iter().any(|(m, _)| m == name))
+    }
+
     /// Whether `class` inherits from, or mixes in, `above`.
     fn is_under(&self, class: &str, above: &str, singleton: bool) -> bool {
         let mut order = Vec::new();
@@ -8352,6 +8367,10 @@ impl HtmlSafeMarks {
                 // The class's own entry too: a copy stands on it where a module's method answers.
                 [Some(name), definer].into_iter().flatten().all(|c| !set.contains(&(c, method.to_string(), singleton)))
             })
+    }
+
+    pub(super) fn resolves_whole(&self, class: &str, method: &str, singleton: bool) -> bool {
+        self.resolves_in(&self.whole, class, method, singleton)
     }
 
     fn resolves_in(&self, set: &crate::det::HashSet<(String, String, bool)>, class: &str, method: &str, singleton: bool) -> bool {

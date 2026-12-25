@@ -17436,6 +17436,14 @@ mod string_to_d;
 mod helper_text_methods;
 #[path = "emit_and_run/pluralize_words.rs"]
 mod pluralize_words;
+#[path = "emit_and_run/javascript_include_tag_extname.rs"]
+mod javascript_include_tag_extname;
+#[path = "support/time_tag_text_app.rs"]
+mod time_tag_text_app;
+#[path = "support/truncate_html_safe_app.rs"]
+mod truncate_html_safe_app;
+#[path = "emit_and_run/truncate_html_safe.rs"]
+mod truncate_html_safe;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 
@@ -22126,6 +22134,18 @@ mod dynamic_where_forms;
 mod enum_cross_class_mapping;
 #[path = "emit_and_run/jbuilder_record_values.rs"]
 mod jbuilder_record_values;
+#[path = "support/jbuilder_cases.rs"]
+mod jbuilder_cases;
+#[path = "emit_and_run/jbuilder_extract_temporal.rs"]
+mod jbuilder_extract_temporal;
+#[path = "emit_and_run/jbuilder_block_next.rs"]
+mod jbuilder_block_next;
+#[path = "emit_and_run/jbuilder_late_values.rs"]
+mod jbuilder_late_values;
+#[path = "emit_and_run/jbuilder_partial_empty_value.rs"]
+mod jbuilder_partial_empty_value;
+#[path = "emit_and_run/jbuilder_partial_run_time_key.rs"]
+mod jbuilder_partial_run_time_key;
 #[path = "support/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial;
 #[path = "emit_and_run/jbuilder_dynamic_partial.rs"]

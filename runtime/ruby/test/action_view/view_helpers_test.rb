@@ -140,6 +140,11 @@ class ViewHelpersTest < Minitest::Test
   # The previous nil-handling came with html_escape's nil-handling;
   # both are now caller responsibility.
 
+  def test_truncate_safe_escapes_only_a_cut_text
+    assert_equal "<b>a</b>", ViewHelpers.truncate_safe("<b>a</b>", length: 8)
+    assert_equal "&lt;b...", ViewHelpers.truncate_safe("<b>a</b>", length: 5)
+  end
+
   def test_truncate_custom_omission
     assert_equal "abc[…]", ViewHelpers.truncate("abcdefghij", length: 6, omission: "[…]")
   end
@@ -674,6 +679,13 @@ class ViewHelpersTest < Minitest::Test
     assert_equal ViewHelpers.digested_asset_path("theme.css") + "?v=2", ViewHelpers.stylesheet_href("theme?v=2")
     assert_equal ViewHelpers.digested_asset_path("theme.css") + "?v=2", ViewHelpers.stylesheet_href("theme.css?v=2")
     assert_equal ViewHelpers.digested_asset_path("theme.css") + "#x", ViewHelpers.stylesheet_href("theme#x")
+  end
+
+  def test_asset_href_adds_js_unless_it_is_the_extension
+    assert_equal ViewHelpers.digested_asset_path("app.min.js"), ViewHelpers.asset_href("app.min", ".js")
+    assert_equal ViewHelpers.digested_asset_path("dir.v2/app.js"), ViewHelpers.asset_href("dir.v2/app", ".js")
+    assert_equal ViewHelpers.digested_asset_path("app.js"), ViewHelpers.asset_href("app.js", ".js")
+    assert_equal "/static/app.min.js", ViewHelpers.asset_href("/static/app.min", ".js")
   end
 
   def test_escape_or_empty_returns_escaped_value

@@ -213,8 +213,9 @@ fn compare_rust_cache_does_not_add_extra_directories() {
                     .starts_with("Swatinem/rust-cache@")
             })
             .unwrap_or_else(|| panic!("{job} rust-cache"));
+        let with = rust_cache.get("with").and_then(|with| with.as_mapping());
         assert!(
-            rust_cache.get("with").is_none(),
+            with.is_none_or(|with| with.keys().all(|key| key.as_str() == Some("save-if"))),
             "{job} rust-cache must stay the default workspace cache; extra directories change the key for every compare target"
         );
     }
