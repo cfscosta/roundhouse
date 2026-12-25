@@ -446,6 +446,18 @@ fn python_map_over_an_assignment_is_refused() {
     assert!(errors.iter().filter(|e| e.contains("map-block not supported (python)")).count() >= 2, "{errors:?}");
 }
 
+/// A lambda that assigns a local of the method around it is refused: Python's `:=` there binds a new one.
+#[test]
+fn python_lambda_assigning_an_outer_local_is_refused() {
+    let app = emit_and_run::real_blog().edit(
+        "app/models/article.rb",
+        "class Article < ApplicationRecord\n",
+        "class Article < ApplicationRecord\n  def outer\n    x = 9\n    f = -> { [x, (x = 1)].join(\",\") }\n    f.call\n  end\n\n",
+    );
+    let (_emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.iter().any(|e| e.contains("a lambda assigns a local")), "{errors:?}");
+}
+
 /// #1910: a block whose only parameter is a rest (`|*args|`) is refused,
 /// as before, not emitted as a loop or comprehension over `_`
 /// (`each_no_param::REST_VIEW`).
