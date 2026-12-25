@@ -162,7 +162,7 @@ fn indexed_partials(app: &App, named: &[(String, Symbol)]) -> Vec<String> {
 
 /// The partials some `fields_for` hands its builder, and those they hand it on to, where the lowering answers all they ask.
 fn named_partials(app: &App) -> Vec<(String, Symbol)> {
-    fn nested(e: &Expr, own_dir: &str, chosen: bool, accepted: &dyn Fn(&str) -> bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<String>) {
+    fn nested(e: &Expr, own_dir: &str, chosen: bool, accepted: &dyn Fn(&str) -> bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<(String, Symbol)>) {
         let mut chosen = chosen;
         if let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node
             && matches!(method.as_str(), "form_with" | "form_for")
@@ -175,7 +175,7 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
             {
                 let mut on = Vec::new();
                 handed(body, param, own_dir, &mut on);
-                refused.extend(on.into_iter().map(|(name, _)| name));
+                refused.extend(on);
             }
         }
         if let ExprNode::Send { recv: Some(_), method, args, block: Some(block), .. } = &*e.node
@@ -189,13 +189,18 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
                     ExprNode::Lit { value: Literal::Sym { value } } => !accepted(value.as_str()),
                     _ => true,
                 },
-                [_, given, ..] => matches!(&*given.node, ExprNode::Lit { value: Literal::Nil }),
+                // Rails' nested attributes answer for a nil one themselves; any other may be nil when it runs.
+                [name, given, ..] => {
+                    let nested = matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { value } } if accepted(value.as_str()));
+                    let built = matches!(&*given.node, ExprNode::Send { recv: Some(_), method, .. } if matches!(method.as_str(), "new" | "build"));
+                    matches!(&*given.node, ExprNode::Lit { value: Literal::Nil }) || !(nested || built)
+                }
                 _ => true,
             };
             if chosen || recordless {
                 let mut on = Vec::new();
                 handed(body, param, own_dir, &mut on);
-                refused.extend(on.into_iter().map(|(name, _)| name));
+                refused.extend(on);
             } else {
                 handed(body, param, own_dir, out);
             }
@@ -262,11 +267,26 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
         }
         at += 1;
     }
+    // What a refused partial hands its builder on to holds the same object.
+    let mut at = 0;
+    while at < refused.len() {
+        let (name, local) = refused[at].clone();
+        for view in app.views.iter().filter(|v| v.name.as_str() == name) {
+            let mut on = Vec::new();
+            handed(&view.body, &local, &dir_of(&name), &mut on);
+            for next in on {
+                if !refused.contains(&next) {
+                    refused.push(next);
+                }
+            }
+        }
+        at += 1;
+    }
     found.sort();
     found.dedup();
     // Not one handed under two names: it is bound under one.
     let several: Vec<String> = found.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| w[0].0.clone()).collect();
-    found.retain(|(name, _)| !several.contains(name) && !refused.contains(name) && app.views.iter().any(|v| v.name.as_str() == *name));
+    found.retain(|(name, _)| !several.contains(name) && !refused.iter().any(|(refused, _)| refused == name) && app.views.iter().any(|v| v.name.as_str() == *name));
     loop {
         let kept: Vec<(String, Symbol)> = found
             .iter()

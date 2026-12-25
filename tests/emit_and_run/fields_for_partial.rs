@@ -30,6 +30,7 @@ fn keeps_the_object(asked: &str) {
 fn a_builder_without_a_record_or_asked_by_a_default_is_still_handed_as_the_object() {
     for (form, partial, want) in [
         ("<%= form_with(model: article) do |form| %><%= form.fields_for :filters do |cf| %><%= render \"articles/one\", cf: cf %><% end %><% end %>\n", "<%= cf.text_field :term %>\n", "name=\"article[filters][term]\""),
+        ("<% none = article.comments.first %><%= form_with(model: article) do |form| %><%= form.fields_for :filters, none do |cf| %><%= render \"articles/one\", cf: cf %><% end %><% end %>\n", "<%= cf.text_field :term %>\n", "name=\"article[filters][term]\""),
         ("<%= form_with(model: article) do |form| %><%= form.fields_for :comments, article do |cf| %><%= render \"articles/one\", cf: cf %><% end %><% end %>\n", "<%# locals: (cf:, name: cf.object_name) -%>\n<%= cf.text_field :title %><i><%= name %></i>\n", "<i>article[comments"),
     ] {
         let run = super::emit_and_run::real_blog()
@@ -39,4 +40,24 @@ fn a_builder_without_a_record_or_asked_by_a_default_is_still_handed_as_the_objec
             .run_ruby(&format!("io = +\"\"\nViews::Articles.form_into(io, Article.new(title: \"T\", body: \"B\"), nil, nil)\nraise io unless io.include?({want:?})\n"));
         run.assert_passes();
     }
+}
+
+/// A form with a builder of its own reaches `_one` through `_outer`: both keep that builder's object, for a stock form too.
+#[test]
+fn a_partial_a_chosen_builder_reaches_through_another_keeps_the_object() {
+    let run = super::emit_and_run::real_blog()
+        .write("app/helpers/loud_form_builder.rb", "class LoudFormBuilder < ActionView::Helpers::FormBuilder\n  def text_field(name, options = {})\n    super(name, options.merge(class: \"loud\"))\n  end\nend\n")
+        .write(
+            "app/views/articles/_form.html.erb",
+            "<%= form_with(model: article, builder: LoudFormBuilder) do |form| %><%= render \"articles/outer\", g: form %><% end %><%= form_with(model: article) do |form| %><%= form.fields_for :meta, Article.new(title: \"M\") do |cf| %><%= render \"articles/one\", cf: cf %><% end %><% end %>\n",
+        )
+        .write("app/views/articles/_outer.html.erb", "<%= render \"articles/one\", cf: g %>\n")
+        .write("app/views/articles/_one.html.erb", "<%= cf.text_field :title %>\n")
+        .run_ruby(
+            r##"io = +""
+Views::Articles.form_into(io, Article.new(title: "T", body: "B"), nil, nil)
+['name="article[title]"', 'class="loud"', 'name="article[meta][title]"'].each { |want| raise "no #{want} in\n#{io}" unless io.include?(want) }
+"##,
+        );
+    run.assert_passes();
 }
