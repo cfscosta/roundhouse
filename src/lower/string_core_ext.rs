@@ -253,7 +253,7 @@ const STRING_CORE_EXT: &[StringCoreExt] = &[
         on_regexp: None,
     },
     // Zero-arg `String#parameterize` → `Inflector.parameterize(recv)`.
-    // Separator kwargs and untyped receivers stay verbatim.
+    // Untyped receivers stay verbatim.
     StringCoreExt {
         name: "parameterize",
         receiver: ReceiverShape::String,
