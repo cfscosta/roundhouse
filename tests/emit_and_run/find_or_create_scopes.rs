@@ -78,3 +78,23 @@ fn a_key_that_holds_another_column_is_reported() {
         assert!(errors.iter().any(|e| e.contains("find-or-create")), "{call}: {errors:#?}");
     }
 }
+
+/// A list held across the call takes the record it made, and not one it found.
+#[test]
+fn a_held_list_takes_what_it_creates() {
+    let run = app().run_ruby(
+        r#"
+owner = Owner.create!(name: "o")
+Thing.create!(owner: owner, name: "a")
+held = owner.things
+raise held.map(&:name).inspect unless held.map(&:name) == ["a"]
+held.find_or_create_by!(name: "b")
+held.find_or_create_by(name: "c")
+Thing.create!(owner: owner, name: "d")
+held.find_or_create_by!(name: "d")
+held.find_or_create_by!(name: "a")
+raise held.map(&:name).inspect unless held.map(&:name) == ["a", "b", "c"]
+"#,
+    );
+    run.assert_passes();
+}
