@@ -42,6 +42,8 @@ class UniqueValues
   end
   def difference(value) = value.presence_in(Set.new(["a"]).to_a - ["b"])
   def intersection(value) = value.presence_in(Set.new(["a"]).to_a & ["a"])
+  def as_text(value) = value.presence_in(Set.new([1]).to_a.flat_map { |n| n.to_s })
+  def as_symbols(value) = value.presence_in([1].collect_concat { |n| :one })
   def flattened(value) = value.presence_in(Set.new(["a"]).to_a.flatten(1))
 end
 "#;
@@ -146,6 +148,8 @@ raise unless values.member("a") == "a"
 raise unless values.member("b").nil?
 raise unless values.difference("a") == "a" && values.difference("b").nil?
 raise unless values.intersection("a") == "a" && values.intersection("b").nil?
+raise unless values.as_text("1") == "1" && values.as_text("2").nil?
+raise unless values.as_symbols(:one) == :one && values.as_symbols(:two).nil?
 raise unless values.flattened("a") == "a" && values.flattened("b").nil?
 raise unless values.after_mutation == [1, 2, "other"]
 raise unless values.changed_numbers == [2, 1, "other"]
@@ -364,6 +368,8 @@ fn an_aliased_set_conversion_cannot_ground_presence_in() {
         "names.to_a.reverse",
         "names.to_a.to_a",
         "names.to_a.reverse.dup",
+        r#"[*Set.new(["a"]).to_a]"#,
+        r#"["b", *names.to_a.reverse].dup"#,
         r#"Set.new(["a"]).to_a || []"#,
         "nil || names.to_a",
         "true && names.to_a",
@@ -395,6 +401,7 @@ fn a_callee_can_alias_an_array_passed_directly_from_a_set() {
         ("value ? names.to_a : names.to_a.dup", "items"),
         (r#"Set.new(["a"]).to_a || []"#, "items"),
         ("(names.to_a || []).dup", "items"),
+        ("[*names.to_a]", "items"),
         (r#"(value ? names.to_a : ["a"]).dup"#, "items"),
         ("items: names.to_a", "items:"),
         ("**{items: [:a].to_set.to_a}", "items:"),
@@ -412,6 +419,28 @@ class Values
 end
 "#
         ));
+    }
+}
+
+#[test]
+fn flat_map_uses_the_block_result_even_when_it_is_not_an_array() {
+    for method in ["flat_map", "collect_concat"] {
+        for result in ["7", "value ? 7 : [s]", "value"] {
+            assert_presence_in_unsupported(&format!(r#"
+class Values
+  def member(value) = value.presence_in(Set.new(["a"]).to_a.{method} {{ |s| {result} }})
+end
+"#));
+        }
+        let app = analyzed(&format!(r#"
+class Values
+  def numbers = Set.new(["a"]).to_a.{method} {{ |s| 7 }}
+  def names(flag) = Set.new(["a"]).to_a.{method} {{ |s| flag ? [s] : s }}
+end
+"#));
+        for (name, item) in [("numbers", Ty::Int), ("names", Ty::Str)] {
+            assert_eq!(body_type(&app, name), Ty::Array { elem: item.into() }, "{method}: {name}");
+        }
     }
 }
 
@@ -456,6 +485,28 @@ end
             if variants.len() == 2 && variants.contains(&open) && variants.contains(&other)),
             "{name}: {ty:?}");
     }
+}
+
+#[test]
+fn an_optional_receiver_can_supply_a_stored_array() {
+    let app = analyzed(r#"
+class Values
+  def changed(cond)
+    items = (Set.new([1]).to_a if cond).compact
+    other = items
+    other << "a"
+    items.last
+  end
+  def ordinary(cond)
+    items = ([1] if cond).compact
+    items
+  end
+end
+"#);
+    let last = body_type(&app, "changed");
+    assert!(matches!(&last, Ty::Untyped) || matches!(&last, Ty::Union { variants }
+        if variants.contains(&Ty::Untyped) && !variants.contains(&Ty::Int)), "{last:?}");
+    assert_eq!(body_type(&app, "ordinary"), Ty::Array { elem: Ty::Int.into() });
 }
 
 #[test]
@@ -541,6 +592,11 @@ fn immediate_set_array_reads_and_ordinary_array_storage_stay_typed() {
     let source = r#"
 class Values
   def first_name = Set.new(["a"]).to_a.first
+  def splatted_name = [*Set.new(["a"]).to_a].first
+  def ordinary_splat
+    items = [*["a"]]
+    items
+  end
   def ordinary
     items = ["a"]
     items
@@ -553,12 +609,14 @@ class Values
 end
 "#;
     let first = inferred(source, "first_name");
+    assert_eq!(inferred(source, "splatted_name"), first);
     assert!(
         matches!(&first, Ty::Union { variants } if variants.contains(&Ty::Str)),
         "{first:?}"
     );
     for (name, item) in [
         ("ordinary", Ty::Str),
+        ("ordinary_splat", Ty::Str),
         ("ordinary_chain", Ty::Str),
         ("memo", Ty::Untyped),
     ] {

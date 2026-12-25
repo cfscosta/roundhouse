@@ -4577,10 +4577,10 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         }
         "filter_map" => Ty::Array { elem: std::sync::Arc::new(non_nil_elem(&transformed_elem())) },
         "index_with" => Ty::Hash { key: std::sync::Arc::new(elem.clone()), value: std::sync::Arc::new(transformed_elem()) },
-        // `flat_map` expects the block to return an Array, flattens by one.
-        "flat_map" | "collect_concat" => match block_ret {
-            Some(Ty::Array { elem: inner }) => Ty::Array { elem: inner.clone() },
-            _ => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
+        // Ruby splices arrays one level and appends scalar results as-is.
+        // The input element says nothing about an unknown block result.
+        "flat_map" | "collect_concat" => Ty::Array {
+            elem: block_ret.map_or(Ty::Untyped, |ret| flatten_levels(ret, 1)).into(),
         },
         // `partition { … }` → `[matching, rest]`: two same-element
         // Arrays, so an Array of Array-of-elem. Rails' own

@@ -116,7 +116,23 @@ fn set_array_source(
         .find_map(|leaf| set_array_leaf(classes, leaf))
 }
 
+fn has_array(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array { .. } => true,
+        Ty::Union { variants } => variants.iter().any(has_array),
+        _ => false,
+    }
+}
+
 fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option<Ty> {
+    // A splat copies elements into the outer array. Widen that array
+    // only when it escapes, so [*set.to_a].first stays precise.
+    if let ExprNode::Array { elements, .. } = &*value.node {
+        return elements.iter().find_map(|element| match &*element.node {
+            ExprNode::Splat { value } => set_array_source(classes, value, false),
+            _ => None,
+        });
+    }
     if let ExprNode::CaseMatch { arms, else_body, .. } = &*value.node {
         return arms.iter().map(|arm| &arm.body).chain(else_body)
             .find_map(|branch| set_array_source(classes, branch, false));
@@ -132,8 +148,8 @@ fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option
         }
         return set_array_source(classes, right, false);
     }
-    // An array operation can copy the elements or return the receiver.
-    // In either case the same inferred element type can reach storage.
+    // Follow array results through array operations. Dispatch can drop
+    // a nil receiver arm or add one to the result (e.g. a slice).
     if let ExprNode::Send {
         recv: Some(recv),
         method,
@@ -143,7 +159,9 @@ fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option
     } = &*value.node
     {
         match recv.ty.as_ref()? {
-            Ty::Array { .. } if recv.ty == value.ty => return set_array_source(classes, recv, false),
+            ty if has_array(ty) && value.ty.as_ref().is_some_and(has_array) => {
+                return set_array_source(classes, recv, false);
+            }
             Ty::Class { id, .. }
                 if id.0.as_str() == "Set"
                     && method.as_str() == "to_a"
