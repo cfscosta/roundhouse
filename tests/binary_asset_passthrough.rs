@@ -18,6 +18,10 @@ use std::path::PathBuf;
 
 use roundhouse::ingest::ingest_app_from_tree;
 
+#[cfg(unix)]
+#[path = "support/scratch.rs"]
+mod scratch;
+
 const SCHEMA: &str = "ActiveRecord::Schema.define(version: 1) do\n  \
     create_table :things do |t|\n    t.string :name\n  end\nend\n";
 
@@ -72,6 +76,55 @@ fn every_asset_root_is_walked() {
         ],
         "sorted, so a byte-compared emit is stable across runs"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_asset_aliases_exclude_private_config() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let app = scratch::dir("rh-binary-alias");
+    for dir in ["public", "config", "db", "app/models"] {
+        fs::create_dir_all(app.join(dir)).unwrap();
+    }
+    fs::write(app.join("db/schema.rb"), SCHEMA).unwrap();
+    fs::write(app.join("app/models/thing.rb"), "class Thing < ApplicationRecord\nend\n").unwrap();
+    fs::write(app.join("config/master.key"), NOT_UTF8).unwrap();
+    fs::write(app.join("cover.png"), NOT_UTF8).unwrap();
+    symlink("../config/master.key", app.join("public/private.bin")).unwrap();
+    symlink("../cover.png", app.join("public/cover.png")).unwrap();
+    symlink("../config", app.join("public/settings")).unwrap();
+    fs::create_dir_all(app.join("icons")).unwrap();
+    fs::write(app.join("icons/home.png"), NOT_UTF8).unwrap();
+    symlink("../icons", app.join("public/images")).unwrap();
+    let outside = scratch::dir("rh-outside-assets");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("external.bin"), NOT_UTF8).unwrap();
+    symlink(outside.join("external.bin"), app.join("public/external.bin")).unwrap();
+    let ingested = roundhouse::ingest::ingest_app(&app).expect("ingest fixture");
+    assert_eq!(paths(&ingested), ["public/cover.png", "public/images/home.png"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_config_and_git_roots_are_excluded_by_their_real_paths() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let app = scratch::dir("rh-linked-roots");
+    for dir in ["public", "shared", "metadata", "db", "app/models"] {
+        fs::create_dir_all(app.join(dir)).unwrap();
+    }
+    fs::write(app.join("db/schema.rb"), SCHEMA).unwrap();
+    fs::write(app.join("app/models/thing.rb"), "class Thing < ApplicationRecord\nend\n").unwrap();
+    for (name, target) in [("config", "shared"), (".git", "metadata")] {
+        symlink(target, app.join(name)).unwrap();
+        fs::write(app.join(name).join("fixture.bin"), NOT_UTF8).unwrap();
+        symlink(format!("../{name}/fixture.bin"), app.join(format!("public/{target}.bin"))).unwrap();
+        symlink(format!("../{target}"), app.join("public").join(target)).unwrap();
+    }
+    fs::write(app.join("public/cover.png"), NOT_UTF8).unwrap();
+    let ingested = roundhouse::ingest::ingest_app(&app).expect("ingest fixture");
+    assert_eq!(paths(&ingested), ["public/cover.png"]);
 }
 
 /// A UTF-8 file under the same roots is NOT collected — the emitters

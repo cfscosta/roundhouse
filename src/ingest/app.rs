@@ -4703,10 +4703,18 @@ const BINARY_ASSET_ROOTS: [&str; 3] = ["app/assets", "public", "test/fixtures/fi
 /// into here: this closes the one where the pipeline is structurally
 /// incapable, not the one where an emitter simply has no rule yet.
 fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
+    // Resolve the exclusions too. A deployment can link config to
+    // another directory inside the application.
+    let roots = vfs.canonical(dir).map(|app| {
+        let excluded = ["config", ".git"].into_iter().map(|name| {
+            vfs.canonical(&dir.join(name)).unwrap_or_else(|| app.join(name))
+        }).collect();
+        BinaryAssetRoots { app, excluded }
+    });
     for root in BINARY_ASSET_ROOTS {
         let start = dir.join(root);
         if vfs.is_dir(&start) {
-            walk_binary_assets(vfs, dir, &start, app);
+            walk_binary_assets(vfs, dir, roots.as_ref(), &start, &mut Vec::new(), app);
         }
     }
     // Deterministic order: the emit is byte-compared across runs, and
@@ -4832,11 +4840,40 @@ fn collect_source_gem_data<V: Vfs + ?Sized>(vfs: &V, dir: &Path, auto_source_gem
     app.binary_assets.extend(found);
 }
 
-fn walk_binary_assets<V: Vfs + ?Sized>(vfs: &V, root: &Path, dir: &Path, app: &mut App) {
-    let Ok(entries) = vfs.read_dir(dir) else { return };
-    for entry in entries {
+struct BinaryAssetRoots {
+    app: PathBuf,
+    excluded: Vec<PathBuf>,
+}
+
+impl BinaryAssetRoots {
+    fn allows(&self, target: &Path) -> bool {
+        target != self.app && target.starts_with(&self.app)
+            && !self.excluded.iter().any(|root| target.starts_with(root))
+    }
+}
+
+// A public alias must not carry a private configuration file or an
+// out-of-tree file into the emitted project. Check directories too, even
+// the asset root itself. Memory trees have no filesystem aliases.
+fn walk_binary_assets<V: Vfs + ?Sized>(
+    vfs: &V, root: &Path, roots: Option<&BinaryAssetRoots>, dir: &Path,
+    ancestors: &mut Vec<std::path::PathBuf>, app: &mut App,
+) {
+    if let Some(roots) = roots {
+        let Some(target) = vfs.canonical(dir) else { return };
+        if !roots.allows(&target) || ancestors.contains(&target) {
+            return;
+        }
+        ancestors.push(target);
+    } else if vfs.is_symlink(dir) {
+        return;
+    }
+    for entry in vfs.read_dir(dir).unwrap_or_default() {
         if vfs.is_dir(&entry) {
-            walk_binary_assets(vfs, root, &entry, app);
+            walk_binary_assets(vfs, root, roots, &entry, ancestors, app);
+            continue;
+        }
+        if vfs.is_symlink(&entry) && !roots.is_some_and(|roots| vfs.canonical(&entry).is_some_and(|path| roots.allows(&path))) {
             continue;
         }
         // Valid UTF-8 means an emitter can carry it; only what cannot be
@@ -4848,6 +4885,9 @@ fn walk_binary_assets<V: Vfs + ?Sized>(vfs: &V, root: &Path, dir: &Path, app: &m
         let rel = entry.strip_prefix(root).unwrap_or(&entry);
         app.binary_assets
             .push((rel.to_string_lossy().replace('\\', "/"), bytes));
+    }
+    if roots.is_some() {
+        ancestors.pop();
     }
 }
 
@@ -15240,6 +15280,10 @@ impl<V: Vfs + ?Sized> Vfs for PathGemVfs<'_, V> {
     /// Inspect link metadata without opening the target.
     fn is_symlink(&self, path: &Path) -> bool {
         self.inner.is_symlink(path)
+    }
+
+    fn canonical(&self, path: &Path) -> Option<PathBuf> {
+        if self.linked(path) { None } else { self.inner.canonical(path) }
     }
 }
 
