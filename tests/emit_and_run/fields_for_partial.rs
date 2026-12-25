@@ -12,17 +12,26 @@ fn a_nested_builder_handed_to_a_partial_renders_as_rails() {
 /// What only Rails' object answers keeps the object on Ruby, and the report elsewhere.
 #[test]
 fn a_partial_that_asks_the_builder_more_is_still_handed_the_object() {
-    for asked in ["fields.public_send(:text_field, :commenter)", "local_assigns[:fields].public_send(:text_field, :commenter)"] {
+    for asked in ["fields.public_send(:text_field, :commenter, class: \"asked\")", "local_assigns[:fields].public_send(:text_field, :commenter, class: \"asked\")"] {
         keeps_the_object(asked);
     }
 }
 
 fn keeps_the_object(asked: &str) {
     let app = || app().write("app/views/articles/_comment_more.html.erb", &format!("<%= {asked} %><%= note %>\n"));
-    let (tree, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+    let (_tree, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
     assert!(errors.iter().any(|e| e.contains("handed to a partial")), "{errors:#?}");
-    let view = std::fs::read_to_string(tree.join("app/views/articles/_form.rb")).expect("the form view");
-    assert!(!view.contains("__cf_name"), "{view}");
+    let run = app().run_ruby(
+        r##"a = Article.create!(title: "T", body: "A body long enough for validation.")
+Comment.create!(article_id: a.id, commenter: "ann", body: "C")
+io = +""
+Views::Articles.form_into(io, Article.find(a.id), nil, nil)
+tag = io.scan(/<input[^>]*>/).find { |t| t.include?('class="asked"') }
+raise "no asked field in\n#{io}" if tag.nil?
+raise tag unless tag.include?('name="article[comments_attributes][0][commenter]"') && tag.include?('value="ann"')
+"##,
+    );
+    run.assert_passes();
 }
 
 /// A `fields_for` no record stands behind, and a declared local whose default asks the builder: Rails' object answers both.
@@ -60,4 +69,33 @@ Views::Articles.form_into(io, Article.new(title: "T", body: "B"), nil, nil)
 "##,
         );
     run.assert_passes();
+}
+
+/// A form's own partial hands its builder on to one a `fields_for` renders too: with the names, or, where that partial asks
+/// for more than the names answer, both keep the object.
+#[test]
+fn a_partial_a_form_reaches_through_another_is_handed_what_a_nested_one_is() {
+    for (outer, reported) in [
+        ("<%= render \"articles/one\", cf: g %>\n", false),
+        ("<%= g.public_send(:object_name) %><%= render \"articles/one\", cf: g %>\n", true),
+    ] {
+        let app = || {
+            super::emit_and_run::real_blog()
+                .write(
+                    "app/views/articles/_form.html.erb",
+                    "<%= form_with(model: article) do |form| %><%= render \"articles/outer\", g: form %><%= form.fields_for :meta, Article.new(title: \"M\") do |cf| %><%= render \"articles/one\", cf: cf %><% end %><% end %>\n",
+                )
+                .write("app/views/articles/_outer.html.erb", outer)
+                .write("app/views/articles/_one.html.erb", "<%# locals: (cf:) -%>\n<%= cf.text_field :title %>\n")
+        };
+        let (_tree, errors) = app().emit(roundhouse::project::BuildTarget::Spinel);
+        assert_eq!(errors.iter().any(|e| e.contains("handed to a partial")), reported, "{errors:#?}");
+        let run = app().run_ruby(
+            r##"io = +""
+Views::Articles.form_into(io, Article.new(title: "T", body: "B"), nil, nil)
+['name="article[title]"', 'value="T"', 'name="article[meta][title]"', 'value="M"'].each { |want| raise "no #{want} in\n#{io}" unless io.include?(want) }
+"##,
+        );
+        run.assert_passes();
+    }
 }

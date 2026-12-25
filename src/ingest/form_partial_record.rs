@@ -127,6 +127,19 @@ fn own_builder(args: &[Expr]) -> bool {
     })))
 }
 
+/// The builder's name and the block of a form or a `fields_for`, as `scopes` reads them.
+fn builder_block(e: &Expr) -> Option<(&Symbol, &Expr)> {
+    let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node else { return None };
+    let known = match recv {
+        None => matches!(method.as_str(), "form_with" | "form_for"),
+        Some(_) => method.as_str() == "fields_for",
+    };
+    match &*block.node {
+        ExprNode::Lambda { params, extra_params, body, .. } if known && extra_params.is_empty() => Some((params.first()?, body)),
+        _ => None,
+    }
+}
+
 fn indexed_partials(app: &App, named: &[(String, Symbol)]) -> Vec<String> {
     fn asks(e: &Expr, name: &Symbol, on: &dyn Fn(&str) -> bool) -> bool {
         if let ExprNode::Send { recv: Some(recv), method, .. } = &*e.node
@@ -246,41 +259,79 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
         ok
     }
     let dir_of = |name: &str| name.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    /// The partials a form with the stock builder hands that builder itself.
+    fn top(e: &Expr, own_dir: &str, out: &mut Vec<(String, Symbol)>) {
+        if let Some((param, body)) = builder_block(e)
+            && matches!(&*e.node, ExprNode::Send { recv: None, args, .. } if !own_builder(args))
+        {
+            handed(body, param, own_dir, out);
+        }
+        e.node.for_each_child(&mut |c| top(c, own_dir, out));
+    }
+    /// Whether every render of `target` here hands it a builder in `known`, whose names can go along.
+    fn sourced(e: &Expr, known: &[Symbol], own_dir: &str, target: &(String, Symbol)) -> bool {
+        if let Some((path, locals)) = render_call(e)
+            && partial_name(path, own_dir) == target.0
+            && locals.iter().any(|(k, v)| {
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if *value == target.1) && !known.iter().any(|name| reads(v, name))
+            })
+        {
+            return false;
+        }
+        if let Some((param, body)) = builder_block(e)
+            && let ExprNode::Send { recv, args, .. } = &*e.node
+        {
+            let mut inner = known.to_vec();
+            inner.push(param.clone());
+            return recv.iter().chain(args).all(|c| sourced(c, known, own_dir, target)) && sourced(body, &inner, own_dir, target);
+        }
+        let shadowed: Vec<Symbol>;
+        let known = match &*e.node {
+            ExprNode::Lambda { params, .. } => {
+                shadowed = known.iter().filter(|name| !params.contains(name)).cloned().collect();
+                &shadowed
+            }
+            _ => known,
+        };
+        let mut ok = true;
+        e.node.for_each_child(&mut |c| ok = ok && sourced(c, known, own_dir, target));
+        ok
+    }
     let mut found = Vec::new();
     let mut refused = Vec::new();
+    let mut tops = Vec::new();
     let associations = crate::lower::view::nested_attribute_associations(app);
     let accepted = |name: &str| associations.keys().any(|(_, assoc)| assoc == name);
     for view in &app.views {
         nested(&view.body, &dir_of(view.name.as_str()), false, &accepted, &mut found, &mut refused);
+        top(&view.body, &dir_of(view.name.as_str()), &mut tops);
     }
-    let mut at = 0;
-    while at < found.len() {
-        let (name, local) = found[at].clone();
+    if found.is_empty() {
+        return found;
+    }
+    let hands_on = |(name, local): &(String, Symbol)| {
+        let mut on = Vec::new();
         for view in app.views.iter().filter(|v| v.name.as_str() == name) {
-            let mut on = Vec::new();
-            handed(&view.body, &local, &dir_of(&name), &mut on);
-            for next in on {
-                if !found.contains(&next) {
-                    found.push(next);
+            handed(&view.body, local, &dir_of(name), &mut on);
+        }
+        on
+    };
+    let close = |list: &mut Vec<(String, Symbol)>| {
+        let mut at = 0;
+        while at < list.len() {
+            for next in hands_on(&list[at]) {
+                if !list.contains(&next) {
+                    list.push(next);
                 }
             }
+            at += 1;
         }
-        at += 1;
-    }
-    // What a refused partial hands its builder on to holds the same object.
-    let mut at = 0;
-    while at < refused.len() {
-        let (name, local) = refused[at].clone();
-        for view in app.views.iter().filter(|v| v.name.as_str() == name) {
-            let mut on = Vec::new();
-            handed(&view.body, &local, &dir_of(&name), &mut on);
-            for next in on {
-                if !refused.contains(&next) {
-                    refused.push(next);
-                }
-            }
-        }
-        at += 1;
+    };
+    close(&mut found);
+    close(&mut tops);
+    // A form's own partial that hands its builder on to one of these has to hand the names on with it.
+    while let Some(at) = tops.iter().position(|t| !found.contains(t) && hands_on(t).iter().any(|on| found.contains(on))) {
+        found.push(tops.swap_remove(at));
     }
     found.sort();
     found.dedup();
@@ -292,7 +343,12 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
             .iter()
             .filter(|(name, local)| {
                 let dir = dir_of(name);
-                app.views.iter().filter(|v| v.name.as_str() == *name).all(|v| {
+                let target = (name.clone(), local.clone());
+                // Nor one some render cannot hand the names to: a partial not kept here holds the object alone.
+                app.views.iter().all(|v| {
+                    let known: Vec<Symbol> = found.iter().filter(|(n, _)| v.name.as_str() == n).map(|(_, l)| l.clone()).collect();
+                    sourced(&v.body, &known, &dir_of(v.name.as_str()), &target)
+                }) && app.views.iter().filter(|v| v.name.as_str() == *name).all(|v| {
                     // Nor one whose `locals:` declare a default that asks the builder: the builder is no parameter by then.
                     let defaults = v.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref());
                     defaults.into_iter().all(|d| !mentions(d, local))
