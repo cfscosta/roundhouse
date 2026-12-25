@@ -16,6 +16,9 @@ fn unmapped_find_or_create_bang_shapes_stay_errors() {
         ("the owner under its name", "scores.find_or_create_by!(room: act)"),
         ("a block that writes the owner's key", "scores.find_or_create_by!(act: act) { |score| score.room_id = 1 }"),
         ("a block that writes the owner", "scores.where(points: 1).find_or_create_by!(act: act) { |score| score.room = Room.first }"),
+        ("the owner's own key under a scope", "scores.where(points: 1).order(:id).find_or_create_by!(room_id: 1, act: act)"),
+        ("a block that writes the owner, through a typed owner", "Room.find(id).scores.where(points: 1).order(:id).find_or_create_by!(act: act) { |score| score.room_id = 1 }"),
+        ("a through association under a scope", "acts.where(name: \"y\").order(:id).find_or_create_by!(name: \"x\")"),
         ("a through association", "acts.find_or_create_by!(name: \"x\")"),
     ] {
         let (_, errors) =
