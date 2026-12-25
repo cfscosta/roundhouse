@@ -2445,7 +2445,7 @@ if defined?(ActiveSupport)
       iana = ZONE_NAMES[zone] || zone
       if iana == "UTC" || iana == "Etc/UTC" || iana == "Etc/UCT" || iana == "GMT" || iana == "Etc/GMT" ||
          ActiveSupport::JSON.utc_zone_name?(zone)
-        return TimeZoneData.new(zone, [], [], 0, [], [])
+        return TimeZoneData.new(zone, [], [], 0, [], [], [], "UTC", [])
       end
       find_zone!(zone)
     end
@@ -2460,6 +2460,11 @@ if defined?(ActiveSupport)
       resolve_stored_zone(z)
     end
     private_class_method :stored_zone_for_time
+
+    # The zone `in_time_zone("Tokyo")` moved it to, which this tree keeps beside the Time.
+    def self.zone_of(t)
+      stored_zone_for_time(t) || current_zone
+    end
 
     def self.time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
       zone = stored_zone_for_time(t)

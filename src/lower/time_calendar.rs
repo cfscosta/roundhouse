@@ -73,21 +73,35 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     else {
         return;
     };
+    // Not left to `Time.zone`: Spinel has none.
+    if is_time_zone_send(r) && method.as_str() == "local" && (1..=6).contains(&args.len()) && args.iter().all(|a| a.ty == Some(Ty::Int)) {
+        let rest = [1, 1, 0, 0, 0, 0].into_iter().skip(args.len() - 1);
+        let rest = rest.map(|value| {
+            let mut lit = Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Int { value } });
+            lit.ty = Some(Ty::Int);
+            lit
+        });
+        let parts = args.iter().cloned().chain(rest).collect();
+        *expr.node = active_support_call("local_time", parts);
+        expr.ty = Some(Ty::Time);
+        return;
+    }
     if is_time_zone_send(r) && args.is_empty() {
-        let today = || time_expr(active_support_call("beginning_of_day", vec![now()]));
+        let today = || date_expr(active_support_call("date_current", vec![now()]));
         let is_tzinfo = method.as_str() == "tzinfo";
+        let is_date = matches!(method.as_str(), "today" | "yesterday" | "tomorrow");
         let grounded = match method.as_str() {
             "now" => active_support_call("now", vec![]),
-            "today" => active_support_call("beginning_of_day", vec![now()]),
-            "yesterday" => active_support_call("yesterday", vec![today()]),
-            "tomorrow" => active_support_call("tomorrow", vec![today()]),
+            "today" => *today().node,
+            "yesterday" => active_support_call("date_yesterday", vec![today()]),
+            "tomorrow" => active_support_call("date_tomorrow", vec![today()]),
             "tzinfo" => active_support_call("current_tzinfo", vec![]),
             _ => return,
         };
         *expr.node = grounded;
         // `Time.zone.tzinfo` keeps the TimeZoneInfo type analysis gave it.
         if !is_tzinfo {
-            expr.ty = Some(Ty::Time);
+            expr.ty = Some(if is_date { Ty::Date } else { Ty::Time });
         }
         return;
     }
@@ -141,6 +155,26 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     }
     if !is_time_value(r) {
         return;
+    }
+    // Not a plain Time's: that one carries its own zone, which may not be the current one.
+    let is_time = match &r.ty {
+        Some(Ty::Class { id, .. }) => id.0.as_str() == "Time",
+        ty => *ty == Some(Ty::Time),
+    };
+    if is_time && !is_root_time_const(r) && !super::time_current::is_plain_time_receiver(r) {
+        let named = match (method.as_str(), args.as_slice()) {
+            ("zone", []) => Some(("zone_abbreviation", Ty::Str)),
+            ("dst?" | "isdst", []) => Some(("dst?", Ty::Bool)),
+            ("strftime", [format]) if matches!(&*format.node, ExprNode::Lit { value: Literal::Str { value } } if value.contains("%Z") && !value.contains("%%")) => {
+                Some(("strftime_named", Ty::Str))
+            }
+            _ => None,
+        };
+        if let Some((target, ty)) = named {
+            *expr.node = active_support_call(target, std::iter::once(r.clone()).chain(args.iter().cloned()).collect());
+            expr.ty = Some(ty);
+            return;
+        }
     }
     if method.as_str() == "change"
         && matches!(r.ty, Some(Ty::Time))
