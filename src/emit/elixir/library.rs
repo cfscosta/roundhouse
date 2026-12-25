@@ -144,6 +144,7 @@ fn emit_class_body(class: &LibraryClass, v2_name: &str) -> Result<String, String
         }
     }
 
+    let mut functions = crate::det::HashMap::default();
     for m in &class.methods {
         // Accessors are represented by struct fields; no function.
         // EXCEPTION: a temporal reader (`Ty::Time` return) has no slot —
@@ -172,7 +173,18 @@ fn emit_class_body(class: &LibraryClass, v2_name: &str) -> Result<String, String
         }
         let thread_record =
             !is_module_singleton && matches!(m.receiver, MethodReceiver::Instance);
-        emit_fn(&mut out, m, thread_record);
+        // The emitted arity includes the record and any implicit block.
+        // Defaults introduce additional callable arities.
+        let arity = emit_fn(&mut out, m, thread_record);
+        let defaults = m.params.iter().filter(|p| p.default.is_some()).count();
+        for n in arity - defaults..=arity {
+            let key = (elixir_fn_name(m.name.as_str()), n);
+            if let Some(stub) = crate::emit::shared::receiver_collision(
+                &mut functions, key, class, m, "elixir",
+            ) {
+                return Ok(format!("  {stub}\n"));
+            }
+        }
     }
 
     Ok(out)
@@ -374,7 +386,7 @@ fn collect_struct_fields(methods: &[MethodDef]) -> Vec<String> {
 /// agree on arity; a method whose body doesn't reference `record` (a
 /// pure one, e.g. `resolve_status`) names it `_record` to stay
 /// warning-clean.
-fn emit_fn(out: &mut String, m: &MethodDef, instance_method: bool) {
+fn emit_fn(out: &mut String, m: &MethodDef, instance_method: bool) -> usize {
     // Make the method's params visible to emit so a recv-less bareword
     // matching a param resolves to a local read, not a call (a view
     // partial's `article` param vs the `article` view fn).
@@ -409,6 +421,7 @@ fn emit_fn(out: &mut String, m: &MethodDef, instance_method: bool) {
     out.push_str(&expr::indent(&body, 2));
     out.push('\n');
     out.push_str("  end\n");
+    params.len()
 }
 
 /// Whether a rendered body references `tok` as an identifier token

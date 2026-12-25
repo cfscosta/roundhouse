@@ -168,6 +168,20 @@ fn emit_class_method(m: &MethodDef) -> String {
 
 /// Emit a lowered `LibraryClass` as a Python class declaration.
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
+    // Both @classmethod and ordinary def bind a single class attribute.
+    let mut attributes = crate::det::HashMap::default();
+    for m in &class.methods {
+        let key = if is_accessor(m) {
+            super::shared::py_method_name(m.name.as_str().trim_end_matches('='))
+        } else {
+            super::shared::py_def_name(m.name.as_str())
+        };
+        if let Some(stub) = crate::emit::shared::receiver_collision(
+            &mut attributes, key, class, m, "python",
+        ) {
+            return Ok(format!("{stub}\n"));
+        }
+    }
     let name = last_segment(class.name.0.as_str());
     let mut out = String::new();
 

@@ -29,3 +29,24 @@ pub mod string_bytes;
 pub mod sub;
 
 pub mod utf8_chr;
+
+/// Some targets put both Ruby receivers in one namespace. Check the
+/// target's actual dispatch key and leave a visible stub even when the
+/// caller is outside the diagnostic collection scope.
+pub(super) fn receiver_collision<K: Eq + std::hash::Hash>(
+    seen: &mut crate::det::HashMap<K, crate::dialect::MethodReceiver>,
+    key: K,
+    class: &crate::dialect::LibraryClass,
+    method: &crate::dialect::MethodDef,
+    target: &str,
+) -> Option<String> {
+    let previous = seen.insert(key, method.receiver)?;
+    (previous != method.receiver).then(|| {
+        super::diagnostics::report_unsupported(
+            method.body.span,
+            target,
+            "instance and class method collision",
+            format!("{}.{}", class.name.0, method.name),
+        )
+    })
+}

@@ -68,6 +68,35 @@ fn runtime_signatures_match_instance_and_singleton_bodies_independently() {
 }
 
 #[test]
+fn runtime_receiver_collisions_are_reported_by_emitted_dispatch_key() {
+    use roundhouse::{emit, lower, runtime_src::parse_library_with_rbs};
+
+    // Python binds one attribute. Elixir adds a record to the instance
+    // method, so only a class method callable with two arguments collides.
+    for (params, signature, overlaps) in [
+        ("id", "Integer id", false),
+        ("id, attrs", "Integer id, String attrs", true),
+        ("id, attrs, tag = 0", "Integer id, String attrs, ?Integer tag", true),
+    ] {
+        let ruby = format!("class Entry\n def update(attrs) = true\n def self.update({params}) = id\nend\n");
+        let rbs = format!("class Entry\n def update: (String attrs) -> bool\n def self.update: ({signature}) -> Integer\nend\n");
+        let classes = parse_library_with_rbs(ruby.as_bytes(), &rbs, "entry.rb").unwrap();
+        let (py, diagnostics) = emit::diagnostics::scope(|| {
+            emit::python::emit_library_class(&classes[0]).unwrap()
+        });
+        assert!(diagnostics.iter().any(|d| d.message.contains("Entry.update")), "{py}");
+        assert!(!py.contains("def update("));
+
+        let classes = lower::functionalize::functionalize(classes);
+        let (ex, diagnostics) = emit::diagnostics::scope(|| {
+            emit::elixir::emit_library_class(&classes[0]).unwrap()
+        });
+        assert_eq!(diagnostics.iter().any(|d| d.message.contains("Entry.update")), overlaps, "{ex}");
+        assert_eq!(ex.matches("def update(").count(), if overlaps { 0 } else { 2 }, "{ex}");
+    }
+}
+
+#[test]
 fn runtime_body_calls_use_the_enclosing_receiver() {
     use roundhouse::dialect::MethodReceiver;
     use roundhouse::runtime_src::parse_library_with_rbs;
