@@ -171,9 +171,54 @@ module Rails
       end
       if value.is_a?(String)
         write_str(key.to_s, value, ttl)
-        return true
+      else
+        # No entry for it, and not the last one either.
+        forget(key.to_s)
       end
-      value
+      true
+    end
+
+    def delete(key, opts = {})
+      live = exist?(key)
+      forget(key.to_s)
+      live
+    end
+
+    def delete_multi(names, opts = {})
+      count = 0
+      names.each { |name| count += 1 if delete(name) }
+      count
+    end
+
+    def delete_matched(matcher, opts = {})
+      SHARD_ENTRIES.each do |entries|
+        entries.keys.each { |k| forget(k) if k.match?(matcher) }
+      end
+      nil
+    end
+
+    def decrement(key, amount = 1, expires_in: 0)
+      increment(key, -amount, expires_in: expires_in)
+    end
+
+    def read_multi(*names)
+      out = {}
+      names.each do |name|
+        hit = read(name)
+        out[name] = hit unless hit.nil?
+      end
+      out
+    end
+
+    def write_multi(hash, opts = {})
+      hash.each { |name, value| write(name, value, opts) }
+      true
+    end
+
+    def fetch_multi(*names)
+      out = {}
+      names.each { |name| out[name] = yield(name) }
+      out
     end
 
     # The sharded twin of the shared `increment_str`: read-modify-write
