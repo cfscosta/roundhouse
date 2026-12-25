@@ -615,6 +615,10 @@ mod zoned_datetime_input;
 mod bigint_string_app;
 #[path = "spinel_toolchain/bigint_string.rs"]
 mod bigint_string;
+#[path = "support/inline_batch_walks_app.rs"]
+mod inline_batch_walks_app;
+#[path = "spinel_toolchain/inline_batch_walks.rs"]
+mod inline_batch_walks;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "spinel_toolchain/string_in_time_zone.rs"]
