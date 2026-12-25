@@ -335,70 +335,159 @@ pub(crate) fn is_abstract_class(model: &Model) -> bool {
 /// virtual-attribute story when an app that uses them is brought up there).
 /// Skips any name a column/def/association already defined, and skips
 /// abstract base classes.
-/// The symbols in `X = %i[a b c]` declared in this model's own body.
-/// Empty for anything that is not a literal array of symbols — a
-/// computed list is not something to guess at.
-fn const_symbol_array(model: &Model, path: &[Symbol]) -> Vec<Symbol> {
+/// The symbols in `X = %i[a b c]` in effect at `before_idx` in this model's
+/// own body (evaluating assignments in body order up to `before_idx`). Empty
+/// when unassigned before `before_idx`, reassigned to a non-literal expression,
+/// or mutated before `before_idx`.
+fn const_symbol_array_at(model: &Model, path: &[Symbol], before_idx: usize) -> Vec<Symbol> {
     let Some(wanted) = path.last() else { return Vec::new() };
-    for item in &model.body {
+    let limit = before_idx.min(model.body.len());
+    let mut resolved: Option<Vec<Symbol>> = None;
+    for item in &model.body[..limit] {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
-        let ExprNode::Assign { target: LValue::Const { path: target }, value } = &*expr.node else {
-            continue;
-        };
-        if target.last() != Some(wanted) {
-            continue;
-        }
-        // `%i(a b).freeze` is the same list; `freeze` returns its receiver.
-        let value = match &*value.node {
-            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
-                if method.as_str() == "freeze" && args.is_empty() =>
+        match &*expr.node {
+            ExprNode::Assign { target: LValue::Const { path: target }, value }
+                if target.last() == Some(wanted) =>
             {
-                recv
+                // `%i(a b).freeze` is the same list; `freeze` returns its receiver.
+                let value = match &*value.node {
+                    ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                        if method.as_str() == "freeze" && args.is_empty() =>
+                    {
+                        recv
+                    }
+                    _ => value,
+                };
+                if let ExprNode::Array { elements, .. } = &*value.node {
+                    // `attr_accessor` takes a Symbol or a String name (`%w[a b]`).
+                    // Any other element raises `TypeError` there, so treat as unresolved.
+                    resolved = elements
+                        .iter()
+                        .map(|e| match &*e.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+                            ExprNode::Lit { value: Literal::Str { value } } => {
+                                Some(Symbol::from(value.as_str()))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>();
+                } else {
+                    resolved = None;
+                }
             }
-            _ => value,
-        };
-        let ExprNode::Array { elements, .. } = &*value.node else { continue };
-        // `attr_accessor` takes a Symbol or a String name (`%w[a b]`).
-        // Any other element raises `TypeError` there, after the names
-        // before it are defined, so a list holding one expands to nothing
-        // rather than to the names around it.
-        return elements
-            .iter()
-            .map(|e| match &*e.node {
-                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
-                ExprNode::Lit { value: Literal::Str { value } } => Some(Symbol::from(value.as_str())),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
+            ExprNode::OpAssign { target: LValue::Const { path: target }, .. }
+                if target.last() == Some(wanted) =>
+            {
+                resolved = None;
+            }
+            ExprNode::MultiAssign { targets, .. }
+                if targets.iter().any(|t| matches!(t, LValue::Const { path: target } if target.last() == Some(wanted))) =>
+            {
+                resolved = None;
+            }
+            ExprNode::Send { recv: Some(recv), method, .. }
+                if matches!(&*recv.node, ExprNode::Const { path: target } if target.last() == Some(wanted))
+                    && matches!(
+                        method.as_str(),
+                        "<<" | "push" | "append" | "concat" | "pop" | "shift" | "unshift"
+                            | "prepend" | "delete" | "delete_at" | "clear" | "replace"
+                            | "insert" | "[]="
+                    ) =>
+            {
+                resolved = None;
+            }
+            _ => {
+                // Any nested write/mutation (e.g. `if cond; NAMES = [:other]; end`)
+                // leaves the value at `before_idx` unknown.
+                fn touches_const(e: &Expr, wanted: &Symbol) -> bool {
+                    let direct = match &*e.node {
+                        ExprNode::Assign { target: LValue::Const { path: target }, .. }
+                        | ExprNode::OpAssign { target: LValue::Const { path: target }, .. } => {
+                            target.last() == Some(wanted)
+                        }
+                        ExprNode::MultiAssign { targets, .. } => targets.iter().any(|t| {
+                            matches!(t, LValue::Const { path: target } if target.last() == Some(wanted))
+                        }),
+                        ExprNode::Send { recv: Some(recv), method, .. } => {
+                            matches!(&*recv.node, ExprNode::Const { path: target } if target.last() == Some(wanted))
+                                && matches!(
+                                    method.as_str(),
+                                    "<<" | "push" | "append" | "concat" | "pop" | "shift" | "unshift"
+                                        | "prepend" | "delete" | "delete_at" | "clear" | "replace"
+                                        | "insert" | "[]="
+                                )
+                        }
+                        _ => false,
+                    };
+                    if direct {
+                        return true;
+                    }
+                    let mut hit = false;
+                    e.node.for_each_child(&mut |child| {
+                        if !hit && touches_const(child, wanted) {
+                            hit = true;
+                        }
+                    });
+                    hit
+                }
+                if touches_const(expr, wanted) {
+                    resolved = None;
+                }
+            }
+        }
     }
-    Vec::new()
+    resolved.unwrap_or_default()
 }
 
-/// The names one `attr_accessor` / `attr_reader` / `attr_writer` call
-/// declares, splat included.
-///
-/// `attr_accessor *ATTRIBUTES` — the splat form, which campfire's
-/// `Opengraph::Metadata` uses to name its four fields from the constant
-/// right above it. Expanded from that constant's own literal in this
-/// class body: a model has no `constants` map (an `X = [...]` lands in
-/// `ModelBodyItem::Unknown`), so the fold reads the assignment where it
-/// sits. Unexpanded, the class emitted NO accessors at all and every
-/// read of `title` was a NoMethodError.
-pub(crate) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
+/// The names one `attr_accessor` / `attr_reader` / `attr_writer` call at
+/// `item_idx` in `model.body` declares, splat included.
+pub(super) fn accessor_names_at(model: &Model, args: &[Expr], item_idx: usize) -> Vec<Symbol> {
     let mut names: Vec<Symbol> = Vec::new();
     for arg in args {
         match &*arg.node {
             ExprNode::Lit { value: Literal::Sym { value } } => names.push(value.clone()),
             ExprNode::Splat { value } => {
                 if let ExprNode::Const { path } = &*value.node {
-                    names.extend(const_symbol_array(model, path));
+                    names.extend(const_symbol_array_at(model, path, item_idx));
                 }
             }
             _ => {}
         }
     }
     names
+}
+
+/// The names one `attr_accessor` / `attr_reader` / `attr_writer` call
+/// declares, splat included (resolving constants across the full model body).
+pub(crate) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
+    accessor_names_at(model, args, model.body.len())
+}
+
+/// Instance method names (readers and/or `=` writers) declared by the single
+/// `attr_accessor` / `attr_reader` / `attr_writer` model body item at `item_idx`.
+pub(crate) fn body_item_accessor_methods_at(model: &Model, item_idx: usize) -> Vec<String> {
+    let Some(ModelBodyItem::Unknown { expr, .. }) = model.body.get(item_idx) else {
+        return Vec::new();
+    };
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+        return Vec::new();
+    };
+    let (want_reader, want_writer) = match method.as_str() {
+        "attr_accessor" => (true, true),
+        "attr_reader" => (true, false),
+        "attr_writer" => (false, true),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for name in accessor_names_at(model, args, item_idx) {
+        if want_reader {
+            out.push(name.as_str().to_string());
+        }
+        if want_writer {
+            out.push(format!("{}=", name.as_str()));
+        }
+    }
+    out
 }
 
 /// Every attribute this model declares through the `attr_*` family, in
@@ -411,7 +500,7 @@ pub(crate) fn accessor_names(model: &Model, args: &[Expr]) -> Vec<Symbol> {
 /// second copy of that would go stale the first time either moved.
 pub(crate) fn declared_attr_names(model: &Model) -> Vec<Symbol> {
     let mut out: Vec<Symbol> = Vec::new();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
             continue;
@@ -419,7 +508,7 @@ pub(crate) fn declared_attr_names(model: &Model) -> Vec<Symbol> {
         if !matches!(method.as_str(), "attr_accessor" | "attr_reader" | "attr_writer") {
             continue;
         }
-        for name in accessor_names(model, args) {
+        for name in accessor_names_at(model, args, idx) {
             if !out.contains(&name) {
                 out.push(name);
             }
@@ -431,7 +520,7 @@ pub(crate) fn declared_attr_names(model: &Model) -> Vec<Symbol> {
 /// The names `attr_reader`/`attr_accessor` (readers) or `attr_writer`/`attr_accessor` (writers) declare.
 pub(crate) fn attr_declared(model: &Model, readers: bool) -> Vec<Symbol> {
     let mut out: Vec<Symbol> = Vec::new();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
         let wanted = match method.as_str() {
@@ -441,7 +530,7 @@ pub(crate) fn attr_declared(model: &Model, readers: bool) -> Vec<Symbol> {
             _ => false,
         };
         if wanted {
-            out.extend(accessor_names(model, args));
+            out.extend(accessor_names_at(model, args, idx));
         }
     }
     out
@@ -450,10 +539,10 @@ pub(crate) fn attr_declared(model: &Model, readers: bool) -> Vec<Symbol> {
 pub(crate) fn readonly_attr_types(model: &Model) -> crate::det::HashMap<Symbol, Ty> {
     let mut readers = crate::det::HashSet::default();
     let mut writers = crate::det::HashSet::default();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else { continue };
-        let names = accessor_names(model, args);
+        let names = accessor_names_at(model, args, idx);
         match method.as_str() {
             "attr_reader" => readers.extend(names),
             "attr_accessor" | "attr_writer" => writers.extend(names),
@@ -503,7 +592,7 @@ pub(crate) fn readonly_attr_types(model: &Model) -> crate::det::HashMap<Symbol, 
 pub(super) fn push_attr_accessor_methods(methods: &mut Vec<MethodDef>, model: &Model) {
     // Not skipped for a primary abstract base, as column methods are: an accessor reads no table, and its children inherit it.
     let reader_types = readonly_attr_types(model);
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
             continue;
@@ -544,7 +633,7 @@ pub(super) fn push_attr_accessor_methods(methods: &mut Vec<MethodDef>, model: &M
         // writer in `schema.rs` already performs, and what
         // `push_synth_instance_method` documents as the rule for every
         // late synthesizer. This one never got it.
-        let names = accessor_names(model, args);
+        let names = accessor_names_at(model, args, idx);
         for name in &names {
             let setter = Symbol::from(format!("{}=", name.as_str()));
             let defines = |n: &Symbol| {
