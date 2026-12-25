@@ -141,52 +141,86 @@ module Rails
       stored
     end
 
+    # Any value but a String, which the shards above hold: a Hash, a count, nil. Not made on first use: two threads
+    # would each make one.
+    VALUES = ActiveSupport::Cache::MemoryStore.new
+
+    def values
+      VALUES
+    end
+
+    def entry_key(key, opts)
+      name = ActiveSupport::Cache.expanded_key(key)
+      namespace = opts.is_a?(Hash) ? opts[:namespace] : nil
+      namespace.nil? ? name : "#{namespace}:#{name}"
+    end
+
     def read(key, opts = {})
-      read_str(key.to_s)
+      k = entry_key(key, opts)
+      text = read_str(k)
+      text.nil? ? values.read(k) : text
     end
 
     def exist?(key, opts = {})
-      !read_str(key.to_s).nil?
+      k = entry_key(key, opts)
+      !read_str(k).nil? || values.exist?(k)
     end
 
     def write(key, value, opts = {})
       ttl_present = false
       ttl = 0.0
-      unless_exist = false
+      k = entry_key(key, opts)
       if opts.is_a?(Hash)
         if opts.key?(:expires_in) && !opts[:expires_in].nil?
           ttl_present = true
           ttl = opts[:expires_in].to_f
         end
-        unless_exist = !!opts[:unless_exist]
-      end
-      if unless_exist
-        # Rails stores an entry that is already expired: true when nothing live held the key, false otherwise.
-        return read_str(key.to_s).nil? if ttl_present && ttl <= 0.0
-        return write_if_absent_str(key.to_s, value.to_s, ttl)
+        if opts[:unless_exist]
+          return !exist?(k) if ttl_present && ttl <= 0.0
+          return false if values.exist?(k)
+          return write_if_absent_str(k, value, ttl) if value.is_a?(String)
+          return false unless read_str(k).nil?
+          return write_value(k, value, ttl, true)
+        end
       end
       if ttl_present && ttl <= 0.0
-        forget(key.to_s)
-        return true
-      end
-      if value.is_a?(String)
-        write_str(key.to_s, value, ttl)
+        delete(k)
+      elsif value.is_a?(String)
+        values.delete(k)
+        write_str(k, value, ttl)
       else
-        # No entry for it, and not the last one either.
-        forget(key.to_s)
+        forget(k)
+        write_value(k, value, ttl, false)
       end
       true
     end
 
+    # A record is not kept: the store copies what it holds, and it has no copy of one. The next read is a miss.
+    def write_value(k, value, ttl, unless_exist)
+      unless storable?(value)
+        values.delete(k)
+        return true
+      end
+      return values.write(k, value, { unless_exist: unless_exist }) unless ttl > 0.0
+      values.write(k, value, { expires_in: ttl, unless_exist: unless_exist })
+    end
+
+    def storable?(value)
+      return value.all? { |item| storable?(item) } if value.is_a?(Array)
+      return value.all? { |name, item| storable?(name) && storable?(item) } if value.is_a?(Hash)
+      value.nil? || value == true || value == false || value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer) || value.is_a?(Float)
+    end
+
     def delete(key, opts = {})
-      live = exist?(key)
-      forget(key.to_s)
-      live
+      k = entry_key(key, opts)
+      live = !read_str(k).nil?
+      forget(k)
+      values.delete(k) || live
     end
 
     def delete_multi(names, opts = {})
       count = 0
-      names.each { |name| count += 1 if delete(name) }
+      names.each { |name| count += 1 if delete(name, opts) }
       count
     end
 
@@ -194,7 +228,20 @@ module Rails
       SHARD_ENTRIES.each do |entries|
         entries.keys.each { |k| forget(k) if k.match?(matcher) }
       end
+      values.delete_matched(matcher)
       nil
+    end
+
+    # A String's count goes on as an Integer, which is what Rails reads back after.
+    def increment(key, amount = 1, expires_in: 0)
+      k = ActiveSupport::Cache.expanded_key(key)
+      text = read_str(k)
+      unless text.nil?
+        due = SHARD_EXPIRES[shard_of(k)][k]
+        forget(k)
+        write_value(k, text.to_i, due.nil? || due == 0.0 ? 0.0 : due - Time.now.to_f, false)
+      end
+      values.increment_str(k, amount, expires_in.to_i)
     end
 
     def decrement(key, amount = 1, expires_in: 0)
@@ -203,10 +250,7 @@ module Rails
 
     def read_multi(*names)
       out = {}
-      names.each do |name|
-        hit = read(name)
-        out[name] = hit unless hit.nil?
-      end
+      names.each { |name| out[name] = read(name) if exist?(name) }
       out
     end
 
@@ -264,6 +308,8 @@ module Rails
     # The sharded twin of the shared `clear`: every shard, each under
     # its own lock. Reached by the test harness before each test.
     def clear
+      # A MemoryStore's own `clear` comes here by `super`.
+      values.clear unless is_a?(ActiveSupport::Cache::MemoryStore)
       s = 0
       while s < SHARD_COUNT
         SHARD_LOCKS[s].synchronize do

@@ -171,7 +171,11 @@ module ActiveSupport
         stored
       end
 
-      # Rails::Cache#increment forwards here. Keep the integer in this
+      def increment(key, amount = 1, expires_in: 0)
+        increment_str(key, amount, expires_in.to_i)
+      end
+
+      # `increment` forwards here. Keep the integer in this
       # store's bounded, readable table, not the inherited fragment table.
       # The first increment starts the window; later increments retain it.
       def increment_str(key, amount, ttl)
@@ -214,6 +218,14 @@ module ActiveSupport
         MemoryStore.reject_options(options)
         key = ActiveSupport::Cache.expanded_key(name)
         @lock.synchronize { delete_locked(key) }
+      end
+
+      def delete_matched(matcher, options = nil)
+        MemoryStore.reject_options(options)
+        @lock.synchronize do
+          @data.keys.each { |key| delete_locked(key) if key.match?(matcher) }
+        end
+        nil
       end
 
       def read_multi(*names)
