@@ -519,10 +519,12 @@ struct Document<'a> {
 impl Document<'_> {
     fn index(&self) -> LocalGraph {
         let uri: Box<str> = [self.uri_prefix, self.path].concat().into();
-        constant_graph(
-            build_local_graph(uri, self.text, &self.language, IndexerBackend::RubyIndexer),
-            self.text,
-        )
+        let flat = match self.language {
+            LanguageId::Ruby => crate::ingest::multi_constants::flat_targets(self.text),
+            _ => None,
+        };
+        let text = flat.as_deref().unwrap_or(self.text);
+        constant_graph(build_local_graph(uri, text, &self.language, IndexerBackend::RubyIndexer), text)
     }
 }
 
@@ -1491,6 +1493,9 @@ fn multi_write_values(text: &str) -> HashMap<u32, u32> {
                         }
                     }
                 }
+            }
+            for (value, target) in crate::ingest::multi_constants::element_targets(node) {
+                self.0.insert(value, target);
             }
             ruby_prism::visit_multi_write_node(self, node);
         }

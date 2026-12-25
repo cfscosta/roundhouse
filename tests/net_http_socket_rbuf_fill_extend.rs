@@ -188,10 +188,19 @@ end
         connect_src.contains("@_rh_rbuf_fill_call_log_tag = 0"),
         "expected connect to reset call_log tag to 0:\n{connect_src}"
     );
-    let (ssl_branch, plain_branch) = connect_src
-        .split_once("if @use_ssl")
-        .and_then(|(_, rest)| rest.split_once("else"))
-        .unwrap_or_else(|| panic!("expected if @use_ssl / else branches in connect:\n{connect_src}"));
+    let ssl_line = connect_src
+        .lines()
+        .find(|l| l.trim_start().starts_with("if @use_ssl"))
+        .unwrap_or_else(|| panic!("expected if @use_ssl line in connect:\n{connect_src}"));
+    let indent = &ssl_line[..ssl_line.len() - ssl_line.trim_start().len()];
+    let outer_elsif = format!("\n{indent}elsif ");
+    let outer_else = format!("\n{indent}else");
+    let outer_end = format!("\n{indent}end");
+    let (ssl_branch, plain_rest) = connect_src
+        .split_once(ssl_line)
+        .and_then(|(_, rest)| rest.split_once(&outer_elsif).or_else(|| rest.split_once(&outer_else)))
+        .unwrap_or_else(|| panic!("expected outer if @use_ssl / else branches in connect:\n{connect_src}"));
+    let plain_branch = plain_rest.split_once(&outer_end).map_or(plain_rest, |(b, _)| b);
     assert!(
         ssl_branch.contains("@_rh_rbuf_fill_call_log_tag = 1")
             && !ssl_branch.contains("@_rh_rbuf_fill_call_log_tag = 2"),

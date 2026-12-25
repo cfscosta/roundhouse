@@ -4218,8 +4218,8 @@ fn conditional_declaration_classes(root: &ruby_prism::Node<'_>, file: &str) -> I
 }
 
 /// A receiver that is `self`, or a call chain on `self` (`self.logger`,
-/// `self.config.settings`): what a class body's statement writes or
-/// calls through is the class's own.
+/// `self.config.settings`) or on a bare `singleton_class`: what a class
+/// body's statement writes or calls through is the class's own.
 fn receiver_rooted_at_self(receiver: &ruby_prism::Node<'_>) -> bool {
     let mut node = receiver.as_call_node();
     if node.is_none() {
@@ -4229,7 +4229,7 @@ fn receiver_rooted_at_self(receiver: &ruby_prism::Node<'_>) -> bool {
         match call.receiver() {
             Some(inner) if inner.as_self_node().is_some() => return true,
             Some(inner) => node = inner.as_call_node(),
-            None => return false,
+            None => return constant_id_str(&call.name()) == "singleton_class" && call.arguments().is_none() && call.block().is_none(),
         }
     }
     false
@@ -4772,6 +4772,10 @@ fn walk_decl_body_hosted<'pr>(
             out.constants.extend(writes);
             continue;
         }
+        if let Some(writes) = class_side.destructured_constants(&statement, file)? {
+            out.constants.extend(writes);
+            continue;
+        }
         // An `if` / `unless` around a `def`, a visibility marker, or an
         // accessor this walk would otherwise lower is not a statement it
         // can keep. Check the source statement, before a visibility
@@ -5162,7 +5166,17 @@ fn walk_decl_body_hosted<'pr>(
             // constants live, there (`expr::SINGLETON_BODY`). Rewritten
             // `include M` -> `extend M` calls target the enclosing class
             // body, so they move out without `SINGLETON_BODY`.
-            let hoisted_class_calls = std::mem::take(&mut inner.class_body_calls);
+            let mut hoisted_class_calls = std::mem::take(&mut inner.class_body_calls);
+            // Another object's singleton (`class << registry`) is not the class's to prepend to.
+            if !own {
+                hoisted_class_calls.retain(|call| {
+                    let prepends = super::singleton_mixins::mixed_in(call).is_some();
+                    if prepends {
+                        super::prism::push(crate::diagnostic::Diagnostic::unsupported(call.span, None, "prepend", "it prepends to the singleton class of another object"));
+                    }
+                    !prepends
+                });
+            }
             if own {
                 for call in &mut inner.unknown_calls {
                     call.decisions |= crate::expr::SINGLETON_BODY;
@@ -5562,6 +5576,17 @@ fn walk_decl_body_hosted<'pr>(
                     continue;
                 }
                 match kw {
+                    "prepend" | "send" | "public_send"
+                        if matches!(mode, DeclBodyMode::SingletonClass { .. })
+                            && let Some(args) = call.arguments()
+                            && let args = args.arguments().iter().collect::<Vec<_>>()
+                            && let modules = if kw == "prepend" { &args[..] } else { &args[1..] }
+                            && (kw == "prepend" || symbol_value(&args[0]).as_deref() == Some("prepend"))
+                            && !modules.is_empty()
+                            && modules.iter().all(|arg| constant_path_of(arg).is_some()) =>
+                    {
+                        out.class_body_calls.push(super::singleton_mixins::on_singleton_class(ingest_expr(&stmt, file)?));
+                    }
                     "include" => {
                         if let Some(args) = call.arguments() {
                             let args: Vec<_> = args.arguments().iter().collect();

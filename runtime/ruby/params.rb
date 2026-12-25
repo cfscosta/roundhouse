@@ -305,6 +305,23 @@ module Params
     acc
   end
 
+  # Not `hash.fetch(*list)`: only the first element is a key, held as a Symbol, and Rails ignores a third.
+  def self.fetch_listed(hash, list)
+    key = Params.first_key(list)
+    return hash.fetch(key) if list.length == 1
+    hash.fetch(key, list[1])
+  end
+
+  def self.first_key(list)
+    raise ArgumentError, "wrong number of arguments (given 0, expected 1+)" if list.empty?
+    list[0].to_sym
+  end
+
+  def self.only_key(list)
+    raise ArgumentError, "wrong number of arguments (given #{list.length}, expected 1)" if list.length != 1
+    list[0].to_sym
+  end
+
   def self.provided(sub, key)
     return false unless sub.key?(key)
     value = sub.fetch(key, "")
