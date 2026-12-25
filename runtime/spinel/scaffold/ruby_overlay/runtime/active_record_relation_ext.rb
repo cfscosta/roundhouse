@@ -2595,6 +2595,15 @@ module ActiveRecord
         rec
       end
 
+      # Not left to the relation: it saves the record without this list, which would be empty for the next call and make another.
+      def first_or_create(attributes = nil, &block)
+        first || _stored_first || create(attributes || {}, &block)
+      end
+
+      def first_or_create!(attributes = nil, &block)
+        first || _stored_first || create!(attributes || {}, &block)
+      end
+
       def <<(*records)
         flat = records.flatten
         begin
@@ -2742,6 +2751,13 @@ module ActiveRecord
       end
 
       private
+
+      # Not only this list's rows: Rails asks the table when the list was not loaded, and here each one is read as it is made.
+      def _stored_first
+        relation = _relation.spawn
+        relation.unload_records
+        relation.first
+      end
 
       def _reset_owner_cache!
         return if @_assoc_owner.nil? || @_assoc_name.nil?
