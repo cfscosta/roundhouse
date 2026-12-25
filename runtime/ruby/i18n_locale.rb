@@ -408,49 +408,59 @@ module I18n
 
   def self.translate_hashes(full, options)
     found = opaque_fields(full, options)
-    return [] if found.length < 2
-    cursor = [1]
+    at = 1
     out = []
-    while cursor[0] < found.length
-      if found[cursor[0]] == "{"
-        cursor[0] = cursor[0] + 1
-        out << decode_opaque_map(found, cursor, options)
-      else
-        cursor[0] = found.length
-      end
+    while at < found.length && found[at] == "{"
+      out << decode_opaque_map(found, at + 1, options)
+      at = opaque_after(found, at)
     end
     out
   end
 
-  def self.decode_opaque_map(fields, cursor, options)
+  # Not a cursor the decoders move: Spinel refuses an Array[Integer] parameter that is written to in a program whose
+  # sends may pass it any Array
+  def self.opaque_after(fields, at)
+    depth = 0
+    here = at
+    while here < fields.length
+      token = fields[here].to_s
+      depth = depth + 1 if token == "{" || token == "["
+      depth = depth - 1 if token == "}" || token == "]"
+      here = here + 1
+      return here if depth <= 0
+    end
+    here
+  end
+
+  def self.decode_opaque_map(fields, from, options)
     out = {}
-    while cursor[0] < fields.length && fields[cursor[0]] != "}"
-      raw_key = fields[cursor[0]].to_s
+    at = from
+    while at < fields.length && fields[at] != "}"
+      raw_key = fields[at].to_s
       key = raw_key[1, raw_key.length - 1].to_s.to_sym
-      cursor[0] = cursor[0] + 1
-      out[key] = decode_opaque_value(fields, cursor, options)
+      out[key] = decode_opaque_value(fields, at + 1, options)
+      at = opaque_after(fields, at + 1)
     end
-    cursor[0] = cursor[0] + 1 if cursor[0] < fields.length && fields[cursor[0]] == "}"
     out
   end
 
-  def self.decode_opaque_array(fields, cursor, options)
+  def self.decode_opaque_array(fields, from, options)
     out = []
-    while cursor[0] < fields.length && fields[cursor[0]] != "]"
-      out << decode_opaque_value(fields, cursor, options)
+    at = from
+    while at < fields.length && fields[at] != "]"
+      out << decode_opaque_value(fields, at, options)
+      at = opaque_after(fields, at)
     end
-    cursor[0] = cursor[0] + 1 if cursor[0] < fields.length && fields[cursor[0]] == "]"
     out
   end
 
-  def self.decode_opaque_value(fields, cursor, options)
-    return nil if cursor[0] >= fields.length
-    token = fields[cursor[0]].to_s
-    cursor[0] = cursor[0] + 1
+  def self.decode_opaque_value(fields, at, options)
+    return nil if at >= fields.length
+    token = fields[at].to_s
     if token == "{"
-      decode_opaque_map(fields, cursor, options)
+      decode_opaque_map(fields, at + 1, options)
     elsif token == "["
-      decode_opaque_array(fields, cursor, options)
+      decode_opaque_array(fields, at + 1, options)
     elsif token == "n"
       nil
     elsif token.start_with?("y")

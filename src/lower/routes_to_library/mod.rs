@@ -480,7 +480,7 @@ pub(crate) fn controller_symbol(class_name: &str) -> String {
 /// no routes. As a strict target calls them; the Ruby family reads
 /// [`lower_ruby_family_route_helpers`].
 pub fn lower_routes_to_library_functions(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, true, crate::lower::routes::strict_id_models, false)
+    lower_route_helpers(app, HelperForm::STRICT, crate::lower::routes::strict_id_models)
 }
 
 /// [`lower_routes_to_library_functions`] as the Ruby family calls them:
@@ -489,29 +489,45 @@ pub fn lower_routes_to_library_functions(app: &App) -> Vec<LibraryFunction> {
 /// namespaced or multiword one's included, so the `:id` segment of
 /// every route naming that model takes a String.
 pub fn lower_ruby_family_route_helpers(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, true, crate::lower::routes::id_models, false)
+    lower_route_helpers(app, HelperForm::STRICT, crate::lower::routes::id_models)
 }
 
 /// CRuby/JRuby variant: renders mixed/dynamic scalar-or-Array/Hash query keys
 /// via `ActionView::ViewHelpers.to_query_value` (omitting empty containers) and
 /// accepts arbitrary extra keyword query options (`**__rh_extra`) matching Rails.
 pub fn lower_cruby_route_helpers(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, true, crate::lower::routes::id_models, true)
+    lower_route_helpers(app, HelperForm { cruby: true, ..HelperForm::STRICT }, crate::lower::routes::id_models)
 }
 
-/// The same helpers with a Hash query option kept a scalar, for the
-/// TypeScript emit: its helper takes the option as `any`, and the Hash
-/// rendering's `keys` throws on the object it is passed, where the
-/// scalar form renders.
-pub fn lower_routes_to_library_functions_without_hash_query(app: &App) -> Vec<LibraryFunction> {
-    lower_route_helpers(app, false, crate::lower::routes::strict_id_models, false)
+/// [`lower_routes_to_library_functions`] for the Rust emit.
+pub fn lower_rust_route_helpers(app: &App) -> Vec<LibraryFunction> {
+    lower_route_helpers(app, HelperForm { boxed_for: Some("rust"), ..HelperForm::STRICT }, crate::lower::routes::strict_id_models)
+}
+
+/// [`lower_routes_to_library_functions`] for the TypeScript emit.
+pub fn lower_typescript_route_helpers(app: &App) -> Vec<LibraryFunction> {
+    let form = HelperForm { boxed_for: Some("typescript"), generated: false, ..HelperForm::STRICT };
+    lower_route_helpers(app, form, crate::lower::routes::strict_id_models)
+}
+
+#[derive(Clone, Copy)]
+struct HelperForm {
+    /// With `App::generated_route_helpers`.
+    generated: bool,
+    /// The target whose Array options hold untyped elements: the key's name alone would type `ids` Integer.
+    boxed_for: Option<&'static str>,
+    cruby: bool,
+}
+
+impl HelperForm {
+    const STRICT: Self = Self { generated: true, boxed_for: None, cruby: false };
 }
 
 /// A route's `:id` models by its controller and `as:` name: `routes::id_models` in the Ruby family,
 /// `routes::strict_id_models` elsewhere.
 type IdModels = fn(&str, &str) -> Vec<String>;
 
-fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: bool) -> Vec<LibraryFunction> {
+fn lower_route_helpers(app: &App, form: HelperForm, id_models: IdModels) -> Vec<LibraryFunction> {
     let flat = flatten_routes_for_helpers(app);
     if flat.is_empty() {
         return Vec::new();
@@ -577,9 +593,9 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: 
             }
         }
     }
-    let mut query_keys = query_param_demand(app, &helper_shape);
-    if !hash_query {
-        query_keys.values_mut().flatten().for_each(|key| key.hash = false);
+    let query_keys = query_param_demand(app, &helper_shape);
+    if let Some(target) = form.boxed_for {
+        report_unrendered_containers(app, &helper_shape, &query_keys, target);
     }
     let string_segments = string_segment_demand(app, &helper_shape);
     for route in &flat {
@@ -604,7 +620,7 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: 
             string_segments.get(&helper),
             None,
             id_models,
-            cruby,
+            form,
         ));
     }
     // Format variants — one function per (route, format) a call site
@@ -625,7 +641,7 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: 
             string_segments.get(name),
             Some(ext),
             id_models,
-            cruby,
+            form,
         ));
     }
     // Hash-form `url_for` resolvers ride along here rather than at each
@@ -666,11 +682,11 @@ fn lower_route_helpers(app: &App, hash_query: bool, id_models: IdModels, cruby: 
     if app_splats_into_a_route_helper(app)
         || app_merges_into_url_options(app)
         || view_splits_optional_route_query_hash(app, &funcs)
-        || (hash_query && !app.generated_route_helpers.is_empty())
+        || (form.generated && !app.generated_route_helpers.is_empty())
     {
-        funcs.push(build_query_suffix_helper(&module_path, hash_query));
+        funcs.push(build_query_suffix_helper(&module_path, form.generated));
     }
-    for m in app.generated_route_helpers.iter().filter(|_| hash_query) {
+    for m in app.generated_route_helpers.iter().filter(|_| form.generated) {
         funcs.push(LibraryFunction {
             module_path: module_path.clone(),
             name: m.name.clone(),
@@ -744,12 +760,14 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
             Some(Ty::Fn(fn_ty)) => fn_ty.params.iter().map(|p| (*p.ty).clone()).collect(),
             _ => Vec::new(),
         };
-        let has_extra = f.params.iter().any(|p| p.keyword && p.rest && p.name.as_str() == "__rh_extra");
+        let has_kw_extra = f.params.iter().any(|p| p.keyword && p.rest && p.name.as_str() == "__rh_extra");
+        let has_pos_extra = f.params.iter().any(|p| !p.keyword && !p.rest && p.name.as_str() == "__rh_extra");
+        let has_extra = has_kw_extra || has_pos_extra;
         let positional_segs: Vec<(usize, Symbol, Ty, bool)> = f
             .params
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.keyword && !p.rest)
+            .filter(|(_, p)| !p.keyword && !p.rest && p.name.as_str() != "__rh_extra")
             .map(|(i, p)| {
                 let is_required = p.default.is_none();
                 (i, p.name.clone(), param_tys.get(i).cloned().unwrap_or(Ty::Untyped), is_required)
@@ -789,11 +807,92 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
             }
             let extra_sym = Symbol::from("__rh_extra");
             let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
+            let hash_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Hash")] });
+            if has_pos_extra {
+                // When `__rh_extra = nil` is positional and preceding segments
+                // default to `nil`, Ruby packs keyword-only or trailing-keyword
+                // calls (e.g. `group_path(id: 42)` or `board_card_path("s", id: 42)`)
+                // into the first omitted positional segment as a Hash. Lift that
+                // Hash into `__rh_extra` (duping so caller Hashes stay unmutated)
+                // and reset the segment to `nil` before keyword extraction below.
+                for (_, name, pty, _) in &positional_segs {
+                    let extra_is_nil = send(read(&extra_sym, &hash_ty), "nil?", vec![], Ty::Bool);
+                    let seg_is_hash = send(read(name, pty), "is_a?", vec![hash_const.clone()], Ty::Bool);
+                    let lift_cond = with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: extra_is_nil,
+                                right: seg_is_hash,
+                            },
+                        ),
+                        Ty::Bool,
+                    );
+                    let dup_seg = send(read(name, pty), "dup", vec![], hash_ty.clone());
+                    let assign_extra = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: extra_sym.clone() },
+                            value: dup_seg,
+                        },
+                    );
+                    let clear_seg = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
+                            value: nil_lit(),
+                        },
+                    );
+                    stmts.push(with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond: lift_cond,
+                                then_branch: Expr::new(span, ExprNode::Seq { exprs: vec![assign_extra, clear_seg] }),
+                                else_branch: nil_lit(),
+                            },
+                        ),
+                        Ty::Nil,
+                    ));
+                }
+            }
             for ((_, name, pty, _), orig_default) in positional_segs.iter().zip(orig_defaults) {
                 let sym_key = lit_sym(name.clone());
                 let is_nil = send(read(name, pty), "nil?", vec![], Ty::Bool);
-                let has_key = send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool);
-                let extracted = send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped);
+                let has_key = if has_pos_extra {
+                    let extra_is_hash = send(read(&extra_sym, &hash_ty), "is_a?", vec![hash_const.clone()], Ty::Bool);
+                    let raw_has_key = send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool);
+                    with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: extra_is_hash,
+                                right: raw_has_key,
+                            },
+                        ),
+                        Ty::Bool,
+                    )
+                } else {
+                    send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool)
+                };
+                let extracted = if has_pos_extra {
+                    // Dup before delete so a Hash passed directly as the last positional arg is never mutated.
+                    let dup_extra = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: extra_sym.clone() },
+                            value: send(read(&extra_sym, &hash_ty), "dup", vec![], hash_ty.clone()),
+                        },
+                    );
+                    let del = send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped);
+                    Expr::new(span, ExprNode::Seq { exprs: vec![dup_extra, del] })
+                } else {
+                    send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped)
+                };
                 let non_nil_default = orig_default
                     .filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
                 let stmt = if let Some(default_expr) = non_nil_default {
@@ -1530,8 +1629,9 @@ fn build_helper_function(
     ext: Option<&str>,
     // The models its `:id` may name ([`IdModels`]).
     id_models: IdModels,
-    cruby: bool,
+    form: HelperForm,
 ) -> LibraryFunction {
+    let cruby = form.cruby;
     // `scope format: true`: the helper takes the format as one more
     // required, last segment param (`count.:format`).
     let format_required;
@@ -1911,7 +2011,8 @@ fn build_helper_function(
             // Some(false)` used to override to Integer and is what made
             // campfire's messages_controller_test never link.
             let value_ty = if key.array {
-                Ty::Array { elem: std::sync::Arc::new(param_ty(singular_key(&key.name), false)) }
+                let elem = if form.boxed_for.is_some() { Ty::Untyped } else { param_ty(singular_key(&key.name), false) };
+                Ty::Array { elem: std::sync::Arc::new(elem) }
             } else if key.hash {
                 // Each value goes through `to_s`, whatever its type.
                 Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) }
@@ -1927,7 +2028,7 @@ fn build_helper_function(
             });
         }
         let plain_keys: Vec<_> = plain_keys.into_iter().filter(|key| !route.request_defaults.iter().any(|(name, _, _)| name == &key.name)).collect();
-        body = append_query_string(body, &plain_keys, cruby);
+        body = append_query_string(body, &plain_keys, form);
         if cruby {
             body = append_cruby_extra_query(body, &mut params, &mut query_sig, anchor_keys.is_empty());
         }
@@ -2339,6 +2440,50 @@ fn query_param_demand(
         .collect()
 }
 
+/// Reports each Array, Hash or record under a query option that its helper would write as `to_s` text.
+fn report_unrendered_containers(
+    app: &App,
+    helpers: &crate::det::HashMap<String, (Vec<String>, usize)>,
+    query_keys: &crate::det::HashMap<String, Vec<QueryKey>>,
+    target: &str,
+) {
+    fn container(v: &Expr) -> bool {
+        matches!(&*v.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+            || matches!(v.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Array { .. } | Ty::Hash { .. }))
+    }
+    fn walk(e: &Expr, visit: &mut dyn FnMut(&str, &Expr, &Expr)) {
+        if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
+            && let Some(ExprNode::Hash { entries, kwargs: true }) = args.last().map(|a| &*a.node)
+        {
+            entries.iter().for_each(|(k, v)| visit(method.as_str(), k, v));
+        }
+        e.node.for_each_child(&mut |c| walk(c, visit));
+    }
+    let record = |v: &Expr| matches!(v.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Class { id, .. }) if app.models.iter().any(|m| m.name == *id));
+    let mut visit = |method: &str, k: &Expr, v: &Expr| {
+        let ExprNode::Lit { value: Literal::Sym { value: name } } = &*k.node else { return };
+        if !helpers.contains_key(method) {
+            return;
+        }
+        let helper = method.strip_suffix("_url").map_or_else(|| method.to_string(), |stem| format!("{stem}_path"));
+        let Some(key) = query_keys.get(&helper).and_then(|keys| keys.iter().find(|q| q.name == name.as_str())) else { return };
+        let rendered = match &*v.node {
+            ExprNode::Array { elements, .. } if key.array => !elements.iter().any(|e| container(e) || record(e)),
+            ExprNode::Hash { entries, .. } if key.hash => !entries.iter().any(|(_, v)| record(v)),
+            _ => !container(v),
+        };
+        if !rendered {
+            crate::emit::diagnostics::report_unsupported(
+                v.span,
+                target,
+                "route query option",
+                format!("`{method}({name}:)`: an Array or Hash renders only when every call writes it as a literal of scalars"),
+            );
+        }
+    };
+    for_each_route_call_site(app, &mut |e| walk(e, &mut visit));
+}
+
 /// A query-option value that is a model record: by its analyzed type,
 /// or — for a view body, whose args reach here untyped — by the naming
 /// convention the call-site pass also reads (`@user`, `@showing_user`:
@@ -2456,6 +2601,16 @@ fn for_each_route_call_site(app: &App, f: &mut impl FnMut(&Expr)) {
     }
 }
 
+/// Not `var_ref`: it types by name, a String for most keys, and the targets spell `empty?`, `keys` and `[]` by type.
+fn container_ref(key: &QueryKey) -> Expr {
+    let ty = if key.array {
+        Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }
+    } else {
+        Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) }
+    };
+    with_ty(var_ref(&key.name), ty)
+}
+
 /// Append `?k=v&k2=v2` for the query keys this helper accepts, skipping
 /// each one the caller left `nil`.
 ///
@@ -2465,7 +2620,8 @@ fn for_each_route_call_site(app: &App, f: &mut impl FnMut(&Expr)) {
 /// well-formed query string. Values go through the same `url_encode` the
 /// view helpers use — a raw `q=` value carrying a space or `&` would
 /// otherwise produce a URL that means something else.
-fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
+fn append_query_string(path: Expr, keys: &[QueryKey], form: HelperForm) -> Expr {
+    let cruby = form.cruby;
     let mut out = path;
     for (i, key) in keys.iter().enumerate() {
         // Not `var_ref`'s own type: an omitted key is nil, and a `nil?` on a non-nilable receiver folds to `false` on Rust.
@@ -2478,10 +2634,7 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
         // mixed query key receiving an empty Array or Hash renders nothing too.
         let omitted = |k: &QueryKey| -> Expr {
             if k.hash || (k.array && !cruby) {
-                let var = var_ref(&k.name);
-                // `var_ref` types by name, a String here, and C# and Elixir test an empty String another way.
-                let var = if k.array { with_ty(var, Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) }) } else { var };
-                let empty = with_ty(send_method(var, "empty?", Vec::new()), Ty::Bool);
+                let empty = with_ty(send_method(container_ref(k), "empty?", Vec::new()), Ty::Bool);
                 return with_ty(
                     Expr::new(
                         Span::synthetic(),
@@ -2611,23 +2764,38 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
         // does not survive the block-free targets).
         let pair = if key.array {
             let elem = Symbol::from("rh_query_value");
-            let value = url_encode(Expr::new(
+            let element = Expr::new(
                 Span::synthetic(),
                 ExprNode::Var { id: crate::ident::VarId(0), name: elem.clone() },
-            ));
+            );
+            let element = if form.boxed_for.is_some() { with_ty(element, Ty::Untyped) } else { element };
+            let value = url_encode(element.clone());
             // CRuby, where an empty Array was omitted above, writes the
             // key before the first value and in the separator, not in a
             // String per element.
             let pair_key = format!("{key_name}%5B%5D=");
             let (body, lead, between) = if cruby {
                 (value, pair_key.clone(), format!("&{pair_key}"))
+            } else if form.boxed_for.is_some() {
+                let pair = with_ty(
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::If {
+                            cond: with_ty(send_method(element, "nil?", Vec::new()), Ty::Bool),
+                            then_branch: lit_str(format!("{key_name}%5B%5D")),
+                            else_branch: with_ty(send_method(lit_str(pair_key), "+", vec![value]), Ty::Str),
+                        },
+                    ),
+                    Ty::Str,
+                );
+                (pair, String::new(), "&".to_string())
             } else {
                 (send_method(lit_str(pair_key), "+", vec![value]), String::new(), "&".to_string())
             };
             let mapped = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(var_ref(key_name)),
+                    recv: Some(container_ref(key)),
                     method: Symbol::from("map"),
                     args: Vec::new(),
                     block: Some(Expr::new(
@@ -2664,7 +2832,7 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
             // `map` is refused by the Python emit.
             let sub = Symbol::from("rh_query_key");
             let var = |name: &Symbol| Expr::new(Span::synthetic(), ExprNode::Var { id: crate::ident::VarId(0), name: name.clone() });
-            let value = || send_method(var_ref(key_name), "[]", vec![var(&sub)]);
+            let value = || with_ty(send_method(container_ref(key), "[]", vec![with_ty(var(&sub), Ty::Sym)]), Ty::Untyped);
             let assigned = with_ty(
                 Expr::new(
                     Span::synthetic(),
@@ -2676,13 +2844,13 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
                 ),
                 Ty::Str,
             );
-            let named = send_method(lit_str(format!("{key_name}%5B")), "+", vec![url_encode(var(&sub))]);
-            let named = send_method(named, "+", vec![lit_str("%5D".to_string())]);
+            let named = with_ty(send_method(lit_str(format!("{key_name}%5B")), "+", vec![url_encode(with_ty(var(&sub), Ty::Sym))]), Ty::Str);
+            let named = with_ty(send_method(named, "+", vec![lit_str("%5D".to_string())]), Ty::Str);
             let body = with_ty(send_method(named, "+", vec![assigned]), Ty::Str);
             let mapped = Expr::new(
                 Span::synthetic(),
                 ExprNode::Send {
-                    recv: Some(send_method(var_ref(key_name), "keys", Vec::new())),
+                    recv: Some(with_ty(send_method(container_ref(key), "keys", Vec::new()), Ty::Array { elem: std::sync::Arc::new(Ty::Sym) })),
                     method: Symbol::from("map"),
                     args: Vec::new(),
                     block: Some(Expr::new(
@@ -2768,9 +2936,17 @@ fn append_query_string(path: Expr, keys: &[QueryKey], cruby: bool) -> Expr {
     out
 }
 
-/// On CRuby, accept arbitrary extra keyword query options (`**__rh_extra`) on
-/// every generated route helper so dynamic callers and tests passing query keys
-/// unseen by the static survey still work like Rails' route helpers.
+/// On CRuby, accept arbitrary extra keyword query options on every generated
+/// route helper so dynamic callers and tests passing query keys unseen by the
+/// static survey still work like Rails' route helpers.
+///
+/// When all preceding parameters are required positional parameters (~95% of
+/// routes), append an optional positional `__rh_extra = nil` instead of
+/// `**__rh_extra`: Ruby packs trailing keyword arguments into `__rh_extra` when
+/// passed, and leaves `__rh_extra` as `nil` with zero `Hash` allocation when
+/// omitted. When optional positional or explicit keyword parameters precede it,
+/// keep `**__rh_extra` so argument binding stays exact, and skip calling
+/// `_append_extra_query` when empty.
 fn append_cruby_extra_query(
     path: Expr,
     params: &mut Vec<Param>,
@@ -2781,32 +2957,114 @@ fn append_cruby_extra_query(
     if params.iter().any(|p| p.name == extra_sym || (p.keyword && p.rest)) {
         return path;
     }
-    params.push(Param {
-        name: extra_sym.clone(),
-        default: None,
-        keyword: true,
-        rest: true,
-        forwarding: false,
-        from_keyword: false,
-        from_kwrest: false,
-    });
-    with_ty(
+    let all_required_positional = params.iter().all(|p| !p.keyword && !p.rest && p.default.is_none());
+    let span = Span::synthetic();
+    if all_required_positional {
+        params.push(Param {
+            name: extra_sym.clone(),
+            default: Some(Expr::new(span, ExprNode::Lit { value: crate::expr::Literal::Nil })),
+            keyword: false,
+            rest: false,
+            forwarding: false,
+            from_keyword: false,
+            from_kwrest: false,
+        });
+    } else {
+        params.push(Param {
+            name: extra_sym.clone(),
+            default: None,
+            keyword: true,
+            rest: true,
+            forwarding: false,
+            from_keyword: false,
+            from_kwrest: false,
+        });
+    }
+    let path_sym = Symbol::from("__rh_path");
+    let path_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: path_sym.clone() });
+    let extra_var = Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: extra_sym });
+    let bind_path = Expr::new(
+        span,
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: crate::ident::VarId(0), name: path_sym },
+            value: path,
+        },
+    );
+    let skip_cond = if all_required_positional {
+        let is_nil = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("nil?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let is_hash = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("is_a?"),
+                args: vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Hash")] })],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let is_empty = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("empty?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let empty_hash = Expr::new(
+            span,
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::And,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left: is_hash,
+                right: is_empty,
+            },
+        );
         Expr::new(
-            Span::synthetic(),
+            span,
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left: is_nil,
+                right: empty_hash,
+            },
+        )
+    } else {
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("empty?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
+    let append_call = with_ty(
+        Expr::new(
+            span,
             ExprNode::Send {
                 recv: Some(Expr::new(
-                    Span::synthetic(),
+                    span,
                     ExprNode::Const { path: vec![Symbol::from("RouteHelpers")] },
                 )),
                 method: Symbol::from("_append_extra_query"),
                 args: vec![
-                    path,
+                    path_var.clone(),
+                    extra_var,
                     Expr::new(
-                        Span::synthetic(),
-                        ExprNode::Var { id: crate::ident::VarId(0), name: extra_sym },
-                    ),
-                    Expr::new(
-                        Span::synthetic(),
+                        span,
                         ExprNode::Lit { value: crate::expr::Literal::Bool { value: handle_anchor } },
                     ),
                 ],
@@ -2815,7 +3073,19 @@ fn append_cruby_extra_query(
             },
         ),
         Ty::Str,
-    )
+    );
+    let choose = with_ty(
+        Expr::new(
+            span,
+            ExprNode::If {
+                cond: skip_cond,
+                then_branch: path_var,
+                else_branch: append_call,
+            },
+        ),
+        Ty::Str,
+    );
+    with_ty(Expr::new(span, ExprNode::Seq { exprs: vec![bind_path, choose] }), Ty::Str)
 }
 
 /// Append `#tag` for the `anchor:` a call site passes, skipping it when

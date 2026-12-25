@@ -68,11 +68,26 @@ require "zlib"
 
 module GzipCache
   MAX_ENTRIES = 64
+  # Responses larger than 512 KiB (e.g., multi-MB JSON exports) are compressed
+  # directly without retaining raw/compressed copies in `@last_raw` or `@store`.
+  MAX_CACHEABLE_RAW_BYTES = 512 * 1024
+  # Cap total compressed bytes held in `@store` with FIFO eviction so memory
+  # stays bounded even when entries are large.
+  MAX_STORE_BYTES = 8 * 1024 * 1024
 
   @store = {}
+  @store_bytes = 0
   @mutex = Mutex.new
   @last_raw = nil
   @last_gz = nil
+
+  def self._rh_store_bytes
+    @mutex.synchronize { @store_bytes }
+  end
+
+  def self._rh_last_raw_bytes
+    @mutex.synchronize { @last_raw.nil? ? 0 : @last_raw.bytesize }
+  end
 
   def self.wrap(app)
     lambda { |env| call(app, env) }
@@ -117,10 +132,14 @@ module GzipCache
   end
 
   def self.compress(raw, fragments = nil, tokens = nil)
-    @mutex.synchronize do
-      lr = @last_raw
-      if !lr.nil? && lr.bytesize == raw.bytesize && lr == raw
-        return @last_gz
+    raw_bytes = raw.bytesize
+    cacheable = raw_bytes <= MAX_CACHEABLE_RAW_BYTES
+    if cacheable
+      @mutex.synchronize do
+        lr = @last_raw
+        if !lr.nil? && lr.bytesize == raw_bytes && lr == raw
+          return @last_gz
+        end
       end
     end
     has_frags = !fragments.nil? && !fragments.empty?
@@ -129,18 +148,28 @@ module GzipCache
       spliced = splice(raw, has_frags ? fragments : [], has_tokens ? tokens : nil)
       return spliced unless spliced.nil?
     end
-    dig = [raw.hash, raw.bytesize, Zlib.crc32(raw)]
+    return Zlib.gzip(raw) unless cacheable
+    dig = [raw.hash, raw_bytes, Zlib.crc32(raw)]
     hit = nil
     @mutex.synchronize do
       hit = @store[dig]
     end
     return hit unless hit.nil?
     gz = Zlib.gzip(raw)
+    gz_bytes = gz.bytesize
     @mutex.synchronize do
-      if @store.size >= MAX_ENTRIES
-        @store.clear
+      if gz_bytes <= MAX_STORE_BYTES
+        if (prev = @store.delete(dig))
+          @store_bytes = [@store_bytes - prev.bytesize, 0].max
+        end
+        while @store.size >= MAX_ENTRIES || (@store_bytes + gz_bytes > MAX_STORE_BYTES && !@store.empty?)
+          _ek, old_gz = @store.shift
+          @store_bytes -= old_gz.bytesize
+        end
+        @store_bytes = 0 if @store_bytes < 0
+        @store[dig] = gz
+        @store_bytes += gz_bytes
       end
-      @store[dig] = gz
       # Snapshot: the Rack body string can be reused and mutated
       # between requests. Sharing it would make last-hit `==` match
       # the mutated bytes while `@last_gz` is still the old gzip.
@@ -260,9 +289,11 @@ module GzipCache
       # A repeated page: hand it to the last-hit path in `compress`, so the
       # next repeat is one comparison instead of a locate. Only a repeat
       # pays for this copy; a page with a per-request token never does.
-      @mutex.synchronize do
-        @last_raw = raw.dup
-        @last_gz = last[2]
+      if raw.bytesize <= MAX_CACHEABLE_RAW_BYTES
+        @mutex.synchronize do
+          @last_raw = raw.dup
+          @last_gz = last[2]
+        end
       end
       return last[2]
     end

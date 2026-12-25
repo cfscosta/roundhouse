@@ -416,22 +416,51 @@ module Db
     tables
   end
 
+  # Track live `scoping { }` / `unscoped { }` frames across all threads so
+  # `Db._current_scopes` avoids a `Thread.current` hash lookup when no scope
+  # block is active (the common case on every Relation initialization).
+  class ScopeStack < Array
+    def pop(*args)
+      before = length
+      val = super
+      dropped = before - length
+      Db._dec_scope_depth!(dropped) if dropped > 0
+      val
+    end
+
+    def clear
+      before = length
+      super
+      Db._dec_scope_depth!(before) if before > 0
+      self
+    end
+  end
+
+  @active_scope_depth = 0
+
+  def self._dec_scope_depth!(n = 1)
+    d = @active_scope_depth - n
+    @active_scope_depth = d > 0 ? d : 0
+    nil
+  end
+
   # The relations whose `scoping { }` block runs on this thread,
   # innermost last (relation.rb's `Relation.current_scope_for`), in
   # `Thread.current` for the reason the unscoped tables are. Nil until
   # the first push, which seeds the list with its element.
   def self._current_scopes
+    return nil if @active_scope_depth == 0
     Thread.current[:ar_current_scopes]
   end
 
   def self._push_current_scope(scope)
     scopes = Thread.current[:ar_current_scopes]
     if scopes.nil?
-      scopes = [scope]
+      scopes = ScopeStack.new
       Thread.current[:ar_current_scopes] = scopes
-    else
-      scopes << scope
     end
+    @active_scope_depth += 1
+    scopes << scope
     scopes
   end
 

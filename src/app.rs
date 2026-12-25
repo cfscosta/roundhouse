@@ -643,11 +643,6 @@ pub struct App {
     /// written (`lower::time_current`), not formatted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub date_format_names: BTreeSet<Symbol>,
-    /// The `typed_store` attributes declared `date`. They are typed `Time`
-    /// like a `time` one, so `lower::time_current` keeps this list to tell
-    /// their bare `to_fs` from a Time's. Filled by that lowering.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub typed_store_date_attrs: BTreeSet<Symbol>,
     /// `X.prepend Y` / `X.include Y` registered by a
     /// `config/initializers/` file — the one initializer shape that
     /// CHANGES METHOD LOOKUP, and therefore the one a tree cannot
@@ -1817,7 +1812,6 @@ impl App {
             html_safe_twins: BTreeSet::new(),
             time_formats: BTreeMap::new(),
             date_format_names: BTreeSet::new(),
-            typed_store_date_attrs: BTreeSet::new(),
             module_mixins: Vec::new(),
             rake_tasks_source: None,
             rake_task_gaps: Vec::new(),

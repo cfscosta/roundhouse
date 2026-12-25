@@ -114,6 +114,11 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
             return format!("Some(serde_json::Value::from({}))", emit_expr(arg));
         }
     }
+    if is_option_ty(param_ty)
+        && let Some(literal) = value_container_literal(arg, peel_nil(param_ty), &emit_expr)
+    {
+        return format!("Some({literal})");
+    }
     let raw = emit_expr(arg);
     let arg_ty_peeled = arg.ty.as_ref().map(peel_nil);
 
@@ -622,6 +627,29 @@ fn hash_literal_into_value(entries: &[(Expr, Expr)]) -> String {
         })
         .collect();
     format!("serde_json::Value::Object(serde_json::Map::from_iter([{}]))", pairs.join(", "))
+}
+
+/// An Array or Hash literal boxed element by element: `vec!` and `HashMap::from` can't unify mixed or nil ones.
+pub(crate) fn value_container_literal(arg: &Expr, slot: &crate::ty::Ty, emit: &dyn Fn(&Expr) -> String) -> Option<String> {
+    use crate::ty::Ty;
+    let mut arg = arg;
+    while let ExprNode::Cast { value, .. } = &*arg.node {
+        arg = value;
+    }
+    let boxed = |v: &Expr| match &*v.node {
+        ExprNode::Lit { value: Literal::Nil } => "serde_json::Value::Null".to_string(),
+        _ => time_into_value(v).unwrap_or_else(|| format!("serde_json::Value::from({})", emit(v))),
+    };
+    match (&*arg.node, slot) {
+        (ExprNode::Array { elements, .. }, Ty::Array { elem }) if matches!(**elem, Ty::Untyped) => {
+            Some(format!("vec![{}]", elements.iter().map(boxed).collect::<Vec<_>>().join(", ")))
+        }
+        (ExprNode::Hash { entries, .. }, Ty::Hash { value, .. }) if matches!(**value, Ty::Untyped) => {
+            let pairs: Vec<String> = entries.iter().map(|(k, v)| format!("(({}).to_string(), {})", emit(k), boxed(v))).collect();
+            Some(format!("std::collections::HashMap::from([{}])", pairs.join(", ")))
+        }
+        _ => None,
+    }
 }
 
 /// A `Time` into a `serde_json::Value` slot. A Value cannot hold a
