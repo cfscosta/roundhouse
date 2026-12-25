@@ -242,7 +242,15 @@ module ActiveSupport
         Regexp.new("\\A[[:space:]]*\\z".encode(enc), Regexp::FIXEDENCODING).match?(value)
       end
     else
-      value.respond_to?(:empty?) ? !!value.empty? : false
+      # A record answers for itself, as it does in the shared predicate
+      # this one replaces: `ActiveRecord::Core` declares `blank?` and
+      # `present?`, so in Rails a record never reaches `Object#blank?`
+      # and its `empty?` is never asked, whatever it would say.
+      if defined?(::ActiveRecord::Base) && value.is_a?(::ActiveRecord::Base)
+        false
+      else
+        value.respond_to?(:empty?) ? !!value.empty? : false
+      end
     end
   end
 
