@@ -590,6 +590,8 @@ pub(super) fn push_active_model_constructor(
         // and the two must not drift into two constructors.
         let mut only_when_given: Vec<Symbol> =
             super::markers::attribute_api_defaults(&model.body).into_iter().map(|(name, _)| name).collect();
+        // The parent's own writer (`PARENT_ACCESSORS`) is a custom one too: it runs only for a key that is given.
+        only_when_given.extend(super::markers::parent_accessor_attributes(&model.body).into_iter().filter(|(_, _, writer)| *writer).map(|(name, _, _)| name));
         let mut through_writers = attribute_api.clone();
         for name in &custom_writers {
             if !through_writers.contains(name) {

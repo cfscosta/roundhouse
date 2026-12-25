@@ -24911,3 +24911,7 @@ mod numericality_read_bounds;
 mod inherited_column_reader_app;
 #[path = "emit_and_run/inherited_column_reader.rs"]
 mod inherited_column_reader;
+#[path = "support/attribute_api_super_app.rs"]
+mod attribute_api_super_app;
+#[path = "emit_and_run/attribute_api_super.rs"]
+mod attribute_api_super;

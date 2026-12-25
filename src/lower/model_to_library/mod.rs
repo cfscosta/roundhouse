@@ -2579,6 +2579,7 @@ fn build_methods_with_finder_inputs(
 fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &HashSet<crate::ident::Symbol>) {
     use crate::dialect::{AccessorKind, ModelBodyItem};
     use crate::expr::{ExprNode, LValue};
+    let attributes: HashSet<crate::ident::Symbol> = markers::attribute_api_decls(&model.body).into_iter().map(|(name, _)| name).collect();
     let mut selected_source_methods = HashSet::default();
     // The body's own synthesized methods (a class-body macro's, in place).
     let mut macro_methods: HashSet<(crate::ident::Symbol, crate::dialect::MethodReceiver)> = HashSet::default();
@@ -2626,10 +2627,12 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
                     && existing.name_span.file == method.name_span.file
                     && method.name_span.start > existing.name_span.start;
             // A table column's accessor yields to the model's own, as Rails' generated attribute methods do; not a signed virtual one (`has_secure_password`'s `confirmation=`).
-            let existing_is_column = existing.signature.is_some()
-                && matches!(existing.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter)
-                && columns.contains(&crate::ident::Symbol::from(existing.name.as_str().trim_end_matches('=')));
-            if incoming_is_real && existing_is_column && !method.name_span.is_synthetic() {
+            let accessor = crate::ident::Symbol::from(existing.name.as_str().trim_end_matches('='));
+            let is_accessor = matches!(existing.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter);
+            let existing_is_column = is_accessor && existing.signature.is_some() && columns.contains(&accessor);
+            // An `attribute`'s generated accessor as well, kept only for the `super` that calls it: no row is hydrated through it.
+            let existing_is_attribute = is_accessor && !columns.contains(&accessor) && attributes.contains(&accessor);
+            if incoming_is_real && (existing_is_column || existing_is_attribute) && !method.name_span.is_synthetic() {
                 // The synthesized accessor stays, under the name the override's `super` (`ingest::column_accessors`) and hydration (`schema::hydration_setter`) reach it by.
                 let raw = {
                     let mut raw = existing.clone();
@@ -2638,7 +2641,13 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
                         AccessorKind::AttributeWriter => format!("_write_{column}_raw"),
                         _ => format!("_read_{column}_raw"),
                     });
-                    Some(raw)
+                    // A declared default is applied by the attribute's stored read, not by the plain one a model's own reader replaces.
+                    if existing.kind == AccessorKind::AttributeReader && existing_is_attribute && markers::reads_through_stored_reader(model, &accessor) {
+                        let stored = markers::stored_reader_name(model, &accessor);
+                        raw.body = Expr::new(Span::synthetic(), ExprNode::Send { recv: None, method: stored, args: vec![], block: None, parenthesized: false });
+                        raw.mutates_self = true;
+                    }
+                    (existing_is_column || calls_bare(&method.body, &raw.name)).then_some(raw)
                 };
                 selected_source_methods.remove(&existing.name_span);
                 if let Some(raw) = raw
@@ -2677,6 +2686,12 @@ fn push_user_methods(methods: &mut Vec<MethodDef>, model: &Model, columns: &Hash
         methods.push(method.clone());
         selected_source_methods.insert(method.name_span);
     }
+}
+
+fn calls_bare(e: &Expr, name: &Symbol) -> bool {
+    let mut found = matches!(&*e.node, crate::expr::ExprNode::Send { recv: None, method, .. } if method == name);
+    e.node.for_each_child(&mut |c| found = found || calls_bare(c, name));
+    found
 }
 
 /// Resolve this model's `alias new old` body items (`ModelBodyItem::Alias`)

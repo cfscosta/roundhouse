@@ -13838,6 +13838,9 @@ fn register_ar_attributes(body: &[ModelBodyItem], methods: &mut HashMap<Symbol, 
             .and_then(|t| api_attribute_ty(t.as_str()))
             .unwrap_or(Ty::Untyped);
         methods.entry(name.clone()).or_insert(ar_attribute_reader_ty(&ty));
+        // What `super` in an overriding accessor calls (`column_accessors::rewrite_super`).
+        methods.entry(Symbol::from(format!("_read_{}_raw", name.as_str()))).or_insert(ar_attribute_reader_ty(&ty));
+        methods.entry(Symbol::from(format!("_write_{}_raw", name.as_str()))).or_insert(ty.clone());
         let setter = Symbol::from(format!("{}=", name.as_str()));
         methods.entry(setter).or_insert(ty.clone());
         let predicate = Symbol::from(format!("{}?", name.as_str()));

@@ -53,10 +53,24 @@ pub(super) fn inherit_tableless_parents(app: &mut App) {
             .filter(|item| inherited_item(item, &own_attributes))
             .cloned()
             .map(without_layout)
+            // One the parent reads or writes through its own accessor stays the parent's, by Ruby's inheritance.
+            .map(|item| if parent_wraps_attribute(&item, &app.models[parent]) { mark_parent_accessors(item, &app.models[parent]) } else { item })
             .collect();
         let body = std::mem::take(&mut app.models[child].body);
         app.models[child].body = inherited.into_iter().chain(body).collect();
     }
+}
+
+fn parent_wraps_attribute(item: &ModelBodyItem, parent: &Model) -> bool {
+    let ModelBodyItem::Unknown { expr, .. } = item else { return false };
+    let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { return false };
+    method.as_str() == "attribute"
+        && attribute_name(args).is_some_and(|name| {
+            let writer = Symbol::from(format!("{}=", name.as_str()));
+            crate::lower::model_to_library::model_defines_instance_method(parent, &name)
+                || crate::lower::model_to_library::model_defines_instance_method(parent, &writer)
+                || crate::lower::model_to_library::markers::parent_accessor_attributes(&parent.body).iter().any(|(n, _, _)| *n == name)
+        })
 }
 
 /// A model under an abstract parent model runs the parent's validations
