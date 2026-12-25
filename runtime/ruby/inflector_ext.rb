@@ -11,14 +11,33 @@ module Inflector
 
   # AS `String#parameterize`, default separator: transliterate, downcase,
   # squash non-alphanumerics to "-", collapse runs, trim edges.
-  # Separator-kwarg call sites stay on the CRuby overlay's String reopen;
-  # only the zero-arg form grounds here.
   def self.parameterize(str)
     ascii = str.ascii_only? ? str : ActiveSupport::Inflector.transliterate(str)
     ascii.downcase
        .gsub(PARAMETERIZE_SQUASH, "-")
        .gsub(PARAMETERIZE_RUNS, "-")
        .gsub(PARAMETERIZE_EDGES, "")
+  end
+
+  def self.parameterize_with(str, separator, preserve_case)
+    base = str.ascii_only? ? str : ActiveSupport::Inflector.transliterate(str)
+    base = base.downcase unless preserve_case
+    base = base.gsub(/[^a-zA-Z0-9\-_]+/, separator)
+    return base if separator.empty?
+    base = base.gsub(separator + separator, separator) while base.include?(separator + separator)
+    base.delete_prefix(separator).delete_suffix(separator)
+  end
+
+  def self.humanize_with(str, capitalize, keep_id_suffix)
+    s = str.tr("_", " ").lstrip
+    s = s[0, s.length - 3].to_s if !keep_id_suffix && str.end_with?("_id") && s.end_with?(" id")
+    s = s.downcase
+    capitalize ? ActiveSupport::Inflector.upcase_first(s) : s
+  end
+
+  def self.titleize_with(str, keep_id_suffix)
+    kept = keep_id_suffix && ActiveSupport.underscore(str).end_with?("_id")
+    kept ? ActiveSupport.titleize(str) + " Id" : ActiveSupport.titleize(str)
   end
 
   def self.remove_matches(text, pattern)
