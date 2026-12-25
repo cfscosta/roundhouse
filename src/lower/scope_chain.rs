@@ -3894,6 +3894,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "minimum"
                             // Array answers neither: acts_as_follower's `follows.find_or_create_by(…)`
                             | "find_or_create_by"
+                            | "find_or_create_by!"
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
@@ -4583,6 +4584,7 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
                 // `merge_scope_attributes`', because the query half needs
                 // the same conditions anyway.
                 | "find_or_create_by"
+                | "find_or_create_by!"
                 // The same lookup, building rather than saving on a miss:
                 // `Relation#find_or_initialize_by` gives the new record the
                 // scope's attributes, as Rails' does through an
@@ -4859,7 +4861,7 @@ pub(crate) fn owner_reads_once(owner: &Expr) -> bool {
 /// `__hold_<name>`'s receiver and inside the constructor's key (or
 /// inverse) argument — so an owner this does not admit (`Shelf.counted`,
 /// `Room.find(id)`) would be evaluated once per mention.
-fn owner_repeats_safely(owner: &Expr) -> bool {
+pub(crate) fn owner_repeats_safely(owner: &Expr) -> bool {
     matches!(&*owner.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
 }
 
@@ -7265,6 +7267,14 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                             ExprNode::Hash { entries, kwargs: true },
                                         )])
                                     }
+                                    // Not the arm below, which keeps a caller's `<belongs_to>:` over the key.
+                                    ExprNode::Send { recv: Some(attributes), method: m, args: margs, block: None, .. }
+                                        if ctx.controller_body
+                                            && m.as_str() == "merge"
+                                            && matches!(margs.as_slice(), [none] if matches!(&*none.node, ExprNode::Hash { entries, kwargs: true } if entries.is_empty())) =>
+                                    {
+                                        Some(vec![merge_last(span, except_keys(span, attributes.clone(), &dropped), preset.clone())])
+                                    }
                                     // `<anything>.merge(k: v)` — the
                                     // foreign key joins the LITERAL the
                                     // merge already carries. The value
@@ -7320,8 +7330,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     // is not one value. A controller body is
                                     // left to the controller lowering, which
                                     // owns its association builds (see
-                                    // `Registries::controller_body`); a value
-                                    // build there that it declines stays
+                                    // `Registries::controller_body`), but for
+                                    // a value it proved a Hash (above); a
+                                    // value build there that it declines stays
                                     // unhandled (KNOWN GAP).
                                     ExprNode::Array { .. }
                                     | ExprNode::Splat { .. }

@@ -59,6 +59,7 @@ fn const_targets(e: &Expr) -> Option<Vec<String>> {
     };
     match &*e.node {
         ExprNode::MultiAssign { targets, .. } => paths(targets),
+        ExprNode::Assign { target, .. } => paths(std::slice::from_ref(target)),
         ExprNode::Seq { exprs } => {
             let assigned: Option<Vec<String>> = exprs
                 .iter()
@@ -85,7 +86,7 @@ fn constants_are_destructured_from_the_right_hand_side() {
 #[test]
 fn a_splat_after_constant_targets_takes_the_rest() {
     let exprs = class_body_exprs("  FIRST, *OTHERS = %w[a b c]\n");
-    let targets = exprs.iter().find_map(const_targets).expect("a constant multi-write");
+    let targets: Vec<String> = exprs.iter().filter_map(const_targets).flatten().collect();
     assert_eq!(targets, vec!["FIRST".to_string(), "OTHERS".to_string()]);
 }
 

@@ -1237,7 +1237,8 @@ fn report_replayed_class_bodies(app: &App, target: BuildTarget) {
 ///   `self.mode ||= :live` through an accessor an app ancestor defines),
 ///   on a target outside the Ruby library emit. Spinel, Roda and
 ///   Futamura ledger such a write as a dropped class-body call
-///   (`emit::ruby::library`); the rest have no class body at all.
+///   (`emit::ruby::library`); the rest have no class body at all;
+/// * `singleton_class.prepend M`, as such a write is.
 ///
 /// Other body statements, `delegate` among them, reach those targets
 /// through their own lowering.
@@ -1265,7 +1266,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
     let refused = |call: &&crate::expr::Expr| {
         call.decisions & crate::expr::BODY_STATEMENT != 0
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
-                || (!ruby_library_emit && class_side_write(call)))
+                || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
     for lc in &app.library_classes {
         for call in lc.unknown_calls.iter().filter(refused) {
@@ -4009,6 +4010,33 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     });
 }
 
+/// The gems whose rules, not only their API, change between releases, and the release Spinel's port follows.
+const SPINEL_PORTED_RELEASES: &[(&str, &str, &str)] = &[("surfguard", "Surfguard", "0.3.0")];
+
+/// An app that locks another release than the port's runs other rules on Spinel than on Ruby: a warning, at the
+/// first place the app names the gem.
+fn report_spinel_ported_release(app: &App, target: BuildTarget) {
+    let Some(lock) = app.gem_lock.as_ref().filter(|_| matches!(target, BuildTarget::Spinel)) else { return };
+    for (gem, namespace, ported) in SPINEL_PORTED_RELEASES {
+        let Some(locked) = lock.version_of(gem).filter(|locked| locked != ported) else { continue };
+        let mut first = None;
+        for_each_app_constant(app, &mut |span, path| {
+            if first.is_none() && path.split("::").next() == Some(*namespace) {
+                first = Some(span);
+            }
+        });
+        let Some(span) = first else { continue };
+        let mut warning = crate::diagnostic::Diagnostic::unsupported(
+            span,
+            Some(crate::ident::Symbol::from("spinel")),
+            "gem release",
+            format!("the app locks {gem} {locked}; the Spinel tree carries a port of {ported}, whose rules may differ"),
+        );
+        warning.severity = crate::diagnostic::Severity::Warning;
+        crate::emit::diagnostics::push(warning);
+    }
+}
+
 /// Every constant the app's classes name that the app does not define itself:
 /// superclasses, and each `Const` in an emitted body.
 fn for_each_app_constant(app: &App, f: &mut dyn FnMut(crate::span::Span, &str)) {
@@ -4795,6 +4823,7 @@ fn target_files_inner(
     report_url_helpers_includes(app, target);
     report_partial_binops(app, target);
     report_spinel_unknown_gem_constants(app, target);
+    report_spinel_ported_release(app, target);
     report_spinel_gem_package_settings(app, target);
     report_model_attribute_defaults(app, target);
     report_builtin_aliases(app, target);
@@ -5969,13 +5998,8 @@ end
 /// The ruby family's `runtime/ipaddr.rb`: Ruby's own, plus the ONE
 /// method the port has and the stdlib does not. `runtime/ruby/ipaddr.rb`
 /// keeps the address as an `Array[Integer]` of octets because the strict
-/// targets have no 128-bit `to_i`, and the runtime code written over it
-/// reads that array — `Surfguard.embedded_ipv4` takes the last four for
-/// a NAT64 / SIIT target. On this tree the class under the same require
-/// path is the stdlib's, so without this reopen that call was a
-/// `NoMethodError` for every `64:ff9b::/96` and `::ffff:0:0:0/96`
-/// address: the guard failed CLOSED, but an unfurl of one 500'd where
-/// Rails refuses it (three of campfire's 24 guard tests). `hton` is the
+/// targets have no 128-bit `to_i`, and `octets` is registered for every
+/// target (`analyze::registry::stdlib`). `hton` is the
 /// masked address in network order, which is what the port's `@octets`
 /// holds too.
 const IPADDR_STDLIB: &str = r##"# Ruby's own ipaddr — see `project::IPADDR_STDLIB`.
@@ -6379,6 +6403,13 @@ fn ruby_family_runtime_files(
                         # The port at runtime/ruby/typeid.rb exists for the targets\n\
                         # that have no gem to load.\n\
                         require \"typeid\"\n"
+                .to_string();
+        }
+        // `Surfguard`: the gem itself, in the version the app locks.
+        if path == "runtime/surfguard.rb" {
+            *content = "# The surfguard gem — see `project::ruby_family_runtime_files`.\n\
+                        # The port at runtime/ruby/surfguard.rb is spinel's.\n\
+                        require \"surfguard\"\n"
                 .to_string();
         }
         // `SQLite3::Database`: the sqlite3 gem the CRuby tree's Db shim
@@ -6950,6 +6981,7 @@ fn ruby_family_runtime_files(
     // program (an initializer may be the only caller) and the file
     // programs (a top-level statement may be).
     if flavor == RubyFlavor::CRuby {
+        apply_cruby_lazy_row_autoloads(&mut files, app);
         apply_digest_gem(&mut files);
     }
     // Not CRuby's alone: JRuby bundles net-smtp as a gem too.
@@ -10632,6 +10664,91 @@ fn order_models_before_split_requires(models: Vec<String>, files: &[(String, Str
     order.into_iter().map(|i| slots[i].take().unwrap()).collect()
 }
 
+/// On CRuby, replace eager `require_relative "models/<model>_row"` lines in
+/// `app/models.rb` with lazy `autoload` registrations placed after all real
+/// models have loaded (so nested class/module namespaces already exist).
+/// Synthesized `<Model>Row` classes are only touched by fallback hydration paths
+/// or explicit `from_row` calls, so skipping eager parsing at boot saves both
+/// boot time and ISeq RSS.
+fn apply_cruby_lazy_row_autoloads(files: &mut Vec<(String, String)>, app: &App) {
+    use std::fmt::Write;
+
+    let user_classes: crate::det::HashSet<&str> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().map(|c| c.name.0.as_str()))
+        .collect();
+    let existing_paths: crate::det::HashSet<String> = files.iter().map(|(p, _)| p.clone()).collect();
+
+    let mut row_by_anchor: crate::det::HashMap<String, String> = crate::det::HashMap::default();
+    for model in &app.models {
+        let row_id = crate::lower::model_to_library::row::row_class_id(&model.name);
+        let row_name = row_id.0.as_str();
+        if user_classes.contains(row_name) {
+            continue;
+        }
+        let anchor = crate::emit::ruby::class_paths::class_anchor(row_name);
+        if existing_paths.contains(&format!("{anchor}.rb"))
+            && let Some(rel) = anchor.strip_prefix("app/")
+        {
+            row_by_anchor.insert(rel.to_string(), row_name.to_string());
+        }
+    }
+    if row_by_anchor.is_empty() {
+        return;
+    }
+
+    let Some((_, models_rb)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") else {
+        return;
+    };
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut deferred: Vec<(String, String)> = Vec::new();
+    let mut insert_at: usize = 0;
+    for line in models_rb.lines() {
+        if let Some(rest) = line.strip_prefix("require_relative \"")
+            && let Some(anchor) = rest.strip_suffix('"')
+            && let Some(row_name) = row_by_anchor.get(anchor)
+        {
+            deferred.push((row_name.clone(), anchor.to_string()));
+            continue;
+        }
+        kept_lines.push(line.to_string());
+        if line.starts_with("require_relative ") {
+            insert_at = kept_lines.len();
+        }
+    }
+    if deferred.is_empty() {
+        return;
+    }
+    let mut autoload_lines: Vec<String> = Vec::with_capacity(deferred.len());
+    for (row_name, anchor) in deferred {
+        let rb_path = format!("{anchor}.rb");
+        let mut line = String::new();
+        if let Some((ns, leaf)) = row_name.rsplit_once("::") {
+            writeln!(
+                line,
+                "if defined?(::{ns}) == \"constant\" && ::{ns}.is_a?(::Module); ::{ns}.autoload(:{leaf}, File.expand_path({rb_path:?}, __dir__)) unless ::{ns}.const_defined?(:{leaf}, false); else require_relative {anchor:?}; end"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                line,
+                "Object.autoload(:{row_name}, File.expand_path({rb_path:?}, __dir__)) unless Object.const_defined?(:{row_name}, false)"
+            )
+            .unwrap();
+        }
+        autoload_lines.push(line.trim_end().to_string());
+    }
+    if insert_at == 0 {
+        insert_at = kept_lines.len();
+    }
+    kept_lines.splice(insert_at..insert_at, autoload_lines);
+    let mut out = kept_lines.join("\n");
+    out.push('\n');
+    *models_rb = out;
+}
+
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     use std::fmt::Write;
 
@@ -11580,6 +11697,8 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // The deprecator's stderr line, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "deprecation_line"),
     ("ActiveSupport", "cast_integer"),
+    ("ActiveSupport", "cast_bigint"),
+    ("ActiveSupport", "cast_db_time"),
     ("ActiveSupport", "cast_float"),
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),
@@ -13909,10 +14028,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         // `Resolv.stubs(:getaddresses)` lands on the wrong class.
         "resolv",
         // basecamp/surfguard's SSRF address policy, ported over the
-        // IPAddr above. Not swapped for the real gem on the CRuby/JRuby
-        // trees the way ipaddr and zlib are: surfguard is a GIT gem, so
-        // there is no `gem install` to swap TO. One implementation,
-        // every target, ours.
+        // IPAddr above. Swapped for the gem on the CRuby/JRuby trees
+        // below, as typeid is.
         "surfguard",
         // `useragent` 0.16.11 + `platform_agent` 1.0.1, ported. NOT
         // swapped for the real gems on the CRuby/JRuby trees the way
@@ -15231,7 +15348,7 @@ fn apply_runtime_gem_wiring(
     let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let pin = *gem == "rubyzip";
+            let pin = matches!(*gem, "rubyzip" | "surfguard");
             let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
@@ -19938,6 +20055,29 @@ mod tests {
     }
 
     #[test]
+    fn an_app_that_locks_another_surfguard_than_the_port_is_warned_on_spinel() {
+        let warned = |locked: &str, body: &str, target: BuildTarget| {
+            let lock = format!("GEM\n  remote: https://rubygems.org/\n  specs:\n    surfguard ({locked})\n\nDEPENDENCIES\n  surfguard\n");
+            let tree = [("app/models/guard.rb", body), ("Gemfile.lock", lock.as_str())]
+                .into_iter()
+                .map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec()))
+                .collect();
+            let mut app = crate::ingest::ingest_app_from_tree(tree).unwrap();
+            crate::analyze::Analyzer::new(&app).analyze(&mut app);
+            let ((), diags) = emit::diagnostics::scope(|| report_spinel_ported_release(&app, target));
+            assert!(diags.iter().all(|d| d.severity == crate::diagnostic::Severity::Warning));
+            diags.into_iter().map(|d| d.message).collect::<Vec<_>>()
+        };
+        let guard = "class Guard\n  def self.a(ip) = Surfguard.blocked_address?(ip)\n\n  def self.b(ip) = Surfguard.blocked_address?(ip)\nend\n";
+        let found = warned("0.2.0", guard, BuildTarget::Spinel);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("locks surfguard 0.2.0; the Spinel tree carries a port of 0.3.0"), "{found:#?}");
+        assert!(warned("0.3.0", guard, BuildTarget::Spinel).is_empty());
+        assert!(warned("0.2.0", guard, BuildTarget::Ruby).is_empty());
+        assert!(warned("0.2.0", "class Guard\n  def self.a = 1\nend\n", BuildTarget::Spinel).is_empty());
+    }
+
+    #[test]
     fn bundled_constant_gate_covers_auxiliary_emitted_roots() {
         use crate::app::{SqlFunction, SqlFunctionKind};
         use crate::dialect::{ControllerBodyItem, DirectHelper, Fixture, FixtureValue, Param};
@@ -20398,6 +20538,31 @@ mod tests {
         assert!(jruby_gemfile.contains("gem \"net-ssh\""), "{jruby_gemfile}");
         assert!(jruby_gemfile.contains("gem \"ed25519\""), "{jruby_gemfile}");
         assert!(!jruby_gemfile.contains("gem \"bcrypt_pbkdf\""), "{jruby_gemfile}");
+    }
+
+    /// The ruby family loads surfguard in the version the app locks, from Git or from RubyGems.
+    #[test]
+    fn surfguard_is_declared_as_the_app_locks_it() {
+        let declared = |lock: Option<&str>| {
+            let mut files = vec![
+                ("app/models/guard.rb".to_string(), "class Guard\n  def self.x(ip) = Surfguard.blocked_address?(ip)\nend\n".to_string()),
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+                ("runtime/gem_facades.rb".to_string(), String::new()),
+            ];
+            let mut app = App::new();
+            app.gem_lock = lock.map(crate::gems::Lockfile::parse);
+            apply_runtime_gem_wiring(&mut files, &app, RubyFlavor::CRuby).unwrap();
+            let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
+            gemfile.lines().find(|l| l.contains("surfguard")).unwrap_or("").to_string()
+        };
+        assert_eq!(declared(None), "gem \"surfguard\"");
+        let published = "GEM\n  remote: https://rubygems.org/\n  specs:\n    surfguard (0.3.0)\n\nDEPENDENCIES\n  surfguard\n";
+        assert_eq!(declared(Some(published)), "gem \"surfguard\", \"= 0.3.0\"");
+        let git = "GIT\n  remote: https://github.com/basecamp/surfguard.git\n  revision: 59e278c01a537755f22791429051891949231ead\n  specs:\n    surfguard (0.2.0)\n\nDEPENDENCIES\n  surfguard!\n";
+        assert_eq!(
+            declared(Some(git)),
+            "gem \"surfguard\", git: \"https://github.com/basecamp/surfguard.git\", ref: \"59e278c01a537755f22791429051891949231ead\""
+        );
     }
 
     /// The boot requires `net/ssh` and `ed25519` only for an app that names

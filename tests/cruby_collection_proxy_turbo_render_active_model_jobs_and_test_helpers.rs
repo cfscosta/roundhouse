@@ -696,9 +696,10 @@ class CrubyParitySuiteTest < ActionDispatch::IntegrationTest
 
     bad_ref_proxy = ActiveRecord::MigrationProxy.new("AddInvalidOwnerReferenceMigration", 20260103000003, nil)
     bad_ref_proxy.define_singleton_method(:migration) { AddInvalidOwnerReferenceMigration.new }
-    assert_raises(StandardError) { pool.migration_context.send(:run_one, bad_ref_proxy, :up) }
-    refute_includes conn.column_names(:ref_items), "broken_owner_id"
-    refute_includes pool.migration_context.get_all_versions, 20260103000003
+    pool.migration_context.send(:run_one, bad_ref_proxy, :up)
+    assert_equal [[1, 999]], conn.select_rows("SELECT id, broken_owner_id FROM ref_items")
+    assert_includes pool.migration_context.get_all_versions, 20260103000003
+    assert_raises(StandardError) { conn.execute("INSERT INTO ref_items (id, owner_id) VALUES (2, 12345)") }
 
     conn.execute("UPDATE ref_items SET backup_owner_id = NULL")
     conn.execute("DELETE FROM owners WHERE id = 7")

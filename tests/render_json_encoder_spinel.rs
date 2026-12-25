@@ -25,6 +25,16 @@ fn json_response_defaults_run_on_ruby() {
     }
     json_response_escaping::app("8.1").remove("config/application.rb")
         .run_ruby(&json_response_escaping::program("8.1")).assert_passes();
+    for defaults in INSTALLED_RAILS {
+        installed(defaults).run_ruby(&json_response_escaping::program("8.1")).assert_passes();
+    }
+}
+
+const INSTALLED_RAILS: [&str; 2] = [r##""#{Rails::VERSION::MAJOR}.#{Rails::VERSION::MINOR}""##, "Rails::VERSION::STRING.to_f"];
+
+fn installed(defaults: &str) -> emit_and_run::Overlay {
+    json_response_escaping::app(defaults)
+        .write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (8.1.4)\n\nPLATFORMS\n  ruby\n")
 }
 
 #[test]
@@ -66,20 +76,9 @@ fn configuration_spellings_and_older_defaults_keep_rails_response_bytes() {
 #[test]
 #[ignore = "requires the Spinel toolchain"]
 fn json_response_defaults_run_on_spinel() {
-    for defaults in ["none", "8.0", "8.1"] {
+    // Not every spelling natively: none answers as 8.0 does, and a missing application.rb or the installed Rails' version as 8.1; CRuby runs all six.
+    for defaults in ["8.0", "8.1"] {
         json_response_escaping::app(defaults).run_spinel(&json_response_escaping::program(defaults)).assert_passes();
-    }
-    json_response_escaping::app("8.1").remove("config/application.rb")
-        .run_spinel(&json_response_escaping::program("8.1")).assert_passes();
-}
-
-#[test]
-#[ignore = "requires the Spinel toolchain"]
-fn installed_rails_defaults_run_on_spinel() {
-    for defaults in [r##""#{Rails::VERSION::MAJOR}.#{Rails::VERSION::MINOR}""##, "Rails::VERSION::STRING.to_f"] {
-        json_response_escaping::app(defaults)
-            .write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    railties (8.1.4)\n\nPLATFORMS\n  ruby\n")
-            .run_spinel(&json_response_escaping::program("8.1")).assert_passes();
     }
 }
 

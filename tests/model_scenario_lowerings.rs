@@ -210,7 +210,7 @@ fn a_hash_update_writes_created_at_only_when_named() {
     assert!(!body.contains(".to_s.nil?"), "no guard that can never fail:\n{body}");
     let normalize = body
         .lines()
-        .find(|l| l.contains("created_at_raw = ActiveSupport.format_db_time"))
+        .find(|l| l.contains("created_at_raw = ActiveSupport.cast_db_time"))
         .unwrap_or_else(|| panic!("no created_at normalize:\n{body}"));
     assert!(normalize.contains("attrs.key?(:created_at)"), "guarded by the key:\n{normalize}");
 }

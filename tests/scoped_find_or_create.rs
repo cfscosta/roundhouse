@@ -172,8 +172,8 @@ fn dynamic_relations_and_non_scalar_creation_conditions_remain_errors() {
             "Comment.where(article_id: (41..42)).find_or_create_by!(commenter: \"Range\")",
         ),
         (
-            "association",
-            "Article.new.comments.find_or_create_by!(commenter: \"Assoc\")",
+            "association with a block",
+            "Article.new.comments.find_or_create_by!(commenter: \"Assoc\") { |record| record.body = \"body\" }",
         ),
         (
             "rest parameter",

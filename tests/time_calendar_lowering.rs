@@ -72,8 +72,8 @@ fn time_to_date_uses_the_receivers_civil_day() {
 #[test]
 fn time_zone_readers_ground_and_chain() {
     assert_eq!(emit("Time.zone.now"), "ActiveSupport.now");
-    assert_eq!(emit("Time.zone.yesterday"), "ActiveSupport.yesterday(ActiveSupport.beginning_of_day(ActiveSupport.now))");
-    assert_eq!(emit("Time.zone.today.months_ago(2)"), "ActiveSupport.months_ago(ActiveSupport.beginning_of_day(ActiveSupport.now), 2)");
+    assert_eq!(emit("Time.zone.yesterday"), "ActiveSupport.date_yesterday(ActiveSupport.date_current(ActiveSupport.now))");
+    assert_eq!(emit("Time.zone.today.months_ago(2)"), "ActiveSupport.date_months_ago(ActiveSupport.date_current(ActiveSupport.now), 2)");
     assert_eq!(emit("Time.zone.now.yesterday.today?"), "ActiveSupport.today?(ActiveSupport.yesterday(ActiveSupport.now), ActiveSupport.now)");
 }
 

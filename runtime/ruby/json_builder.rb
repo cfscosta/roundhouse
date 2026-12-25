@@ -64,6 +64,11 @@ module JsonBuilder
   # document. These characters occur only inside JSON strings, so escaping
   # the document preserves its structure and existing JSON escapes.
   def self.escape_html_entities(json)
+    escape_angles(json)
+  end
+
+  # Whatever the application's setting, which the Ruby family's `escape_html_entities` reads.
+  def self.escape_angles(json)
     json.gsub(JSON_HTML_ESCAPE_PATTERN, ESCAPES)
   end
 
