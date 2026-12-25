@@ -197,7 +197,6 @@ module ActiveRecord
       # The list of an owner with no id (`_null_without`), through which nothing is created.
       @unsaved_owner = false
       @records = nil
-      @scope_attributes = {}
       @opaque_wheres = false
       @from = nil
       # The name a relation given to `from` goes by there (`from(rel, :recent)`).
@@ -244,6 +243,7 @@ module ActiveRecord
       # `annotate`'s comments, as given (Rails' `annotate_values`).
       @annotations = []
       @hash_columns = []
+      @scope_attributes = {}
       # Which of these lists `spawn` left shared with another relation
       # (see `spawn`): the where clauses (with their columns and null
       # flags), joins, orders, groups, havings, CTEs, includes, references.

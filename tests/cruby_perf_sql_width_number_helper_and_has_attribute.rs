@@ -68,6 +68,10 @@ class EntryPerfTest < ActiveSupport::TestCase
     assert_equal "1.234", ActionView::Helpers::NumberHelper.delegate_number_helper_method(:number_with_delimiter, 1234, caller_opts)
     assert_equal true, caller_opts[:raise]
 
+    default_proc_opts = Hash.new { |_h, k| raise "unexpected default_proc lookup for #{k.inspect}" }
+    default_proc_opts[:delimiter] = "."
+    assert_equal "1.234.56", nh.number_to_delimited("1234.56", default_proc_opts)
+
     assert_equal "1,234,567", nh.number_to_delimited(1234567)
     assert_equal "1.234.567,89", nh.number_to_delimited("1234567.89", delimiter: ".", separator: ",")
     assert_equal "-1.234,50", nh.number_to_delimited("-1234.50", delimiter: ".", separator: ",")

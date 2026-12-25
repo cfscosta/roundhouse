@@ -63,10 +63,11 @@ module ActiveSupport
     end
 
     # Internal read-only option normalization that avoids allocating a Hash when
-    # `options` is nil, empty, or already exclusively Symbol-keyed.
+    # `options` is nil, empty, or already exclusively Symbol-keyed without a
+    # default value or default_proc.
     def self._symbolize_options_ro(options)
       return EMPTY_OPTIONS if options.nil? || (options.is_a?(Hash) && options.empty?)
-      if options.is_a?(Hash)
+      if options.is_a?(Hash) && options.default.nil? && options.default_proc.nil?
         all_sym = true
         options.each_key do |k|
           unless k.is_a?(Symbol)

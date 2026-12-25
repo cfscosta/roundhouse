@@ -84,9 +84,12 @@ end
     let parent = std::fs::read_to_string(dir.join("app/controllers/parents_controller.rb")).unwrap();
     assert!(parent.contains("ensure\n      Db.finalize(__readings_stmt)"), "{parent}");
     inject(&path, "  def self.from_stmt(stmt)", "hydrate");
-    inject(&dir.join("runtime/active_support_time_parsing.rb"), "  def self.format_db_time(value)", "serialize");
     let native = target == BuildTarget::Spinel;
     let jdbc = target == BuildTarget::Jruby;
+    if !native && !jdbc {
+        inject(&path, "  def _hydrate_from_row(row)", "hydrate");
+    }
+    inject(&dir.join("runtime/active_support_time_parsing.rb"), "  def self.format_db_time(value)", "serialize");
     inject(&dir.join("runtime/db.rb"), if native || jdbc { "  def self.bind_text(stmt, idx, value)" } else { "  def self.bind_text(handle, idx, value)" }, "bind");
     inject(&dir.join("runtime/db.rb"), if native || jdbc { "  def self.step?(stmt)" } else { "  def self.step?(handle)\n    entry = handle" }, "step");
     inject(&dir.join("runtime/db.rb"), if native || jdbc { "  def self.column_int(stmt, i)" } else { "  def self.column_int(handle, i)" }, "reload");

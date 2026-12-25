@@ -130,16 +130,24 @@ module ActiveRecord
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
 
-    # Rails' FROZEN_EMPTY_ARRAY: what a relation answers for a list nothing was added to.
+    # Rails' FROZEN_EMPTY_ARRAY / FROZEN_EMPTY_HASH: what a relation answers
+    # for a list or scope-attributes hash nothing was added to.
     NO_LIST = [].freeze
+    NO_HASH = {}.freeze
 
     # A page builds about ten relations, and most of a relation's twelve lists are never written. All start from
     # one empty list, marked shared as `spawn` marks a fork's, so the first write to a list copies it (`own_wheres`,
-    # `own_orders`, …). `@annotations` and `@hash_columns` have no mark: a new list takes their place before each write.
+    # `own_orders`, …). `@annotations`, `@hash_columns`, and `@scope_attributes` are replaced on write, never mutated.
     def _start_lists
       @wheres = @where_cols = @where_null = @joins = @orders = @groups = NO_LIST
       @havings = @ctes = @includes = @references = @annotations = @hash_columns = NO_LIST
+      @scope_attributes = NO_HASH
       share_lists
+    end
+
+    def copy_scope_attributes(attrs)
+      return NO_HASH if attrs.nil? || attrs.empty?
+      attrs.dup
     end
 
     # Rails' 2-argument `from(sql_string, subquery_name)`: delegate Relation
@@ -522,99 +530,14 @@ module ActiveRecord
         @select_sql = prior
       end
       decoders = columns.each_with_index.map do |col, idx|
-        target_model, target_col = _cruby_pluck_decoder(col)
-        col_type = if target_col.is_a?(Symbol)
-          table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
-          _cruby_column_type(target_model, table_name, target_col)
-        end
         row_key = unambiguous ? plain_keys[idx] : "v#{idx}"
-        custom_decode = if target_model.method(:decode_plucked).owner == ActiveRecord::Base.singleton_class
-          false
-        elsif col_type == :json || col_type == :jsonb ||
-              (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
-          true
-        else
-          begin
-            !target_model.decode_plucked(target_col, PLUCK_DECODE_PROBE).equal?(PLUCK_DECODE_PROBE)
-          rescue StandardError
-            true
-          end
-        end
-        raw_pass = !custom_decode && col_type != :boolean && col_type != :datetime && col_type != :date && col_type != :decimal
-        [target_model, target_col, col_type, row_key, raw_pass]
+        _cruby_build_pluck_decoder(col, row_key)
       end
       ncols = columns.length
-      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_current_row)
-        stmt = (defined?(SqliteAdapter::DML_QUERY) && sql.match?(SqliteAdapter::DML_QUERY)) ?
-          Db.exec_returning(ActiveRecord::Relation.inline_sql(sql)) :
-          Db.prepare(sql)
-        begin
-          if Db.column_count(stmt) == ncols
-            types = Db.respond_to?(:_stmt_types) ? Db._stmt_types(stmt) : nil
-            is_blob = Array.new(ncols) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
-            out = []
-            if ncols == 1
-              target_model, target_col, col_type, _row_key, raw_pass = decoders[0]
-              blob0 = is_blob[0]
-              if raw_pass
-                while Db.step?(stmt)
-                  raw = Db._current_row(stmt)
-                  v = raw ? raw[0] : Db.column_value(stmt, 0)
-                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
-                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
-                    v = utf8 if utf8.valid_encoding?
-                  end
-                  out << v
-                end
-              else
-                while Db.step?(stmt)
-                  raw = Db._current_row(stmt)
-                  v = raw ? raw[0] : Db.column_value(stmt, 0)
-                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
-                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
-                    v = utf8 if utf8.valid_encoding?
-                  end
-                  out << _cruby_decode_plucked_typed(target_model, target_col, col_type, v)
-                end
-              end
-            elsif decoders.all? { |d| d[4] }
-              while Db.step?(stmt)
-                raw = Db._current_row(stmt)
-                values = Array.new(ncols)
-                i = 0
-                while i < ncols
-                  v = raw ? raw[i] : Db.column_value(stmt, i)
-                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
-                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
-                    v = utf8 if utf8.valid_encoding?
-                  end
-                  values[i] = v
-                  i += 1
-                end
-                out << values
-              end
-            else
-              while Db.step?(stmt)
-                raw = Db._current_row(stmt)
-                values = Array.new(ncols)
-                i = 0
-                while i < ncols
-                  v = raw ? raw[i] : Db.column_value(stmt, i)
-                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
-                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
-                    v = utf8 if utf8.valid_encoding?
-                  end
-                  d = decoders[i]
-                  values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
-                  i += 1
-                end
-                out << values
-              end
-            end
-            return out
-          end
-        ensure
-          Db.finalize(stmt)
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
+        if stmt_cols.length == ncols
+          return _cruby_decode_positional_rows(rows, decoders, types, ncols)
         end
       end
       rows = ActiveRecord.adapter.select_rows(sql)
@@ -672,6 +595,237 @@ module ActiveRecord
       width + sql_item_width(sql.byteslice(start, n - start).strip)
     end
 
+    def _cruby_build_pluck_decoder(col, row_key, allow_probe: true)
+      target_model, target_col = _cruby_pluck_decoder(col)
+      col_type = if target_col.is_a?(Symbol)
+        table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
+        _cruby_column_type(target_model, table_name, target_col)
+      end
+      custom_decode = if target_model.method(:decode_plucked).owner == ActiveRecord::Base.singleton_class
+        false
+      elsif !allow_probe || col_type == :json || col_type == :jsonb ||
+            (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
+        true
+      else
+        begin
+          !target_model.decode_plucked(target_col, PLUCK_DECODE_PROBE).equal?(PLUCK_DECODE_PROBE)
+        rescue StandardError
+          true
+        end
+      end
+      raw_pass = !custom_decode && col_type != :boolean && col_type != :datetime && col_type != :date && col_type != :decimal
+      [target_model, target_col, col_type, row_key, raw_pass]
+    end
+    private :_cruby_build_pluck_decoder
+
+    def _cruby_decode_positional_rows(rows, decoders, types, ncols)
+      n = rows.length
+      return [] if n == 0
+      is_blob = Array.new(ncols) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
+      out = Array.new(n)
+      if ncols == 1
+        target_model, target_col, col_type, _row_key, raw_pass = decoders[0]
+        blob0 = is_blob[0]
+        r = 0
+        if raw_pass
+          while r < n
+            v = rows[r][0]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            out[r] = v
+            r += 1
+          end
+        else
+          while r < n
+            v = rows[r][0]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            out[r] = _cruby_decode_plucked_typed(target_model, target_col, col_type, v)
+            r += 1
+          end
+        end
+        return out
+      end
+      all_raw = decoders.all? { |d| d[4] }
+      r = 0
+      if all_raw
+        while r < n
+          raw = rows[r]
+          values = Array.new(ncols)
+          i = 0
+          while i < ncols
+            v = raw[i]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            values[i] = v
+            i += 1
+          end
+          out[r] = values
+          r += 1
+        end
+      else
+        while r < n
+          raw = rows[r]
+          values = Array.new(ncols)
+          i = 0
+          while i < ncols
+            v = raw[i]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            d = decoders[i]
+            values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
+            i += 1
+          end
+          out[r] = values
+          r += 1
+        end
+      end
+      out
+    end
+    private :_cruby_decode_positional_rows
+
+    alias_method :rh_shared_pluck_sql, :pluck_sql
+
+    def pluck_sql(cols)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_pluck_sql(cols)
+      end
+      projections = []
+      plain = {}
+      expected = 0
+      cols.each_with_index do |col, index|
+        if col.is_a?(Arel::Nodes::SqlLiteral)
+          sql = col.to_s
+          projections << sql
+          expected += sql_projection_width(sql)
+        else
+          projections << "#{pluck_column_sql(col)} AS v#{index}"
+          plain["v#{index}"] = col
+          expected += 1
+        end
+      end
+      prior = @select_sql
+      sql = begin
+        @select_sql = projections.join(", ")
+        bound_sql
+      ensure
+        @select_sql = prior
+      end
+      rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
+      return [] if rows.empty?
+      ncols = stmt_cols.length
+      unique_cols = stmt_cols.uniq.length
+      if ncols < expected || unique_cols < expected
+        raise ArgumentError, "pluck expected #{expected} columns but the row has #{unique_cols}: result columns share a name, give them distinct names with AS"
+      end
+      decoders = Array.new(ncols) do |idx|
+        name = stmt_cols[idx]
+        col_spec = plain.key?(name) ? plain[name] : name
+        _cruby_build_pluck_decoder(col_spec, name, allow_probe: false)
+      end
+      _cruby_decode_positional_rows(rows, decoders, types, ncols)
+    end
+
+    alias_method :rh_shared_count_rows, :count_rows
+    alias_method :rh_shared_probe_existence, :probe_existence
+
+    def count_rows(sql)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        return rh_shared_count_rows(sql)
+      end
+      stmt = Db.prepare(sql)
+      begin
+        Db.step?(stmt) ? Db.column_int(stmt, 0) : 0
+      ensure
+        Db.finalize(stmt)
+      end
+    end
+
+    def probe_existence(n)
+      return 0 if @null
+      return 0 if @limit == 0
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        return rh_shared_probe_existence(n)
+      end
+      stmt = Db.prepare(bound_exists_sql(n))
+      found = 0
+      begin
+        found += 1 while found < n && Db.step?(stmt)
+      ensure
+        Db.finalize(stmt)
+      end
+      found
+    end
+
+    def _cruby_group_casts
+      @groups.map { |g| schema_group_column(g) }
+    end
+    private :_cruby_group_casts
+
+    def _cruby_decode_group_rows(sql, val_col_name, val_mode, cast_val_col = nil)
+      rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
+      return {} if rows.empty?
+      group_casts = _cruby_group_casts
+      gcount = @groups.length
+      g_indices = Array.new(gcount) { |idx| stmt_cols.rindex("__rh_group_#{idx}") }
+      v_idx = stmt_cols.rindex(val_col_name)
+      return nil if v_idx.nil? || g_indices.any?(&:nil?)
+      is_blob = Array.new(stmt_cols.length) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
+      out = {}
+      n = rows.length
+      r = 0
+      while r < n
+        raw = rows[r]
+        if gcount == 1
+          gi = g_indices[0]
+          gv = raw[gi]
+          if gv.is_a?(String) && gv.encoding == Encoding::BINARY && !is_blob[gi]
+            utf8 = gv.dup.force_encoding(Encoding::UTF_8)
+            gv = utf8 if utf8.valid_encoding?
+          end
+          gc = group_casts[0]
+          key = gc.nil? ? gv : cast_schema_value(gv, gc)
+        else
+          key = Array.new(gcount)
+          j = 0
+          while j < gcount
+            gi = g_indices[j]
+            gv = raw[gi]
+            if gv.is_a?(String) && gv.encoding == Encoding::BINARY && !is_blob[gi]
+              utf8 = gv.dup.force_encoding(Encoding::UTF_8)
+              gv = utf8 if utf8.valid_encoding?
+            end
+            gc = group_casts[j]
+            key[j] = gc.nil? ? gv : cast_schema_value(gv, gc)
+            j += 1
+          end
+        end
+        vv = raw[v_idx]
+        if vv.is_a?(String) && vv.encoding == Encoding::BINARY && !is_blob[v_idx]
+          utf8 = vv.dup.force_encoding(Encoding::UTF_8)
+          vv = utf8 if utf8.valid_encoding?
+        end
+        out[key] = case val_mode
+        when :int then vv.to_i
+        when :float then vv.to_f
+        when :sum_auto then vv.nil? ? 0 : (vv.is_a?(Integer) ? vv : vv.to_f)
+        when :extreme then cast_val_col.nil? ? vv : cast_schema_value(vv, cast_val_col)
+        else vv
+        end
+        r += 1
+      end
+      out
+    end
+    private :_cruby_decode_group_rows
+
     # Rails' `unscope(*args)`: accepts positional part symbols (`:order`,
     # `:where`, `:limit`, `:offset`, `:group`, `:having`, `:select`, `:distinct`,
     # `:joins`, `:includes`, `:preload`, `:eager_load`, `:from`, `:lock`, `:readonly`)
@@ -703,30 +857,61 @@ module ActiveRecord
       rel
     end
 
+    def unscope_where!
+      @wheres = NO_LIST
+      @where_cols = NO_LIST
+      @where_null = NO_LIST
+      @shared_wheres = true
+      @opaque_wheres = false
+      @scope_attributes = NO_HASH
+      @null = @none
+      push_where_cols("(1 = 0)", [], true) if @none
+      unload_records
+      self
+    end
+
     def unscope_cruby_part!(part)
       case part
-      when :where, :order, :limit, :offset
+      when :where
+        unscope_where!
+      when :order
+        @orders = NO_LIST
+        @shared_orders = true
+        unload_records
+      when :limit, :offset
         unscope_part!(part)
       when :group
-        own_lists
-        @groups = []
+        @groups = NO_LIST
+        @shared_groups = true
+        unload_records
       when :having
-        own_lists
-        @havings = []
+        @havings = NO_LIST
+        @shared_havings = true
+        unload_records
       when :select
         @select_sql = nil
+        unload_records
       when :distinct
         @distinct = false
+        unload_records
       when :joins
-        own_lists
-        @joins = []
+        @joins = NO_LIST
+        @shared_joins = true
+        unload_records
       when :includes, :preload, :eager_load
-        own_lists
-        @includes = []
+        @includes = NO_LIST
+        @shared_includes = true
+        unload_records
       when :from
         @from = nil
-      when :lock, :readonly
-        nil
+        @from_name = nil
+        unload_records
+      when :lock
+        @lock_clause = ""
+        unload_records
+      when :readonly
+        @readonly = false
+        unload_records
       else
         raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{part}'"
       end
@@ -747,6 +932,15 @@ module ActiveRecord
         return {} if @null
         return grouped_sum(expr, false)
       end
+      return 0.0 if @null
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        stmt = Db.prepare(sum_sql(expr))
+        begin
+          return Db.step?(stmt) ? Db.column_float(stmt, 0) : 0.0
+        ensure
+          Db.finalize(stmt)
+        end
+      end
       rh_shared_sum(expr)
     end
 
@@ -755,18 +949,137 @@ module ActiveRecord
         return {} if @null
         return grouped_sum(expr, true)
       end
+      return 0 if @null
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        stmt = Db.prepare(sum_sql(expr))
+        begin
+          return Db.step?(stmt) ? Db.column_int(stmt, 0) : 0
+        ensure
+          Db.finalize(stmt)
+        end
+      end
       rh_shared_sum_integer(expr)
     end
 
     def grouped_sum(expr, integer_only)
+      sql = grouped_aggregate_sql("SUM", expr)
+      alias_name = grouped_alias("SUM", expr)
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        fast = _cruby_decode_group_rows(sql, alias_name, integer_only ? :int : :sum_auto)
+        return fast unless fast.nil?
+      end
       grouped = {}
-      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
-        raw = row[grouped_alias("SUM", expr)]
+      ActiveRecord.adapter.select_rows(sql).each do |row|
+        raw = row[alias_name]
         grouped[grouped_key(row)] = integer_only || raw.nil? ? raw.to_i : raw.is_a?(Integer) ? raw : raw.to_f
       end
       grouped
     end
     private :grouped_sum
+
+    alias_method :rh_shared_group_count, :group_count
+    alias_method :rh_shared_group_sum, :group_sum
+    alias_method :rh_shared_group_sum_integer, :group_sum_integer
+    alias_method :rh_shared_group_count_of, :group_count_of
+    alias_method :rh_shared_grouped_extreme, :grouped_extreme
+
+    def group_count
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_count
+      end
+      windowed = !(@limit.nil? && @offset.nil?)
+      if @distinct && windowed && !@select_sql.nil?
+        raise NotImplementedError, "a grouped count of a distinct select with a limit"
+      end
+      return group_count_of(primary_key.to_sym) if @distinct && @select_sql.nil? && (windowed || !@orders.empty?)
+      key = @groups.join(", ")
+      names = []
+      selects = []
+      survivors_selects = []
+      survivor_names = []
+      @groups.each_with_index do |group, index|
+        name = "__rh_group_#{index}"
+        survivor_name = "__rh_survivor_#{index}"
+        names << name
+        selects << "#{group} AS #{name}"
+        survivor_names << survivor_name
+        survivors_selects << "#{group} AS #{survivor_name}"
+      end
+      projection = selects.join(", ")
+      group_names = names.join(", ")
+      sql = if @distinct
+        inner = append_join_where(
+          "#{cte_prefix}SELECT DISTINCT #{distinct_count_columns}, #{projection} FROM #{from_source}"
+        )
+        if @havings.length > 0
+          survivors = append_group_having(
+            append_join_where("#{cte_prefix}SELECT #{survivors_selects.join(", ")} FROM #{from_source}")
+          )
+          key_tuple = names.length == 1 ? key : "(#{key})"
+          clause = "#{key_tuple} IN (SELECT #{survivor_names.join(", ")} FROM (#{survivors}) AS __rh_surv)"
+          inner = @wheres.length > 0 ? "#{inner} AND #{clause}" : "#{inner} WHERE #{clause}"
+        end
+        "SELECT #{group_names}, COUNT(*) AS count_all FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
+      else
+        proj = @select_sql.nil? ? "#{projection}, COUNT(*) AS count_all" : "#{@select_sql}, #{projection}, COUNT(*) AS count_all"
+        append_window(append_group_having(
+          append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
+        ))
+      end
+      fast = _cruby_decode_group_rows(sql, "count_all", :int)
+      fast.nil? ? rh_shared_group_count : fast
+    end
+
+    def group_sum(expr)
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_sum(expr)
+      end
+      fast = _cruby_decode_group_rows(grouped_aggregate_sql("SUM", expr), grouped_alias("SUM", expr), :float)
+      fast.nil? ? rh_shared_group_sum(expr) : fast
+    end
+
+    def group_sum_integer(expr)
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_sum_integer(expr)
+      end
+      fast = _cruby_decode_group_rows(grouped_aggregate_sql("SUM", expr), grouped_alias("SUM", expr), :int)
+      fast.nil? ? rh_shared_group_sum_integer(expr) : fast
+    end
+
+    def group_count_of(column)
+      if column.is_a?(Symbol) && column.to_s == "all"
+        return group_count_of(primary_key.to_sym) if @distinct
+        return group_count
+      end
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_count_of(column)
+      end
+      fast = _cruby_decode_group_rows(grouped_aggregate_sql("COUNT", column), grouped_alias("COUNT", column), :int)
+      fast.nil? ? rh_shared_group_count_of(column) : fast
+    end
+
+    def grouped_extreme(column, function)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_grouped_extreme(column, function)
+      end
+      selects = []
+      @groups.each_with_index do |group, index|
+        selects << "#{group} AS __rh_group_#{index}"
+      end
+      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      selects << "#{function}(#{col_sql}) AS value"
+      selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
+      scoped = reselect(selects.join(", "))
+      scoped.clear_ordering
+      cast_col = extreme_cast_column(column)
+      fast = _cruby_decode_group_rows(scoped.bound_sql, "value", :extreme, cast_col)
+      fast.nil? ? rh_shared_grouped_extreme(column, function) : fast
+    end
+    private :grouped_extreme
 
     # Rails' `ActiveRecord::Relation#first_or_create!(attributes = nil, &block)`.
     def first_or_create!(attributes = nil, &block)
@@ -1396,7 +1709,13 @@ module ActiveRecord
           end
         end
       end
-      [@model, col.respond_to?(:to_sym) ? col.to_sym : col]
+      if col.is_a?(Symbol)
+        [@model, col]
+      elsif col.is_a?(String) && /\A[A-Za-z_][A-Za-z0-9_]*\z/.match?(col)
+        [@model, col.to_sym]
+      else
+        [@model, col]
+      end
     end
 
     def _cruby_column_type(target_model, table_name, attr_sym)
