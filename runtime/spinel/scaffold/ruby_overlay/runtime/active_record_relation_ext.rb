@@ -559,6 +559,43 @@ module ActiveRecord
       end
     end
 
+    alias_method :rh_shared_sql_projection_width, :sql_projection_width
+
+    # Byte-scanning CRuby override of `sql_projection_width`: avoids allocating
+    # a 1-character String per byte of multi-KB SQL projection expressions and
+    # short-circuits single non-wildcard projections in O(1) C `include?`.
+    # Restricts byte scanning to UTF-8 / US-ASCII / BINARY so encodings whose
+    # multibyte trail bytes overlap ASCII delimiters (e.g. Shift_JIS) use the
+    # shared character-by-character scanner.
+    def sql_projection_width(sql)
+      enc = sql.encoding
+      return rh_shared_sql_projection_width(sql) unless enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
+      return 1 if !sql.include?(",") && !sql.include?("*")
+      width = 0
+      depth = 0
+      quote = 0
+      start = 0
+      i = 0
+      n = sql.bytesize
+      while i < n
+        b = sql.getbyte(i)
+        if quote != 0
+          quote = 0 if b == quote
+        elsif b == 39 || b == 34 || b == 96 # ' " `
+          quote = b
+        elsif b == 40 || b == 91 # ( [
+          depth += 1
+        elsif b == 41 || b == 93 # ) ]
+          depth -= 1
+        elsif b == 44 && depth == 0 # ,
+          width += sql_item_width(sql.byteslice(start, i - start).strip)
+          start = i + 1
+        end
+        i += 1
+      end
+      width + sql_item_width(sql.byteslice(start, n - start).strip)
+    end
+
     def _cruby_build_pluck_decoder(col, row_key, allow_probe: true)
       target_model, target_col = _cruby_pluck_decoder(col)
       col_type = if target_col.is_a?(Symbol)
