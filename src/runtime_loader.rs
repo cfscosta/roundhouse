@@ -832,7 +832,7 @@ where
 /// the generated file's first lines are valid in the target language.
 pub const I18N_CATALOG_METHODS: &[&str] = &[
     "translate_runtime", "translate_any", "enforce_available_locales", "enforce_available_locales=", "translate_tree", "opaque_fields", "translate_items", "translate_nullable_items", "translate_strings",
-    "translate_symbols", "translate_integer", "translate_float", "translate_boolean", "translate_hashes", "decode_opaque_map", "decode_opaque_array", "decode_opaque_value", "insert_empty",
+    "translate_symbols", "translate_integer", "translate_float", "translate_boolean", "translate_hashes", "opaque_after", "decode_opaque_map", "decode_opaque_array", "decode_opaque_value", "insert_empty",
     "insert_tree", "scope_text", "html_safe_key?", "runtime_lookup", "plural_form", "plural_rule",
     "plural_category", "plural_key", "plural_bool", "plural_num", "plural_step", "runtime_chain",
     "interpolate_runtime", "runtime_leaves", "runtime_nodes", "runtime_order", "runtime_empties", "runtime_chains",
