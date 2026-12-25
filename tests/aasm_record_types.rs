@@ -90,6 +90,12 @@ fn an_include_written_another_way_leaves_the_record_untyped() {
 }
 
 #[test]
+fn an_app_that_hands_aasm_a_value_itself_leaves_the_record_untyped() {
+    let calls = ("app/models/order.rb", "class Order < ApplicationRecord\n  def shout\n    AASM::Core::Invoker.new(:upcase, \"a\", []).invoke\n  end\nend\n");
+    assert_eq!(initialize(&[ARTICLE, calls]), "def initialize: (untyped instance, ?untyped name) -> untyped");
+}
+
+#[test]
 fn naming_a_constant_of_aasm_is_no_include() {
     let rescues = ("app/models/order.rb", "class Order < ApplicationRecord\n  # Not one of AASM's.\n  def close\n    save!\n  rescue AASM::InvalidTransition\n    false\n  end\nend\n");
     assert_eq!(initialize(&[ARTICLE, rescues]), "def initialize: (Article instance, ?untyped name) -> untyped");

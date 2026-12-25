@@ -2226,7 +2226,9 @@ fn aasm_named_only_by(app: &App, includers: &[&str]) -> bool {
         let count = named
             .filter(|(line, at)| {
                 let (before, after) = (&line[..*at], &line[at + "AASM".len()..]);
-                !before.ends_with(ident) && !after.starts_with(ident) && !after.starts_with("::") && before.trim() != "module"
+                // Not `AASM::InvalidTransition`, but a class the record is handed to may be handed another value by the app.
+                let another = after.starts_with("::") && !after.starts_with("::Core") && !after.starts_with("::InstanceBase");
+                !before.ends_with(ident) && !after.starts_with(ident) && !another && before.trim() != "module"
             })
             .count();
         if count == 0 {
