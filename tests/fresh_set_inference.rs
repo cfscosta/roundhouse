@@ -40,6 +40,9 @@ class UniqueValues
   def member(value)
     value.presence_in(Set.new(["a"]).to_a.tap { |items| items.first })
   end
+  def difference(value) = value.presence_in(Set.new(["a"]).to_a - ["b"])
+  def intersection(value) = value.presence_in(Set.new(["a"]).to_a & ["a"])
+  def flattened(value) = value.presence_in(Set.new(["a"]).to_a.flatten(1))
 end
 "#;
 
@@ -141,6 +144,9 @@ raise unless values.numbers.to_a == [2, 1]
 raise unless values.keys == [:a, :b]
 raise unless values.member("a") == "a"
 raise unless values.member("b").nil?
+raise unless values.difference("a") == "a" && values.difference("b").nil?
+raise unless values.intersection("a") == "a" && values.intersection("b").nil?
+raise unless values.flattened("a") == "a" && values.flattened("b").nil?
 raise unless values.after_mutation == [1, 2, "other"]
 raise unless values.changed_numbers == [2, 1, "other"]
 raise unless values.forwarded == [2, 1]
@@ -418,6 +424,7 @@ fn a_mixed_set_conversion_cannot_ground_presence_in() {
         r#"Set.new(["a"]).to_a + [7]"#,
         r#"Set.new(["a"]).to_a.reverse.dup.push(7).reverse"#,
         r#"Set.new(["a"]).to_a.then { |items| other = items; other << 7; items }"#,
+        r#"(case value; in Integer then Set.new(["a"]).to_a; else Set.new(["b"]).to_a; end) << 7"#,
     ] {
         assert_presence_in_unsupported(&format!(
             r#"
@@ -426,6 +433,64 @@ class Values
 end
 "#
         ));
+    }
+}
+
+#[test]
+fn conditional_set_array_storage_preserves_other_alternatives() {
+    let app = analyzed(r#"
+class Values
+  def optional(cond)
+    @a = (Set.new([1]).to_a if cond)
+  end
+  def alternate(cond)
+    copy = cond ? Set.new([1]).to_a : "none"
+    copy
+  end
+end
+"#);
+    for (name, other) in [("optional", Ty::Nil), ("alternate", Ty::Str)] {
+        let ty = body_type(&app, name);
+        let open = Ty::Array { elem: Ty::Untyped.into() };
+        assert!(matches!(&ty, Ty::Union { variants }
+            if variants.len() == 2 && variants.contains(&open) && variants.contains(&other)),
+            "{name}: {ty:?}");
+    }
+}
+
+#[test]
+fn conditional_and_pattern_bindings_can_alias_a_set_array() {
+    for (binding, close) in [
+        (r#"items = (Set.new(["a"]).to_a if value); return nil unless items"#, ""),
+        (r#"case Set.new(["a"]).to_a; in items"#, "end"),
+        (r#"Set.new(["a"]).to_a => items"#, ""),
+        (r#"Set.new(["a"]).to_a in items; return nil unless items"#, ""),
+    ] {
+        assert_presence_in_unsupported(&format!(r#"
+class Values
+  def member(value)
+    {binding}
+    other = items
+    other << 7
+    value.presence_in(items)
+    {close}
+  end
+end
+"#));
+    }
+}
+
+#[test]
+fn a_reopened_array_can_mutate_during_a_tap_read() {
+    for method in ["def first = self << 7", "def tap = self << 7"] {
+        assert_presence_in_unsupported(&format!(r#"
+class Array
+  {method}
+end
+class Values
+  def member(value) = value.presence_in(Set.new(["a"]).to_a.tap {{ |items| items.first }})
+end
+"#));
     }
 }
 

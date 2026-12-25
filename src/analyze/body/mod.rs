@@ -3412,9 +3412,9 @@ impl<'a> BodyTyper<'a> {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
-                if let (Some(r), Some(ty @ Ty::Array { .. })) = (recv.as_mut(), recv_ty.as_ref())
-                    && !fresh_set::reads_array(method.as_str(), args, block.as_ref())
+                if let (Some(r), Some(ty)) = (recv.as_mut(), recv_ty.as_ref())
                     && let Some(open) = fresh_set::stored_set_array(self.classes, r, ty, false)
+                    && !self.reads_array(method, args, block.as_ref())
                 {
                     r.ty = Some(open.clone());
                     recv_ty = Some(open);
@@ -4953,7 +4953,7 @@ impl<'a> BodyTyper<'a> {
             // Sibling arms see possible earlier bindings joined with
             // their old value (nil for a newly introduced local).
             ExprNode::CaseMatch { scrutinee, arms, else_body } => {
-                let scrutinee_ty = self.analyze_expr(scrutinee, ctx);
+                let scrutinee_ty = self.stored_value_type(scrutinee, ctx);
                 let mut branch_tys = Vec::new();
                 let mut fallthrough = ctx.clone();
                 for arm in arms.iter_mut() {
@@ -4982,7 +4982,7 @@ impl<'a> BodyTyper<'a> {
             // The predicate returns Bool; user deconstruction/pin methods
             // can still raise. Bindings escape, including partial matches.
             ExprNode::MatchPredicate { value, pattern } => {
-                self.analyze_expr(value, ctx);
+                self.stored_value_type(value, ctx);
                 self.analyze_match_pattern_constants(pattern, ctx);
                 Ty::Bool
             }
@@ -4993,7 +4993,7 @@ impl<'a> BodyTyper<'a> {
             // the `Seq` walk below, which special-cases this the same
             // way it special-cases `Assign`.
             ExprNode::MatchRequired { value, pattern } => {
-                self.analyze_expr(value, ctx);
+                self.stored_value_type(value, ctx);
                 self.analyze_match_pattern_constants(pattern, ctx);
                 Ty::Nil
             }

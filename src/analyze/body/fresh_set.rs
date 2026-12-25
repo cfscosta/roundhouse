@@ -1,6 +1,6 @@
 //! Refine Sets only at a direct return or conversion to an array. An
 //! element type alone cannot prove freshness after a Set has been stored.
-use super::{BodyTyper, ClassId, ClassInfo, Ctx, Expr, ExprNode, HashMap, Ty};
+use super::{BodyTyper, ClassId, ClassInfo, Ctx, Expr, ExprNode, HashMap, Symbol, Ty};
 use crate::dialect::{MethodDef, MethodReceiver};
 
 fn literal_source(expr: &Expr) -> Option<&Expr> {
@@ -91,10 +91,19 @@ pub(in crate::analyze) fn stored_set_array(
     ty: &Ty,
     include_returns: bool,
 ) -> Option<Ty> {
-    if !matches!(ty, Ty::Array { elem } if **elem != Ty::Untyped) {
-        return None;
+    let typed_array = |t: &Ty| matches!(t, Ty::Array { elem } if **elem != Ty::Untyped);
+    match ty {
+        Ty::Union { variants } if variants.iter().any(typed_array) => {
+            // A canonical union has one array variant. Keep nil and the
+            // other alternatives even when that array can escape.
+            let open = set_array_source(classes, value, include_returns)?;
+            Some(super::union_many(variants.iter().map(|t| {
+                if typed_array(t) { open.clone() } else { t.clone() }
+            }).collect()))
+        }
+        _ if typed_array(ty) => set_array_source(classes, value, include_returns),
+        _ => None,
     }
-    set_array_source(classes, value, include_returns)
 }
 
 fn set_array_source(
@@ -108,6 +117,10 @@ fn set_array_source(
 }
 
 fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option<Ty> {
+    if let ExprNode::CaseMatch { arms, else_body, .. } = &*value.node {
+        return arms.iter().map(|arm| &arm.body).chain(else_body)
+            .find_map(|branch| set_array_source(classes, branch, false));
+    }
     // An array is truthy. It can reach the result from either side
     // of `||`, but only from the right of `&&`.
     if let ExprNode::BoolOp { left, op, right, .. } = &*value.node {
@@ -147,31 +160,37 @@ fn set_array_leaf(classes: &HashMap<ClassId, ClassInfo>, value: &Expr) -> Option
     None
 }
 
-// A call can add values from its arguments, or yield the whole array
-// to code that can alias it. Widen before typing such a block, including
-// when the membership check itself is inside the block.
-pub(super) fn reads_array(method: &str, args: &[Expr], block: Option<&Expr>) -> bool {
-    if (args.is_empty() && block.is_none())
-        || super::ENUMERABLE_METHODS.contains(&method)
-        || matches!(method, "each" | "last" | "[]" | "at" | "slice" | "fetch")
-    {
-        return true;
-    }
-    // A tap consisting solely of a direct read cannot leak its parameter.
-    if method == "tap" && args.is_empty()
-        && let Some(ExprNode::Lambda { params, extra_params, body, .. }) = block.map(|b| &*b.node)
-        && extra_params.is_empty()
-        && let [param] = params.as_slice()
-        && let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*body.node
-        && matches!(&*r.node, ExprNode::Var { name, .. } if name == param)
-        && args.is_empty()
-    {
-        return matches!(method.as_str(), "first" | "last" | "length" | "size" | "empty?");
-    }
-    false
-}
-
 impl BodyTyper<'_> {
+    // A call can add values from its arguments, or yield the whole array
+    // to code that can alias it. Widen before typing such a block, including
+    // when the membership check itself is inside the block.
+    pub(super) fn reads_array(&self, method: &Symbol, args: &[Expr], block: Option<&Expr>) -> bool {
+        let array = ClassId("Array".into());
+        if self.chain_defines(&array, method) {
+            return false;
+        }
+        if (args.is_empty() && block.is_none())
+            || super::ENUMERABLE_METHODS.contains(&method.as_str())
+            || matches!(method.as_str(), "each" | "last" | "[]" | "at" | "slice" | "fetch")
+            || (args.len() == 1 && block.is_none() && matches!(method.as_str(), "-" | "&" | "flatten"))
+        {
+            return true;
+        }
+        // A tap consisting solely of a direct read cannot leak its parameter.
+        if method.as_str() == "tap" && args.is_empty()
+            && let Some(ExprNode::Lambda { params, extra_params, body, .. }) = block.map(|b| &*b.node)
+            && extra_params.is_empty()
+            && let [param] = params.as_slice()
+            && let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*body.node
+            && matches!(&*r.node, ExprNode::Var { name, .. } if name == param)
+            && args.is_empty()
+        {
+            return matches!(method.as_str(), "first" | "last" | "length" | "size" | "empty?")
+                && !self.chain_defines(&array, method);
+        }
+        false
+    }
+
     pub(super) fn stored_value_type(&self, value: &mut Expr, ctx: &Ctx) -> Ty {
         let mut ty = self.analyze_expr(value, ctx);
         if let Some(array) = stored_set_array(self.classes, value, &ty, false) {
