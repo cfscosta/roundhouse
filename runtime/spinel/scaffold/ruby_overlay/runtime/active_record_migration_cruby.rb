@@ -382,7 +382,11 @@ module ActiveRecord
           end
         end
 
+        deferred_fk = in_txn && fk_was == 1 && select_value("PRAGMA defer_foreign_keys").to_i == 0
         begin
+          # Not `foreign_keys = OFF`: SQLite ignores that inside a transaction.
+          ActiveRecord.adapter.execute_ddl("PRAGMA defer_foreign_keys = ON") if deferred_fk
+          # Not a `foreign_key_check` at the end: Rails runs none, and a row that points nowhere since long ago would stop every rebuild.
           run_atomic_ddl do
             ActiveRecord.adapter.execute_ddl(tmp_ddl)
             ActiveRecord.adapter.execute_ddl("INSERT INTO #{Connection.quote_identifier(tmp_table)} (#{col_list}) SELECT #{col_list} FROM #{Connection.quote_identifier(table_str)}") unless cols.empty?
@@ -400,15 +404,10 @@ module ActiveRecord
                 ActiveRecord.adapter.execute_ddl("UPDATE sqlite_sequence SET seq = #{prev_seq.to_i} WHERE name = #{quote(table_str)}")
               end
             end
-            if disabled_fk
-              violations = select_rows("PRAGMA foreign_key_check")
-              unless violations.empty?
-                raise ActiveRecord::StatementInvalid, "Foreign key violations after rebuilding #{table_str}: #{violations.inspect}"
-              end
-            end
           end
         ensure
           ActiveRecord.adapter.execute_ddl("PRAGMA foreign_keys = ON") if disabled_fk
+          ActiveRecord.adapter.execute_ddl("PRAGMA defer_foreign_keys = OFF") if deferred_fk
         end
         nil
       end
