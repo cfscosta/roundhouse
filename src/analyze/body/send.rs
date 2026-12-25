@@ -284,7 +284,8 @@ impl<'a> BodyTyper<'a> {
     /// walking the same refiners (`having`, `distinct`, `select`, …) —
     /// so the type this reports and the method the lowering actually
     /// emits cannot disagree. `average` switches to a grouped Hash in
-    /// Rails too, but no runtime method answers it.
+    /// Rails too, but no runtime method answers it, so
+    /// `analyze::diagnostics` refuses it.
     ///
     /// The key type is the grouped COLUMN's, read off the schema the
     /// same way `column_projection` does — `group(:feed_id).count.keys`
@@ -421,8 +422,11 @@ impl<'a> BodyTyper<'a> {
         // A local variable or named scope may already represent a grouped
         // relation. Without retained grouping provenance, do not guess that
         // it is scalar; the catalog deliberately supplies no fallback type.
+        // The runtime reads the groups itself and answers a Hash or a value.
         if !recv.is_some_and(|expr| self.direct_relation_chain(expr, model, instance_self)) {
-            return None;
+            let relation = matches!(recv_ty, Some(Ty::Relation { .. }))
+                || recv.is_some_and(|expr| self.relation_behind_scopes(expr, model, instance_self));
+            return relation.then_some(Ty::Untyped);
         }
         Some(union_of(value_ty, Ty::Nil))
     }
@@ -558,6 +562,17 @@ impl<'a> BodyTyper<'a> {
             }
             _ => false,
         }
+    }
+
+    /// A direct chain with the model's own scopes, or class methods that answer a relation, along it.
+    fn relation_behind_scopes(&self, expr: &Expr, model: &ClassId, instance_self: Option<&Ty>) -> bool {
+        let ExprNode::Send { recv: Some(recv), method, block: None, .. } = &*expr.node else { return false };
+        let Some(cls) = self.classes().get(model) else { return false };
+        let scope = !cls.materializing_scopes.contains(method)
+            && cls.class_methods.get(method).is_some_and(|ty| matches!(unwrap_fn_ret(ty), Ty::Relation { of } if of == *model));
+        let builder = crate::catalog::lookup(method.as_str(), crate::catalog::ReceiverContext::Relation)
+            .is_some_and(|entry| entry.chain == crate::catalog::ChainKind::Builder);
+        (scope || builder) && (self.direct_relation_chain(recv, model, instance_self) || self.relation_behind_scopes(recv, model, instance_self))
     }
 
     /// `owner.<assoc>` where `<assoc>` is a has_many of the owner's model
@@ -1914,6 +1929,76 @@ impl<'a> BodyTyper<'a> {
         })
     }
 
+    /// What an `include Comparable` instance answers `method` as against
+    /// `operand`: a Bool, when the instance answers it through Comparable
+    /// ([`Self::comparable_owner`]) and the operand is one the app's `<=>`
+    /// can read: of the receiver's class hierarchy, or not known. Any
+    /// other operand stays unknown: the `<=>` would read a method the
+    /// operand lacks.
+    pub(super) fn comparable_view(&self, recv_ty: Option<&Ty>, method: &Symbol, operand: Option<&Ty>) -> Option<Ty> {
+        let Some(Ty::Class { id, .. }) = recv_ty else { return None };
+        if !self.comparable_owner(recv_ty, method) {
+            return None;
+        }
+        let related = |from: &ClassId, to: &ClassId| {
+            let mut current = Some(from);
+            for _ in 0..32 {
+                let Some(cid) = current else { return false };
+                if cid == to {
+                    return true;
+                }
+                current = self.classes().get(cid).and_then(|c| c.parent.as_ref());
+            }
+            false
+        };
+        let accepted = crate::emit::shared::operand::is_gradual_operand(operand)
+            || matches!(operand, Some(Ty::Class { id: other, .. }) if related(other, id) || related(id, other));
+        accepted.then_some(Ty::Bool)
+    }
+
+    /// Whether an `include Comparable` instance answers `method` through
+    /// Comparable: nothing nearer the instance defines `method`, and the
+    /// app defines the instance `<=>` Comparable reads, on the class, an
+    /// ancestor or a module either includes. Without that `<=>`, Ruby's
+    /// comparison raises. Only the methods Spinel's Comparable answers as
+    /// CRuby's does on such a class. The strict targets refuse the class's
+    /// `def <=>` itself.
+    pub(super) fn comparable_owner(&self, recv_ty: Option<&Ty>, method: &Symbol) -> bool {
+        let Some(Ty::Class { id, .. }) = recv_ty else { return false };
+        if !COMPARABLE_VIEW_METHODS.contains(&method.as_str()) {
+            return false;
+        }
+        let classes = self.classes();
+        let spaceship = Symbol::from("<=>");
+        let defines = |c: &ClassInfo, name: &Symbol| c.instance_methods.contains_key(name);
+        let mut comparable = false;
+        let mut has_spaceship = false;
+        let mut current = Some(id.clone());
+        let mut seen = 0;
+        while let Some(cid) = current {
+            seen += 1;
+            let Some(info) = classes.get(&cid) else { return false };
+            if seen > 64 || (info.open && !(comparable && has_spaceship)) {
+                return false;
+            }
+            if !comparable && defines(info, method) {
+                return false;
+            }
+            has_spaceship |= defines(info, &spaceship);
+            for module in &info.includes {
+                if !comparable && module_has_comparable(classes, module) {
+                    comparable = true;
+                } else if !comparable && classes.get(module).is_some_and(|m| defines(m, method)) {
+                    return false;
+                }
+                // An instance method: a module's `self.<=>` is not the instance's.
+                has_spaceship |= module.0.as_str() != "Comparable" && self.instance_method_in_module(module, &spaceship).is_some();
+            }
+            current = info.parent.clone();
+        }
+        comparable && has_spaceship
+    }
+
     /// What an `include Enumerable` instance answers `method` as: the
     /// Array its `each` iterates, when the class's own `each` hands its
     /// block to that collection's (`ClassInfo::each_forwards_block`) and
@@ -2062,6 +2147,13 @@ impl<'a> BodyTyper<'a> {
                 return self.dispatch(Some(&as_array), method, block_ret, args);
             }
         }
+        // Not on a class object: `Clock < Base` there is Module#<, the subclass relation.
+        if instance_receiver
+            && let [operand] = args
+            && let Some(ty) = self.comparable_view(recv_ty, method, operand.ty.as_ref())
+        {
+            return ty;
+        }
         if let Some(view) = self.enumerable_view(recv_ty, method) {
             return self.dispatch(Some(&view), method, block_ret, args);
         }
@@ -2105,6 +2197,21 @@ impl<'a> BodyTyper<'a> {
                 // Not typed as a String's: a parameter read by `&.` reaches the emitter untyped, where the rewrite to `Time.zone.parse` cannot see it.
                 if method.as_str() == "in_time_zone" {
                     return unknown();
+                }
+                if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() {
+                    return Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() };
+                }
+                // Each a value of the request again, whose own reads take a Symbol; a row of them for several keys.
+                if method.as_str() == "pluck" && !args.is_empty() {
+                    let value = Ty::Union { variants: vec![param_value_ty(), Ty::Nil].into() };
+                    let splat = args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. }));
+                    let elem = match args.len() {
+                        // How many keys a splat holds is known when it runs.
+                        _ if splat => Ty::Untyped,
+                        1 => value,
+                        _ => Ty::Array { elem: std::sync::Arc::new(value) },
+                    };
+                    return Ty::Array { elem: std::sync::Arc::new(elem) };
                 }
                 return param_value_method(method, block_ret).unwrap_or_else(|| str_method(method));
             }
@@ -2615,6 +2722,9 @@ impl<'a> BodyTyper<'a> {
                 if id.0.as_str() == "ActiveSupport" && method.as_str() == "db_now" {
                     return Ty::Str;
                 }
+                if id.0.as_str() == "ActiveSupport" && method.as_str() == "zone_parse" {
+                    return Ty::Union { variants: vec![Ty::Time, Ty::Nil].into() };
+                }
                 // `ActiveSupport.format_db_time(value)` — the write-side
                 // normalize sibling: `Time` → the same storage text
                 // `db_now` produces, propagating the argument's
@@ -2771,6 +2881,14 @@ impl<'a> BodyTyper<'a> {
                         }
                     };
                     return answer.unwrap_or_else(unknown);
+                }
+                // Not the catalog's `untyped`: a Symbol read of a filtered indifferent Hash is lowered to its String key by this type.
+                if instance_receiver && id.0.as_str() == "ActiveSupport::ParameterFilter" && method.as_str() == "filter"
+                    && !self.classes().get(id).is_some_and(|c| c.source_instance_methods.contains(method))
+                    && let [given] = call_args
+                    && given.ty.as_ref().and_then(crate::analyze::indifferent::value_of).is_some()
+                {
+                    return crate::analyze::indifferent::of(Ty::Untyped);
                 }
                 // Not Rails' numeric or TZInfo lookups: only a zone NAME reaches the runtime port's `lookup`.
                 if id.0.as_str() == "ActiveSupport::TimeZone" && method.as_str() == "[]" {
@@ -3184,6 +3302,9 @@ impl<'a> BodyTyper<'a> {
                 if id.0.as_str() == "Time" || (instance_receiver && self.time_subclass(id)) {
                     let ty = if instance_receiver && matches!(method.as_str(), "now" | "at") {
                         Some(Ty::Time)
+                    } else if instance_receiver && id.0.as_str() == "Time" && matches!(method.as_str(), "today" | "yesterday" | "tomorrow") {
+                        // `Time.zone`'s, which is typed `Time` flat: a Date there, where a time's own `tomorrow` is a time.
+                        Some(Ty::Date)
                     } else if instance_receiver {
                         time_method(method)
                     } else {
@@ -3490,13 +3611,43 @@ impl<'a> BodyTyper<'a> {
                 }
                 // `[] + [h]` is an Array of `h`: when the receiver's
                 // element is empty or not yet known, `+`, `|` and
-                // `concat` take the argument's. A known receiver element
-                // keeps answering for the result, as before.
+                // `concat` take the argument's. When concatenating arrays of
+                // unrelated classes (`[ModelA] + [WrapperB]`), keep the union
+                // so downstream calls do not assume every element is `ModelA`.
                 if let ("+" | "|" | "concat", [other]) = (method.as_str(), args) {
-                    if let (Ty::Var { .. } | Ty::Bottom, Some(Ty::Array { elem: other })) =
-                        (elem, &other.ty)
-                    {
-                        return Ty::Array { elem: other.clone() };
+                    if let Some(Ty::Array { elem: other_elem }) = &other.ty {
+                        if matches!(elem, Ty::Var { .. } | Ty::Bottom) {
+                            return Ty::Array { elem: other_elem.clone() };
+                        }
+                        if let (
+                            Ty::Class { id: left_id, .. },
+                            Ty::Class { id: right_id, .. },
+                        ) = (elem, other_elem.as_ref())
+                            && left_id != right_id
+                        {
+                            let mut cur = self.classes().get(right_id).and_then(|c| c.parent.as_ref());
+                            let mut right_inherits_left = false;
+                            let mut depth = 0;
+                            while let Some(pid) = cur {
+                                if pid == left_id {
+                                    right_inherits_left = true;
+                                    break;
+                                }
+                                depth += 1;
+                                if depth > 16 {
+                                    break;
+                                }
+                                cur = self.classes().get(pid).and_then(|c| c.parent.as_ref());
+                            }
+                            if !right_inherits_left {
+                                return Ty::Array {
+                                    elem: std::sync::Arc::new(union_of(
+                                        elem.clone(),
+                                        other_elem.as_ref().clone(),
+                                    )),
+                                };
+                            }
+                        }
                     }
                 }
                 // `Model.where(..).friendly` (friendly_id): only on a
@@ -3717,6 +3868,10 @@ impl<'a> BodyTyper<'a> {
                     unknown()
                 }
             }
+            // nil for a blank one (`lower::time_calendar`).
+            Some(Ty::Str) if method.as_str() == "to_date" && args.is_empty() && block_ret.is_none() => self
+                .lookup_string_instance(method)
+                .unwrap_or_else(|| Ty::Union { variants: vec![Ty::Date, Ty::Nil].into() }),
             Some(Ty::Str) => match str_method(method) {
                 Ty::Var { .. } => self
                     .lookup_string_instance(method)
@@ -3758,7 +3913,7 @@ impl<'a> BodyTyper<'a> {
             Some(Ty::Int) if method.as_str() == "times" && block_ret.is_none() && args.is_empty() => {
                 Ty::Array { elem: std::sync::Arc::new(Ty::Int) }
             }
-            Some(Ty::Int) => int_method(method),
+            Some(Ty::Int) => int_arithmetic(method, args).unwrap_or_else(|| int_method(method)),
             Some(Ty::Float) => float_method(method, args),
             Some(Ty::Bool) => bool_method(method),
             // Union dispatch: try each concrete (non-Nil, non-Var) variant
@@ -4192,7 +4347,13 @@ fn date_constructor(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
     let accepts = |actual: Option<&Ty>, expected: &Ty| match actual {
         None | Some(Ty::Var { .. } | Ty::Untyped) => true,
         // Not only an exact String: a request parameter's other arms (nil, an Array, nested params) raise in Rails too, as `Time.parse` accepts.
-        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.contains(&Ty::Str),
+        Some(Ty::Union { variants }) if *expected == Ty::Str => variants.iter().any(|v| *v == Ty::Str || is_param_value(v)),
+        Some(actual) if *expected == Ty::Str && is_param_value(actual) => true,
+        // A nil part raises in Ruby too.
+        Some(Ty::Union { variants }) if matches!(expected, Ty::Union { .. }) && variants.iter().any(|v| !matches!(v, Ty::Nil)) => {
+            let Ty::Union { variants: parts } = expected else { unreachable!() };
+            variants.iter().all(|v| matches!(v, Ty::Nil) || parts.contains(v))
+        }
         Some(actual) => actual == expected || matches!(expected, Ty::Union { variants } if variants.contains(actual)),
     };
     Some(if args.len() <= expected.len()
@@ -4277,8 +4438,9 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
             date()
         }
         // Date → time-of-day / zone conversions (Rails returns TimeWithZone).
-        // `to_fs` / `to_formatted_s` / `after?` / `before?` stay unmodeled
-        // until runtime + lowering exist (invariant 6).
+        // `after?` / `before?` stay unmodeled until runtime + lowering
+        // exist (invariant 6), and so do the `to_fs` formats
+        // `lower::time_current` does not read.
         "to_time" | "beginning_of_day" | "end_of_day" | "midnight" | "at_midnight"
         | "at_beginning_of_day" | "at_end_of_day" | "noon" | "at_noon" | "middle_of_day"
         | "at_middle_of_day" if zero => time(),
@@ -4298,6 +4460,7 @@ fn date_method(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
         "year" | "month" | "mon" | "day" | "mday" | "wday" | "yday" | "cweek" | "cwyear" | "cwday" if zero => Ty::Int,
         "<=>" if args.len() == 1 => Ty::Int,
         "iso8601" | "xmlschema" | "to_s" | "strftime" | "inspect" => Ty::Str,
+        "to_fs" | "to_formatted_s" if crate::lower::time_current::date_format_answered(args) => Ty::Str,
         // `between?` / `after?` / `before?` stay
         // unmodeled until runtime + lowering exist (invariant 6).
         "<" | ">" | "<=" | ">=" if args.len() == 1 => Ty::Bool,
@@ -5343,6 +5506,33 @@ pub(super) fn sym_method(method: &Symbol) -> Ty {
     }
 }
 
+/// An Integer's arithmetic with a number of another kind takes that kind, as Ruby coerces it.
+fn int_arithmetic(method: &Symbol, args: &[crate::expr::Expr]) -> Option<Ty> {
+    let [other] = args else { return None };
+    if !matches!(method.as_str(), "+" | "-" | "*" | "/" | "%" | "**") {
+        return None;
+    }
+    let decimal = |t: &Ty| matches!(t, Ty::Class { id, .. } if matches!(id.0.as_str(), "BigDecimal" | "Rational"));
+    let rational = |t: &Ty| matches!(t, Ty::Class { id, .. } if id.0.as_str() == "Rational");
+    match other.ty.as_ref()? {
+        // A Float or a Rational, by the exponent's value.
+        other if method.as_str() == "**" && (rational(other) || matches!(other, Ty::Union { variants } if variants.iter().any(rational))) => Some(Ty::Untyped),
+        Ty::Float => Some(Ty::Float),
+        other if decimal(other) => Some(other.clone()),
+        // nil raises, so only the numbers are left.
+        Ty::Union { variants } => {
+            let numbers: Vec<Ty> = variants.iter().filter(|v| !matches!(v, Ty::Nil)).cloned().collect();
+            let known = numbers.iter().all(|v| matches!(v, Ty::Int | Ty::Float) || decimal(v));
+            match numbers.as_slice() {
+                [one] if known => Some(one.clone()),
+                [_, _, ..] if known => Some(Ty::Union { variants: numbers.into() }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn int_method(method: &Symbol) -> Ty {
     match method.as_str() {
         "to_s" => Ty::Str,
@@ -5587,6 +5777,30 @@ fn module_has_enumerable(classes: &crate::det::HashMap<ClassId, ClassInfo>, modu
         || (depth < 16
             && classes.get(module).is_some_and(|m| m.includes.iter().any(|inner| module_has_enumerable(classes, inner, depth + 1))))
 }
+
+/// `Comparable` itself, or a module that includes it, up to 16 includes
+/// deep. Each module is read once, so includes shared by several modules
+/// cost no more than one visit.
+fn module_has_comparable(classes: &crate::det::HashMap<ClassId, ClassInfo>, module: &ClassId) -> bool {
+    let mut stack = vec![(module.clone(), 0usize)];
+    let mut seen = crate::det::HashSet::default();
+    while let Some((id, depth)) = stack.pop() {
+        if id.0.as_str() == "Comparable" {
+            return true;
+        }
+        if depth >= 16 || !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(m) = classes.get(&id) {
+            stack.extend(m.includes.iter().map(|inner| (inner.clone(), depth + 1)));
+        }
+    }
+    false
+}
+
+/// Comparable's methods that Spinel answers on an app class including it exactly as CRuby does
+/// (`tests/stdlib_constant_execution.rs`).
+pub(crate) const COMPARABLE_VIEW_METHODS: &[&str] = &["<", "<=", ">", ">="];
 
 /// Enumerable's methods that Spinel answers on an app class including it exactly as CRuby does.
 pub(crate) const ENUMERABLE_METHODS: &[&str] = &[
@@ -5890,6 +6104,16 @@ pub(super) fn params_as_hash() -> Ty {
 /// The request-params value a nested read answers: a scalar, a hash or an array, whichever the request carried.
 pub(crate) const PARAM_VALUE: &str = "Roundhouse::ParamValue";
 
+pub(crate) fn is_param_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Class { id, .. } => id.0.as_str() == PARAM_VALUE,
+        Ty::Union { variants } => {
+            variants.iter().any(is_param_value) && variants.iter().all(|v| matches!(v, Ty::Nil) || is_param_value(v))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn param_value_ty() -> Ty {
     Ty::Class { id: crate::ident::ClassId(Symbol::from(PARAM_VALUE)), args: vec![].into() }
 }
@@ -5921,7 +6145,7 @@ fn param_value_method(method: &Symbol, block_ret: Option<&Ty>) -> Option<Ty> {
         "to_d" => Ty::Class { id: crate::ident::ClassId(Symbol::from("BigDecimal")), args: vec![].into() },
         "to_s" | "join" => Ty::Str,
         "to_sym" => Ty::Sym,
-        "tap" | "dup" | "freeze" => pv(),
+        "tap" | "dup" | "freeze" | "compact_blank" => pv(),
         "!" => Ty::Bool,
         "inspect" | "to_json" => Ty::Str,
         _ => return None,

@@ -276,14 +276,34 @@ fn apply_to_self_sends(app: &mut App, sigs: &Signatures, diags: &mut Vec<Diagnos
     // Concern macros writing a `class_attribute` are class methods on
     // the includer; their erased `**options` must expand here or the
     // emitted Ruby raises at class load (wrong number of arguments).
+    // Controller actions and helpers (including methods spliced from
+    // controller concerns) resolve against the instance-method view.
     for controller in &mut app.controllers {
-        let view = view_of(&controller.name, true);
-        if view.is_empty() {
+        let class_view = view_of(&controller.name, true);
+        let instance_view = view_of(&controller.name, false);
+        if class_view.is_empty() && instance_view.is_empty() {
             continue;
         }
         for item in &mut controller.body {
-            if let ControllerBodyItem::ClassMethod { method, .. } = item {
-                rewrite_self_sends(&mut method.body, &view, diags);
+            match item {
+                ControllerBodyItem::ClassMethod { method, .. } if !class_view.is_empty() => {
+                    rewrite_self_sends(&mut method.body, &class_view, diags);
+                }
+                ControllerBodyItem::Action { action, .. } if !instance_view.is_empty() => {
+                    rewrite_self_sends(&mut action.body, &instance_view, diags);
+                }
+                ControllerBodyItem::Filter { filter, .. } if !instance_view.is_empty() => {
+                    if let Some(expr) = &mut filter.if_cond_expr {
+                        rewrite_self_sends(expr, &instance_view, diags);
+                    }
+                    if let Some(expr) = &mut filter.unless_cond_expr {
+                        rewrite_self_sends(expr, &instance_view, diags);
+                    }
+                    if let Some(expr) = &mut filter.block {
+                        rewrite_self_sends(expr, &instance_view, diags);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -414,12 +434,29 @@ fn collect_signatures(app: &App) -> Signatures {
         if let Some(parent) = &controller.parent {
             sigs.parents.insert(controller.name.clone(), parent.clone());
         }
+        let included = crate::analyze::controller_includes(controller);
+        if !included.is_empty() {
+            sigs.includes
+                .entry(controller.name.clone())
+                .or_default()
+                .extend(included);
+        }
         for item in &controller.body {
-            if let ControllerBodyItem::ClassMethod { method, .. } = item {
-                sigs.class_methods.insert(
-                    (controller.name.clone(), method.name.clone()),
-                    method.params.clone(),
-                );
+            match item {
+                ControllerBodyItem::ClassMethod { method, .. } => {
+                    class_selves(&method.body, &mut sigs.class_self);
+                    sigs.class_methods.insert(
+                        (controller.name.clone(), method.name.clone()),
+                        method.params.clone(),
+                    );
+                }
+                ControllerBodyItem::Action { action, .. } => {
+                    sigs.methods.insert(
+                        (controller.name.clone(), action.name.clone()),
+                        action.formal_params(),
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -505,6 +542,11 @@ fn restore_kwrest_on_typed_send(expr: &mut Expr, sigs: &Signatures) {
     let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node else {
         return;
     };
+    let class_side = matches!(&*recv.node, ExprNode::Const { .. })
+        || (matches!(&*recv.node, ExprNode::SelfRef) && sigs.class_self.contains(&recv.span));
+    if class_side && method.as_str() != "new" {
+        return;
+    }
     let params = match recv.ty.as_ref() {
         Some(ty @ Ty::Class { .. }) => callee_params(ty, method, sigs),
         // A receiver with no class type (a block parameter over an

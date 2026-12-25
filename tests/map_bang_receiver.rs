@@ -46,3 +46,10 @@ fn an_instance_variables_array_is_read_the_same_way() {
     let show = "    @items = [\"primitive\"]\n    @items.map! { CustomPayload.new }\n    render json: @items\n";
     answers(show, r#"[{"value":"rails"}]"#);
 }
+
+/// A `break` leaves the elements after it as they were, so both kinds stay.
+#[test]
+fn a_block_that_breaks_keeps_the_old_element_too() {
+    let show = "    items = [\"primitive\"]\n    items.map! { break if params[:skip].nil?; CustomPayload.new }\n    render json: items\n";
+    answers(show, r#"["primitive"]"#);
+}

@@ -119,7 +119,7 @@ mod association_relation;
 mod send;
 mod active_storage;
 mod buffered_stdlib;
-pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE};
+pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
 pub(crate) use send::counted_first_last;
@@ -474,6 +474,7 @@ pub struct ClassInfo {
     /// segment alone.
     pub app_declared: bool,
     pub positional_struct: bool,
+    pub keyword_struct: bool,
 }
 
 impl ClassInfo {
@@ -992,6 +993,14 @@ impl<'a> BodyTyper<'a> {
             dynamically_loaded_constants: std::cell::RefCell::new(crate::det::HashSet::default()),
             strict_descendants: std::cell::RefCell::new(HashMap::default()),
         }
+    }
+
+    pub(super) fn with_dynamically_loaded_constants(
+        self,
+        names: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.dynamically_loaded_constants.borrow_mut().extend(names);
+        self
     }
 
     /// The classes whose parent chain reaches `of`, in `classes`' iteration order.
@@ -2214,10 +2223,17 @@ impl<'a> BodyTyper<'a> {
         let rooted = owner.first().is_some_and(|s| s.as_str().is_empty());
         let owner_suffix = written_class_id(owner);
         let mut candidates: Vec<ClassId> = Vec::new();
+        let enclosing_id = match ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref()) {
+            Some(Ty::Class { id, args }) if id.0.as_str() == "Class" => match args.first() {
+                Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+                _ => None,
+            },
+            Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
+            _ => None,
+        };
         if !rooted
-            && let Some(Ty::Class { id, .. }) = ctx.lexical_self.as_ref().or(ctx.self_ty.as_ref())
+            && let Some(mut prefix) = enclosing_id
         {
-            let mut prefix = id.0.as_str();
             loop {
                 candidates.push(ClassId(Symbol::from(format!("{prefix}::{}", owner_suffix.0.as_str()))));
                 match prefix.rsplit_once("::") {
@@ -2382,11 +2398,22 @@ impl<'a> BodyTyper<'a> {
         Some(self.dispatch_on(Some(&ty), method, None, std::slice::from_ref(operand), true))
     }
 
+    pub(super) fn rebinds_block_self(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
+        matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
+            && !self.owns_operator(ty, method, class_object)
+            && !(matches!(ty, Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
+                && self.owns_operator(ty, method, false))
+    }
+
     fn owns_operator(&self, ty: Option<&Ty>, method: &Symbol, class_object: bool) -> bool {
         match ty {
             Some(Ty::Union { variants }) => !variants.is_empty()
                 && variants.iter().all(|ty| self.owns_operator(Some(ty), method, class_object)),
-            Some(Ty::Class { id, .. }) => {
+            Some(class_ty @ Ty::Class { id, .. }) => {
+                // Comparable's operator, over the instance's own `<=>`.
+                if !class_object && self.comparable_owner(Some(class_ty), method) {
+                    return true;
+                }
                 let mut current = Some(id);
                 for _ in 0..32 {
                     let Some(id) = current else { break };
@@ -2539,8 +2566,9 @@ impl<'a> BodyTyper<'a> {
                         // path (`FactoryModel::Result`) just because the
                         // leaf name also exists locally — that collision
                         // is a different constant (`data_factory_constants`).
-                        let leaf = path.last();
+                        let leaf = path.last().cloned();
                         let locally_owned = leaf
+                            .as_ref()
                             .is_some_and(|n| ctx.constants.get_own(n).is_some());
                         let enclosing = match &ctx.self_ty {
                             Some(Ty::Class { id, .. }) => Some(id.0.as_str()),
@@ -2561,6 +2589,22 @@ impl<'a> BodyTyper<'a> {
                         let value = self.typed_constants
                             .and_then(|values| values.get(declaration))
                             .cloned()
+                            .or_else(|| {
+                                // Constants declared earlier on the enclosing class or test module
+                                // (such as `Struct.new(...)` aliases lowered to inner classes) live
+                                // in `ctx.constants` own scope rather than `self.typed_constants`.
+                                if path.len() == 1
+                                    || enclosing
+                                        .zip(decl_owner)
+                                        .is_some_and(|(enc, owner)| enc == owner)
+                                {
+                                    leaf.as_ref()
+                                        .and_then(|l| ctx.constants.get_own(l).cloned())
+                                        .filter(|t| !matches!(t, Ty::Var { .. }))
+                                } else {
+                                    None
+                                }
+                            })
                             .or_else(|| runtime.as_ref().map(|ty| (**ty).clone()));
                         let id: crate::ident::ClassId = (**name).clone();
                         match value {
@@ -2729,10 +2773,14 @@ impl<'a> BodyTyper<'a> {
                 let ty = match ty {
                     Ty::Var { .. } if platform_guarded => const_resolution::platform_constant_type(written_class_id(path).0.as_str()).unwrap_or(ty),
                     Ty::Var { .. }
-                        if self
-                            .dynamically_loaded_constants
-                            .borrow()
-                            .contains(written_class_id(path).0.as_str()) =>
+                        if {
+                            let dyn_consts = self.dynamically_loaded_constants.borrow();
+                            dyn_consts.contains(written_class_id(path).0.as_str())
+                                || path
+                                    .iter()
+                                    .find(|seg| !seg.as_str().is_empty())
+                                    .is_some_and(|head| dyn_consts.contains(head.as_str()))
+                        } =>
                     {
                         Ty::Untyped
                     }
@@ -3635,11 +3683,7 @@ impl<'a> BodyTyper<'a> {
                         class_object_receiver,
                         b,
                     );
-                    if matches!(method.as_str(), "instance_eval" | "instance_exec" | "class_eval" | "class_exec" | "module_eval" | "module_exec")
-                        && !self.owns_operator(recv_ty.as_ref(), method, class_object_receiver)
-                        && !(matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if matches!(id.0.as_str(), "Class" | "Module"))
-                            && self.owns_operator(recv_ty.as_ref(), method, false))
-                    {
+                    if self.rebinds_block_self(recv_ty.as_ref(), method, class_object_receiver) {
                         if let Some(receiver) = recv.as_ref() {
                             block_ctx.self_ty = recv_ty.clone();
                             block_ctx.class_side = self.is_class_object(receiver, ctx);
@@ -4070,8 +4114,7 @@ impl<'a> BodyTyper<'a> {
                 if let Some(t) = expect_hash_arg_ty(recv.as_ref(), recv_ty.as_ref(), method.as_str(), args, upload_array_fields) {
                     return t;
                 }
-                // Not `Integer?`: `nil.to_fs` raises in Rails, so only a number that cannot be nil types.
-                if matches!(recv_ty, Some(Ty::Int) | Some(Ty::Float))
+                if recv_ty.as_ref().and_then(crate::lower::number_to_fs::number_of).is_some()
                     && block.is_none()
                     && crate::lower::number_to_fs::is_number_to_fs(method, args)
                 {
@@ -4238,6 +4281,43 @@ impl<'a> BodyTyper<'a> {
                         construct: Symbol::from("Struct keyword construction"),
                         detail: "keyword construction of a `Struct.new(...)` without `keyword_init:` is not modeled: the emitted constructor is positional and would bind the keywords to its first member".to_string(),
                     }));
+                }
+                // Ruby's native `Struct.new(..., keyword_init: true)` accepts String keys and a single positional Hash,
+                // whereas the emitted named-keyword `initialize(a: nil, ...)` only accepts Symbol keyword arguments.
+                if method.as_str() == "new"
+                    && matches!(recv_ty.as_ref(), Some(Ty::Class { id, .. }) if self.classes.get(id).is_some_and(|c| c.keyword_struct))
+                {
+                    let is_own_diag = matches!(
+                        crate::expr::ExprCold::diagnostic(&expr.cold),
+                        Some(crate::diagnostic::DiagnosticKind::Unsupported { construct, .. })
+                            if construct.as_str() == "Struct keyword construction"
+                    );
+                    if is_own_diag {
+                        crate::expr::ExprCold::set_diagnostic(&mut expr.cold, None);
+                    }
+                    if crate::expr::ExprCold::diagnostic(&expr.cold).is_none() {
+                        let is_symbol_splat = |value: &Expr| -> bool {
+                            matches!(&*value.node, ExprNode::Hash { entries, .. } if entries.is_empty())
+                                || matches!(&value.ty, Some(Ty::Hash { key, .. }) if matches!(key.as_ref(), Ty::Sym))
+                        };
+                        let non_symbol_keyword_arg = args.iter().any(|arg| match &*arg.node {
+                            ExprNode::Hash { kwargs: true, entries } => entries.iter().any(|(k, _)| match &*k.node {
+                                ExprNode::Lit { value: crate::expr::Literal::Sym { .. } } => false,
+                                ExprNode::KeywordSplat { value } => !is_symbol_splat(value),
+                                _ => true,
+                            }),
+                            ExprNode::Hash { kwargs: false, .. } => true,
+                            ExprNode::KeywordSplat { value } => !is_symbol_splat(value),
+                            _ => matches!(&arg.ty, Some(Ty::Hash { .. })),
+                        });
+                        if non_symbol_keyword_arg {
+                            crate::expr::ExprCold::set_diagnostic(&mut expr.cold, Some(crate::diagnostic::DiagnosticKind::Unsupported {
+                                target: None,
+                                construct: Symbol::from("Struct keyword construction"),
+                                detail: "`Struct.new(..., keyword_init: true)` construction with String keys or a positional Hash is not modeled: the emitted initializer takes Symbol keyword arguments".to_string(),
+                            }));
+                        }
+                    }
                 }
                 // `PTY.spawn(..., &maybe)` when `maybe` is nilable: Ruby
                 // may take the block (nil) or not (tuple). Presence was
@@ -4412,7 +4492,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 let site = self.translate_site(ctx, &scope, &mailer, expr.decisions);
                 if translate
-                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref()).is_some()
+                    && crate::lower::i18n_translate::tree_answer(catalog, recv.as_ref(), method.as_str(), args, block.as_ref(), site).is_some()
                 {
                     return Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
                 }
@@ -6545,7 +6625,10 @@ fn collect_map_bangs(stmt: &Expr) -> Vec<(bool, Symbol, Ty, bool)> {
     let mut out = Vec::new();
     stmt.node.for_each_child(&mut |child| nested(child, &mut out));
     if let Some((is_ivar, name, elem)) = map_bang(stmt) {
-        out.push((is_ivar, name, elem, true));
+        // Not certain past a `break`, which leaves the elements after it as they were.
+        let breaks = matches!(&*stmt.node, ExprNode::Send { block: Some(b), .. }
+            if matches!(&*b.node, ExprNode::Lambda { body, .. } if bytes_block_has_escaping_break(body)));
+        out.push((is_ivar, name, elem, !breaks));
     }
     out
 }

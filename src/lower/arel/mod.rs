@@ -311,6 +311,9 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
             }
         }
         defined.insert((owner.clone(), m.receiver, m.name.clone()));
+        if m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" {
+            defined.insert((owner.clone(), MethodReceiver::Class, Symbol::from("new")));
+        }
         all.push((owner.clone(), m.receiver, m.name.clone(), pos, kws, &m.body));
     }
     for m in &app.models {
@@ -403,12 +406,68 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
     let resolver = app.const_resolver.for_sources(&app.sources);
     let finder_classes = crate::analyze::source_finder_classes(app, &resolver);
 
+    // Collect instance variables refined as relations across each class's
+    // instance methods (directly like `@scope.distinct` or via a local alias
+    // like `rows = @scope; rows = rows.where(...)`) so `initialize` parameter
+    // assignments (`@scope = scope`) propagate to `Class.new(...)` call sites.
+    fn collect_local_ivar_copies(expr: &Expr, out: &mut Vec<(Symbol, Symbol)>) {
+        if let ExprNode::Assign { target: LValue::Var { name: local, .. }, value } = &*expr.node
+            && let ExprNode::Ivar { name: ivar } = &*value.node
+        {
+            out.push((local.clone(), ivar.clone()));
+        }
+        expr.node.for_each_child(&mut |c| collect_local_ivar_copies(c, out));
+    }
+    fn collect_ivar_var_writes(expr: &Expr, out: &mut Vec<(Symbol, Symbol)>) {
+        if let ExprNode::Assign { target: LValue::Ivar { name: ivar }, value } = &*expr.node
+            && let ExprNode::Var { name: var, .. } = &*value.node
+        {
+            out.push((ivar.clone(), var.clone()));
+        }
+        expr.node.for_each_child(&mut |c| collect_ivar_var_writes(c, out));
+    }
+    let mut refined_ivars_by_owner: crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>> =
+        crate::det::HashMap::default();
+    for (owner, side, _mname, _pos, _kw, body) in &all_methods {
+        if *side != MethodReceiver::Instance {
+            continue;
+        }
+        let mut refined = RefinedNames::default();
+        collect_relation_refined_names(body, &finder_classes, &scopes, &mut refined);
+        let mut copies = Vec::new();
+        collect_local_ivar_copies(body, &mut copies);
+        let entry = refined_ivars_by_owner.entry(owner.clone()).or_default();
+        for name in refined.always.iter().chain(refined.by_scope.keys()) {
+            entry.insert(name.clone());
+        }
+        for (local, ivar) in copies {
+            if refined.always.contains(&local) || refined.by_scope.contains_key(&local) {
+                entry.insert(ivar);
+            }
+        }
+    }
+
     for (owner, side, mname, pos_params, kw_params, body) in &all_methods {
         let mut refined = RefinedNames::default();
         collect_relation_refined_names(body, &finder_classes, &scopes, &mut refined);
         let mut counted_vars = crate::det::HashSet::default();
         let mut relation_counted_vars = crate::det::HashSet::default();
         collect_counted_terminal_vars(body, &mut counted_vars, &mut relation_counted_vars);
+
+        let mut init_ivar_refined_vars = crate::det::HashSet::default();
+        let is_init = *side == MethodReceiver::Instance && mname.as_str() == "initialize";
+        if is_init
+            && let Some(owner_ivars) = refined_ivars_by_owner.get(owner)
+            && !owner_ivars.is_empty()
+        {
+            let mut writes = Vec::new();
+            collect_ivar_var_writes(body, &mut writes);
+            for (ivar, var) in writes {
+                if owner_ivars.contains(&ivar) {
+                    init_ivar_refined_vars.insert(var);
+                }
+            }
+        }
 
         let mut pos_alias_lists = Vec::with_capacity(pos_params.len());
         for (pos_idx, pname) in pos_params.iter().enumerate() {
@@ -418,12 +477,19 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
                 refined.always.contains(a)
                     || refined.by_scope.contains_key(a)
                     || relation_counted_vars.contains(a)
+                    || init_ivar_refined_vars.contains(a)
             });
             let is_counted = aliases.iter().any(|a| counted_vars.contains(a));
             if is_ref {
                 refined_pos.insert((owner.clone(), *side, mname.clone(), pos_idx));
+                if is_init {
+                    refined_pos.insert((owner.clone(), MethodReceiver::Class, Symbol::from("new"), pos_idx));
+                }
             } else if is_counted {
                 counted_only_pos.insert((owner.clone(), *side, mname.clone(), pos_idx));
+                if is_init {
+                    counted_only_pos.insert((owner.clone(), MethodReceiver::Class, Symbol::from("new"), pos_idx));
+                }
             }
             pos_alias_lists.push(aliases);
         }
@@ -435,12 +501,19 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
                 refined.always.contains(a)
                     || refined.by_scope.contains_key(a)
                     || relation_counted_vars.contains(a)
+                    || init_ivar_refined_vars.contains(a)
             });
             let is_counted = aliases.iter().any(|a| counted_vars.contains(a));
             if is_ref {
                 refined_kw.insert((owner.clone(), *side, mname.clone(), pname.clone()));
+                if is_init {
+                    refined_kw.insert((owner.clone(), MethodReceiver::Class, Symbol::from("new"), pname.clone()));
+                }
             } else if is_counted {
                 counted_only_kw.insert((owner.clone(), *side, mname.clone(), pname.clone()));
+                if is_init {
+                    counted_only_kw.insert((owner.clone(), MethodReceiver::Class, Symbol::from("new"), pname.clone()));
+                }
             }
             kw_alias_lists.push(aliases);
         }
@@ -486,12 +559,16 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
             if forwarded.is_empty() {
                 continue;
             }
+            let is_init = *side == MethodReceiver::Instance && mname.as_str() == "initialize";
             for (pos_idx, _pname) in pos_params.iter().enumerate() {
                 let key = (owner.clone(), *side, mname.clone(), pos_idx);
                 if !counted_only_pos.contains(&key)
                     && pos_aliases[pos_idx].iter().any(|a| forwarded.contains(a))
                     && refined_pos.insert(key)
                 {
+                    if is_init {
+                        refined_pos.insert((owner.clone(), MethodReceiver::Class, Symbol::from("new"), pos_idx));
+                    }
                     grew = true;
                 }
             }
@@ -501,6 +578,9 @@ pub(crate) fn collect_relation_arg_callee_slots(app: &crate::App) -> RelationArg
                     && kw_aliases[kw_idx].iter().any(|a| forwarded.contains(a))
                     && refined_kw.insert(key)
                 {
+                    if is_init {
+                        refined_kw.insert((owner.clone(), MethodReceiver::Class, Symbol::from("new"), pname.clone()));
+                    }
                     grew = true;
                 }
             }
@@ -569,6 +649,9 @@ pub(crate) fn rewrite_arel_in_expr_with_ruby_values_and_arg_slots(
     // runtime Relation path.
     let mut refined = RefinedNames::default();
     collect_relation_refined_names(expr, registry, scopes, &mut refined);
+    if ruby_read_values.is_some() {
+        collect_batch_walked_names(expr, &mut refined.always);
+    }
     HOIST_TEMPORARIES.with(|c| c.set(0));
     let mut changed = rewrite_arel_inner(
         expr,
@@ -629,7 +712,7 @@ pub(crate) fn is_relation_refiner(method: &str) -> bool {
 /// are the same shape as `find_by` and need the same treatment (#558).
 fn requires_relation_receiver(method: &str) -> bool {
     is_relation_refiner(method)
-        || matches!(method, "find_by" | "find_by!" | "sole" | "find_sole_by")
+        || matches!(method, "find_by" | "find_by!" | "sole" | "find_sole_by" | "exists?")
         // Not a lifted SELECT: Array answers none of the bulk writes, so the hydrated rows would raise NoMethodError.
         || matches!(method, "delete_all" | "update_all" | "destroy_all" | "touch_all")
         || is_dynamic_finder(method)
@@ -640,6 +723,21 @@ fn requires_relation_receiver(method: &str) -> bool {
 /// the relation stays.
 fn is_column_calculation(method: &str, args: &[Expr]) -> bool {
     matches!(method, "maximum" | "minimum" | "count" | "count_of" | "sum" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
+}
+
+/// The query a batch walk reads, which is not left to hydrated rows: an Array answers none of these, nor walks by
+/// primary key as Rails does.
+/// Not without a block, but for a bulk write on `in_batches`: the runtime makes no Enumerator of the batches.
+fn batch_walked(expr: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: Some(recv), method, block, .. } = &*expr.node else { return None };
+    match method.as_str() {
+        "find_each" | "find_in_batches" | "in_batches" => block.as_ref().map(|_| recv),
+        "update_all" | "delete_all" | "destroy_all" | "touch_all" => match &*recv.node {
+            ExprNode::Send { recv: Some(query), method, block: None, .. } if method.as_str() == "in_batches" => Some(query),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `find(id)` / `find(ids)`, the primary-key finder, is a finder in the
@@ -1117,6 +1215,33 @@ fn collect_relation_refined_names(
         .for_each_child(&mut |c| collect_relation_refined_names(c, registry, scopes, out));
 }
 
+fn collect_batch_walked_names(expr: &Expr, out: &mut crate::det::HashSet<crate::ident::Symbol>) {
+    fn name_of(e: &Expr) -> Option<&crate::ident::Symbol> {
+        match &*e.node {
+            ExprNode::Ivar { name } | ExprNode::Var { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+    fn walk<'e>(e: &'e Expr, walked: &mut Vec<crate::ident::Symbol>, copies: &mut Vec<(&'e crate::ident::Symbol, &'e crate::ident::Symbol)>) {
+        match &*e.node {
+            ExprNode::Send { .. } => walked.extend(batch_walked(e).and_then(name_of).cloned()),
+            ExprNode::Assign { target: crate::expr::LValue::Var { name, .. } | crate::expr::LValue::Ivar { name }, value } => {
+                copies.extend(name_of(value).map(|from| (name, from)));
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, walked, copies));
+    }
+    let (mut walked, mut copies) = (Vec::new(), Vec::new());
+    walk(expr, &mut walked, &mut copies);
+    // Not the walked name alone: `kept = entries` leaves the query under `entries`.
+    while let Some(name) = walked.pop() {
+        // Not after the copies: `entries = entries` would walk its own name again.
+        out.insert(name.clone());
+        walked.extend(copies.iter().filter(|(to, from)| **to == name && !out.contains(*from)).map(|(_, from)| (*from).clone()));
+    }
+}
+
 /// What a relation's `from` reads from: a relation, or an SQL String. A
 /// `from` the app writes itself is no query, whatever it answers.
 /// `on_self` says so of one called on self.
@@ -1284,7 +1409,8 @@ fn rewrite_arel_inner(
                 || is_id_finder(method.as_str(), args)
                 || is_column_calculation(method.as_str(), args)
     );
-    if unlifted_relation_consumer || typed_from_source(expr, registry).is_some() {
+    let walks_batches = ruby_read_values.is_some() && batch_walked(expr).is_some();
+    if unlifted_relation_consumer || walks_batches || typed_from_source(expr, registry).is_some() {
         return normalized | rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
     }
     // Conditional expressions mixing a liftable query (`Card.all`) with an

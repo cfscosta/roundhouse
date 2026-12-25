@@ -332,6 +332,18 @@ pub(super) fn rewrite_render_to_views(
         _ => None,
     });
     let expr = &named;
+    let used_locals = std::cell::RefCell::new(collect_local_names(expr));
+    let alloc_temp = |prefix: &str| -> Symbol {
+        let mut used = used_locals.borrow_mut();
+        let mut n = 0usize;
+        loop {
+            let candidate = format!("{prefix}_{n}");
+            if used.insert(candidate.clone()) {
+                return Symbol::from(candidate.as_str());
+            }
+            n += 1;
+        }
+    };
     // Dynamic positional template (`render template, status: :unprocessable_entity`
     // in a controller helper such as `def form_error(error, template)`): expand to
     // a `case template.to_s` over this controller's own action templates, with the
@@ -415,11 +427,79 @@ pub(super) fn rewrite_render_to_views(
     } else {
         expr
     };
-    map_expr(expr, &|e| match &*e.node {
+    let hoisted: std::cell::RefCell<crate::det::HashSet<Symbol>> = Default::default();
+    let lower = |e: &Expr| match &*e.node {
         ExprNode::Send { recv: None, method, args, block, .. }
             if (method.as_str() == "render" || method.as_str() == "render_to_string")
                 && !args.is_empty() =>
         {
+            let has_template_target = match &*args[0].node {
+                ExprNode::Lit { value: Literal::Sym { .. } } => true,
+                ExprNode::Lit { value: Literal::Str { value } } => {
+                    !value.rsplit('/').next().unwrap_or(value).starts_with('_')
+                }
+                ExprNode::Hash { entries, kwargs: true } => entries.iter().any(|(k, _)| {
+                    matches!(
+                        &*k.node,
+                        ExprNode::Lit { value: Literal::Sym { value } }
+                            if matches!(value.as_str(), "action" | "template" | "partial")
+                    )
+                }),
+                ExprNode::KeywordSplat { .. } | ExprNode::ForwardKeywordsWithPairs { .. } => {
+                    let mut found = false;
+                    visit_render_kwarg_entries(&args[0], &mut |entries| {
+                        if entries.iter().any(|(k, v)| {
+                            matches!(
+                                &*k.node,
+                                ExprNode::Lit { value: Literal::Sym { value } }
+                                    if matches!(value.as_str(), "action" | "template")
+                            ) && render_target_symbol(v).is_some()
+                        }) {
+                            found = true;
+                        }
+                    });
+                    found
+                }
+                _ if args[0].decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                    let mut found = false;
+                    visit_render_kwarg_entries(&args[0], &mut |entries| {
+                        if entries.iter().any(|(k, v)| {
+                            matches!(
+                                &*k.node,
+                                ExprNode::Lit { value: Literal::Sym { value } }
+                                    if matches!(value.as_str(), "action" | "template")
+                            ) && render_target_symbol(v).is_some()
+                        }) {
+                            found = true;
+                        }
+                    });
+                    found
+                }
+                _ => false,
+            };
+            if method.as_str() == "render"
+                && !has_template_target
+                && args.iter().any(|a| {
+                    a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
+                        || matches!(
+                            &*a.node,
+                            ExprNode::KeywordSplat { .. }
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                        )
+                })
+            {
+                return Some(Expr::new(
+                    e.span,
+                    ExprNode::Send {
+                        recv: None,
+                        method: Symbol::from("render_keyword_options"),
+                        args: args.clone(),
+                        block: block.clone(),
+                        parenthesized: true,
+                    },
+                ));
+            }
             // `render_to_string` renders the same view surface but
             // RETURNS the string (no response, no layout) — the rewrite
             // produces the bare `Views::X.y(...)` call, which IS a
@@ -650,19 +730,244 @@ pub(super) fn rewrite_render_to_views(
             // `action_hash_extra`. `module_override` is `Some` for the
             // slashed-String form; `Some("")` names a top-level view
             // (`Views.<stem>` — views/not_found.erb-style trees).
-            let (view_method, action_hash_extra, module_override): (
-                Symbol,
-                Vec<Expr>,
-                Option<String>,
-            ) = match &*args[0].node {
-                ExprNode::Lit { value: Literal::Sym { value } } => {
-                    (value.clone(), Vec::new(), None)
+            enum RenderSourceItem {
+                OptionEntry { arg_idx: usize, key: Expr, val: Expr },
+                TrailingArg { expr: Expr },
+                Local(usize),
+            }
+            let mut source_items: Vec<RenderSourceItem> = Vec::new();
+            // (outer_locals_group, key, value_expr, compacted) — outer `locals:` is last-wins,
+            // so earlier groups still evaluate their non-literal expressions in
+            // source order while only the final group's entries bind template locals.
+            // `compacted` records `{ ... }.compact`, where a `nil` value behaves as an
+            // omitted key (so template `locals:` defaults apply instead of binding `nil`).
+            let mut template_locals: Vec<(usize, Symbol, Expr, bool)> = Vec::new();
+            let mut locals_group: usize = 0;
+            let mut dynamic_locals_span: Option<Span> = None;
+            fn extract_template_locals_value(
+                v: &Expr,
+                locals_group: &mut usize,
+                out: &mut Vec<(usize, Symbol, Expr, bool)>,
+                items: &mut Vec<RenderSourceItem>,
+                dynamic_span: &mut Option<Span>,
+            ) {
+                *locals_group += 1;
+                let group = *locals_group;
+                let (target, compacted) = match &*v.node {
+                    ExprNode::Send { recv: Some(inner), method, args, block: None, .. }
+                        if method.as_str() == "compact" && args.is_empty() =>
+                    {
+                        (inner, true)
+                    }
+                    _ => (v, false),
+                };
+                match &*target.node {
+                    ExprNode::Lit { value: Literal::Nil } if !compacted => {}
+                    ExprNode::Hash { entries: le, .. } => {
+                        for (lk, lv) in le {
+                            match &*lk.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => {
+                                    let idx = out.len();
+                                    out.push((group, value.clone(), lv.clone(), compacted));
+                                    items.push(RenderSourceItem::Local(idx));
+                                }
+                                ExprNode::Lit { value: Literal::Str { value } } => {
+                                    let idx = out.len();
+                                    out.push((group, Symbol::from(value.as_str()), lv.clone(), compacted));
+                                    items.push(RenderSourceItem::Local(idx));
+                                }
+                                _ => {
+                                    dynamic_span.get_or_insert(lk.span);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        dynamic_span.get_or_insert(v.span);
+                    }
                 }
+            }
+            fn decompose_kwarg_entries(
+                entries: &[(Expr, Expr)],
+                arg_idx: usize,
+                strip_target: bool,
+                found_target: &mut Option<Symbol>,
+                locals_group: &mut usize,
+                template_locals: &mut Vec<(usize, Symbol, Expr, bool)>,
+                source_items: &mut Vec<RenderSourceItem>,
+                dynamic_locals_span: &mut Option<Span>,
+            ) {
+                for (k, v) in entries {
+                    let key = match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                        _ => "",
+                    };
+                    match key {
+                        "action" | "template" if strip_target => {
+                            if let Some(sym) = render_target_symbol(v) {
+                                *found_target = Some(sym);
+                            }
+                        }
+                        "format" => {}
+                        "formats" if extract_literal_formats(v).is_some() => {}
+                        "locals" => {
+                            extract_template_locals_value(
+                                v,
+                                locals_group,
+                                template_locals,
+                                source_items,
+                                dynamic_locals_span,
+                            );
+                        }
+                        _ => source_items.push(RenderSourceItem::OptionEntry {
+                            arg_idx,
+                            key: k.clone(),
+                            val: v.clone(),
+                        }),
+                    }
+                }
+            }
+            fn decompose_splat_merge(
+                expr: &Expr,
+                arg_idx: usize,
+                is_erased: bool,
+                strip_target: bool,
+                found_target: &mut Option<Symbol>,
+                locals_group: &mut usize,
+                template_locals: &mut Vec<(usize, Symbol, Expr, bool)>,
+                source_items: &mut Vec<RenderSourceItem>,
+                dynamic_locals_span: &mut Option<Span>,
+            ) {
+                match &*expr.node {
+                    ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                        if method.as_str() == "merge" && args.len() == 1 =>
+                    {
+                        decompose_splat_merge(
+                            recv,
+                            arg_idx,
+                            is_erased,
+                            strip_target,
+                            found_target,
+                            locals_group,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                        decompose_splat_merge(
+                            &args[0],
+                            arg_idx,
+                            is_erased,
+                            strip_target,
+                            found_target,
+                            locals_group,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    ExprNode::Hash { entries, .. } => {
+                        decompose_kwarg_entries(
+                            entries,
+                            arg_idx,
+                            strip_target,
+                            found_target,
+                            locals_group,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    _ => {
+                        let splat = if is_erased {
+                            let mut e = expr.clone();
+                            e.decisions |= crate::expr::ERASED_KEYWORD_SPLAT;
+                            e
+                        } else {
+                            Expr::new(
+                                expr.span,
+                                ExprNode::KeywordSplat { value: expr.clone() },
+                            )
+                        };
+                        source_items.push(RenderSourceItem::TrailingArg { expr: splat });
+                    }
+                }
+            }
+            fn decompose_render_arg(
+                a: &Expr,
+                arg_idx: usize,
+                strip_target: bool,
+                found_target: &mut Option<Symbol>,
+                locals_group: &mut usize,
+                template_locals: &mut Vec<(usize, Symbol, Expr, bool)>,
+                source_items: &mut Vec<RenderSourceItem>,
+                dynamic_locals_span: &mut Option<Span>,
+            ) {
+                let is_erased = a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+                match &*a.node {
+                    ExprNode::Hash { entries, kwargs: true } => {
+                        decompose_kwarg_entries(
+                            entries,
+                            arg_idx,
+                            strip_target,
+                            found_target,
+                            locals_group,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    ExprNode::ForwardKeywordsWithPairs { entries } => {
+                        decompose_kwarg_entries(
+                            entries,
+                            arg_idx,
+                            strip_target,
+                            found_target,
+                            locals_group,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                        source_items.push(RenderSourceItem::TrailingArg {
+                            expr: Expr::new(a.span, ExprNode::ForwardKeywords),
+                        });
+                    }
+                    ExprNode::KeywordSplat { value } => {
+                        decompose_splat_merge(
+                            value,
+                            arg_idx,
+                            false,
+                            strip_target,
+                            found_target,
+                            locals_group,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    _ if is_erased => {
+                        decompose_splat_merge(
+                            a,
+                            arg_idx,
+                            true,
+                            strip_target,
+                            found_target,
+                            locals_group,
+                            template_locals,
+                            source_items,
+                            dynamic_locals_span,
+                        );
+                    }
+                    _ => {
+                        source_items.push(RenderSourceItem::TrailingArg { expr: a.clone() });
+                    }
+                }
+            }
+            let (view_method, module_override): (Symbol, Option<String>) = match &*args[0].node {
+                ExprNode::Lit { value: Literal::Sym { value } } => (value.clone(), None),
                 ExprNode::Lit { value: Literal::Str { value } } => {
                     match value.rsplit_once('/') {
                         Some((dir, stem)) => (
                             Symbol::from(stem),
-                            Vec::new(),
                             Some(crate::naming::camelize_path(
                                 &crate::naming::snake_case(dir),
                             )),
@@ -670,16 +975,27 @@ pub(super) fn rewrite_render_to_views(
                         // Slashless string: current controller's module,
                         // falling back to a top-level view of that name
                         // when the module has no such template (the
-                        // shared-404 idiom).
+                        // shared-404 idiom), using the format-qualified
+                        // stem so a scoped sibling of another format never
+                        // shadows the root HTML view.
                         None => {
-                            let key =
-                                (module_name_owned.clone(), value.to_string());
-                            let module = if view_ivars.contains_key(&key) {
+                            let own_stem = qualified_stem_for_module(
+                                args,
+                                &module_name_owned,
+                                value,
+                                view_ivars,
+                            );
+                            let own_key = (module_name_owned.clone(), own_stem);
+                            let root_stem = qualified_stem_for_module(args, "", value, view_ivars);
+                            let root_key = (String::new(), root_stem);
+                            let module = if has_own_module && view_ivars.contains_key(&own_key) {
                                 None
-                            } else {
+                            } else if view_ivars.contains_key(&root_key) {
                                 Some(String::new())
+                            } else {
+                                None
                             };
-                            (Symbol::from(value.as_str()), Vec::new(), module)
+                            (Symbol::from(value.as_str()), module)
                         }
                     }
                 }
@@ -698,8 +1014,24 @@ pub(super) fn rewrite_render_to_views(
                     // (expr, content_type-to-tag) — html carries None
                     // (text/html is the runtime default).
                     let mut body: Option<(Expr, Option<&str>)> = None;
-                    let mut body_from_html = false;
-                    let mut body_option: Option<Expr> = None;
+                    // Not the last mode written: Rails asks the renderers first, then these in their own order,
+                    // and `action:` only names a template when `template:` does not.
+                    let mode = |key: &str| render_mode_value(entries, key);
+                    let given = render_modes(entries);
+                    let winner = given.first().copied().unwrap_or("");
+                    let falsy = |v: &Expr| matches!(&*v.node, ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } });
+                    if render_modes_are_open(entries) {
+                        if render_picked_at_run_time(entries) && !to_string && args.len() == 1 {
+                            return Some(Expr::new(e.span, ExprNode::Send {
+                                recv: None,
+                                method: Symbol::from("render_keyword_options"),
+                                args: args.clone(),
+                                block: None,
+                                parenthesized: true,
+                            }));
+                        }
+                        return None;
+                    }
                     let mut rest: Vec<(Expr, Expr)> = Vec::new();
                     for (k, v) in entries {
                         let key = match &*k.node {
@@ -712,6 +1044,7 @@ pub(super) fn rewrite_render_to_views(
                             // own `allow_browser` fallback is `render
                             // template: "sessions/incompatible_browser"`
                             // in campfire. The slash is resolved below.
+                            _ if key != winner && given.contains(&key) => {}
                             "action" | "template" => {
                                 name = render_target_symbol(v);
                                 if name.is_none() {
@@ -738,15 +1071,11 @@ pub(super) fn rewrite_render_to_views(
                             // (every /u visit) and, had it not raised, a
                             // body escaped that Rails leaves alone.
                             "html" => {
-                                body_from_html = true;
                                 let safe = unwrap_html_safe(v);
                                 let expr = safe.unwrap_or_else(|| html_escape_call(v));
                                 body = Some((expr, None))
                             }
-                            "plain" => {
-                                body_from_html = false;
-                                body = Some((v.clone(), Some("text/plain")))
-                            }
+                            "plain" => body = Some((v.clone(), Some("text/plain"))),
                             "xml" => {
                                 let is_str = matches!(v.ty.as_ref(), Some(Ty::Str))
                                     || matches!(
@@ -755,7 +1084,6 @@ pub(super) fn rewrite_render_to_views(
                                             | ExprNode::StringInterp { .. }
                                     );
                                 if is_str {
-                                    body_from_html = false;
                                     body = Some((v.clone(), Some("application/xml")));
                                 } else {
                                     let mut d = crate::lower::residue_diagnostic(
@@ -774,9 +1102,15 @@ pub(super) fn rewrite_render_to_views(
                             // escape and no layout, as `plain:`, under the
                             // response's default type unless the call names
                             // one (an explicit `content_type:` wins below).
-                            // Taken after the loop: Rails picks it before
-                            // `plain:`, `html:` and a template, in any order.
-                            "body" => body_option = Some(v.clone()),
+                            "body" => {
+                                // Rails sends the body as a String (`nil` is "",
+                                // 123 is "123"); only a String is sent as it is,
+                                // anything else keeps the call as written.
+                                if !string_render_body(v) {
+                                    return None;
+                                }
+                                body = Some((v.clone(), Some("text/plain")))
+                            }
                             // Inline `render json: <expr>` — the body is
                             // the JSON encoding of the value. Encoding
                             // happens at runtime (JSON.generate for typed
@@ -803,34 +1137,29 @@ pub(super) fn rewrite_render_to_views(
                             // The flattener's dispatch marker, read by
                             // `render_kwargs_have_format` above.
                             "format" => {}
-                            _ => rest.push((k.clone(), v.clone())),
+                            "formats" if extract_literal_formats(v).is_some() => {}
+                            "locals" => {
+                                extract_template_locals_value(
+                                    v,
+                                    &mut locals_group,
+                                    &mut template_locals,
+                                    &mut source_items,
+                                    &mut dynamic_locals_span,
+                                );
+                            }
+                            _ => {
+                                rest.push((k.clone(), v.clone()));
+                                source_items.push(RenderSourceItem::OptionEntry {
+                                    arg_idx: 0,
+                                    key: k.clone(),
+                                    val: v.clone(),
+                                });
+                            }
                         }
                     }
-                    // A renderer (`json:`) runs before Rails reads `body:`,
-                    // so beside one the body is not sent. The value is
-                    // still evaluated, so one that is not a plain read
-                    // keeps the call as written.
-                    let json_given = entries.iter().any(|(key, _)| matches!(&*key.node,
-                        ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"));
-                    if json_given && body_option.as_ref().is_some_and(|v| !plain_render_value(v)) {
-                        return None;
-                    }
-                    // Beside `json:` and another mode the winner turns on
-                    // how `json:` and that mode are ordered (#2660), which
-                    // this does not model: the call stays as written.
-                    if json_given
-                        && body_option.is_some()
-                        && entries.iter().any(|(key, _)| matches!(&*key.node,
-                            ExprNode::Lit { value: Literal::Sym { value } }
-                                if matches!(value.as_str(), "plain" | "html" | "template" | "action")))
-                    {
-                        return None;
-                    }
-                    let body_option = body_option.filter(|_| !json_given);
-                    let body_wins = body_option.is_some();
                     // Not answered as a string: Rails hands back an html-safe buffer, and no runtime marker carries
-                    // that past a local, so a later `render html:` would escape it again. A winning `body:` is sent instead.
-                    if to_string && body_from_html && !body_wins {
+                    // that past a local, so a later `render html:` would escape it again.
+                    if to_string && winner == "html" {
                         let mut d = crate::lower::residue_diagnostic(
                             "controller_render",
                             "render_to_string_html",
@@ -842,26 +1171,15 @@ pub(super) fn rewrite_render_to_views(
                         crate::emit::diagnostics::push(d);
                         return None;
                     }
-                    if let Some(v) = body_option {
-                        // The modes it wins over are not sent either, but
-                        // their values are evaluated: one that is not a
-                        // plain read keeps the call as written.
-                        if entries.iter().any(|(key, value)| matches!(&*key.node,
-                            ExprNode::Lit { value: Literal::Sym { value: k } }
-                                if matches!(k.as_str(), "plain" | "html" | "template" | "action"))
-                            && !plain_render_value(value))
-                        {
-                            return None;
+                    // Rails sends `text/html` beside any `html:` that is not nil or false, over the mode that wins,
+                    // the call's own `content_type:` and a type the action set.
+                    let html_type = mode("html").is_some_and(|v| !falsy(v));
+                    if html_type && (winner != "html" || mode("content_type").is_some_and(plain_render_value)) {
+                        rest.retain(|(key, _)| !matches!(&*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type"));
+                        if let Some((_, tag)) = &mut body {
+                            *tag = Some("text/html");
                         }
-                        // Rails sends the body as a String (`nil` is "",
-                        // 123 is "123"); only a String is sent as it is,
-                        // anything else keeps the call as written.
-                        if !string_render_body(&v) {
-                            return None;
-                        }
-                        body = Some((v, Some("text/plain")));
-                        name = None;
-                        dynamic_template = None;
                     }
                     if entries.iter().any(|(key, _)| matches!(&*key.node,
                         ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "json"))
@@ -998,23 +1316,57 @@ pub(super) fn rewrite_render_to_views(
                         ));
                     }
                     let Some(n) = name else { return None };
-                    let extra = if rest.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![Expr::new(
-                            args[0].span,
-                            ExprNode::Hash { entries: rest, kwargs: true },
-                        )]
-                    };
                     // A slashed name names another module's view, as
                     // the slashed String form below does.
                     match n.as_str().rsplit_once('/') {
                         Some((dir, stem)) => (
                             Symbol::from(stem),
-                            extra,
                             Some(crate::naming::camelize_path(&crate::naming::snake_case(dir))),
                         ),
-                        None => (n, extra, None),
+                        None => (n, None),
+                    }
+                }
+                ExprNode::KeywordSplat { .. }
+                | ExprNode::ForwardKeywordsWithPairs { .. } => {
+                    let mut name: Option<Symbol> = None;
+                    decompose_render_arg(
+                        &args[0],
+                        0,
+                        true,
+                        &mut name,
+                        &mut locals_group,
+                        &mut template_locals,
+                        &mut source_items,
+                        &mut dynamic_locals_span,
+                    );
+                    let Some(n) = name else { return None };
+                    match n.as_str().rsplit_once('/') {
+                        Some((dir, stem)) => (
+                            Symbol::from(stem),
+                            Some(crate::naming::camelize_path(&crate::naming::snake_case(dir))),
+                        ),
+                        None => (n, None),
+                    }
+                }
+                _ if args[0].decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+                    let mut name: Option<Symbol> = None;
+                    decompose_render_arg(
+                        &args[0],
+                        0,
+                        true,
+                        &mut name,
+                        &mut locals_group,
+                        &mut template_locals,
+                        &mut source_items,
+                        &mut dynamic_locals_span,
+                    );
+                    let Some(n) = name else { return None };
+                    match n.as_str().rsplit_once('/') {
+                        Some((dir, stem)) => (
+                            Symbol::from(stem),
+                            Some(crate::naming::camelize_path(&crate::naming::snake_case(dir))),
+                        ),
+                        None => (n, None),
                     }
                 }
                 _ => return None,
@@ -1037,48 +1389,21 @@ pub(super) fn rewrite_render_to_views(
             // The turbo_stream marker has to be read BEFORE the lookup:
             // its contract is keyed by the format-qualified stem
             // (`create_turbo_stream`), the same name the view lowers to.
-            let is_turbo_stream = render_kwargs_have_format(args, "turbo_stream");
-            // The contract is keyed by the FORMAT-QUALIFIED stem, so a
-            // format marker has to be reflected here or the lookup asks
-            // for a template that need not exist. campfire's avatar
-            // action is the case that proves it: `users/avatars/` holds
-            // `show.svg.erb` and NO `show.html.erb`, so looking up bare
-            // `show` missed and the render became MissingTemplate — for a
-            // template that is right there.
-            let is_svg = render_kwargs_have_format(args, "svg");
-            // campfire's raw `pwa/service_worker.js`, reached by the
-            // implicit render's js arm — same qualified-stem rule.
-            let is_js = render_kwargs_have_format(args, "js");
-            let is_json = render_kwargs_have_format(args, "json");
-            // Mastodon's `custom_css#show`: `resolve_formats_only_render`
-            // plants the same `format:` marker for a resolvable
-            // `content_type:`, so this reads the same way `svg` does.
-            let is_css = render_kwargs_have_format(args, "css");
-            // Unlike `svg`/`js`/`json`, a css-marked render isn't
-            // guaranteed a `_css`-suffixed template: `render
-            // content_type: :css` names no template at all, and an
-            // action can answer it with its ONLY (format-agnostic)
-            // template — a bare `show.erb`, ingested as the `html`
-            // view — the same way a feed format falls back to a
-            // format-agnostic template below. `css_qualified` gates
-            // the contract-stem and final dispatch the same way
-            // `feed_qualified` already does, so a controller with no
-            // `show.css.erb` sibling gets its one template (with
-            // `content_type: "text/css"` still set) instead of a
-            // `MissingTemplate` raise for a template that was never
-            // going to exist (CodeRabbit 4277530506).
+            let resolved_fmt = resolve_render_format_for_module(
+                args,
+                &render_module,
+                view_method.as_str(),
+                view_ivars,
+            );
+            let is_turbo_stream = resolved_fmt == Some("turbo_stream");
+            let is_svg = resolved_fmt == Some("svg");
+            let is_js = resolved_fmt == Some("js");
+            let is_json = resolved_fmt == Some("json");
+            let is_css = resolved_fmt == Some("css");
             let css_qualified = is_css
                 && view_ivars.contains_key(&(render_module.clone(), format!("{}_css", view_method.as_str())));
-            let is_md = render_kwargs_have_format(args, "md");
-            // A feed branch (`format.rss { render action: "stories" }`):
-            // the format-qualified template (`stories.rss.builder` →
-            // `stories_rss`) when there is one, else a format-AGNOSTIC
-            // template of the bare name — Rails matches a template with
-            // no format to any requested format (the 2023 lobsters
-            // snapshot's `home/rss.erb`).
-            let feed_fmt = ["rss", "atom", "xml"]
-                .into_iter()
-                .find(|f| render_kwargs_have_format(args, f));
+            let is_md = resolved_fmt == Some("md");
+            let feed_fmt = resolved_fmt.filter(|f| matches!(*f, "rss" | "atom" | "xml"));
             let feed_qualified = feed_fmt.is_some_and(|f| {
                 view_ivars.contains_key(&(render_module.clone(), format!("{}_{f}", view_method.as_str())))
             });
@@ -1166,6 +1491,23 @@ pub(super) fn rewrite_render_to_views(
             // resolves nowhere.
             let mut subclass_hook: Option<Symbol> = None;
             if contract.is_none() {
+                let explicit_fmt: Option<String> = if let (Some(f), true) = (feed_fmt, feed_qualified) {
+                    Some(f.to_string())
+                } else if is_turbo_stream {
+                    Some("turbo_stream".to_string())
+                } else if is_svg {
+                    Some("svg".to_string())
+                } else if css_qualified {
+                    Some("css".to_string())
+                } else if is_js {
+                    Some("js".to_string())
+                } else if is_md {
+                    Some("md".to_string())
+                } else if is_json {
+                    Some("json".to_string())
+                } else {
+                    None
+                };
                 let mut stems: Vec<(String, bool)> = vec![(contract_stem.clone(), false)];
                 if !is_json && !is_turbo_stream && !is_svg && !is_css && !is_md {
                     stems.push((format!("{}_json", view_method.as_str()), true));
@@ -1175,6 +1517,12 @@ pub(super) fn rewrite_render_to_views(
                         if let Some(c) = view_ivars.get(&(m.clone(), stem.clone())) {
                             contract = Some(c);
                             json_only = via_json_only;
+                            let resolved_fmt = if via_json_only {
+                                Some("json".to_string())
+                            } else {
+                                explicit_fmt.clone()
+                            };
+                            record_subclass_hook_target(&stem, view_method.as_str(), resolved_fmt);
                             subclass_hook = Some(subclass_template_hook_name(&stem));
                             break 'stems;
                         }
@@ -1225,7 +1573,7 @@ pub(super) fn rewrite_render_to_views(
             // `_json` variant skips the flash extras below. A
             // turbo_stream template is an ordinary ERB view lowered
             // through the normal path, so it takes them like html does.
-            let json_format = render_kwargs_have_format(args, "json") || json_only;
+            let json_format = is_json || json_only;
             let (view_method, content_type) =
                 if is_turbo_stream {
                     (
@@ -1299,7 +1647,40 @@ pub(super) fn rewrite_render_to_views(
             // The jbuilder lowerer does NOT plumb flash extras (json
             // templates never reference notice/alert), so for the
             // `_json` view variant we pass just the ivars.
-            if !json_format {
+            // Also collect trailing kwargs/options and `locals:` in exact
+            // source order so we can preserve left-to-right evaluation between
+            // response options (`status:`, `location:`, `**opts`) and `locals:`.
+            for (offset, a) in args.iter().skip(1).enumerate() {
+                let arg_idx = offset + 1;
+                let mut ignored_target = None;
+                decompose_render_arg(
+                    a,
+                    arg_idx,
+                    false,
+                    &mut ignored_target,
+                    &mut locals_group,
+                    &mut template_locals,
+                    &mut source_items,
+                    &mut dynamic_locals_span,
+                );
+            }
+            if let Some(span) = dynamic_locals_span {
+                let mut d = crate::lower::residue_diagnostic(
+                    "controller_render",
+                    "render_locals",
+                    span,
+                    "dynamic_template_locals_not_modelled",
+                    "template render `locals:` must be a Hash literal with literal Symbol or String keys".into(),
+                );
+                d.severity = crate::diagnostic::Severity::Error;
+                crate::emit::diagnostics::push(d);
+            }
+            let is_jbuilder = contract.map(|c| c.is_jbuilder).unwrap_or(json_format);
+            let mut local_eval_binds: Vec<Expr> = Vec::new();
+            let mut bound_refs: Vec<Option<Expr>> = vec![None; template_locals.len()];
+            let mut hook_winners: Vec<(Symbol, usize)> = Vec::new();
+            let mut direct_winners: Vec<Option<usize>> = Vec::new();
+            if subclass_hook.is_none() && !is_jbuilder {
                 view_args.push(flash_lookup(e.span, "notice"));
                 view_args.push(flash_lookup(e.span, "alert"));
                 if pass_action_name {
@@ -1332,20 +1713,357 @@ pub(super) fn rewrite_render_to_views(
                     view_args.push(view_path_parameters(overlaid, e.span));
                 }
             }
+            // For a virtual subclass hook, build and pass the locals hash
+            // independently of the first matching descendant's `is_jbuilder`
+            // flag so mixed jbuilder + ERB descendants each bind what they need.
+            if subclass_hook.is_some() || !is_jbuilder {
+                let non_lit_source: Vec<usize> = template_locals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, v, _))| !matches!(&*v.node, ExprNode::Lit { .. }))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let local_order_changed = if subclass_hook.is_some() {
+                    for (idx, (grp, k, _, _)) in template_locals.iter().enumerate() {
+                        if *grp == locals_group
+                            && template_locals
+                                .iter()
+                                .rposition(|(og, ok, _, _)| *og == locals_group && ok == k)
+                                == Some(idx)
+                        {
+                            hook_winners.push((k.clone(), idx));
+                        }
+                    }
+                    let hook_non_lit: Vec<usize> = hook_winners
+                        .iter()
+                        .map(|(_, idx)| *idx)
+                        .filter(|idx| !matches!(&*template_locals[*idx].2.node, ExprNode::Lit { .. }))
+                        .collect();
+                    hook_non_lit != non_lit_source
+                } else if let Some(c) = contract {
+                    direct_winners = c
+                        .locals
+                        .iter()
+                        .map(|(local_name, _)| {
+                            template_locals
+                                .iter()
+                                .rposition(|(grp, k, _, _)| *grp == locals_group && k == local_name)
+                        })
+                        .collect();
+                    let non_lit_emitted: Vec<usize> = direct_winners
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|idx| !matches!(&*template_locals[*idx].2.node, ExprNode::Lit { .. }))
+                        .collect();
+                    non_lit_emitted != non_lit_source
+                } else {
+                    false
+                };
+                let has_non_lit_option = !to_string
+                    && source_items.iter().any(|item| match item {
+                        RenderSourceItem::OptionEntry { val, .. } => {
+                            !matches!(&*val.node, ExprNode::Lit { .. })
+                        }
+                        RenderSourceItem::TrailingArg { expr } => match &*expr.node {
+                            ExprNode::KeywordSplat { value } => {
+                                !matches!(&*value.node, ExprNode::Lit { .. })
+                            }
+                            ExprNode::ForwardKeywordsWithPairs { entries } => entries
+                                .iter()
+                                .any(|(_, v)| !matches!(&*v.node, ExprNode::Lit { .. })),
+                            ExprNode::ForwardKeywords => false,
+                            _ => {
+                                expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
+                                    && !matches!(&*expr.node, ExprNode::Lit { .. })
+                            }
+                        },
+                        RenderSourceItem::Local(_) => false,
+                    });
+                let has_computed_local = template_locals.iter().any(|(_, _, v, compacted)| {
+                    (*compacted && !matches!(&*v.node, ExprNode::Lit { .. }))
+                        || !matches!(
+                            &*v.node,
+                            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. }
+                        )
+                });
+                let has_non_lit_formats = source_items.iter().any(|item| match item {
+                    RenderSourceItem::OptionEntry { key, val, .. } => {
+                        matches!(
+                            &*key.node,
+                            ExprNode::Lit { value: Literal::Sym { value } }
+                                if value.as_str() == "formats"
+                        ) && !matches!(&*val.node, ExprNode::Lit { .. })
+                    }
+                    _ => false,
+                });
+                let needs_hoist = local_order_changed
+                    || has_computed_local
+                    || has_non_lit_formats
+                    || (has_non_lit_option && !non_lit_source.is_empty());
+                if needs_hoist {
+                    for item in &mut source_items {
+                        match item {
+                            RenderSourceItem::Local(idx) => {
+                                let v = &template_locals[*idx].2;
+                                if !matches!(&*v.node, ExprNode::Lit { .. }) {
+                                    let var_name = alloc_temp("_rh_local");
+                                    hoisted.borrow_mut().insert(var_name.clone());
+                                    local_eval_binds.push(Expr::new(
+                                        v.span,
+                                        ExprNode::Assign {
+                                            target: LValue::Var {
+                                                id: VarId(0),
+                                                name: var_name.clone(),
+                                            },
+                                            value: v.clone(),
+                                        },
+                                    ));
+                                    bound_refs[*idx] = Some(Expr::new(
+                                        v.span,
+                                        ExprNode::Var {
+                                            id: VarId(0),
+                                            name: var_name,
+                                        },
+                                    ));
+                                }
+                            }
+                            RenderSourceItem::OptionEntry { key, val, .. }
+                                if !to_string
+                                    || matches!(
+                                        &*key.node,
+                                        ExprNode::Lit { value: Literal::Sym { value } }
+                                            if value.as_str() == "formats"
+                                    ) =>
+                            {
+                                if !matches!(&*val.node, ExprNode::Lit { .. }) {
+                                    let var_name = alloc_temp("_rh_opt");
+                                    let span = val.span;
+                                    local_eval_binds.push(Expr::new(
+                                        span,
+                                        ExprNode::Assign {
+                                            target: LValue::Var {
+                                                id: VarId(0),
+                                                name: var_name.clone(),
+                                            },
+                                            value: val.clone(),
+                                        },
+                                    ));
+                                    *val = Expr::new(
+                                        span,
+                                        ExprNode::Var {
+                                            id: VarId(0),
+                                            name: var_name,
+                                        },
+                                    );
+                                }
+                            }
+                            RenderSourceItem::TrailingArg { expr } if !to_string => {
+                                let is_erased_splat =
+                                    expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+                                let mut handled = false;
+                                match &mut *expr.node {
+                                    ExprNode::KeywordSplat { value } => {
+                                        handled = true;
+                                        if !matches!(&*value.node, ExprNode::Lit { .. }) {
+                                            let var_name = alloc_temp("_rh_opt");
+                                            let span = value.span;
+                                            // Materialize a fresh keyword Hash copy at the splat's
+                                            // original position so later local expressions mutating
+                                            // the source Hash cannot alter this splat's entries.
+                                            let snapshot = materialize_kwarg_splat(value.clone(), span);
+                                            local_eval_binds.push(Expr::new(
+                                                span,
+                                                ExprNode::Assign {
+                                                    target: LValue::Var {
+                                                        id: VarId(0),
+                                                        name: var_name.clone(),
+                                                    },
+                                                    value: snapshot,
+                                                },
+                                            ));
+                                            *value = Expr::new(
+                                                span,
+                                                ExprNode::Var {
+                                                    id: VarId(0),
+                                                    name: var_name,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    ExprNode::ForwardKeywordsWithPairs { entries } => {
+                                        handled = true;
+                                        for (_, val) in entries {
+                                            if !matches!(&*val.node, ExprNode::Lit { .. }) {
+                                                let var_name = alloc_temp("_rh_opt");
+                                                let span = val.span;
+                                                local_eval_binds.push(Expr::new(
+                                                    span,
+                                                    ExprNode::Assign {
+                                                        target: LValue::Var {
+                                                            id: VarId(0),
+                                                            name: var_name.clone(),
+                                                        },
+                                                        value: val.clone(),
+                                                    },
+                                                ));
+                                                *val = Expr::new(
+                                                    span,
+                                                    ExprNode::Var {
+                                                        id: VarId(0),
+                                                        name: var_name,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if !handled
+                                    && is_erased_splat
+                                    && !matches!(&*expr.node, ExprNode::Lit { .. })
+                                {
+                                    let var_name = alloc_temp("_rh_opt");
+                                    let span = expr.span;
+                                    let mut rhs = expr.clone();
+                                    rhs.decisions &= !crate::expr::ERASED_KEYWORD_SPLAT;
+                                    let snapshot = materialize_kwarg_splat(rhs, span);
+                                    local_eval_binds.push(Expr::new(
+                                        span,
+                                        ExprNode::Assign {
+                                            target: LValue::Var {
+                                                id: VarId(0),
+                                                name: var_name.clone(),
+                                            },
+                                            value: snapshot,
+                                        },
+                                    ));
+                                    let mut replacement = Expr::new(
+                                        span,
+                                        ExprNode::Var {
+                                            id: VarId(0),
+                                            name: var_name,
+                                        },
+                                    );
+                                    replacement.decisions |= crate::expr::ERASED_KEYWORD_SPLAT;
+                                    *expr = replacement;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if subclass_hook.is_none()
+                    && !is_jbuilder
+                    && let Some(c) = contract
+                {
+                    for ((_, needs_presence), winner) in c.locals.iter().zip(direct_winners.iter())
+                    {
+                        let (arg, presence) = match winner {
+                            Some(idx) => {
+                                let val = bound_refs[*idx]
+                                    .clone()
+                                    .unwrap_or_else(|| template_locals[*idx].2.clone());
+                                let is_compacted = template_locals[*idx].3;
+                                let pres = if is_compacted {
+                                    match &*val.node {
+                                        ExprNode::Lit { value: Literal::Nil } => Expr::new(
+                                            e.span,
+                                            ExprNode::Lit { value: Literal::Bool { value: false } },
+                                        ),
+                                        ExprNode::Lit { .. } => Expr::new(
+                                            e.span,
+                                            ExprNode::Lit { value: Literal::Bool { value: true } },
+                                        ),
+                                        _ => Expr::new(
+                                            e.span,
+                                            ExprNode::Send {
+                                                recv: Some(Expr::new(
+                                                    e.span,
+                                                    ExprNode::Send {
+                                                        recv: Some(val.clone()),
+                                                        method: Symbol::from("nil?"),
+                                                        args: vec![],
+                                                        block: None,
+                                                        parenthesized: false,
+                                                    },
+                                                )),
+                                                method: Symbol::from("!"),
+                                                args: vec![],
+                                                block: None,
+                                                parenthesized: false,
+                                            },
+                                        ),
+                                    }
+                                } else {
+                                    Expr::new(
+                                        e.span,
+                                        ExprNode::Lit { value: Literal::Bool { value: true } },
+                                    )
+                                };
+                                (val, pres)
+                            }
+                            None => (
+                                Expr::new(e.span, ExprNode::Lit { value: Literal::Nil }),
+                                Expr::new(
+                                    e.span,
+                                    ExprNode::Lit { value: Literal::Bool { value: false } },
+                                ),
+                            ),
+                        };
+                        view_args.push(arg);
+                        if *needs_presence {
+                            view_args.push(presence);
+                        }
+                    }
+                }
+            }
             // Digit-leading stems (`about/404`) carry a `_` prefix on the
             // method — must match the def-site naming in view_to_library.
             let view_method = crate::lower::view::view_method_name(view_method.as_str());
             let view_call = match subclass_hook {
-                Some(hook) => Expr::new(
-                    e.span,
-                    ExprNode::Send {
-                        recv: None,
-                        method: hook,
-                        args: vec![],
-                        block: None,
-                        parenthesized: true,
-                    },
-                ),
+                Some(hook) => {
+                    let hook_args = if !hook_winners.is_empty() {
+                        let any_compacted = hook_winners.iter().any(|(_, idx)| template_locals[*idx].3);
+                        let entries: Vec<(Expr, Expr)> = hook_winners
+                            .iter()
+                            .map(|(k, idx)| {
+                                let val = bound_refs[*idx]
+                                    .clone()
+                                    .unwrap_or_else(|| template_locals[*idx].2.clone());
+                                (str_lit(e.span, k.as_str()), val)
+                            })
+                            .collect();
+                        let hash = Expr::new(e.span, ExprNode::Hash { entries, kwargs: false });
+                        let hash = if any_compacted {
+                            Expr::new(
+                                e.span,
+                                ExprNode::Send {
+                                    recv: Some(hash),
+                                    method: Symbol::from("compact"),
+                                    args: vec![],
+                                    block: None,
+                                    parenthesized: false,
+                                },
+                            )
+                        } else {
+                            hash
+                        };
+                        vec![hash]
+                    } else {
+                        vec![]
+                    };
+                    Expr::new(
+                        e.span,
+                        ExprNode::Send {
+                            recv: None,
+                            method: hook,
+                            args: hook_args,
+                            block: None,
+                            parenthesized: true,
+                        },
+                    )
+                }
                 None => Expr::new(
                     e.span,
                     ExprNode::Send {
@@ -1361,24 +2079,62 @@ pub(super) fn rewrite_render_to_views(
                     },
                 ),
             };
+            let wrap_binds = |result: Expr| -> Expr {
+                if local_eval_binds.is_empty() {
+                    result
+                } else {
+                    let mut exprs = local_eval_binds;
+                    exprs.push(result);
+                    Expr::new(e.span, ExprNode::Seq { exprs })
+                }
+            };
             if to_string {
                 // `render_to_string action: "tree"` — the view call IS
                 // the string; response options don't apply.
-                return Some(view_call);
+                return Some(wrap_binds(view_call));
             }
             let mut new_args = vec![view_call];
-            new_args.extend(action_hash_extra);
-            let rest: Vec<Expr> = args
-                .iter()
-                .skip(1)
-                .cloned()
-                .filter_map(|a| strip_format_kwarg(&a))
-                .collect();
-            new_args.extend(rest);
+            let mut pending_hash: Option<(usize, Vec<(Expr, Expr)>)> = None;
+            for item in source_items {
+                match item {
+                    RenderSourceItem::OptionEntry { arg_idx, key, val } => {
+                        match &mut pending_hash {
+                            Some((cur_idx, entries)) if *cur_idx == arg_idx => {
+                                entries.push((key, val));
+                            }
+                            _ => {
+                                if let Some((prev_idx, entries)) = pending_hash.take() {
+                                    new_args.push(Expr::new(
+                                        args[prev_idx].span,
+                                        ExprNode::Hash { entries, kwargs: true },
+                                    ));
+                                }
+                                pending_hash = Some((arg_idx, vec![(key, val)]));
+                            }
+                        }
+                    }
+                    RenderSourceItem::TrailingArg { expr } => {
+                        if let Some((prev_idx, entries)) = pending_hash.take() {
+                            new_args.push(Expr::new(
+                                args[prev_idx].span,
+                                ExprNode::Hash { entries, kwargs: true },
+                            ));
+                        }
+                        new_args.push(expr);
+                    }
+                    RenderSourceItem::Local(_) => {}
+                }
+            }
+            if let Some((prev_idx, entries)) = pending_hash.take() {
+                new_args.push(Expr::new(
+                    args[prev_idx].span,
+                    ExprNode::Hash { entries, kwargs: true },
+                ));
+            }
             if let Some(ct) = content_type {
                 merge_or_append_kwarg(&mut new_args, "content_type", ct, e.span);
             }
-            Some(Expr::new(
+            Some(wrap_binds(Expr::new(
                 e.span,
                 ExprNode::Send {
                     recv: None,
@@ -1387,10 +2143,68 @@ pub(super) fn rewrite_render_to_views(
                     block: block.clone(),
                     parenthesized: true,
                 },
-            ))
+            )))
+        }
+        _ => None,
+    };
+    let mut out = map_expr(expr, &lower);
+    // Each round lowers the renders the last one bound, whose own locals it may bind in turn.
+    loop {
+        let bound = std::mem::take(&mut *hoisted.borrow_mut());
+        if bound.is_empty() {
+            return out;
+        }
+        out = lower_hoisted_renders(&out, &bound, &lower);
+    }
+}
+
+std::thread_local! {
+    static SUBCLASS_HOOK_TARGETS: std::cell::RefCell<crate::det::HashMap<String, (String, Option<String>)>> =
+        std::cell::RefCell::new(crate::det::HashMap::default());
+}
+
+pub(super) fn clear_subclass_hook_targets() {
+    SUBCLASS_HOOK_TARGETS.with(|m| m.borrow_mut().clear());
+}
+
+pub(super) fn take_subclass_hook_targets() -> crate::det::HashMap<String, (String, Option<String>)> {
+    SUBCLASS_HOOK_TARGETS.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+fn record_subclass_hook_target(stem: &str, template: &str, format: Option<String>) {
+    SUBCLASS_HOOK_TARGETS.with(|m| {
+        m.borrow_mut()
+            .entry(stem.to_string())
+            .or_insert_with(|| (template.to_string(), format));
+    });
+}
+
+/// `locals: { heading: render_to_string(:heading) }`: `map_expr` does not enter what it replaces, and the outer render's
+/// locals are bound to temporaries by then, so the renders in those are still as written.
+fn lower_hoisted_renders(expr: &Expr, bound: &crate::det::HashSet<Symbol>, lower: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    map_expr(expr, &|e| match &*e.node {
+        ExprNode::Assign { target: LValue::Var { name, id }, value } if bound.contains(name) => {
+            let value = map_expr(value, &|inner| lower(inner));
+            Some(Expr { node: Box::new(ExprNode::Assign { target: LValue::Var { id: *id, name: name.clone() }, value }), ..e.clone() })
         }
         _ => None,
     })
+}
+
+fn materialize_kwarg_splat(inner: Expr, span: Span) -> Expr {
+    Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                span,
+                ExprNode::Hash { entries: Vec::new(), kwargs: false },
+            )),
+            method: Symbol::from("merge"),
+            args: vec![Expr::new(span, ExprNode::KeywordSplat { value: inner })],
+            block: None,
+            parenthesized: true,
+        },
+    )
 }
 
 /// The virtual template hook for a format-qualified view stem:
@@ -1411,6 +2225,48 @@ pub(super) fn subclass_template_hook_name(stem: &str) -> Symbol {
 fn string_render_body(e: &Expr) -> bool {
     matches!(e.ty.as_ref(), Some(Ty::Str))
         || matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } } | ExprNode::StringInterp { .. })
+}
+
+fn render_mode_value<'a>(entries: &'a [(Expr, Expr)], key: &str) -> Option<&'a Expr> {
+    entries.iter().rev().find_map(|(k, v)| {
+        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key).then_some(v)
+    })
+}
+
+/// The modes a `render` names, in the order Rails asks them.
+fn render_modes(entries: &[(Expr, Expr)]) -> Vec<&'static str> {
+    ["json", "xml", "body", "plain", "html", "template", "action"]
+        .into_iter()
+        .filter(|key| render_mode_value(entries, key).is_some())
+        .collect()
+}
+
+fn render_modes_are_open(entries: &[(Expr, Expr)]) -> bool {
+    let mode = |key: &str| render_mode_value(entries, key);
+    let given = render_modes(entries);
+    let winner = given.first().copied().unwrap_or("");
+    // Whether `html:` sets the type turns on its value, which a read does not show; and the type it sets replaces a
+    // `content_type:` that may run code.
+    let html_type = matches!(winner, "json" | "plain")
+        && mode("html").is_some_and(|v| match &*v.node {
+            ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => false,
+            ExprNode::Lit { .. } | ExprNode::StringInterp { .. } => mode("content_type").is_some_and(|v| !plain_render_value(v)),
+            _ => true,
+        });
+    // The modes the winner beats are not sent, but their values are evaluated; and `partial:` beside a body is what
+    // Rails renders.
+    given.len() > 1
+        && (given.iter().any(|key| *key != winner && !mode(key).is_some_and(plain_render_value))
+            || html_type
+            || (mode("partial").is_some() && !matches!(winner, "json" | "xml")))
+}
+
+/// Whether `render_keyword_options`, which only the Ruby family has, picks what this `render` sends.
+pub(crate) fn render_picked_at_run_time(entries: &[(Expr, Expr)]) -> bool {
+    render_modes_are_open(entries)
+        && entries.iter().all(|(k, _)| matches!(&*k.node,
+            ExprNode::Lit { value: Literal::Sym { value } }
+                if matches!(value.as_str(), "json" | "plain" | "html" | "status" | "content_type" | "location")))
 }
 
 fn plain_render_value(e: &Expr) -> bool {
@@ -1443,49 +2299,172 @@ fn render_target_symbol(v: &Expr) -> Option<Symbol> {
 /// True when render's args have a trailing kwarg-Hash whose `format:`
 /// entry is `:<fmt>`. The marker is planted by the respond_to
 /// flattener for the json branch only — html renders never have it.
-fn render_kwargs_have_format(args: &[Expr], fmt: &str) -> bool {
-    let Some(last) = args.last() else { return false };
-    let ExprNode::Hash { entries, kwargs: true } = &*last.node else {
-        return false;
-    };
-    entries.iter().any(|(k, v)| {
-        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format")
-            && matches!(&*v.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == fmt)
-    })
+/// Visit every literal keyword-entry slice reachable inside a `render`
+/// keyword argument (`Hash { kwargs: true }`, `ForwardKeywordsWithPairs`,
+/// or a `KeywordSplat` / erased splat `.merge(...)` tree) in source order.
+fn visit_render_kwarg_entries<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a [(Expr, Expr)])) {
+    fn walk_merge<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a [(Expr, Expr)])) {
+        match &*expr.node {
+            ExprNode::Hash { entries, .. } => f(entries),
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                if method.as_str() == "merge" && args.len() == 1 =>
+            {
+                walk_merge(recv, f);
+                walk_merge(&args[0], f);
+            }
+            _ => {}
+        }
+    }
+    match &*expr.node {
+        ExprNode::Hash { entries, kwargs: true }
+        | ExprNode::ForwardKeywordsWithPairs { entries } => f(entries),
+        ExprNode::KeywordSplat { value } => walk_merge(value, f),
+        _ if expr.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => walk_merge(expr, f),
+        _ => {}
+    }
 }
 
-/// Drop the `format:` entry from a trailing kwarg-Hash on a render
-/// call. `format:` is the dispatch marker the respond_to flattener
-/// planted; it's consumed at lower time and shouldn't leak to the
-/// runtime. `location:` passes through (the runtime's render takes
-/// `location:` and main.rb ships it as the Location header).
-/// Returns `Some(stripped)` if the Hash still has entries, `None` if
-/// the strip left it empty (caller drops the now-empty Hash).
-fn strip_format_kwarg(arg: &Expr) -> Option<Expr> {
-    if let ExprNode::Hash { entries, kwargs: true } = &*arg.node {
-        let kept: Vec<(Expr, Expr)> = entries
-            .iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    &*k.node,
-                    ExprNode::Lit { value: Literal::Sym { value } }
-                        if value.as_str() == "format"
-                )
-            })
-            .cloned()
-            .collect();
-        if kept.is_empty() {
-            return None;
+fn extract_literal_formats(v: &Expr) -> Option<Vec<&str>> {
+    match &*v.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(vec![value.as_str()]),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(vec![value.as_str()]),
+        ExprNode::Array { elements, .. } => {
+            if elements.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(elements.len());
+            for el in elements {
+                match &*el.node {
+                    ExprNode::Lit { value: Literal::Sym { value } } => out.push(value.as_str()),
+                    ExprNode::Lit { value: Literal::Str { value } } => out.push(value.as_str()),
+                    _ => return None,
+                }
+            }
+            Some(out)
         }
-        return Some(Expr::new(
-            arg.span,
-            ExprNode::Hash {
-                entries: kept,
-                kwargs: true,
-            },
-        ));
+        _ => None,
     }
-    Some(arg.clone())
+}
+
+fn render_kwargs_formats(args: &[Expr]) -> Option<Vec<&str>> {
+    let mut last: Option<Vec<&str>> = None;
+    for arg in args {
+        visit_render_kwarg_entries(arg, &mut |entries| {
+            for (k, v) in entries {
+                if matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "format" | "formats")) {
+                    if let Some(fmts) = extract_literal_formats(v) {
+                        last = Some(fmts);
+                    }
+                }
+            }
+        });
+    }
+    last
+}
+
+fn stem_for_explicit_format(module: &str, base: &str, fmt: &str, view_ivars: &super::ViewIvarMap) -> String {
+    match fmt {
+        "rss" | "atom" | "xml" | "css" => {
+            let q = format!("{base}_{fmt}");
+            if view_ivars.contains_key(&(module.to_string(), q.clone())) {
+                q
+            } else {
+                base.to_string()
+            }
+        }
+        "turbo_stream" | "svg" | "js" | "md" | "json" => format!("{base}_{fmt}"),
+        _ => base.to_string(),
+    }
+}
+
+/// Resolve the winning format from `format:` / `formats:` against available
+/// templates in `(module, base)`. For a multi-format fallback list like
+/// `formats: [:js, :html]`, pick the first format whose template exists.
+fn resolve_render_format_for_module<'a>(
+    args: &'a [Expr],
+    module: &str,
+    base: &str,
+    view_ivars: &super::ViewIvarMap,
+) -> Option<&'a str> {
+    let fmts = render_kwargs_formats(args)?;
+    if fmts.len() == 1 {
+        return Some(fmts[0]);
+    }
+    for &fmt in &fmts {
+        let stem = stem_for_explicit_format(module, base, fmt, view_ivars);
+        if view_ivars.contains_key(&(module.to_string(), stem)) {
+            return Some(fmt);
+        }
+    }
+    fmts.first().copied()
+}
+
+/// Collect every local variable name read or bound inside `expr` so
+/// synthetic render temporaries never shadow or overwrite controller locals.
+fn collect_local_names(expr: &Expr) -> HashSet<String> {
+    let mut out = HashSet::default();
+    fn walk(e: &Expr, out: &mut HashSet<String>) {
+        match &*e.node {
+            ExprNode::Var { name, .. } => {
+                out.insert(name.as_str().to_string());
+            }
+            ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => {
+                if let LValue::Var { name, .. } = target {
+                    out.insert(name.as_str().to_string());
+                }
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for target in targets {
+                    if let LValue::Var { name, .. } = target {
+                        out.insert(name.as_str().to_string());
+                    }
+                }
+            }
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+                for p in params {
+                    out.insert(p.as_str().to_string());
+                }
+                if let Some(r) = rest_param {
+                    out.insert(r.as_str().to_string());
+                }
+                for p in extra_params {
+                    if !p.name.as_str().is_empty() {
+                        out.insert(p.name.as_str().to_string());
+                    }
+                }
+                if let Some(b) = block_param {
+                    out.insert(b.as_str().to_string());
+                }
+                for l in block_locals {
+                    out.insert(l.as_str().to_string());
+                }
+            }
+            ExprNode::BeginRescue { rescues, .. } => {
+                for r in rescues {
+                    if let Some(b) = &r.binding {
+                        out.insert(b.as_str().to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    walk(expr, &mut out);
+    out
+}
+
+/// Format-qualified view stem for `render` args targeting `(module, base)`.
+fn qualified_stem_for_module(
+    args: &[Expr],
+    module: &str,
+    base: &str,
+    view_ivars: &super::ViewIvarMap,
+) -> String {
+    match resolve_render_format_for_module(args, module, base, view_ivars) {
+        Some(fmt) => stem_for_explicit_format(module, base, fmt, view_ivars),
+        None => base.to_string(),
+    }
 }
 
 /// Merge a single `key: <str-value>` entry into the trailing
@@ -1752,27 +2731,110 @@ fn merge_or_append_kwarg(args: &mut Vec<Expr>, key: &str, value: &str, span: Spa
             },
         },
     );
-    if let Some(last) = args.last_mut() {
-        if let ExprNode::Hash { entries, kwargs: true } = &*last.node {
-            let already_set = entries.iter().any(|(k, _)| {
+    let mut already_set = false;
+    for arg in args.iter() {
+        visit_render_kwarg_entries(arg, &mut |entries| {
+            if entries.iter().any(|(k, _)| {
                 matches!(
                     &*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == key
                 )
-            });
-            if already_set {
+            }) {
+                already_set = true;
+            }
+        });
+    }
+    if already_set {
+        return;
+    }
+    // If an opaque keyword splat (`**opts`, `**`) appears among the trailing
+    // arguments, place the default BEFORE the first opaque splat so a
+    // forwarded `content_type:` override inside `opts` wins (Ruby kwargs are
+    // last-wins), while calls without one still receive the default.
+    let first_opaque_splat = args.iter().enumerate().skip(1).find_map(|(idx, arg)| {
+        let is_erased = arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0;
+        let opaque = match &*arg.node {
+            ExprNode::KeywordSplat { .. }
+            | ExprNode::ForwardKeywords
+            | ExprNode::ForwardKeywordsWithPairs { .. } => true,
+            _ if is_erased => true,
+            _ => false,
+        };
+        opaque.then_some(idx)
+    });
+    if let Some(splat_idx) = first_opaque_splat {
+        match &*args[splat_idx].node {
+            ExprNode::ForwardKeywords => {
+                args[splat_idx] = Expr::new(
+                    args[splat_idx].span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: vec![(key_node, val_node)],
+                    },
+                );
                 return;
             }
-            let mut new_entries = entries.clone();
-            new_entries.push((key_node, val_node));
-            *last = Expr::new(
-                last.span,
-                ExprNode::Hash {
-                    entries: new_entries,
-                    kwargs: true,
-                },
-            );
-            return;
+            ExprNode::ForwardKeywordsWithPairs { entries } => {
+                let mut new_entries = Vec::with_capacity(entries.len() + 1);
+                new_entries.push((key_node, val_node));
+                new_entries.extend(entries.iter().cloned());
+                args[splat_idx] = Expr::new(
+                    args[splat_idx].span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: new_entries,
+                    },
+                );
+                return;
+            }
+            _ => {
+                args.insert(
+                    splat_idx,
+                    Expr::new(
+                        span,
+                        ExprNode::Hash {
+                            entries: vec![(key_node, val_node)],
+                            kwargs: true,
+                        },
+                    ),
+                );
+                return;
+            }
+        }
+    }
+    if let Some(last) = args.last_mut() {
+        match &*last.node {
+            ExprNode::Hash { entries, kwargs: true } => {
+                let mut new_entries = entries.clone();
+                new_entries.push((key_node, val_node));
+                *last = Expr::new(
+                    last.span,
+                    ExprNode::Hash {
+                        entries: new_entries,
+                        kwargs: true,
+                    },
+                );
+                return;
+            }
+            ExprNode::ForwardKeywords => {
+                *last = Expr::new(
+                    last.span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: vec![(key_node, val_node)],
+                    },
+                );
+                return;
+            }
+            ExprNode::ForwardKeywordsWithPairs { entries } => {
+                let mut new_entries = entries.clone();
+                new_entries.push((key_node, val_node));
+                *last = Expr::new(
+                    last.span,
+                    ExprNode::ForwardKeywordsWithPairs {
+                        entries: new_entries,
+                    },
+                );
+                return;
+            }
+            _ => {}
         }
     }
     args.push(Expr::new(
@@ -1845,7 +2907,7 @@ pub(super) fn rewrite_assoc_through_parent_typed(
     let names = std::cell::RefCell::new(names);
     let mut expression_assigns = HashSet::default();
     collect_expression_assigns(expr, true, &mut expression_assigns);
-    map_expr(expr, &|e| {
+    let mut expanded = map_expr(expr, &|e| {
         let ExprNode::Assign { target, value } = &*e.node else {
             return None;
         };
@@ -2090,7 +3152,37 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 )
             }
         })
-    })
+    });
+    copy_proven_attributes(&mut expanded, &sources, assocs);
+    expanded
+}
+
+// Not expanded here: the scope lowering merges the owner wherever the call stands, and knows a proved Hash by its `merge`.
+fn copy_proven_attributes(e: &mut Expr, sources: &super::params_sources::ParamsSources, assocs: &AssocRegistry) {
+    e.node.for_each_child_mut(&mut |c| copy_proven_attributes(c, sources, assocs));
+    let ExprNode::Send { recv: Some(read), method, args, .. } = &mut *e.node else { return };
+    if !matches!(method.as_str(), "build" | "create" | "create!") {
+        return;
+    }
+    let ExprNode::Send { recv: Some(owner), method: assoc, args: none, block: None, .. } = &*read.node else { return };
+    let [attributes] = args.as_mut_slice() else { return };
+    if !none.is_empty()
+        || !sources.is_plain_hash(attributes)
+        || !matches!(assocs.build_target(owner, assoc, method, false), AssocBuildTarget::Declared { .. })
+    {
+        return;
+    }
+    let span = attributes.span;
+    let ty = attributes.ty.clone();
+    let nothing = Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: true });
+    *attributes = Expr::new(span, ExprNode::Send {
+        recv: Some(attributes.clone()),
+        method: Symbol::from("merge"),
+        args: vec![nothing],
+        block: None,
+        parenthesized: true,
+    });
+    attributes.ty = ty;
 }
 
 /// True-when-Some: `arg` evaluates to a params object. Returns the spec,
@@ -3262,13 +4354,10 @@ pub(super) fn rewrite_response_location_kwarg(expr: &Expr, route_helpers: &crate
     })
 }
 
-/// If `arg` is a kwarg-Hash with a `location:` entry whose value is
-/// a polymorphic record ref (Ivar), rewrite that entry's value to a
-/// path-helper call. Other shapes pass through untouched.
-fn rewrite_location_in_kwargs(arg: &Expr, route_helpers: &crate::det::HashMap<String, Vec<bool>>) -> Expr {
-    let ExprNode::Hash { entries, kwargs: true } = &*arg.node else {
-        return arg.clone();
-    };
+fn rewrite_location_entries(
+    entries: &[(Expr, Expr)],
+    route_helpers: &crate::det::HashMap<String, Vec<bool>>,
+) -> Option<Vec<(Expr, Expr)>> {
     let mut changed = false;
     let new_entries: Vec<(Expr, Expr)> = entries
         .iter()
@@ -3290,16 +4379,82 @@ fn rewrite_location_in_kwargs(arg: &Expr, route_helpers: &crate::det::HashMap<St
             }
         })
         .collect();
-    if !changed {
-        return arg.clone();
+    changed.then_some(new_entries)
+}
+
+fn rewrite_location_in_splat(
+    expr: &Expr,
+    route_helpers: &crate::det::HashMap<String, Vec<bool>>,
+) -> Option<Expr> {
+    match &*expr.node {
+        ExprNode::Hash { entries, kwargs } => {
+            let new_entries = rewrite_location_entries(entries, route_helpers)?;
+            let mut out = Expr::new(
+                expr.span,
+                ExprNode::Hash { entries: new_entries, kwargs: *kwargs },
+            );
+            out.decisions = expr.decisions;
+            Some(out)
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized }
+            if method.as_str() == "merge" && args.len() == 1 =>
+        {
+            let new_recv = rewrite_location_in_splat(recv, route_helpers);
+            let new_arg = rewrite_location_in_splat(&args[0], route_helpers);
+            if new_recv.is_none() && new_arg.is_none() {
+                return None;
+            }
+            let mut out = Expr::new(
+                expr.span,
+                ExprNode::Send {
+                    recv: Some(new_recv.unwrap_or_else(|| recv.clone())),
+                    method: method.clone(),
+                    args: vec![new_arg.unwrap_or_else(|| args[0].clone())],
+                    block: None,
+                    parenthesized: *parenthesized,
+                },
+            );
+            out.decisions = expr.decisions;
+            Some(out)
+        }
+        _ => None,
     }
-    Expr::new(
-        arg.span,
-        ExprNode::Hash {
-            entries: new_entries,
-            kwargs: true,
-        },
-    )
+}
+
+/// If `arg` is a kwarg-Hash (or keyword splat / forwarded kwargs) with a
+/// `location:` entry whose value is a polymorphic record ref (Ivar), rewrite
+/// that entry's value to a path-helper call. Other shapes pass through untouched.
+fn rewrite_location_in_kwargs(arg: &Expr, route_helpers: &crate::det::HashMap<String, Vec<bool>>) -> Expr {
+    match &*arg.node {
+        ExprNode::Hash { entries, kwargs: true } => {
+            let Some(new_entries) = rewrite_location_entries(entries, route_helpers) else {
+                return arg.clone();
+            };
+            Expr::new(
+                arg.span,
+                ExprNode::Hash { entries: new_entries, kwargs: true },
+            )
+        }
+        ExprNode::ForwardKeywordsWithPairs { entries } => {
+            let Some(new_entries) = rewrite_location_entries(entries, route_helpers) else {
+                return arg.clone();
+            };
+            Expr::new(
+                arg.span,
+                ExprNode::ForwardKeywordsWithPairs { entries: new_entries },
+            )
+        }
+        ExprNode::KeywordSplat { value } => {
+            let Some(new_val) = rewrite_location_in_splat(value, route_helpers) else {
+                return arg.clone();
+            };
+            Expr::new(arg.span, ExprNode::KeywordSplat { value: new_val })
+        }
+        _ if arg.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0 => {
+            rewrite_location_in_splat(arg, route_helpers).unwrap_or_else(|| arg.clone())
+        }
+        _ => arg.clone(),
+    }
 }
 
 /// `RouteHelpers.<ivar_name>_path(@<ivar_name>.id)` — the explicit form
@@ -4078,13 +5233,13 @@ pub(crate) const JSON_RESPONSE_TYPE: &str = "application/json; charset=utf-8";
 /// lowering can write down EXACTLY; the caller reports it as an error.
 ///
 /// Supported: `turbo_stream.<append|prepend|replace|update|before|after>
-/// (target, partial: "p"[, locals: {…}])` and `turbo_stream.remove(
-/// target)`, with a String/Symbol target or a `dom_id(…)` /
-/// `helpers.dom_id(…)` call, singly or as an Array literal. Everything
-/// else needs turbo-rails behavior the runtime does not carry: the
-/// `*_all` actions (`targets=`), option attributes (`method: :morph`),
-/// block and positional-content forms, `refresh`/custom actions, and
-/// values built by app code (`responder.render(view_context)`).
+/// (target, partial: "p"[, locals: {…}][, method: :morph | :replace])` and
+/// `turbo_stream.remove(target)`, with a String/Symbol target or a
+/// `dom_id(…)` / `helpers.dom_id(…)` call, singly or as an Array literal.
+/// Everything else needs turbo-rails behavior the runtime does not carry:
+/// the `*_all` actions (`targets=`), arbitrary custom attributes, block and
+/// positional-content forms, `refresh`/custom actions, and values built by
+/// app code (`responder.render(view_context)`).
 fn turbo_stream_render_body(
     value: &Expr,
     module_name: Option<&str>,
@@ -4157,6 +5312,7 @@ fn turbo_stream_render_body(
             return Err("the target is not a String (literal or interpolated), a Symbol, or a `dom_id(…)` call");
         }
     };
+    let mut turbo_method: Option<&str> = None;
     let html = if action == "remove" {
         if args.len() != 1 {
             return Err("`remove` takes only a target");
@@ -4192,9 +5348,20 @@ fn turbo_stream_render_body(
                         locals.push((value.clone(), lv.clone()));
                     }
                 }
+                "method" if matches!(action, "replace" | "update") => {
+                    let val = match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                        _ => return Err("`method:` must be a literal `:morph` or `:replace`"),
+                    };
+                    if matches!(val, "morph" | "replace") {
+                        turbo_method = Some(val);
+                    } else {
+                        return Err("`method:` must be `:morph` or `:replace`");
+                    }
+                }
                 _ => {
-                    return Err("only `partial:` and `locals:` are lowered (`method: :morph` and \
-                                other attributes need a turbo-stream attribute writer)");
+                    return Err("only `partial:`, `locals:`, and `method:` (`:morph` / `:replace` on replace/update) are lowered");
                 }
             }
         }
@@ -4242,16 +5409,33 @@ fn turbo_stream_render_body(
                                 reachable from this controller)"),
         }
     };
-    Ok(Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(const_path(&["Broadcasts"], span)),
-            method: Symbol::from("turbo_stream_fragment"),
-            args: vec![
+    let (fn_name, mut call_args) = if let Some(m) = turbo_method {
+        (
+            "turbo_stream_fragment_with",
+            vec![
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
+                target,
+                html,
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!(" method=\"{m}\"") } }),
+            ],
+        )
+    } else {
+        (
+            "turbo_stream_fragment",
+            vec![
                 Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
                 target,
                 html,
             ],
+        )
+    };
+    let _ = &mut call_args;
+    Ok(Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(const_path(&["Broadcasts"], span)),
+            method: Symbol::from(fn_name),
+            args: call_args,
             block: None,
             parenthesized: true,
         },
@@ -4360,12 +5544,13 @@ fn rewrite_expect(
 ) -> Expr {
     if args.len() == 1 {
         let arg = &args[0];
-        // Single-symbol ID form (`params.expect(:id)`, `params.expect(:article_id)`) → @params[:sym].to_i.
-        // On CRuby/JRuby (where `Hash#expect` is in the overlay), non-ID scalars (`params.expect(:board)`)
-        // stay `@params.expect(:sym)` so they preserve String values and raise ParameterMissing when absent.
-        // Spinel and strict targets keep the legacy `.to_i` lowering for every single-symbol expect.
+        // On CRuby/JRuby (where `Hash#expect` is in the overlay), single-symbol scalar
+        // `params.expect(:sym)` (including `:id` / `:*_id`) stays `@params.expect(:sym)`
+        // so non-integer IDs (ISO dates, domains, slugs) keep their String values and
+        // absent keys raise ActionController::ParameterMissing. Spinel and strict targets
+        // keep the legacy `.to_i` lowering for single-symbol expect.
         if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node
-            && (!preserve_scalar_expect || value.as_str() == "id" || value.as_str().ends_with("_id"))
+            && !preserve_scalar_expect
         {
             return params_index_to_i(value, span);
         }

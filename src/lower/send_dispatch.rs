@@ -1330,7 +1330,7 @@ fn kernel_send_receiver(registry: &HashMap<ClassId, ClassInfo>, ty: &Ty) -> bool
     }
 }
 
-fn builtin_class(ty: &Ty) -> Option<&'static str> {
+pub(crate) fn builtin_class(ty: &Ty) -> Option<&'static str> {
     Some(match ty {
         Ty::Int => "Integer",
         Ty::Float => "Float",

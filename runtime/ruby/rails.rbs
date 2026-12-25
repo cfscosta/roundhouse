@@ -12,6 +12,7 @@ module Rails
   def self.error: () -> ActiveSupport::ErrorReporter
   def self.event: () -> ActiveSupport::EventReporter
   def self.application: () -> Application
+  def self.backtrace_cleaner: () -> BacktraceCleaner
   def self.configuration: () -> FrameworkConfig
 
   module Command
@@ -118,6 +119,7 @@ module Rails
     def token_fields_omitted: () -> bool
     def global_id_app: () -> String
     def start_recurring_tasks: () -> nil
+    def load_seed: () -> nil
     def secret_key_base: () -> String
     MESSAGE_VERIFIERS: Hash[String, ActiveSupport::MessageVerifier]
     def message_verifier: ((String | Symbol) verifier_name) -> ActiveSupport::MessageVerifier

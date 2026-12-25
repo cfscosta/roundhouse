@@ -33,6 +33,7 @@ const ROOM: &str = r#"class Room < ApplicationRecord
   has_many :pins
 
   def late = messages.where("points >= 0").order(:id)
+  def written = messages.map(&:attributes)
 end
 "#;
 
@@ -264,9 +265,13 @@ check("a preloaded proxy", [loaded.attachments.equal?(rows), loaded.loaded?, loa
 }
 
 /// Dirty compares a loaded row with what it was loaded with: `attributes`, a new Hash at each call.
+/// The app may ask for it (`Room#written`), and name another class's method so (`Embed`): only a row whose own
+/// `attributes` is not the compiler's takes the copy.
 #[test]
 fn a_loaded_row_keeps_the_hash_it_built_as_its_baseline() {
-    run(r##"
+    let embed = "class Embed\n  attr_reader :attributes\n\n  def initialize(entry)\n    @attributes = entry[\"attributes\"]\n  end\nend\n";
+    run_in(app().write("app/models/embed.rb", embed), r##"
+check("a plain class", Embed.new({ "attributes" => { "url" => "/" } }).attributes, { "url" => "/" })
 100.times { |i| Message.create!(room_id: ROOM.id, title: "m#{i}", points: i) }
 hashes = lambda do |limit|
   Message.order(:id).limit(limit).to_a
@@ -278,7 +283,7 @@ hashes = lambda do |limit|
 ensure
   GC.enable
 end
-check("Hashes per loaded row", (hashes.(101) - hashes.(1)) / 100.0, 1.0)
+check("Hashes per loaded row", (hashes.(101) - hashes.(1)) / 100.0, 0.0)
 row = Message.order(:id).first
 row.attributes["title"] = "mine"
 check("after the app wrote in what `attributes` answered", [row.changed?, row.title, row.attributes["title"]], [false, "one", "one"])
@@ -336,6 +341,56 @@ row.title = "uno"
 check("a change there too", [row.changed?, row.save, Message.find(row.id).title], [true, true, "uno"])
 "##;
     run_in(app, &format!("{KEPT}{before_itself}"));
+}
+
+/// Nor is it always the class that writes the method: a module's hook may, or a macro that takes the name from its caller,
+/// from a list or from a String it builds.
+#[test]
+fn a_macro_that_writes_attributes_leaves_each_row_its_copy() {
+    let answer = "{ (@seen ||= {}).merge!(super()) }";
+    let hook = |name: &str| (format!("  def self.included(base)\n    base.define_method({name}) {answer}\n  end\n"), "  include Remembers\n");
+    let list = format!("  NAMES = %i[attributes].freeze\n  def remembers_rows\n    NAMES.each {{ |name| define_method(name) {answer} }}\n  end\n");
+    let keyword = "  def answers(**bodies)\n    bodies.each { |name, body| define_method(name, &body) }\n  end\n".to_string();
+    let answers = "  extend Remembers\n  answers attributes: -> { (@seen ||= {}).merge!(super()) }\n";
+    for (body, call) in [
+        hook(":attributes"),
+        hook("%s[attributes]"),
+        hook("[\"attri\", \"butes\"].join"),
+        (list, "  extend Remembers\n  remembers_rows\n"),
+        (keyword, answers),
+    ] {
+        run_in(annex(call).write("app/models/concerns/remembers.rb", &format!("module Remembers\n{body}end\n")), KEPT);
+    }
+}
+
+/// Nor is it always `attributes`: the hook may write the snapshot the baseline is, or the texts it is merged with.
+#[test]
+fn a_macro_that_writes_the_snapshot_leaves_each_row_its_copy() {
+    for (name, answer) in [("_attributes_snapshot", "super().merge(\"seen\" => \"by the app\")"), ("_typed_store_stored", "{ \"seen\" => \"by the app\" }")] {
+        let body = format!("  def self.included(base)\n    base.define_method(:{name}) {{ {answer} }}\n  end\n");
+        let app = annex("  include Remembers\n").write("app/models/concerns/remembers.rb", &format!("module Remembers\n{body}end\n"));
+        run_in(app, r##"
+row = Room.find(Rooms::Annex.create!(name: "east", type: "Rooms::Annex").id)
+check("the baseline", [row.class, row.instance_variable_get(:@__last_saved_attributes)["seen"]], [Rooms::Annex, "by the app"])
+"##);
+    }
+}
+
+/// The baseline of a row with a JSON column holds what the macro's `attributes` adds, so a row just read is unchanged.
+#[test]
+fn a_macro_that_writes_attributes_leaves_a_json_row_unchanged() {
+    let body = "  def self.included(base)\n    base.define_method(:attributes) { super().merge(\"door\" => \"open\") }\n  end\n";
+    let app = annex("  include Doors\n")
+        .write("app/models/concerns/doors.rb", &format!("module Doors\n{body}end\n"))
+        .edit("db/schema.rb", "    t.string \"type\"\n", "    t.string \"type\"\n    t.json \"facts\"\n");
+    run_in(app, r##"
+kept = Rooms::Annex.create!(name: "east", type: "Rooms::Annex", facts: { "floor" => 2 })
+found = Room.find(kept.id)
+check("what the macro adds", [found.class, found.attributes["door"], found.facts], [Rooms::Annex, "open", { "floor" => 2 }])
+check("a row just read", [found.changed?, found.changes], [false, {}])
+found.facts = { "floor" => 3 }
+check("a change there", [found.changes, found.save, Room.find(kept.id).facts], [{ "facts" => [{ "floor" => 2 }, { "floor" => 3 }] }, true, { "floor" => 3 }])
+"##);
 }
 
 /// A snapshot the app's base class answers is every model's, though each has an `attributes` of its own.

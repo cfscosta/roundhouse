@@ -643,6 +643,8 @@ fn emit_node(n: &ExprNode) -> String {
             // arguments in parentheses.
             let brace = block.as_ref().is_some_and(|b| {
                 matches!(&*b.node, ExprNode::Lambda { block_style: crate::expr::BlockStyle::Brace, .. })
+                    // A lambda passed as the block is an argument, whichever way its body is written.
+                    || b.hint() == &Some(crate::expr::IrHint::StrictLambdaBlock)
             });
             // `self.[](key, &blk)` (Hashie's `method_missing`): the bracket form takes no block, so a call with one is
             // written as the method call it is.
@@ -854,7 +856,9 @@ fn emit_node(n: &ExprNode) -> String {
         }
         ExprNode::Raise { value } => format!("raise {}", emit_expr(value)),
         ExprNode::RescueModifier { expr, fallback } => {
-            format!("{} rescue {}", emit_expr(expr), emit_expr(fallback))
+            // Bare, `a` newline `b rescue nil` rescues `b` alone, and an assignment takes `a`.
+            let side = |e: &Expr| if is_multi_seq(e) { format!("({})", emit_expr(e)) } else { emit_expr(e) };
+            format!("{} rescue {}", side(expr), side(fallback))
         }
         ExprNode::Return { value } => {
             // `return nil` round-trips as bare `return` for source fidelity.
@@ -1416,7 +1420,7 @@ fn emit_hash(entries: &[(Expr, Expr)], kwargs: bool) -> String {
                 if is_simple_ident(name) {
                     format!("{name}: {}", emit_arg(v))
                 } else {
-                    format!("{}: {}", ruby_quoted(name), emit_arg(v))
+                    format!("{}: {}", ruby_str_literal(name), emit_arg(v))
                 }
             } else {
                 format!("{} => {}", emit_expr(k), emit_arg(v))
@@ -1721,7 +1725,7 @@ fn holds_indifferent_params_for_splat(recv: &Expr) -> bool {
 /// Integers and other key types stay intact.
 fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
     match &*key.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
+        ExprNode::Lit { value: Literal::Sym { value } } => ruby_str_literal(value.as_str()),
         ExprNode::Lit {
             value:
                 Literal::Str { .. }
@@ -1752,7 +1756,7 @@ fn coerce_str_key(key: &Expr, indifferent: bool) -> String {
 /// index a nested value whose key type we don't know here.
 fn coerce_str_sym_key(key: &Expr) -> String {
     match &*key.node {
-        ExprNode::Lit { value: Literal::Sym { value } } => ruby_quoted(value.as_str()),
+        ExprNode::Lit { value: Literal::Sym { value } } => ruby_str_literal(value.as_str()),
         _ => emit_arg(key),
     }
 }
@@ -2281,6 +2285,8 @@ fn with_block_locals(ps: Vec<String>, block_locals: &[Symbol]) -> String {
 /// body; `do … end` spans multiple lines when the body has newlines.
 pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
     use crate::expr::BlockStyle;
+    // Not a literal block for `&->(a, b = nil) { … }`: a block takes a yielded Array apart, and a lambda does not.
+    let strict = block.hint() == &Some(crate::expr::IrHint::StrictLambdaBlock);
     let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, block_style, .. } = &*block.node else {
         // A non-Lambda block expression is a Proc FORWARD (`&block` —
         // ingest lowers the block-pass arg to a bare Var in the block
@@ -2290,16 +2296,11 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
         // the Proc, poisoning `@comments` to Proc under spinel and
         // silently mis-caching on CRuby. Re-attach as a `&` argument.
         let fwd = emit_arg(block);
-        return if let Some(stripped) = base.strip_suffix(')') {
-            if stripped.ends_with('(') {
-                format!("{stripped}&{fwd})")
-            } else {
-                format!("{stripped}, &{fwd})")
-            }
-        } else {
-            format!("{base}(&{fwd})")
-        };
+        return pass_as_block(base, &fwd);
     };
+    if strict {
+        return pass_as_block(base, &emit_expr(block));
+    }
     let body_str = emit_expr(body);
     // `|a, b|`, and `|*args|` for a block whose parameter is a REST.
     // The splat has to survive to the emitted source: the body reads
@@ -2324,6 +2325,15 @@ pub(super) fn emit_do_block(base: &str, block: &Expr) -> String {
             format!("{base} {{{params_str} {body_str} }}")
         }
         BlockStyle::Do => emit_do_form(base, &params_str, &body_str),
+    }
+}
+
+/// `base` with `&value` as its last argument.
+fn pass_as_block(base: &str, value: &str) -> String {
+    match base.strip_suffix(')') {
+        Some(stripped) if stripped.ends_with('(') => format!("{stripped}&{value})"),
+        Some(stripped) => format!("{stripped}, &{value})"),
+        None => format!("{base}(&{value})"),
     }
 }
 

@@ -25,8 +25,9 @@
 //! a score, `"~"`, or `"&nbsp;".html_safe`; the two unmarked branches
 //! are a number and a tilde, so not escaping them renders identically.
 //! A method mixing marked markup with genuinely escapable user text
-//! would need per-branch tracking, which a view helper gets
-//! (`lower::markup_text`); a model's method is still taken whole.
+//! is read branch by branch (`lower::markup_text`): a view helper's text
+//! is escaped where it returns, and a model's method gets a copy that
+//! does so for the view to call.
 //!
 //! Views and CONTROLLERS are deliberately left alone, for the same
 //! reason in two places: a mark written at a call site is answered by
@@ -79,6 +80,15 @@ use crate::ident::Symbol;
 
 pub fn apply_html_safe_lowering(app: &mut App) {
     apply_filter_chain_h_exemption(app);
+    let components_of = components(app);
+    let read = |app: &App, lc: &crate::dialect::LibraryClass, m: &crate::dialect::MethodDef| {
+        !components_of.contains(lc.name.0.as_str())
+            && !app.helper_modules.contains(&lc.name)
+            && !from_source_gem(&app.sources, m)
+            && !from_view_helper(&app.sources, m)
+    };
+    let answers: crate::det::HashMap<(String, String, bool), bool> =
+        super::markup_text::apply_outside_helpers(app, &read).into_iter().collect();
     // Collect before rewriting: the marks are what is about to be erased.
     let mut safe: Vec<(String, Symbol, bool)> = Vec::new();
     let mut whole: Vec<(String, Symbol, bool)> = Vec::new();
@@ -88,8 +98,12 @@ pub fn apply_html_safe_lowering(app: &mut App) {
         for item in &model.body {
             if let ModelBodyItem::Method { method, .. } = item {
                 let own = if singleton(method) { &class } else { &instance };
-                if returns_html_safe(&method.body, own) {
+                let key = (model.name.0.as_str().to_string(), method.name.as_str().to_string(), singleton(method));
+                if answers.get(&key).copied().unwrap_or_else(|| returns_html_safe(&method.body, own)) {
                     safe.push((model.name.0.as_str().to_string(), method.name.clone(), singleton(method)));
+                }
+                if wholly_html_safe(&method.body) {
+                    whole.push((model.name.0.as_str().to_string(), method.name.clone(), singleton(method)));
                 }
             }
         }
@@ -97,7 +111,8 @@ pub fn apply_html_safe_lowering(app: &mut App) {
     for lc in &app.library_classes {
         for m in &lc.methods {
             let own = if singleton(m) { &class } else { &instance };
-            if returns_html_safe(&m.body, own) {
+            let key = (lc.name.0.as_str().to_string(), m.name.as_str().to_string(), singleton(m));
+            if answers.get(&key).copied().unwrap_or_else(|| returns_html_safe(&m.body, own)) {
                 safe.push((lc.name.0.as_str().to_string(), m.name.clone(), singleton(m)));
             }
             if wholly_html_safe(&m.body) {
@@ -192,25 +207,90 @@ pub(super) fn from_view_helper(sources: &[crate::span::SourceFile], m: &crate::d
         .is_some_and(|f| f.path.starts_with("app/helpers/") || f.path.contains("/app/helpers/"))
 }
 
-/// Every other target has no safe String (Spinel has one only where components render): a source gem's marks are
-/// erased there, as the app's are.
-/// Not erased on Spinel where components render: its tree ships a safe String then (`runtime/spinel/safe_string_spinel.rb`),
-/// which `project::inject_spinel_active_support_requires` loads on this same test.
+fn expr_calls_method(e: &Expr, target: &str) -> bool {
+    let mut found = matches!(
+        &*e.node,
+        ExprNode::Send { method, .. } if method.as_str() == target
+    );
+    if !found {
+        e.node.for_each_child(&mut |c| found |= expr_calls_method(c, target));
+    }
+    found
+}
+
+fn expr_has_forwarded_render(e: &Expr) -> bool {
+    let is_forwarded = matches!(
+        &*e.node,
+        ExprNode::Send { method, .. } if method.as_str() == "render_keyword_options"
+    ) || matches!(
+        &*e.node,
+        ExprNode::Send { recv: None, method, args, .. }
+            if method.as_str() == "render"
+                && args.iter().any(|a| {
+                    a.decisions & crate::expr::ERASED_KEYWORD_SPLAT != 0
+                        || matches!(
+                            &*a.node,
+                            ExprNode::KeywordSplat { .. }
+                                | ExprNode::ForwardKeywords
+                                | ExprNode::ForwardKeywordsWithPairs { .. }
+                        )
+                })
+    );
+    if is_forwarded {
+        return true;
+    }
+    let mut found = false;
+    e.node.for_each_child(&mut |c| found |= expr_has_forwarded_render(c));
+    found
+}
+
+fn app_has_forwarded_render(app: &App) -> bool {
+    app.library_classes
+        .iter()
+        .any(|lc| lc.methods.iter().any(|m| expr_has_forwarded_render(&m.body)))
+        || app
+            .controllers
+            .iter()
+            .any(|c| c.actions().any(|a| expr_has_forwarded_render(&a.body)))
+}
+
+fn app_calls_html_safe(app: &App) -> bool {
+    app.library_classes
+        .iter()
+        .any(|lc| lc.methods.iter().any(|m| expr_calls_method(&m.body, "html_safe")))
+        || app
+            .controllers
+            .iter()
+            .any(|c| c.actions().any(|a| expr_calls_method(&a.body, "html_safe")))
+}
+
+/// Every other target has no safe String (Spinel has one where components render
+/// or where forwarded `render(**options)` receives `.html_safe` markup): a
+/// source gem's marks are erased there, as the app's are.
+/// Not erased on Spinel when `spinel_keeps_marks` holds: its tree ships a safe
+/// String then (`runtime/spinel/safe_string_spinel.rb`), which
+/// `project::inject_spinel_active_support_requires` loads on this same test.
 pub fn spinel_keeps_marks(app: &App) -> bool {
     app.library_classes.iter().any(|lc| lc.name.0.as_str() == "ViewComponent::Base")
+        || (app_has_forwarded_render(app) && app_calls_html_safe(app))
 }
 
 /// The methods whose marks `lower_for_target` would erase, as `(class, class method?, name)`: where Spinel keeps the
 /// marks, what they return can be a `SafeString` the analyzer types as String.
 pub fn spinel_marked_methods(app: &App) -> crate::det::HashSet<(String, bool, String)> {
     let components = components(app);
+    let render_kw = app_has_forwarded_render(app);
     app.library_classes
         .iter()
         .flat_map(|lc| {
             let keep_all = components.contains(lc.name.0.as_str());
             lc.methods
                 .iter()
-                .filter(move |m| keep_all || from_source_gem(&app.sources, m))
+                .filter(move |m| {
+                    keep_all
+                        || from_source_gem(&app.sources, m)
+                        || (render_kw && expr_calls_method(&m.body, "html_safe"))
+                })
                 .map(move |m| {
                     let class_method = matches!(m.receiver, crate::dialect::MethodReceiver::Class);
                     (lc.name.0.as_str().to_string(), class_method, m.name.as_str().to_string())
@@ -261,7 +341,7 @@ pub fn lower_for_target(app: &App, target: crate::build_target::BuildTarget) -> 
 /// view context call reaches them, so Spinel can't compile a call to either. Nor `button_to`: the runtime writes its `method:` value into a hidden input's attribute unescaped. Add one
 /// here together with the runtime that makes it true.
 const SAFE_BUFFER_HELPERS: &[&str] = &[
-    "link_to", "link_to_if", "mail_to", "image_tag", "content_tag", "javascript_include_tag", "javascript_tag",
+    "link_to", "link_to_if", "mail_to", "image_tag", "favicon_link_tag", "content_tag", "javascript_include_tag", "javascript_tag",
     "stylesheet_link_tag",
 ];
 

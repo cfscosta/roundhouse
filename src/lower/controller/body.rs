@@ -1943,7 +1943,22 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                     ExprNode::Lit { value: Literal::Sym { value } } if matches!(value.as_str(), "plain" | "body")))
                 && !entries.iter().any(|(k, _)| matches!(&*k.node,
                     ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "content_type")));
-            if matches!(&*args[0].node, ExprNode::Lit { value: Literal::Sym { .. } }) || names_template {
+            // Respect an explicit `format:` / `formats:` option already passed
+            // to `render` / `render_to_string` instead of appending the arm's
+            // default after it (where a trailing duplicate would override it).
+            // Normalize a literal `formats:` option (`formats: :turbo_stream`
+            // or `formats: [:turbo_stream]`) into the singular `format:` marker
+            // that downstream template selection reads.
+            let (normalized_args, has_explicit_format, rewrote_formats) =
+                normalize_explicit_render_format(args);
+            if !has_explicit_format
+                && (matches!(
+                    &*args[0].node,
+                    ExprNode::Lit {
+                        value: Literal::Sym { .. } | Literal::Str { .. },
+                    }
+                ) || names_template)
+            {
                 let new_args = add_format_kwarg(args, fmt, body.span);
                 ExprNode::Send {
                     recv: None,
@@ -1954,10 +1969,19 @@ fn mark_render_format(body: &Expr, fmt: &str) -> Expr {
                 }
             } else if plain_untyped && matches!(fmt, "json" | "turbo_stream" | "js") {
                 let mime = if fmt == "js" { mime_for_format(fmt).to_string() } else { format!("{}; charset=utf-8", mime_for_format(fmt)) };
+                let base_args = if rewrote_formats { &normalized_args } else { args };
                 ExprNode::Send {
                     recv: None,
                     method: method.clone(),
-                    args: add_content_type_kwarg(args, &mime, body.span),
+                    args: add_content_type_kwarg(base_args, &mime, body.span),
+                    block: block.clone(),
+                    parenthesized: *parenthesized,
+                }
+            } else if rewrote_formats {
+                ExprNode::Send {
+                    recv: None,
+                    method: method.clone(),
+                    args: normalized_args,
                     block: block.clone(),
                     parenthesized: *parenthesized,
                 }
@@ -2134,6 +2158,86 @@ fn add_content_type_kwarg(args: &[Expr], mime: &str, span: Span) -> Vec<Expr> {
         },
     ));
     out
+}
+
+/// Check whether `render` / `render_to_string` already carries an explicit
+/// `format:` or `formats:` option, normalizing literal `formats:` values
+/// (`formats: :turbo_stream`, `formats: [:turbo_stream]`) into the singular
+/// `format:` marker consumed by downstream template selection.
+fn normalize_explicit_render_format(args: &[Expr]) -> (Vec<Expr>, bool, bool) {
+    let mut has_explicit = false;
+    let mut rewrote = false;
+    let new_args = args
+        .iter()
+        .map(|arg| {
+            let ExprNode::Hash { entries, kwargs } = &*arg.node else {
+                return arg.clone();
+            };
+            let mut changed = false;
+            let new_entries: Vec<(Expr, Expr)> = entries
+                .iter()
+                .map(|(k, v)| {
+                    let key_name = match &*k.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                        _ => None,
+                    };
+                    match key_name {
+                        Some("format") => {
+                            has_explicit = true;
+                            (k.clone(), v.clone())
+                        }
+                        Some("formats") => {
+                            has_explicit = true;
+                            let extracted = match &*v.node {
+                                ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                                ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                                // Only collapse single-element `formats: [:fmt]` into `format: :fmt`;
+                                // multi-element fallback lists (`formats: [:js, :html]`) must remain
+                                // intact so template lookup can select the first available template.
+                                ExprNode::Array { elements, .. } if elements.len() == 1 => {
+                                    match &*elements[0].node {
+                                        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str()),
+                                        ExprNode::Lit { value: Literal::Str { value } } => Some(value.as_str()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(name) = extracted {
+                                changed = true;
+                                rewrote = true;
+                                (
+                                    Expr::new(
+                                        k.span,
+                                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from("format") } },
+                                    ),
+                                    Expr::new(
+                                        v.span,
+                                        ExprNode::Lit { value: Literal::Sym { value: Symbol::from(name) } },
+                                    ),
+                                )
+                            } else {
+                                (k.clone(), v.clone())
+                            }
+                        }
+                        _ => (k.clone(), v.clone()),
+                    }
+                })
+                .collect();
+            if changed {
+                Expr::new(
+                    arg.span,
+                    ExprNode::Hash {
+                        entries: new_entries,
+                        kwargs: *kwargs,
+                    },
+                )
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    (new_args, has_explicit, rewrote)
 }
 
 /// Append (or merge into) a trailing kwarg-Hash carrying `format:

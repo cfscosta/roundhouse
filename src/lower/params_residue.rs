@@ -7,7 +7,35 @@ use crate::ty::Ty;
 pub fn apply_params_residue_ledger(app: &App) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     super::for_each_hook_body_ref(app, &mut |body| walk(body, &mut diags));
+    for controller in &app.controllers {
+        let own = controller.actions();
+        let helpers = super::params_permit::permitted_helpers(
+            own.chain(super::controller_to_library::inherited_definitions(controller, &app.controllers)),
+        );
+        for action in controller.actions() {
+            walk_splat_keys(&action.body, &helpers, &mut diags);
+        }
+    }
     diags
+}
+
+fn walk_splat_keys(e: &Expr, helpers: &crate::det::HashSet<crate::ident::Symbol>, diags: &mut Vec<Diagnostic>) {
+    if super::params_permit::unread_splat_keys(e, helpers)
+        && let ExprNode::Send { method, .. } = &*e.node
+    {
+        diags.push(super::residue_diagnostic(
+            "params_residue",
+            "splat_keys",
+            e.span,
+            "splat_keys",
+            format!(
+                "the splatted keys `{}` takes on a `permit` result are not known to be a list of Strings or of Symbols: \
+                 it is left as written, and a String key among them does not find the Symbol key the result holds",
+                method.as_str()
+            ),
+        ));
+    }
+    e.node.for_each_child(&mut |c| walk_splat_keys(c, helpers, diags));
 }
 
 fn is_param_value(ty: Option<&Ty>) -> bool {

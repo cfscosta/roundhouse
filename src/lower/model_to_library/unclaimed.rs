@@ -35,7 +35,7 @@ use crate::span::Span;
 
 /// The `attribute` types whose writer casts as ActiveModel's: `:boolean` inline on every target, the others in the
 /// Ruby family's writers (`emit::ruby::library`); `project::report_attribute_casts` refuses those elsewhere.
-pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "integer", "float", "decimal", "datetime"];
+pub(crate) const ATTRIBUTE_CASTS: &[&str] = &["boolean", "string", "integer", "float", "decimal", "date", "datetime"];
 
 /// One unclaimed class-body statement.
 pub(crate) struct Unclaimed {
@@ -48,6 +48,81 @@ pub(crate) struct Unclaimed {
 /// The model's class-body statements no pass claims, in body order.
 pub(crate) fn unclaimed_calls(model: &Model, schema: &Schema) -> Vec<Unclaimed> {
     calls(model, schema, None)
+}
+
+const IN_A_CONDITION: &str = "it is written in a condition of the class body";
+
+/// A statement that leaves the program as it is, wherever it stands.
+fn changes_nothing(expr: &crate::expr::Expr) -> bool {
+    let ExprNode::Send { recv, method, args, .. } = &*expr.node else { return false };
+    let value = |wanted: &dyn Fn(&Literal) -> bool| matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value } if wanted(value)));
+    match method.as_str() {
+        // A bare visibility keyword is a marker for the `def`s after it (the method walk reads it as one).
+        "private" | "protected" | "public" => recv.is_none(),
+        // It restricts access from outside the class, which a program that runs on Rails never makes.
+        "private_constant" => true,
+        // Rails' own default (no `config.active_record.strict_loading_by_default`).
+        "strict_loading_by_default=" => recv.is_some() && value(&|v| matches!(v, Literal::Bool { value: false })),
+        // Rails' own default too.
+        "inheritance_column=" => {
+            recv.is_some()
+                && value(&|v| match v {
+                    Literal::Str { value } => value == "type",
+                    Literal::Sym { value } => value.as_str() == "type",
+                    _ => false,
+                })
+        }
+        // sorbet's pure ANNOTATIONS. The library-class walk drops
+        // these at ingest; a model never saw them until an abstract
+        // base outside `app/models` started being classified as one,
+        // and then every such base reported its `abstract!` as
+        // unlowered DSL. They carry types and nothing else, and the
+        // emitted tree has no sorbet-runtime to read them.
+        "abstract!" | "interface!" | "final!" | "sealed!" | "sig" | "type_parameters" => true,
+        // The mixin spelling of the same thing, and `ActiveModel::Callbacks`, which only makes `define_model_callbacks`
+        // callable: `markers` lowers or reports that itself.
+        "extend" => args.first().is_some_and(|a| {
+            let ExprNode::Const { path } = &*a.node else { return false };
+            let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            matches!(written.as_str(), "T::Sig" | "T::Helpers" | "T::Generic" | "ActiveModel::Callbacks")
+        }),
+        _ => false,
+    }
+}
+
+/// Each declaration written in a branch of an `if` or a `case` that is a statement of the body: no pass reads one there.
+fn in_a_condition(statement: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
+    fn branch(e: &crate::expr::Expr, out: &mut Vec<Unclaimed>) {
+        use crate::expr::{BODY_STATEMENT, CONCERN_PREPEND, INHERITED_VISIBILITY, REPLAYED_CLASS_BODY};
+        let claimed = e.decisions & (BODY_STATEMENT | CONCERN_PREPEND | INHERITED_VISIBILITY | REPLAYED_CLASS_BODY) != 0;
+        // Not here: `lower::encrypts` refuses one under a condition itself.
+        let refused = matches!(&*e.node, ExprNode::Send { method, .. } if method.as_str() == "encrypts");
+        if claimed || refused || changes_nothing(e) || e.diagnostic().is_some() || crate::ingest::database_ownership::claims_model_statement(e) {
+            return;
+        }
+        match &*e.node {
+            ExprNode::Seq { exprs } => exprs.iter().for_each(|e| branch(e, out)),
+            ExprNode::Send { recv, method, .. }
+                if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                    && !matches!(method.as_str(), "raise" | "require" | "require_relative" | "puts" | "warn" | "==" | "!=" | "===") =>
+            {
+                out.push(Unclaimed {
+                    span: e.span,
+                    name: method.to_string(),
+                    reason: Some(IN_A_CONDITION.to_string()),
+                });
+            }
+            _ => in_a_condition(e, out),
+        }
+    }
+    match &*statement.node {
+        ExprNode::If { then_branch, else_branch, .. } => {
+            branch(then_branch, out);
+            branch(else_branch, out);
+        }
+        ExprNode::Case { arms, .. } => arms.iter().for_each(|arm| branch(&arm.body, out)),
+        _ => {}
+    }
 }
 
 fn calls(
@@ -89,6 +164,7 @@ fn calls(
             continue;
         }
         let ExprNode::Send { recv, method, args, .. } = &*expr.node else {
+            in_a_condition(expr, &mut out);
             continue;
         };
         let name = method.as_str();
@@ -122,19 +198,6 @@ fn calls(
             if crate::lower::sti_scope::turns_sti_off(expr).is_some() {
                 continue;
             }
-            // `false` is Rails' own default (no `config.active_record.strict_loading_by_default`), so writing it changes nothing.
-            if name == "strict_loading_by_default="
-                && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: Literal::Bool { value: false } }))
-            {
-                continue;
-            }
-            // `"type"` is Rails' own default, so writing it changes nothing.
-            if name == "inheritance_column="
-                && matches!(args.as_slice(), [a] if matches!(&*a.node, ExprNode::Lit { value: Literal::Str { value } } if value == "type")
-                    || matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "type"))
-            {
-                continue;
-            }
             // Literal table settings are consumed by ingest::model's
             // explicit_class_setting; dynamic values remain unsupported.
             if matches!(&*recv.node, ExprNode::SelfRef)
@@ -145,13 +208,7 @@ fn calls(
                 continue;
             }
         }
-        // A bare visibility keyword is a marker for the `def`s after
-        // it (the method walk reads it as one); it is not a DSL call.
-        if recv.is_none() && matches!(name, "private" | "protected" | "public") {
-            continue;
-        }
-        // `private_constant` restricts access from outside the class, which a program that runs on Rails never makes.
-        if name == "private_constant" {
+        if changes_nothing(expr) {
             continue;
         }
         // `attr_accessor`/`attr_reader`/`attr_writer` — claimed by
@@ -169,7 +226,7 @@ fn calls(
             continue;
         }
         // `broadcasts_to` — claimed by lower::broadcasts.
-        if recv.is_none() && name == "broadcasts_to" && crate::lower::broadcasts::claims_broadcasts_to(args) {
+        if recv.is_none() && name == "broadcasts_to" && crate::lower::broadcasts::broadcasts_to(model, args).is_ok() {
             continue;
         }
         // `typed_store` — claimed by lower::typed_store's shared
@@ -387,41 +444,13 @@ fn calls(
         if super::markers::block_callback_shape(expr).is_some() {
             continue;
         }
-        // sorbet's pure ANNOTATIONS. The library-class walk drops
-        // these at ingest; a model never saw them until an abstract
-        // base outside `app/models` started being classified as one,
-        // and then every such base reported its `abstract!` as
-        // unlowered DSL. They carry types and nothing else, and the
-        // emitted tree has no sorbet-runtime to read them.
-        if matches!(
-            name,
-            "abstract!" | "interface!" | "final!" | "sealed!" | "sig" | "type_parameters"
-        ) {
-            continue;
-        }
-        // The mixin spelling of the same thing: `extend T::Helpers`.
-        // (`include` is already skipped above, whatever its argument.)
-        if name == "extend" {
-            if let ExprNode::Send { args, .. } = &*expr.node {
-                if let Some(ExprNode::Const { path }) = args.first().map(|a| &*a.node) {
-                    let written =
-                        path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
-                    if matches!(written.as_str(), "T::Sig" | "T::Helpers" | "T::Generic") {
-                        continue;
-                    }
-                    // Only makes `define_model_callbacks` callable, which `markers` lowers or reports itself.
-                    if written == "ActiveModel::Callbacks" {
-                        continue;
-                    }
-                }
-            }
-        }
         // Reported once by the shared analysis diagnostic, on every target.
         if recv.is_none() && name == "encrypts" {
             continue;
         }
         let reason = match name {
             "friendly_id" => crate::lower::friendly_id::decline_reason(model),
+            "broadcasts_to" if recv.is_none() => crate::lower::broadcasts::broadcasts_to(model, args).err(),
             _ => None,
         };
         out.push(Unclaimed { span: expr.span, name: name.to_string(), reason });
@@ -431,6 +460,7 @@ fn calls(
 
 /// One error per unclaimed statement of every model.
 pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
+    use crate::diagnostic::Severity;
     let mut out = Vec::new();
     let resolver = app.const_resolver.for_sources(&app.sources);
     for model in &app.models {
@@ -440,7 +470,13 @@ pub(crate) fn diagnostics(app: &App) -> Vec<Diagnostic> {
             !model.body.iter().any(|item| matches!(item, crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if expr.span == call.span && crate::ingest::validate_block::expands(app, model, expr)))
         });
-        out.extend(diagnostics_for_calls(model, unclaimed));
+        // Not an error in a gem: its conditions mostly pick what this app is not (Mongoid's scopes, a controller's helpers).
+        let (in_a_gem, refused): (Vec<_>, Vec<_>) = unclaimed.into_iter().partition(|call| {
+            call.reason.as_deref() == Some(IN_A_CONDITION)
+                && app.source_path(call.span.file).is_some_and(crate::ingest::absence_guards::is_source_gem_path)
+        });
+        out.extend(diagnostics_for_calls(model, refused));
+        out.extend(diagnostics_for_calls(model, in_a_gem).into_iter().map(|d| Diagnostic { severity: Severity::Warning, ..d }));
     }
     out.extend(subclasses::diagnostics(app));
     // The caller keeps the earlier, more specific error at a declaration's span.

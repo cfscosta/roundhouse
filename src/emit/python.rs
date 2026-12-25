@@ -41,7 +41,7 @@ pub mod overlay;
 mod pyproject;
 mod route;
 mod schema_sql;
-mod shared;
+pub(crate) mod shared;
 mod ty;
 
 // External API: kept for anything that keys off `python_ty` directly.
@@ -104,6 +104,7 @@ const PARAMS_SOURCE: &str = include_str!("../../runtime/python/params.py");
 /// Ships as `app/rh_datetime.py`; imported by models.py when a temporal
 /// column's reader `@property` references `Roundhouse.RhDateTime`.
 const RH_DATETIME_SOURCE: &str = include_str!("../../runtime/python/rh_datetime.py");
+const RUBY_TEXT_SOURCE: &str = include_str!("../../runtime/python/ruby_text.py");
 const I18N_HOST_SOURCE: &str = include_str!("../../runtime/python/i18n_host.py");
 /// Python HTTP runtime — the `ActionResponse` value type
 /// `app/v2/dispatch.handle` returns and the server/TestClient glue
@@ -169,7 +170,7 @@ fn live_framework_units() -> Vec<EmittedFile> {
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
     let mut files = Vec::new();
-    if !app.models.is_empty() {
+    if !app.models.is_empty() || !app.controllers.is_empty() {
         files.push(EmittedFile {
             path: PathBuf::from("app/db.py"),
             content: DB_SOURCE.to_string(),
@@ -181,6 +182,10 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         files.push(EmittedFile {
             path: PathBuf::from("app/rh_datetime.py"),
             content: RH_DATETIME_SOURCE.to_string(),
+        });
+        files.push(EmittedFile {
+            path: PathBuf::from("app/ruby_text.py"),
+            content: RUBY_TEXT_SOURCE.to_string(),
         });
         files.push(EmittedFile {
             path: PathBuf::from("app/i18n_host.py"),

@@ -112,10 +112,7 @@ fn a_hash_query_option_renders_as_rails_does_on_python() {
     assert!(errors.is_empty(), "{errors:?}");
     std::fs::write(
         emitted.join("probe.py"),
-        r#"from app.v2.view_helpers import ViewHelpers
-import app.v2.route_helpers as route_helpers
-route_helpers.ViewHelpers = ViewHelpers
-from app.v2.route_helpers import RouteHelpers
+        r#"from app.v2.route_helpers import RouteHelpers
 
 got = [
     RouteHelpers.admin_domain_allows_path({"domain": "example.com"}),

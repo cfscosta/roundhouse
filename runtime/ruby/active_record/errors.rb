@@ -218,6 +218,10 @@ module ActiveRecord
     end
   end
 
+  # Raised by `dependent: :restrict_with_exception` when dependent records exist.
+  class DeleteRestrictionError < ActiveRecordError
+  end
+
   # Raised by the Ruby targets' `serialize …, type: Array` (or `Hash`) coders when a value of another class is
   # loaded or assigned.
   class SerializationTypeMismatch < ActiveRecordError
@@ -233,5 +237,8 @@ module ActiveRecord
       @record = record
       super("Validation failed: #{record.errors.join(', ')}")
     end
+  end
+
+  class IrreversibleMigration < ActiveRecordError
   end
 end

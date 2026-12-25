@@ -32,6 +32,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::library::emit_library_class;
+use super::shared::class_name;
 use crate::App;
 use crate::dialect::LibraryClass;
 use crate::emit::EmittedFile;
@@ -57,7 +58,7 @@ pub struct OverlayLcs {
 pub fn lower_overlay(app: &App) -> OverlayLcs {
     let params_specs =
         crate::lower::controller_to_library::params::collect_specs(&app.controllers);
-    let (models, model_registry) = crate::lower::lower_models_with_registry_params_and_views(
+    let (mut models, model_registry) = crate::lower::lower_models_with_registry_params_and_views(
         &app.models,
         &app.schema,
         &app.views,
@@ -130,13 +131,49 @@ pub fn lower_overlay(app: &App) -> OverlayLcs {
         &crate::lower::routes::helper_id_segments(app),
         &crate::lower::routes::direct_helper_names(app),
     );
+    // Not always: without a routes module there is no `RouteHelpers` to import.
+    if route_helpers.is_some() {
+        qualify_model_route_helpers(&mut models, app);
+    }
     OverlayLcs { controllers, models, views, route_helpers, importmap, route_table, fixtures, tests }
+}
+
+fn qualify_model_route_helpers(models: &mut [LibraryClass], app: &App) {
+    crate::lower::route_helper_receiver::qualify_lcs(models, app);
+    let direct_helpers = crate::lower::routes::direct_helper_names(app);
+    let own_to_param = crate::lower::routes::own_to_param_models(&app.models);
+    let id_segments = crate::lower::routes::ruby_family_helper_id_segments(app);
+    for m in models.iter_mut().flat_map(|lc| &mut lc.methods) {
+        if crate::lower::controller_to_library::rewrites::project_route_helper_ids_in_place(
+            &mut m.body,
+            &direct_helpers,
+            &own_to_param,
+            &id_segments,
+        ) {
+            call_to_param(&mut m.body);
+        }
+    }
+}
+
+/// Not left as the lowering writes it: Python reads an unparenthesized send as an attribute.
+fn call_to_param(e: &mut crate::expr::Expr) {
+    if let crate::expr::ExprNode::Send { recv: Some(_), method, args, parenthesized, .. } = &mut *e.node
+        && method.as_str() == "to_param"
+        && args.is_empty()
+    {
+        *parenthesized = true;
+    }
+    e.node.for_each_child_mut(&mut call_to_param);
 }
 
 /// Emit the overlay file set. Fails loudly on the first class the
 /// walker can't render — the inventory test reports per-class.
 pub fn emit_overlay_files(app: &App) -> Result<Vec<EmittedFile>, String> {
     let lcs = lower_overlay(app);
+    super::shared::with_model_names(&lcs.models, || emit_lowered(app, &lcs))
+}
+
+fn emit_lowered(app: &App, lcs: &OverlayLcs) -> Result<Vec<EmittedFile>, String> {
     let mut files = Vec::new();
     files.push(file("app/v2/__init__.py", String::new()));
     files.push(file("app/v2/models.py", emit_models(&lcs.models)?));
@@ -146,7 +183,9 @@ pub fn emit_overlay_files(app: &App) -> Result<Vec<EmittedFile>, String> {
         emit_controllers(&lcs.controllers, &lcs.models)?,
     ));
     if let Some(rh) = &lcs.route_helpers {
-        files.push(file("app/v2/route_helpers.py", emit_module_class(rh)?));
+        let mut rh = rh.clone();
+        untype_string_options(&mut rh);
+        files.push(file("app/v2/route_helpers.py", emit_module_class(&rh)?));
     }
     if let Some(im) = &lcs.importmap {
         files.push(file("app/v2/importmap.py", emit_module_class(im)?));
@@ -177,7 +216,7 @@ pub fn emit_overlay_files(app: &App) -> Result<Vec<EmittedFile>, String> {
         files.push(file("app/v2/fixtures.py", emit_fixtures(&lcs.fixtures, &lcs.models)?));
     }
     for lc in &lcs.tests {
-        let (path, content) = emit_test_file(lc, &lcs)?;
+        let (path, content) = emit_test_file(lc, lcs)?;
         files.push(EmittedFile { path: PathBuf::from(path), content });
     }
     let has_layout = lcs
@@ -191,6 +230,25 @@ pub fn emit_overlay_files(app: &App) -> Result<Vec<EmittedFile>, String> {
     Ok(files)
 }
 
+/// The declared `String?` is not what arrives: a Python caller passes the option as written (`active: true`).
+fn untype_string_options(rh: &mut LibraryClass) {
+    use crate::expr::{Expr, ExprNode};
+    use crate::ty::Ty;
+    fn untype(e: &mut Expr, options: &[crate::ident::Symbol]) {
+        if let ExprNode::Var { name, .. } = &*e.node
+            && e.ty == Some(Ty::Str)
+            && options.contains(name)
+        {
+            e.ty = Some(Ty::Untyped);
+        }
+        e.node.for_each_child_mut(&mut |c| untype(c, options));
+    }
+    for m in &mut rh.methods {
+        let options: Vec<_> = m.params.iter().filter(|p| p.default.is_some()).map(|p| p.name.clone()).collect();
+        untype(&mut m.body, &options);
+    }
+}
+
 fn file(path: &str, content: String) -> EmittedFile {
     EmittedFile { path: PathBuf::from(path), content }
 }
@@ -202,22 +260,22 @@ fn last_segment(qualified: &str) -> &str {
 /// Class-definition order: parents before subclasses (Python executes
 /// class statements top to bottom). Stable within each layer.
 fn parent_first(lcs: &[LibraryClass]) -> Vec<&LibraryClass> {
-    let names: BTreeSet<&str> =
-        lcs.iter().map(|lc| last_segment(lc.name.0.as_str())).collect();
+    let names: BTreeSet<String> =
+        lcs.iter().map(|lc| class_name(lc.name.0.as_str())).collect();
     let mut remaining: Vec<&LibraryClass> = lcs.iter().collect();
-    let mut emitted: BTreeSet<&str> = BTreeSet::new();
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     while !remaining.is_empty() {
         let before = remaining.len();
         remaining.retain(|lc| {
             let parent_pending = lc.parent.as_ref().is_some_and(|p| {
-                let p = last_segment(p.0.as_str());
-                names.contains(p) && !emitted.contains(p)
+                let p = class_name(p.0.as_str());
+                names.contains(&p) && !emitted.contains(&p)
             });
             if parent_pending {
                 true
             } else {
-                emitted.insert(last_segment(lc.name.0.as_str()));
+                emitted.insert(class_name(lc.name.0.as_str()));
                 out.push(*lc);
                 false
             }
@@ -230,7 +288,7 @@ fn parent_first(lcs: &[LibraryClass]) -> Vec<&LibraryClass> {
 fn model_names(models: &[LibraryClass]) -> Vec<String> {
     models
         .iter()
-        .map(|lc| last_segment(lc.name.0.as_str()).to_string())
+        .map(|lc| class_name(lc.name.0.as_str()))
         .collect()
 }
 
@@ -240,12 +298,12 @@ fn model_names(models: &[LibraryClass]) -> Vec<String> {
 /// it as an implicit abstract subclass), so the family file aliases
 /// each missing parent to the framework `Base` imported above.
 fn missing_parent_aliases(lcs: &[LibraryClass]) -> String {
-    let defined: BTreeSet<&str> =
-        lcs.iter().map(|lc| last_segment(lc.name.0.as_str())).collect();
-    let mut missing: Vec<&str> = lcs
+    let defined: BTreeSet<String> =
+        lcs.iter().map(|lc| class_name(lc.name.0.as_str())).collect();
+    let mut missing: Vec<String> = lcs
         .iter()
         .filter_map(|lc| lc.parent.as_ref())
-        .map(|p| last_segment(p.0.as_str()))
+        .map(|p| class_name(p.0.as_str()))
         .filter(|p| *p != "Base" && !defined.contains(p))
         .collect();
     missing.sort_unstable();
@@ -262,15 +320,16 @@ fn missing_parent_aliases(lcs: &[LibraryClass]) -> String {
 
 const HEADER: &str = "# Generated by Roundhouse (python overlay).\nfrom __future__ import annotations\n";
 
-/// Stdlib imports a lowered body reaches for. `String#sub`/`#gsub`
+/// Imports a lowered body reaches for. `String#sub`/`#gsub`
 /// render as `re.sub(...)` and a regexp literal as `re.compile(...)`
 /// (expr.rs) — match those exact needles, same style as the app-module
 /// `body.contains` import table below.
-fn stdlib_imports(body: &str) -> String {
+fn body_imports(body: &str) -> String {
     let mut out = String::new();
     if body.contains("re.sub") || body.contains("re.compile") {
         out.push_str("import re\n");
     }
+    out.push_str(super::shared::ruby_to_s_import(body));
     out
 }
 
@@ -279,9 +338,14 @@ fn emit_models(models: &[LibraryClass]) -> Result<String, String> {
     for lc in parent_first(models) {
         body.push('\n');
         body.push_str(&emit_library_class(lc)?);
+        let ruby = lc.name.0.as_str();
+        if let Some(python) = super::shared::namespaced_model(ruby) {
+            // Not left to the declared name: Ruby's `name` answers the full path.
+            body.push_str(&format!("\n{python}.__name__ = {ruby:?}\n"));
+        }
     }
     let mut out = String::from(HEADER);
-    out.push_str(&stdlib_imports(&body));
+    out.push_str(&body_imports(&body));
     // ActiveRecord's transpiled base — models subclass its `Base`.
     out.push_str("\nfrom app.active_record_base import Base\n");
     for (needle, import) in [
@@ -306,6 +370,7 @@ fn emit_models(models: &[LibraryClass]) -> Result<String, String> {
         // top: view_helpers.py imports only Base and the stdlib —
         // no models↔view_helpers cycle to break.
         ("ViewHelpers.", "from app.v2.view_helpers import ViewHelpers\n"),
+        ("RouteHelpers.", "from app.v2.route_helpers import RouteHelpers\n"),
         ("I18n.", "from app.i18n_locale import I18n\n"),
         ("InvalidLocale", "from app.i18n_locale import InvalidLocale\n"),
     ] {
@@ -349,7 +414,7 @@ fn emit_views(
         body.push_str(&emit_library_class(lc)?);
     }
     let mut out = String::from(HEADER);
-    out.push_str(&stdlib_imports(&body));
+    out.push_str(&body_imports(&body));
     let names = model_names(models);
     if !names.is_empty() {
         out.push_str(&format!("\nfrom app.v2.models import {}\n", names.join(", ")));
@@ -380,6 +445,9 @@ fn emit_views(
     out.push_str(&body);
     // Namespace facade: controller/model bodies call `Views.<Resource>.<fn>`.
     out.push_str("\n\nclass Views:\n");
+    if order.is_empty() {
+        out.push_str("    pass\n");
+    }
     for name in &order {
         out.push_str(&format!("    {name} = {name}\n"));
     }
@@ -396,7 +464,7 @@ fn emit_controllers(
         body.push_str(&emit_library_class(lc)?);
     }
     let mut out = String::from(HEADER);
-    out.push_str(&stdlib_imports(&body));
+    out.push_str(&body_imports(&body));
     // ActionController's transpiled base — ApplicationController
     // subclasses its `Base`. Explicit imports throughout: a star
     // import of models would shadow this `Base` with ActiveRecord's.
@@ -446,7 +514,7 @@ fn emit_fixtures(
         body.push_str(&emit_library_class(&lc)?);
     }
     let mut out = String::from(HEADER);
-    out.push_str(&stdlib_imports(&body));
+    out.push_str(&body_imports(&body));
     let names = model_names(models);
     if !names.is_empty() {
         out.push_str(&format!("\nfrom app.v2.models import {}\n", names.join(", ")));
@@ -505,7 +573,7 @@ fn emit_test_file(
         .unwrap_or_else(|| "TestCase".to_string());
 
     let mut out = String::from(HEADER);
-    out.push_str(&stdlib_imports(&body));
+    out.push_str(&body_imports(&body));
     out.push_str(&format!("\nfrom app.test_support import {parent}\n"));
     let names = model_names(&lcs.models);
     if !names.is_empty() {
@@ -534,7 +602,10 @@ fn emit_test_file(
 fn emit_module_class(rh: &LibraryClass) -> Result<String, String> {
     let body = emit_library_class(rh)?;
     let mut out = String::from(HEADER);
-    out.push_str(&stdlib_imports(&body));
+    out.push_str(&body_imports(&body));
+    if body.contains("ViewHelpers.") {
+        out.push_str("\nfrom app.v2.view_helpers import ViewHelpers\n");
+    }
     out.push('\n');
     out.push_str(&body);
     Ok(out)

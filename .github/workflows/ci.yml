@@ -278,7 +278,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
+      # Not saved from a pull request: a lane whose cache main does not hold is saved again by every pull request, half a gigabyte each,
+      # and six such copies stood in the repository's 10 GB at once. Full validation runs every lane on main and saves them there.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # generate-fixture already builds the store and runs the guide's
       # Rails tests before uploading it; analyze that same source tree.
       - uses: actions/download-artifact@v8
@@ -325,6 +329,9 @@ jobs:
                 target/debug/emit_preview --target \"\$target\" fixtures/real-blog >/dev/null
               done
             "
+      # Not in build-roundhouse, which the Campfire jobs wait for: nothing waits for this job but the summary.
+      - name: The memory-census build compiles
+        run: cargo check --locked --bin roundhouse --features memory-census
       - name: Record actual successful execution
         id: execution
         if: success() && steps.reuse.outputs.eligible == 'true' && steps.build.outcome == 'success' && steps.check.outcome == 'success'
@@ -560,6 +567,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-nextest
       - uses: ruby/setup-ruby@v1
         with:
@@ -623,6 +632,8 @@ jobs:
       # Some test bodies build isolated Rust fixtures, so keep Cargo available.
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-nextest
       - uses: actions/download-artifact@v8
         with:
@@ -642,7 +653,9 @@ jobs:
           packages: libvips42 imagemagick
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
-          gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn
+          gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn net-ssh ed25519 bcrypt_pbkdf
+          # surfguard: the emitted Ruby loads the gem (tests/emit_and_run/surfguard_policy.rs), at the version runtime/ruby/surfguard.rb ports.
+          gem install --no-document surfguard -v 0.3.0
           # net-smtp: the emitted ActionMailer's `:smtp` delivery (tests/emit_and_run/action_mailer_smtp.rs); a bundled gem the hosted Ruby leaves out.
           gem install --no-document net-smtp
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
@@ -774,6 +787,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Keep the historical dev profile for Campfire, not a release substitute.
       # Consumers must set ROUNDHOUSE_BIN so the harness does not rebuild it.
       - name: Stage current-run debug roundhouse binary
@@ -853,6 +868,8 @@ jobs:
         run: echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/ci-reuse-browsers" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/download-artifact@v8
         with:
           name: real-blog-fixture
@@ -1130,6 +1147,8 @@ jobs:
           ruby-version: ${{ env.MRI_RUBY }}
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/download-artifact@v8
         with:
           name: real-blog-fixture
@@ -1294,6 +1313,8 @@ jobs:
           gem install --no-document actioncable -v 8.1.3
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/download-artifact@v8
         with:
           name: spinel-dist
@@ -1431,7 +1452,12 @@ jobs:
         # WebPush::PersistentRequest`, a load-time reach into the gem's
         # class, since the initializer's guard is now carried rather
         # than dropped. bed66113 took this job red on it.
-        run: gem install puma nio4r websocket-driver rack sqlite3 bcrypt ruby-vips concurrent-ruby net-http-persistent web-push rails-html-sanitizer --no-document
+        #
+        # surfguard, a fifth: campfire locks it to a Git revision, so
+        # `gem install` would bring in another version than the tree asks for.
+        run: |
+          gem install puma nio4r websocket-driver rack sqlite3 bcrypt ruby-vips concurrent-ruby net-http-persistent web-push rails-html-sanitizer --no-document
+          scripts/install-locked-git-gem /tmp/campfire/Gemfile.lock surfguard
       - name: scripts/campfire-compare
         run: scripts/campfire-compare /tmp/campfire
       # What the MODELS write: once-campfire-rust's model scenario run by
@@ -1818,6 +1844,8 @@ jobs:
           curl -fsSL "https://codeload.github.com/basecamp/once-campfire/tar.gz/${CAMPFIRE_SHA}" -o /tmp/campfire.tar.gz
           mkdir -p /tmp/campfire
           tar -xzf /tmp/campfire.tar.gz -C /tmp/campfire --strip-components=1
+      - name: Install the surfguard revision campfire locks
+        run: scripts/install-locked-git-gem /tmp/campfire/Gemfile.lock surfguard
       # Strict emit, separate from the suite. No `--allow-unsupported`,
       # so an unsupported construct is an error and nothing is written.
       # The suite emits `--target ruby --allow-unsupported`, where the
@@ -2127,6 +2155,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build spinel_toolchain + tiny_api archive
         run: |
           python3 scripts/ci-spinel-toolchain.py build \
@@ -2151,23 +2181,25 @@ jobs:
     # (spinel-advisory=false).
     needs: [generate-fixture, spinel-build, spinel-build-baseline, spinel-toolchain-build, spinel-toolchain-plan, plan]
     if: ${{ !cancelled() && contains(fromJSON(needs.plan.outputs.jobs), 'spinel-toolchain') && needs.generate-fixture.result == 'success' && needs.spinel-build.outputs.artifact-id != '' && needs.spinel-toolchain-build.outputs.artifact-id != '' && needs.spinel-toolchain-plan.outputs.artifact-id != '' }}
-    # Five shards, balanced by `ci-plan.py toolchain-shard` on recorded
+    # Seven shards, balanced by `ci-plan.py toolchain-shard` on recorded
     # seconds: a new test lands on the lightest shard instead of growing a
     # hand-kept catch-all one (two such shards reached 25 of 25 minutes).
     # Not every-third-by-name: three tests take two to three times the rest,
     # and two of them shared the slowest shard. Each shard reports its own
-    # output key (ci-plan.py requires all five), since a matrix's shared
+    # output key (ci-plan.py requires all seven), since a matrix's shared
     # output would let one shard's success hide another's failure.
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2, 3, 4, 5, 6]
     outputs:
       shard-0: ${{ steps.result.outputs.shard-0 }}
       shard-1: ${{ steps.result.outputs.shard-1 }}
       shard-2: ${{ steps.result.outputs.shard-2 }}
       shard-3: ${{ steps.result.outputs.shard-3 }}
       shard-4: ${{ steps.result.outputs.shard-4 }}
+      shard-5: ${{ steps.result.outputs.shard-5 }}
+      shard-6: ${{ steps.result.outputs.shard-6 }}
     runs-on: ubuntu-latest
     # The plan's, a minute past this shard's deadline (24m and 25m without recorded seconds).
     timeout-minutes: ${{ fromJSON(needs.spinel-toolchain-plan.outputs.budgets)[matrix.shard].timeout_minutes }}
@@ -2347,7 +2379,7 @@ jobs:
       # after an open issue (#163) is not selected.
       # Not any shard: spinel_toolchain_shard counts tiny_api's seconds on the last one (loads[-1]).
       - name: run tiny_api spinel_gate_ --ignored
-        if: ${{ !cancelled() && matrix.shard == 4 }}
+        if: ${{ !cancelled() && matrix.shard == 6 }}
         env:
           CI_SPINEL_TIMINGS_OUT: ${{ runner.temp }}/spinel-timings/toolchain-${{ matrix.shard }}.jsonl
         run: |
@@ -2367,7 +2399,7 @@ jobs:
         run: |
           # Not a list without this shard's tests: tiny_api alone would read as a shard with nothing else to pass.
           test -s "$RUNNER_TEMP/planned.txt"
-          { cat "$RUNNER_TEMP/planned.txt"; [ "${{ matrix.shard }}" != 4 ] || echo tiny_api; } |
+          { cat "$RUNNER_TEMP/planned.txt"; [ "${{ matrix.shard }}" != 6 ] || echo tiny_api; } |
             scripts/ci-spinel-roll-recheck.sh toolchain ${{ matrix.shard }} "$RUNNER_TEMP/spinel-timings/toolchain-${{ matrix.shard }}.jsonl"
       - name: Upload the roll's records
         if: ${{ always() && inputs.spinel_baseline != '' }}
@@ -2573,6 +2605,8 @@ jobs:
       # it would also send the emitted Rust project's build there instead of its own target/.
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-nextest
       - uses: actions/download-artifact@v8
         with:
@@ -2819,6 +2853,28 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/truncate_separator-truncate_separator_runs_on_rust.json" \
             --select truncate_separator::truncate_separator_runs_on_rust
+      - name: cargo test --test route_query_options array on rust
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/route_query_options-an_array_query_option_runs_on_rust.json" \
+            --select route_query_options::an_array_query_option_runs_on_rust
+      - name: cargo test --test route_query_options hash on rust
+        if: ${{ !cancelled() && matrix.target == 'rust' }}
+        env:
+          # One target for every emitted project these steps build, so the dependency graph compiles once.
+          CARGO_BUILD_TARGET_DIR: ${{ runner.temp }}/emitted-rust-target
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/route_query_options-a_hash_query_option_runs_on_rust.json" \
+            --select route_query_options::a_hash_query_option_runs_on_rust
       - name: cargo test --test truncate_separator on go
         if: ${{ !cancelled() && matrix.target == 'go' }}
         run: |
@@ -3003,6 +3059,14 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/validation_gaps-validation_gaps_runs_on_typescript.json" \
             --select validation_gaps::validation_gaps_runs_on_typescript
+      - name: cargo test --test route_query_options on typescript
+        if: ${{ !cancelled() && matrix.target == 'typescript' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/route_query_options-query_options_run_on_typescript.json" \
+            --select route_query_options::query_options_run_on_typescript
       - name: cargo test --test framework_tests_typescript -- --ignored
         if: ${{ !cancelled() && matrix.target == 'typescript' }}
         run: |
@@ -3108,6 +3172,38 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_flash_each_yields.json" \
             --select go_toolchain::real_blog_flash_each_yields
+      - name: cargo test --test go_toolchain a_nullable_datetime_column_builds_and_keeps_null
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-a_nullable_datetime_column_builds_and_keeps_null.json" \
+            --select go_toolchain::a_nullable_datetime_column_builds_and_keeps_null
+      - name: cargo test --test go_toolchain a_nullable_column_in_a_case_builds
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-a_nullable_column_in_a_case_builds.json" \
+            --select go_toolchain::a_nullable_column_in_a_case_builds
+      - name: cargo test --test go_toolchain or_keeps_a_zero_or_empty_left
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-or_keeps_a_zero_or_empty_left.json" \
+            --select go_toolchain::or_keeps_a_zero_or_empty_left
+      - name: cargo test --test go_toolchain an_omitted_param_takes_its_computed_default
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-an_omitted_param_takes_its_computed_default.json" \
+            --select go_toolchain::an_omitted_param_takes_its_computed_default
       - name: cargo test --test emit_and_run render json writer on go
         if: ${{ !cancelled() && matrix.target == 'go' }}
         run: |
@@ -3316,6 +3412,8 @@ jobs:
       # tools/compare (scripts/compare's HTTP differ) is still built here.
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-nextest
       - uses: actions/download-artifact@v8
         with:
@@ -3349,6 +3447,9 @@ jobs:
       # fixture and on its CRuby emit. Unscheduled until 10-26, it went red
       # twice in October (CSRF default, `<%==`) and nothing saw it.
       - name: Run the CRuby gates from the unit-build archive
+        env:
+          # Not the version each lockfile names: Bundler installs that one over the shared bin/bundle while another test runs it.
+          BUNDLE_VERSION: system
         run: |
           python3 scripts/ci-unit-tests.py select \
             --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
@@ -3423,6 +3524,8 @@ jobs:
       # tools/compare (scripts/compare's HTTP differ) is still built here.
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-nextest
       - uses: actions/download-artifact@v8
         with:
@@ -3506,6 +3609,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/download-artifact@v8
         with:
           name: real-blog-fixture
@@ -4211,6 +4316,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/download-artifact@v8
         with:
           name: real-blog-fixture
@@ -4715,13 +4822,64 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Not left to Full validation: Campfire's build is advisory there, and a pin that broke it was found by people reading red jobs hours later (850ed611, #3074's successor).
+  spinel-roll-campfire:
+    name: spinel-roll (Campfire build)
+    needs: [plan, build-roundhouse, spinel-build, spinel-build-baseline]
+    if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' && needs.build-roundhouse.outputs.roundhouse-bin-artifact-id != '' && needs.spinel-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    # Two builds of up to 50 minutes when the candidate's fails, and apt before them.
+    timeout-minutes: 130
+    env:
+      MAKEFLAGS: "-j4"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: roundhouse-debug-bin
+          path: roundhouse-debug-bin
+      - *stage-roundhouse-debug-bin
+      - uses: actions/download-artifact@v8
+        with:
+          name: spinel-dist
+          path: spinel-dist
+      - uses: actions/download-artifact@v8
+        # Not fatal: without the pinned compiler a failure on the candidate is reported as undecided, not lost.
+        continue-on-error: true
+        with:
+          name: spinel-dist-baseline
+          path: spinel-dist-baseline
+      - name: System libvips + libsqlite3-dev + libjemalloc-dev
+        timeout-minutes: 20
+        uses: ./.github/actions/ci-apt-install-cached
+        with:
+          packages: libvips-dev libsqlite3-dev libjemalloc-dev sqlite3
+      - name: Fetch pinned once-campfire
+        timeout-minutes: 5
+        run: |
+          curl -fsSL "https://codeload.github.com/basecamp/once-campfire/tar.gz/${CAMPFIRE_SHA}" -o /tmp/campfire.tar.gz
+          mkdir -p /tmp/campfire && tar -xzf /tmp/campfire.tar.gz -C /tmp/campfire --strip-components=1
+      - name: Build Campfire with the candidate, and with the pinned Spinel if that fails
+        run: scripts/ci-spinel-roll-campfire.sh /tmp/campfire "$PWD/spinel-dist" "$PWD/spinel-dist-baseline" "$RUNNER_TEMP/spinel-roll-campfire"
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: spinel-roll-campfire
+          path: ${{ runner.temp }}/spinel-roll-campfire
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Not the lanes' own results: a test that fails on both revisions must not hold the pin.
   spinel-roll-verdict:
     name: spinel-roll (verdict)
-    needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare, spinel-roll-work]
+    needs: [plan, spinel-build, spinel-build-baseline, spinel-framework, spinel-toolchain, spinel-compare, spinel-roll-work, spinel-roll-campfire]
     if: ${{ !cancelled() && inputs.spinel_baseline != '' && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The shards' logs, for what the candidate's compiler said of a test it alone fails.
+      actions: read
     outputs:
       advance: ${{ steps.verdict.outputs.advance }}
     steps:
@@ -4731,6 +4889,22 @@ jobs:
           pattern: spinel-roll-*
           path: spinel-roll
           merge-multiple: true
+      # Not the tests' names alone in the issue: seven tests once stopped at one line of this repository's runtime, and the line was only in the logs (#3074).
+      - name: Fetch the shards' logs
+        # Not fatal: without them the verdict is the same, and names the tests without quoting the compiler.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p spinel-roll-logs
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | test("spinel-(toolchain|framework) \\(suite, [0-9]+\\)$")) | "\(.id) \(.name | capture("spinel-(?<kind>toolchain|framework) \\(suite, (?<shard>[0-9]+)\\)$") | "\(.kind)-\(.shard)")"' |
+            while read -r id shard; do
+              # Not `gh api`: it refuses a response with terminal colours in it unless given a flag older versions do not have.
+              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" -o "spinel-roll-logs/$shard.log" || rm -f "spinel-roll-logs/$shard.log"
+            done
+          ls -la spinel-roll-logs
       - name: Compare the candidate with the pinned Spinel
         id: verdict
         env:
@@ -4741,10 +4915,10 @@ jobs:
           BUILD_BASELINE: ${{ needs.spinel-build-baseline.outputs.execution }}
           COMPARE: ${{ needs.spinel-compare.outputs.execution }}
         run: |
-          python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 5 \
+          python3 scripts/ci-spinel-roll.py verdict --dir spinel-roll --toolchain-shards 7 \
             --framework-shards "$FRAMEWORK_SHARDS" --candidate "$CANDIDATE" --baseline "$BASELINE" \
             --lane "spinel-build=$BUILD" --lane "spinel-build (pinned compiler)=$BUILD_BASELINE" --lane "spinel-compare=$COMPARE" \
-            --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"
+            --campfire --logs spinel-roll-logs --out spinel-roll-verdict >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: spinel-roll-verdict
@@ -5135,7 +5309,7 @@ jobs:
   # Informational validation summary; no branch-protection or merge policy.
   ci-summary:
     name: CI summary
-    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-verdict, spinel-objects]
+    needs: [plan, generate-fixture, unit-build, unit, build-roundhouse, store-check, compare, compare-ruby, compare-ruby-next, browser-smoke-typescript, campfire-conformance, writebook-conformance, campfire-compare, compact-required, compare-extra, strict-compile, compare-jruby, build-wasm, browser-smoke-ide, build-site, smoke, smoke-extra, spinel-build, spinel-framework, sidekiq-live, campfire-spinel-build, campfire-spinel-compare, campfire-spinel-db, spinel-toolchain-build, spinel-toolchain-plan, spinel-toolchain, spinel-compare, spinel-smoke, campfire-archive-build, campfire-smoke, campfire-smoke-docker, spinel-timings, archive-results, docs-site, assemble-site, spinel-build-baseline, spinel-roll-work, spinel-roll-campfire, spinel-roll-verdict, spinel-objects]
     # Report selected failures and expected skips; stop on workflow cancellation.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest

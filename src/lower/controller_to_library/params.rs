@@ -160,10 +160,19 @@ pub struct ParamsSpec {
     /// `.reverse_merge(k: v)` default adds: the request never carries
     /// them, so their type is what the merges write.
     pub merged_only: std::collections::BTreeSet<Symbol>,
+    /// What a `.reverse_merge(k: v)` default other than a String writes
+    /// to a key the chain permits (`7`, `false`, nil). Only the value
+    /// map holds it as written, so only there does the key's type take
+    /// it in (`field_ty`); the record keeps the request's String.
+    pub defaulted: BTreeMap<Symbol, Vec<Ty>>,
     pub wants_assign: bool,
 }
 
 impl ParamsSpec {
+    pub(super) fn names_multiparameter(&self) -> bool {
+        self.fields.iter().any(|f| multiparameter_base(f).is_some())
+    }
+
     /// `fields` without the carried nested keys: the String-valued ones.
     pub fn scalar_fields(&self) -> Vec<Symbol> {
         self.fields.iter().filter(|f| !self.nested_fields.contains_key(*f)).cloned().collect()
@@ -416,6 +425,9 @@ impl ParamsSpec {
 
     fn lookup_allowed(&self) -> bool {
         !self.lookup_blocked && self.file_fields.is_empty() && self.file_array_fields.is_empty()
+            // Only the value map takes a reverse_merge's defaults in; the
+            // record keeps its fields (`build_from_raw_defaults`).
+            && (self.ruby_values || !self.lookup_methods.contains(&Symbol::from("reverse_merge")))
     }
 
     pub(crate) fn value_map(&self) -> bool {
@@ -442,8 +454,10 @@ pub(crate) fn field_ty(spec: &ParamsSpec, field: &Symbol) -> Ty {
         return written;
     }
     let base = request_field_ty(spec, field);
+    let defaulted = spec.defaulted.get(field).filter(|_| spec.value_map()).into_iter().flatten();
     let written = match spec.written.get(field) {
-        Some(written) if spec.ruby_values => written,
+        Some(written) if spec.ruby_values => written.iter().chain(defaulted).collect::<Vec<_>>(),
+        _ if spec.value_map() && spec.defaulted.contains_key(field) => defaulted.collect(),
         _ => return base,
     };
     let mut variants: Vec<Ty> = match base {
@@ -747,6 +761,7 @@ pub(crate) fn lower_value_reads(app: &mut crate::app::App, strict_dynamic_expect
     specs.mark_file_fields(&app.models);
     for controller in &mut app.controllers {
         let helpers: Vec<_> = controller.actions().cloned().collect();
+        let json_helpers = json_helper_classes(&helpers, &specs);
         for action in controller.actions_mut() {
             // `as_json` only on a list a lookup already gives its value
             // map (these specs carry no JSON demand, so that is what
@@ -754,7 +769,7 @@ pub(crate) fn lower_value_reads(app: &mut crate::app::App, strict_dynamic_expect
             // `as_json` on the params class. `to_json` waits for the
             // controller lowering, whose helper set leaves out a helper
             // a subclass overrides.
-            action.body = rewrite_nested_lookups_with(&action.body, &helpers, &helpers, &specs, false);
+            action.body = rewrite_nested_lookups_with(&action.body, &helpers, &json_helpers, &specs, false);
         }
     }
 }
@@ -860,7 +875,7 @@ fn rewrite_params_writes_with(
         );
         Some(Expr::new(expr.span, ExprNode::Seq { exprs: vec![
             setter(format!("{}=", provided_field(&field).as_str()), provided),
-            setter(format!("{}=", field.as_str()), value),
+            setter(format!("{}=", slot_name(&field).as_str()), value),
         ] }))
     })
 }
@@ -870,13 +885,14 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     let mut blocked = Vec::new();
     let mut delete_blocked = Vec::new();
     let mut written: Vec<(ClassId, Symbol, Ty)> = Vec::new();
+    let mut defaulted: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut merged: Vec<(ClassId, Symbol, Ty)> = Vec::new();
     let mut direct: Vec<(ClassId, Symbol)> = Vec::new();
     for controller in controllers {
         let actions: Vec<_> = controller.actions().cloned().collect();
         let helpers: BTreeMap<Symbol, ClassId> = helper_spec_map(&actions, specs).into_iter()
             .map(|(name, spec)| (name, spec.class_id.clone())).collect();
-        let json_helpers = json_helpers_of(controller, controllers, &actions, specs);
+        let json_helpers = json_helpers_of(controller, controllers, specs);
         // The write lowering reads the `<x>_params` helpers the controller
         // inherits as well as its own: a write into an inherited helper's
         // value keeps that list a record, which has the writers.
@@ -920,9 +936,9 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node
                     && method.as_str() == "merge"
                     && let [arg] = args.as_slice()
-                    && let Some((entries, chain)) = match (&*recv.node, &*arg.node) {
-                        (_, ExprNode::Hash { entries, .. }) => Some((entries, recv)),
-                        (ExprNode::Hash { entries, .. }, _) => Some((entries, arg)),
+                    && let Some((entries, chain, reverse)) = match (&*recv.node, &*arg.node) {
+                        (_, ExprNode::Hash { entries, .. }) => Some((entries, recv, false)),
+                        (ExprNode::Hash { entries, .. }, _) => Some((entries, arg, true)),
                         _ => None,
                     }
                     && let Some((_, permitted, _)) = match_permit_call_full(chain, specs.strict_dynamic_expect)
@@ -933,10 +949,17 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     })
                 {
                     for (k, v) in entries {
-                        if let (Some(key), Some(ty)) = (literal_key(k), v.ty.clone())
-                            && !permitted.contains(&key)
-                        {
-                            merged.push((class.clone(), key, ty));
+                        // A merge's value replaces a permitted key's
+                        // request String. A reverse_merge default for a
+                        // permitted key the request leaves out stays as
+                        // written (`7`, `false`, nil) on a value map
+                        // (`ParamsSpec::defaulted`).
+                        if let (Some(key), Some(ty)) = (literal_key(k), v.ty.clone()) {
+                            if !permitted.contains(&key) {
+                                merged.push((class.clone(), key, ty));
+                            } else if reverse && ty != Ty::Str && !ty.mentions_unknown() {
+                                defaulted.push((class.clone(), key, ty));
+                            }
                         }
                     }
                 }
@@ -1062,6 +1085,10 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                     || (matches!(method.as_str(), "except" | "slice" | "values_at") && block.is_none())
                 {
                     calls.push((class, method.clone()));
+                } else if reverse_merge_fills_value_map(expr, specs.strict_dynamic_expect) {
+                    // The defaults a reverse_merge takes in build the value
+                    // map (`__rh_reverse_merge`), rather than writing into it.
+                    calls.push((class, Symbol::from("reverse_merge")));
                 } else if method.as_str() == "merge"
                     && args.len() == 1
                     && block.is_none()
@@ -1124,6 +1151,14 @@ fn scan_lookup_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
     for (class, key, ty) in written {
         if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
             let tys = spec.written.entry(key).or_default();
+            if !tys.contains(&ty) {
+                tys.push(ty);
+            }
+        }
+    }
+    for (class, key, ty) in defaulted {
+        if let Some(spec) = specs.specs.iter_mut().find(|spec| spec.class_id == class) {
+            let tys = spec.defaulted.entry(key).or_default();
             if !tys.contains(&ty) {
                 tys.push(ty);
             }
@@ -1207,7 +1242,7 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
         // exactly the one that has to be counted.
         let helper_classes: BTreeMap<Symbol, ClassId> =
             helpers.iter().map(|(n, s)| (n.clone(), s.class_id.clone())).collect();
-        let json_helpers = json_helpers_of(c, controllers, &actions, specs_ro);
+        let json_helpers = json_helpers_of(c, controllers, specs_ro);
         for action in &actions {
             let sources = super::params_sources::ParamsSources::new(
                 &action.body, helper_classes.clone(), specs_ro,
@@ -1273,15 +1308,12 @@ fn scan_create_demand(controllers: &[Controller], specs: &mut ParamsSpecs) {
                 }
                 let ExprNode::Const { path } = &*recv.node else { return };
                 let Some(model) = path.last() else { return };
-                let ExprNode::Send { recv: None, method: h, args: hargs, block: None, .. } =
-                    &*args[0].node
-                else {
-                    return;
-                };
-                if !hargs.is_empty() {
+                // Not the `<x>_params` helper alone: the call site is rewritten for a permit chain written inline too.
+                if !matches!(&*args[0].node, ExprNode::Send { .. }) {
                     return;
                 }
-                let Some(spec) = helpers.get(h) else { return };
+                let Some(class) = sources.class(&args[0], specs_ro) else { return };
+                let Some(spec) = specs_ro.specs.iter().find(|s| s.class_id == class) else { return };
                 if crate::naming::snake_case(model.as_str()) != spec.resource.as_str() {
                     return;
                 }
@@ -1389,6 +1421,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                defaulted: BTreeMap::new(),
                 wants_assign: false,
             })
             .collect(),
@@ -1455,6 +1488,7 @@ fn record(
                 nested_fields: BTreeMap::new(),
                 written: BTreeMap::new(),
                 merged_only: Default::default(),
+                defaulted: BTreeMap::new(),
                 wants_assign: false,
             });
         }
@@ -1709,6 +1743,10 @@ fn returned_permits(
     body: &Expr,
     strict_dynamic_expect: bool,
 ) -> Option<Vec<(Symbol, Vec<Symbol>, Vec<String>)>> {
+    // Not the walk for `return` first: every method a controller inherits is asked, and most end in no permit.
+    if !collect_returned_permits(body, body, &mut Vec::new(), &mut Vec::new(), strict_dynamic_expect) {
+        return None;
+    }
     let mut returned = Vec::new();
     for_each_outside_lambdas(body, &mut |e| {
         if let ExprNode::Return { value } = &*e.node {
@@ -2025,8 +2063,8 @@ fn build_params_object(
         } else {
             field_reads(spec, field, ivar_params(), span)
         };
-        stmts.push(setter(format!("{}_provided=", field.as_str()), provided));
-        stmts.push(setter(format!("{}=", field.as_str()), read));
+        stmts.push(setter(format!("{}=", provided_field(field).as_str()), provided));
+        stmts.push(setter(format!("{}=", slot_name(field).as_str()), read));
     }
     if !from_literal {
         stmts.extend(multiparameter_stmts(spec, var, ivar_params, span));
@@ -2077,25 +2115,19 @@ where
 }
 
 /// [`json_helper_classes`] over the helpers `controller`'s call sites are
-/// rewritten with: its own, and the `<x>_params` helpers it inherits and
-/// does not define itself. An override that returns no permit list is
-/// no params class here, whatever its parent's helper returns, and a
-/// helper a subclass overrides is none either: the subclass's version
-/// answers the call in an inherited action, and its own body may build
-/// the record with its writers.
-fn json_helpers_of(
+/// rewritten with: its own, and the ones it inherits and does not define
+/// itself, each by its nearest definition, under any name. An override
+/// that returns no permit list is no params class here, whatever its
+/// parent's helper returns, and a helper a subclass overrides is none
+/// either: the subclass's version answers the call in an inherited
+/// action, and its own body may build the record with its writers.
+pub(super) fn json_helpers_of(
     controller: &Controller,
     all: &[Controller],
-    actions: &[crate::dialect::Action],
     specs: &ParamsSpecs,
 ) -> BTreeMap<Symbol, ClassId> {
-    let inherited: Vec<_> =
-        super::inherited_params_helpers(controller, all, specs.strict_dynamic_expect)
-            .into_iter()
-        .filter(|a| !actions.iter().any(|own| own.name == a.name))
-        .collect();
-    let mut out = json_helper_classes(&inherited, specs);
-    out.extend(json_helper_classes(actions, specs));
+    let mut out = json_helper_classes(super::inherited_definitions(controller, all), specs);
+    out.extend(json_helper_classes(controller.actions(), specs));
     let overridden = super::descendant_method_names(controller, all);
     out.retain(|name, _| !overridden.contains(name));
     out
@@ -2114,12 +2146,11 @@ fn json_receiver_class(
 }
 
 /// `json_helpers` are the helpers an `as_json` / `to_json` receiver
-/// resolves through: `helpers` without an inherited helper the
-/// controller overrides (see [`json_helpers_of`]).
+/// resolves through (see [`json_helpers_of`]).
 pub(super) fn rewrite_nested_lookups(
     body: &Expr,
     helpers: &[crate::dialect::Action],
-    json_helpers: &[crate::dialect::Action],
+    json_helpers: &BTreeMap<Symbol, ClassId>,
     specs: &ParamsSpecs,
 ) -> Expr {
     rewrite_nested_lookups_with(body, helpers, json_helpers, specs, true)
@@ -2128,15 +2159,14 @@ pub(super) fn rewrite_nested_lookups(
 fn rewrite_nested_lookups_with(
     body: &Expr,
     helpers: &[crate::dialect::Action],
-    json_helpers: &[crate::dialect::Action],
+    json_helpers: &BTreeMap<Symbol, ClassId>,
     specs: &ParamsSpecs,
     json: bool,
 ) -> Expr {
-    let json_helpers = json_helper_classes(json_helpers, specs);
     let helpers = helper_spec_map(helpers, specs).into_iter()
         .map(|(name, spec)| (name, spec.class_id.clone())).collect();
     let sources = super::params_sources::ParamsSources::new(body, helpers, specs);
-    let json_sources = super::params_sources::ParamsSources::new(body, json_helpers, specs);
+    let json_sources = super::params_sources::ParamsSources::new(body, json_helpers.clone(), specs);
     map_expr(body, &|expr| {
         let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
             return None;
@@ -2362,6 +2392,17 @@ fn match_reverse_merge(
     Some((resource, fields, nested))
 }
 
+/// A Form 4 expression whose defaults a value map can hold: Symbol keys
+/// and scalar values (a String, a number, a boolean or nil). Anything
+/// else keeps the record form, as any other write does.
+fn reverse_merge_fills_value_map(expr: &Expr, strict_dynamic_expect: bool) -> bool {
+    if match_reverse_merge(expr, strict_dynamic_expect).is_none() { return false; }
+    let ExprNode::Send { recv: Some(recv), .. } = &*expr.node else { return false };
+    let ExprNode::Hash { entries, .. } = &*recv.node else { return false };
+    entries.iter().all(|(k, v)| sym_of(k).is_some()
+        && matches!(v.ty, Some(Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil)))
+}
+
 /// The params class a Form 4 expression lowers to, as
 /// [`params_source_class`] answers for the other forms.
 pub(super) fn reverse_merge_class(expr: &Expr, specs: &ParamsSpecs) -> Option<ClassId> {
@@ -2544,7 +2585,27 @@ fn is_bare_params(e: &Expr) -> bool {
 /// every other strict target would need too. A `Bool` beside a `String`
 /// needs nothing from any emitter.
 pub fn provided_field(field: &Symbol) -> Symbol {
-    Symbol::from(format!("{}_provided", field.as_str()))
+    Symbol::from(format!("{}_provided", slot_name(field).as_str()))
+}
+
+pub(crate) fn multiparameter_base(field: &Symbol) -> Option<Symbol> {
+    let (base, position) = field.as_str().strip_suffix(')')?.rsplit_once('(')?;
+    let digits = position.strip_suffix(['i', 'f']).unwrap_or(position);
+    (!base.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| Symbol::from(base))
+}
+
+// Not the key as written: `:"born(1i)"` names no member.
+pub fn slot_name(field: &Symbol) -> Symbol {
+    let name = field.as_str();
+    let plain = |c: char| c == '_' || c.is_alphanumeric();
+    if name.chars().all(plain) && !name.starts_with(|c: char| c.is_ascii_digit()) {
+        return field.clone();
+    }
+    let mut out = String::from("rh_key_");
+    for c in name.chars() {
+        if plain(c) { out.push(c) } else { out.push_str(&format!("_x{:x}_", c as u32)) }
+    }
+    Symbol::from(out)
 }
 
 /// `<Resource>Params` ClassId. e.g. `:article` → `ArticleParams`.
@@ -2684,6 +2745,7 @@ fn build_params_class(spec: &ParamsSpec) -> LibraryClass {
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods,
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -2771,7 +2833,7 @@ fn synth_params_initialize(spec: &ParamsSpec) -> MethodDef {
         stmts.push(Expr {
             span: Span::synthetic(),
             node: Box::new(ExprNode::Assign {
-                target: LValue::Ivar { name: field.clone() },
+                target: LValue::Ivar { name: slot_name(field) },
                 value: rhs,
             }),
             ty: Some(Ty::Nil),
@@ -2817,7 +2879,7 @@ fn synth_attr_reader(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
     let field_ty = ty;
     let body = Expr {
         span: Span::synthetic(),
-        node: Box::new(ExprNode::Ivar { name: field.clone() }),
+        node: Box::new(ExprNode::Ivar { name: slot_name(field) }),
         ty: Some(field_ty.clone()),
         effects: EffectSet::default(),
         leading_blank_line: false,
@@ -2829,7 +2891,7 @@ fn synth_attr_reader(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: crate::span::Span::synthetic(),
-        name: field.clone(),
+        name: slot_name(field),
         receiver: MethodReceiver::Instance,
         params: Vec::new(),
         body,
@@ -2855,7 +2917,7 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
         id: VarId(1), name: result.clone(),
     }), owner_ty.clone());
     let setter = |field: &Symbol, value: Expr| Expr::new(span, ExprNode::Send {
-        recv: Some(result_read()), method: Symbol::from(format!("{field}=")),
+        recv: Some(result_read()), method: Symbol::from(format!("{}=", slot_name(field))),
         args: vec![value], block: None, parenthesized: false,
     });
     let keys = Symbol::from("keys");
@@ -2875,7 +2937,7 @@ fn synth_except(spec: &ParamsSpec) -> MethodDef {
     for field in &spec.fields {
         let provided = provided_field(field);
         stmts.push(setter(field, with_ty(
-            Expr::new(span, ExprNode::Ivar { name: field.clone() }), field_ty(spec, field),
+            Expr::new(span, ExprNode::Ivar { name: slot_name(field) }), field_ty(spec, field),
         )));
         stmts.push(setter(&provided, with_ty(
             Expr::new(span, ExprNode::Ivar { name: provided.clone() }), Ty::Bool,
@@ -3086,7 +3148,7 @@ fn synth_field_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: Ty)
     };
     let assign_ivar = expr(
         ExprNode::Assign {
-            target: LValue::Ivar { name: field.clone() },
+            target: LValue::Ivar { name: slot_name(field) },
             value: val_read(),
         },
         Some(field_ty.clone()),
@@ -3118,7 +3180,7 @@ fn synth_field_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: Ty)
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: span,
-        name: Symbol::from(format!("{}=", field.as_str())),
+        name: Symbol::from(format!("{}=", slot_name(field).as_str())),
         receiver: MethodReceiver::Instance,
         params: vec![Param::positional(value.clone())],
         body,
@@ -3166,7 +3228,7 @@ fn synth_provided_writer_syncing_permitted(owner: &ClassId, field: &Symbol, ty: 
             method: Symbol::from("[]="),
             args: vec![
                 key_lit(),
-                expr(ExprNode::Ivar { name: field.clone() }, Some(ty)),
+                expr(ExprNode::Ivar { name: slot_name(field) }, Some(ty)),
             ],
             block: None,
             parenthesized: false,
@@ -3226,7 +3288,7 @@ fn synth_attr_writer(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
     let body = Expr {
         span: Span::synthetic(),
         node: Box::new(ExprNode::Assign {
-            target: LValue::Ivar { name: field.clone() },
+            target: LValue::Ivar { name: slot_name(field) },
             value: rhs,
         }),
         ty: Some(field_ty.clone()),
@@ -3240,7 +3302,7 @@ fn synth_attr_writer(owner: &ClassId, field: &Symbol, ty: Ty) -> MethodDef {
         unsupported_formals: None,
         has_anonymous_block: false,
         name_span: crate::span::Span::synthetic(),
-        name: Symbol::from(format!("{}=", field.as_str())),
+        name: Symbol::from(format!("{}=", slot_name(field).as_str())),
         receiver: MethodReceiver::Instance,
         params: vec![Param::positional(value.clone())],
         body,
@@ -3378,7 +3440,7 @@ fn synth_from_raw(spec: &ParamsSpec) -> MethodDef {
         let (provided, read) =
             field_reads(spec, field, var(&sub, hash_ty.clone()), Span::synthetic());
         stmts.push(setter(Symbol::from(format!("{}=", provided_field(field).as_str())), provided));
-        stmts.push(setter(Symbol::from(format!("{}=", field.as_str())), read));
+        stmts.push(setter(Symbol::from(format!("{}=", slot_name(field).as_str())), read));
     }
     if !spec.value_map() {
         stmts.extend(multiparameter_stmts(
@@ -3393,9 +3455,16 @@ fn synth_from_raw(spec: &ParamsSpec) -> MethodDef {
         let array = |elements| with_ty(Expr::new(Span::synthetic(), ExprNode::Array {
             elements, style: Default::default(),
         }), Ty::Array { elem: Ty::Str.into() });
+        // A reverse_merge default puts its key among `key_fields`; a key
+        // the value map filters as a hash or an array (`extras: {}`) is
+        // not a scalar one too, or a String the request sent there would
+        // pass and win over the default.
+        let carried = |field: &Symbol| spec.value_map() && spec.nested_fields.contains_key(field)
+            && spec.nested_candidates.iter().any(|candidate| &candidate.name == field);
         let names = array(
             spec.key_fields
                 .iter()
+                .filter(|field| !carried(field))
                 .filter(|field| !spec.file_fields.contains(*field) && !spec.file_array_fields.contains(*field))
                 .map(|field| str_lit(field.as_str()))
                 .collect(),
@@ -3444,7 +3513,7 @@ fn synth_from_raw(spec: &ParamsSpec) -> MethodDef {
                 }), params_hash_ty());
                 let field_val = with_ty(Expr::new(Span::synthetic(), ExprNode::Send {
                     recv: Some(var(&instance, owner_ty.clone())),
-                    method: field.clone(),
+                    method: slot_name(field),
                     args: vec![], block: None, parenthesized: false,
                 }), field_ty(spec, field));
                 let write = Expr::new(Span::synthetic(), ExprNode::Send {
@@ -3551,7 +3620,7 @@ pub(super) fn synth_to_attrs(owner: &ClassId, fields: &[Symbol], nested: &BTreeM
             Ty::Sym,
         );
         let value = with_ty(
-            Expr::new(Span::synthetic(), ExprNode::Ivar { name: field.clone() }),
+            Expr::new(Span::synthetic(), ExprNode::Ivar { name: slot_name(field) }),
             if nested.contains_key(field) { Ty::Untyped } else { Ty::Str },
         );
         let write = Expr::new(
@@ -3745,7 +3814,7 @@ fn synth_index_read(spec: &ParamsSpec) -> MethodDef {
             } else {
                 Pattern::Lit { value: Literal::Sym { value: field.clone() } }
             };
-            let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
+            let ivar = expr(ExprNode::Ivar { name: slot_name(field) }, Some(field_ty(spec, field)));
             let body = if spec.preserve_nil_index {
                 expr(
                     ExprNode::If {
@@ -3891,7 +3960,7 @@ fn synth_params_delete(spec: &ParamsSpec) -> MethodDef {
                         expr(
                             ExprNode::Assign {
                                 target: LValue::Var { id: VarId(2), name: val_var.clone() },
-                                value: expr(ExprNode::Ivar { name: field.clone() }, Some(f_ty.clone())),
+                                value: expr(ExprNode::Ivar { name: slot_name(field) }, Some(f_ty.clone())),
                             },
                             Some(f_ty.clone()),
                         ),
@@ -3904,7 +3973,7 @@ fn synth_params_delete(spec: &ParamsSpec) -> MethodDef {
                         ),
                         expr(
                             ExprNode::Assign {
-                                target: LValue::Ivar { name: field.clone() },
+                                target: LValue::Ivar { name: slot_name(field) },
                                 value: reset_rhs,
                             },
                             Some(Ty::Nil),
@@ -4037,7 +4106,7 @@ fn synth_index_write(spec: &ParamsSpec) -> MethodDef {
     for field in &spec.fields {
         let assign_val = expr(
             ExprNode::Assign {
-                target: LValue::Ivar { name: field.clone() },
+                target: LValue::Ivar { name: slot_name(field) },
                 value: expr(
                     ExprNode::Var { id: VarId(0), name: value.clone() },
                     Some(Ty::Untyped),
@@ -4309,7 +4378,7 @@ fn synth_to_h(spec: &ParamsSpec) -> MethodDef {
             ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } },
             Some(Ty::Str),
         );
-        let ivar = expr(ExprNode::Ivar { name: field.clone() }, Some(field_ty(spec, field)));
+        let ivar = expr(ExprNode::Ivar { name: slot_name(field) }, Some(field_ty(spec, field)));
         // A String hash cannot hold a file: the uploaded NAME stands
         // in, which is what Rails' own `to_s` on one gives.
         let value = if spec.file_fields.contains(field) {
@@ -4391,7 +4460,7 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
         id: VarId(1), name: result.clone(),
     }), owner_ty.clone());
     let setter = |field: &Symbol, value: Expr| Expr::new(span, ExprNode::Send {
-        recv: Some(result_read()), method: Symbol::from(format!("{field}=")),
+        recv: Some(result_read()), method: Symbol::from(format!("{}=", slot_name(field))),
         args: vec![value], block: None, parenthesized: false,
     });
     let keys = Symbol::from("keys");
@@ -4430,7 +4499,7 @@ fn synth_slice(spec: &ParamsSpec) -> MethodDef {
     for field in &spec.fields {
         let provided = provided_field(field);
         stmts.push(setter(field, with_ty(
-            Expr::new(span, ExprNode::Ivar { name: field.clone() }), field_ty(spec, field),
+            Expr::new(span, ExprNode::Ivar { name: slot_name(field) }), field_ty(spec, field),
         )));
         let includes = |value| Expr::new(
             Span::synthetic(),
@@ -4665,9 +4734,34 @@ fn synth_value_projections(spec: &ParamsSpec) -> Vec<MethodDef> {
     }), params_hash_ty());
     let mut reads = Vec::new();
     for field in &spec.fields {
-        let (provided, value) = field_reads(spec, field, values(), spec.span);
+        // A hash or array key (`extras: {}`, `tags: []`, `items: [[:a]]`)
+        // a reverse_merge writes: the map holds the request's value
+        // already filtered, or the default as written (`false`, a
+        // String), which `Params.nested`, `scalar_list` and
+        // `record_list` reject.
+        let written_nested = spec.nested_fields.contains_key(field)
+            && spec.written.get(field).is_some_and(|written| !written.is_empty());
+        let (provided, value) = if spec.lookup_methods.contains(&Symbol::from("reverse_merge"))
+            && (written_scalar_ty(spec, field).is_some() || written_nested)
+        {
+            // A reverse_merge default other than a String (`7`, `false`,
+            // nil) is in the map as written: present, whatever its value.
+            let owner: Vec<Symbol> = spec.class_id.0.as_str().split("::").map(Symbol::from).collect();
+            let call = |method: &str, ty: Ty| with_ty(Expr::new(spec.span, ExprNode::Send {
+                recv: Some(Expr::new(spec.span, ExprNode::Const { path: owner.clone() })),
+                method: Symbol::from(method),
+                args: vec![values(), with_ty(
+                    Expr::new(spec.span, ExprNode::Lit { value: Literal::Str { value: field.as_str().to_string() } }),
+                    Ty::Str,
+                )],
+                block: None, parenthesized: true,
+            }), ty);
+            (call("__rh_written_provided", Ty::Bool), call("__rh_written_value", param_value_ty()))
+        } else {
+            field_reads(spec, field, values(), spec.span)
+        };
         reads.push((provided_field(field), provided, Ty::Bool));
-        reads.push((field.clone(), value, field_ty(spec, field)));
+        reads.push((slot_name(field), value, field_ty(spec, field)));
     }
     let names = with_ty(Expr::new(spec.span, ExprNode::Array {
         elements: spec.scalar_fields().iter().map(|field| with_ty(
@@ -4781,12 +4875,22 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
             // carry keeps the unconditional default.
             permitted.extend(nested.into_iter().filter(|k| spec.nested_fields.contains_key(k)));
             let arg = factory_arg(&args[0], guard, e.span);
+            if spec.value_map() {
+                // `<chain>.compact.reverse_merge(...)`: a nil the request
+                // sent is gone before the defaults go in.
+                let compact = matches!(&*args[0].node, ExprNode::Send { method, args, block: None, .. }
+                    if method.as_str() == "compact" && args.is_empty());
+                return Some(build_value_map_defaults(spec, entries, &permitted, compact, e.span, arg));
+            }
             Some(build_from_raw_defaults(&spec.class_id, entries, &permitted, e.span, arg, &|k| typed_write(spec, k)))
         };
         if let ExprNode::Return { value } = &*e.node {
             if std::ptr::eq(value, tail) {
                 if let Some(seq) = defaults(value) {
-                    let ExprNode::Seq { mut exprs } = *seq.node else { unreachable!() };
+                    let ExprNode::Seq { mut exprs } = *seq.node else {
+                        // The value map's form is one call.
+                        return Some(Expr::new(e.span, ExprNode::Return { value: seq }));
+                    };
                     let last = exprs.pop().expect("from_raw Seq ends in `_p`");
                     exprs.push(Expr::new(e.span, ExprNode::Return { value: last }));
                     return Some(Expr::new(e.span, ExprNode::Seq { exprs }));
@@ -4799,6 +4903,53 @@ pub fn rewrite_to_from_raw(expr: &Expr, specs: &ParamsSpecs, guard: bool) -> Exp
         let (resource, fields) = match_permit_call(e, specs.strict_dynamic_expect)?;
         let spec = specs.find(&resource, &fields, &nested_signature(e))?;
         Some(build_from_raw_call(&spec.class_id, e.span, factory_arg(e, guard, e.span)))
+    })
+}
+
+/// `<chain>.reverse_merge(k: v)` on a value map:
+/// `<Class>.from_raw(@params).__rh_reverse_merge({ "k" => v }, [...], compact)`.
+/// Rails' `defaults.merge(permitted)`: the defaults first, in order, and
+/// a key the request sent wins, unless the chain does not permit it (the
+/// second argument), which always takes its default and drops the
+/// request's multiparameter keys for it (`k(1i)`), but for those the
+/// chain permits by name (a fourth argument, when it names any).
+/// `compact` (the chain ends in `.compact`) drops the request's nils first.
+fn build_value_map_defaults(
+    spec: &ParamsSpec,
+    entries: &[(Expr, Expr)],
+    permitted: &[Symbol],
+    compact: bool,
+    span: Span,
+    arg: Expr,
+) -> Expr {
+    let str_lit = |v: &str| Expr::new(span, ExprNode::Lit { value: Literal::Str { value: v.to_string() } });
+    let mut defaults = Vec::new();
+    let mut forced = Vec::new();
+    for (k, v) in entries {
+        let Some(name) = sym_of(k) else { continue };
+        if !permitted.contains(&name) {
+            forced.push(str_lit(name.as_str()));
+        }
+        defaults.push((str_lit(name.as_str()), v.clone()));
+    }
+    let mut args = vec![
+        Expr::new(span, ExprNode::Hash { entries: defaults, kwargs: false }),
+        Expr::new(span, ExprNode::Array { elements: forced, style: Default::default() }),
+        Expr::new(span, ExprNode::Lit { value: Literal::Bool { value: compact } }),
+    ];
+    if spec.names_multiparameter() {
+        let named = permitted.iter().filter(|f| multiparameter_base(f).is_some()).map(|f| str_lit(f.as_str())).collect();
+        args.push(with_ty(
+            Expr::new(span, ExprNode::Array { elements: named, style: Default::default() }),
+            Ty::Array { elem: Ty::Str.into() },
+        ));
+    }
+    Expr::new(span, ExprNode::Send {
+        recv: Some(build_from_raw_call(&spec.class_id, span, arg)),
+        method: Symbol::from("__rh_reverse_merge"),
+        args,
+        block: None,
+        parenthesized: true,
     })
 }
 
@@ -4898,7 +5049,7 @@ fn build_from_raw_merge(class_id: &ClassId, entries: &[(Expr, Expr)], span: Span
         stmts.push(Expr::new(
             span,
             ExprNode::Assign {
-                target: LValue::Attr { recv: p(()), name: name.clone() },
+                target: LValue::Attr { recv: p(()), name: slot_name(name) },
                 value: if typed(name) { v.clone() } else { param_string_literal(v).unwrap_or_else(|| v.clone()) },
             },
         ));
@@ -5321,7 +5472,7 @@ fn try_rewrite_typed_bracket(
         span: e.span,
         node: Box::new(ExprNode::Send {
             recv: Some(recv.clone()),
-            method: Symbol::from(key),
+            method: slot_name(&Symbol::from(key)),
             args: Vec::new(),
             block: None,
             parenthesized: false,

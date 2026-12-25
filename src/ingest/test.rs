@@ -126,7 +126,7 @@ fn ingest_test_classes(
     modules
 }
 
-fn collect_migration_requires(root: &Node<'_>, file: &str) -> Vec<String> {
+pub(super) fn collect_migration_requires(root: &Node<'_>, file: &str) -> Vec<String> {
     let Some(program) = root.as_program_node() else {
         return Vec::new();
     };
@@ -221,7 +221,7 @@ fn normalize_migration_path(raw: String) -> Option<String> {
     }
 }
 
-fn collect_gem_requires(root: &Node<'_>) -> Vec<String> {
+pub(super) fn collect_gem_requires(root: &Node<'_>) -> Vec<String> {
     let Some(program) = root.as_program_node() else {
         return Vec::new();
     };
@@ -648,6 +648,7 @@ fn test_body_prepend(stmt: &Node<'_>, file: &str, acc: &mut ClassBody, name: &Cl
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: vec![hook],
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),
@@ -1261,7 +1262,8 @@ fn collect_top_level_classes<'pr>(
     }
     if let Some(m) = node.as_module_node() {
         let mut inner = scope.to_vec();
-        inner.extend(module_name_path(&m).unwrap_or_default());
+        // One entry, not one per segment: `module Models::Admin` does not open `Models`.
+        inner.push(module_name_path(&m).unwrap_or_default().join("::"));
         if let Some(body) = m.body() {
             collect_top_level_classes(&body, &inner, out);
         }
@@ -1761,7 +1763,7 @@ pub(crate) const UNHARNESSED_TEST_BASES: [&str; 3] = [
 /// already (a reopen): a framework base in [`UNHARNESSED_TEST_BASES`], or
 /// a class in `left_out`. A parent written relative to the enclosing
 /// modules (`Base` inside `module Mailers`) is looked up innermost module
-/// first, approximately as Ruby does: the first candidate in `left_out`
+/// first, as Ruby does: the first candidate in `left_out`
 /// or in `kept` (test classes with a harness) decides, so a kept inner
 /// class shadows a left-out outer one.
 fn unharnessed_class(

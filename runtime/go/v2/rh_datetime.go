@@ -83,6 +83,51 @@ func Rh_format_db_time(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05.000000")
 }
 
+func RhOptDbTime(v interface{}) *string {
+	var t time.Time
+	switch x := v.(type) {
+	case time.Time:
+		t = x
+	case *string:
+		if x != nil {
+			t = parseTimeInput(*x)
+		}
+	case string:
+		t = parseTimeInput(x)
+	}
+	if t.IsZero() {
+		return nil
+	}
+	s := Rh_format_db_time(t)
+	return &s
+}
+
+func parseTimeInput(s string) time.Time {
+	if t := Rh_parse_db_time(s); !t.IsZero() {
+		return t
+	}
+	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, strings.TrimSpace(s), time.UTC); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func RhTimeToS(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+func AnyTime(t time.Time) interface{} {
+	if t.IsZero() {
+		return nil
+	}
+	return t
+}
+
 // Native-`time.Time` twin of the transpiled `JsonBuilder_encode_datetime`
 // (json_builder.go, string→string reformat): UTC, millisecond precision,
 // `Z` suffix — Rails' canonical datetime JSON. Go's `Format(".000")`

@@ -480,7 +480,7 @@ class FrameworkSecondRun(unittest.TestCase):
 class Advance(unittest.TestCase):
     PINNED, CANDIDATE = "a" * 40, "b" * 40
 
-    def roll(self, directory, issues=(), pinned=None, **env):
+    def roll(self, directory, issues=(), pinned=None, notes=(), changed=None, body="", items=None, **env):
         directory = Path(directory)
         quiet = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "commit.gpgsign", "GIT_CONFIG_VALUE_0": "false"}
 
@@ -497,12 +497,24 @@ class Advance(unittest.TestCase):
             git("commit", "-q", "-m", "pin", cwd=work)
             git("push", "-q", "origin", "HEAD:main", cwd=work)
             (directory / "bin").mkdir()
-            # Not the real client: `issue list` answers what `--jq` would print, and every other call is only recorded.
+            # Not the real client: what it reads is answered from files as `--jq` would print it, and every other call is only recorded.
             executable(
                 directory / "bin/gh",
-                f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then cat "{directory}/issues"; else echo "$@" >> "{directory}/gh.log"; fi\n',
+                f'#!/bin/sh\nif [ "$1 $2" = "$GH_FAILS" ]; then exit 1; fi\n'
+                f'if [ "$1 $2" = "issue list" ]; then case "$*" in *"pin shares"*) cat "{directory}/notes" ;; *) cat "{directory}/issues" ;; esac\n'
+                f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
+                f'elif [ "$1" = api ]; then cat "{directory}/commits"\n'
+                f'else echo "$@" >> "{directory}/gh.log"; fi\n',
             )
         (directory / "issues").write_text("".join(f"{number}\n" for number in issues))
+        (directory / "notes").write_text("".join(f"{number}\n" for number in notes))
+        (directory / "body").write_text(body)
+        (directory / "commits").write_text("1fa6e47297 Split a splatted call on a boxed value\n2db9960964 Spread a splat pushed onto a built Array\n")
+        if changed is not None or items is not None:
+            (work / "spinel-roll-verdict").mkdir(exist_ok=True)
+            (work / "spinel-roll-verdict/verdict.json").write_text(
+                json.dumps({"candidate": self.CANDIDATE, "baseline": self.PINNED, "work": "", "changed": changed or [], "items": items or []})
+            )
         (directory / "gh.log").write_text("")
         done = subprocess.run(
             ["bash", str(ROOT / "scripts/ci-spinel-roll-advance.sh")],
@@ -548,6 +560,92 @@ class Advance(unittest.TestCase):
             self.assertEqual([call.split()[:3] for call in calls], [["issue", "close", "3006"]])
             self.assertEqual(again, log)
 
+    def test_a_roll_that_advances_over_a_shared_failure_that_changed_leaves_a_note(self):
+        changed = ["Campfire's build: on the candidate, a; on the pinned revision, b"]
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, _ = self.roll(directory, issues=[3006], changed=changed, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(pin, self.CANDIDATE)
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "close"], ["issue", "create"]])
+            self.assertIn("--title A failure the Spinel pin shares changed what it says", calls[1])
+            body = (Path(directory) / "work/spinel-roll-verdict/changed.md").read_text()
+            self.assertIn("- Campfire's build: on the candidate, a; on the pinned revision, b", body)
+            self.assertIn("https://example.com/run", body)
+            # A run again after the pin moved still writes the note, and a verdict that cannot be read is a warning, not a second issue.
+            done, calls, _, _ = self.roll(directory, changed=changed, ADVANCE="true")
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            (Path(directory) / "work/spinel-roll-verdict/verdict.json").write_text("{")
+            done, calls, _, _ = self.roll(directory, ADVANCE="true")
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+            self.assertIn("::warning::the note on what changed", done.stdout)
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, _, _ = self.roll(directory, notes=[3200], changed=changed, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3200"]])
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, _, _ = self.roll(directory, changed=[], ADVANCE="true")
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, pin, _ = self.roll(directory, changed=changed)
+            self.assertEqual((done.returncode, pin), (1, self.PINNED))
+            self.assertEqual([call.split()[:2] for call in calls], [["issue", "create"]])
+            self.assertIn("--title Spinel roll is blocked", calls[0])
+
+    def test_a_roll_that_holds_says_where_each_failure_starts_and_keeps_it_in_the_issue(self):
+        earlier = "e" * 40
+        items = [
+            {"key": "toolchain:aasm::fires", "heading": "regressions", "line": "spinel: set.rb:637: no"},
+            {"key": "toolchain:registry::runs", "heading": "regressions", "line": "contract.rb:621: error: passing"},
+        ]
+        kept = roll.starts_report(
+            {"pin": self.PINNED, "whole": earlier, "unknown": {}, "starts": {"toolchain:aasm::fires": [{"good": self.PINNED, "bad": earlier, "line": "spinel: set.rb:637: no", "seen": earlier}]}},
+            commits=lambda good, bad: None,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, _, _ = self.roll(directory, issues=[3133], body=f"## Spinel roll: blocked\n{kept}", items=items)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3133"]])
+            self.assertIn("--body-file spinel-roll-verdict/report.md.issue", calls[0])
+            report = (Path(directory) / "work/spinel-roll-verdict/report.md").read_text()
+            self.assertEqual((Path(directory) / "work/spinel-roll-verdict/report.md.issue").read_text(), report)
+            # The failure the issue already knew keeps its range; the new one starts after the roll before this one.
+            self.assertIn(f"#### `{self.PINNED[:10]}...{earlier[:10]}`", report)
+            self.assertIn("- `aasm::fires` (toolchain): spinel: set.rb:637: no", report)
+            self.assertIn(f"#### `{earlier[:10]}...{self.CANDIDATE[:10]}`", report)
+            self.assertIn("- `registry::runs` (toolchain): contract.rb:621: error: passing", report)
+            self.assertIn("<details><summary>2 commits</summary>", report)
+            self.assertIn("- `1fa6e47297` Split a splatted call on a boxed value", report)
+            self.assertLess(report.index("### Where each failure starts"), report.index("[The run]"))
+            state = roll.read_starts(report, self.PINNED)
+            self.assertEqual(state["whole"], self.CANDIDATE)
+            self.assertEqual(sorted(state["starts"]), ["toolchain:aasm::fires", "toolchain:registry::runs"])
+        with tempfile.TemporaryDirectory() as directory:
+            # A run that ended before its lanes were compared keeps what the issue had.
+            done, _, _, _ = self.roll(directory, issues=[3133], body=f"## Spinel roll: blocked\n{kept}")
+            report = (Path(directory) / "work/spinel-roll-verdict/report.md").read_text()
+            self.assertIn("The run ended before its Spinel lanes were compared", report)
+            self.assertEqual(roll.read_starts(report, self.PINNED)["whole"], earlier)
+        with tempfile.TemporaryDirectory() as directory:
+            done, calls, _, _ = self.roll(directory, issues=[3133], items=items, ADVANCE="true")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("Where each failure starts", (Path(directory) / "work/spinel-roll-verdict/report.md").read_text())
+
+    def test_an_issue_that_cannot_be_read_is_not_written_over(self):
+        items = [{"key": "toolchain:x", "heading": "regressions", "line": ""}]
+        with tempfile.TemporaryDirectory() as directory:
+            # The ranges the issue keeps would start over from the pin, so the roll stops before its edit.
+            done, calls, _, _ = self.roll(directory, issues=[3133], items=items, GH_FAILS="issue view")
+            self.assertEqual((done.returncode, calls), (1, []), done.stderr)
+            self.assertIn("::error::issue #3133 was not read", done.stdout)
+            done, calls, _, _ = self.roll(directory, issues=[3133], items=items, GH_FAILS="issue list")
+            self.assertEqual((done.returncode, calls), (1, []), done.stderr)
+            # A dry run writes nothing, so it still says what it found.
+            for fails in ("issue view", "issue list"):
+                done, calls, _, _ = self.roll(directory, issues=[3133], items=items, GH_FAILS=fails, WRITE="false")
+                self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+                self.assertIn("dry run", done.stdout)
+                self.assertIn("### Where each failure starts", (Path(directory) / "work/spinel-roll-verdict/report.md").read_text())
+
     def test_a_pin_moved_during_the_roll_is_left_with_its_issues(self):
         with tempfile.TemporaryDirectory() as directory:
             done, calls, pin, log = self.roll(directory, issues=[3006], pinned="c" * 40, ADVANCE="true")
@@ -561,6 +659,413 @@ class Advance(unittest.TestCase):
             done, calls, pin, _ = self.roll(directory, issues=[3006], ADVANCE="true", WRITE="false")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual((calls, pin), ([], self.PINNED))
+
+
+class Starts(unittest.TestCase):
+    PIN, A, B, C = "0" * 40, "a" * 40, "b" * 40, "c" * 40
+
+    def after(self, state, candidate, *items):
+        return roll.next_starts(state, {"candidate": candidate, "items": [dict(zip(("key", "heading", "line"), item)) for item in items]})
+
+    def fresh(self):
+        return roll.read_starts("", self.PIN)
+
+    def test_a_failure_starts_between_the_roll_before_and_the_roll_that_saw_it(self):
+        state = self.after(self.fresh(), self.A, ("toolchain:x", "regressions", "spinel: a.rb:1: no"))
+        self.assertEqual(state["starts"]["toolchain:x"], [{"good": self.PIN, "bad": self.A, "line": "spinel: a.rb:1: no", "seen": self.A}])
+        state = self.after(state, self.B, ("toolchain:x", "regressions", "spinel: a.rb:1: no"), ("framework:y", "regressions", ""))
+        # The range of the first does not grow, and the second starts after the roll that did not have it.
+        self.assertEqual((state["starts"]["toolchain:x"][0]["good"], state["starts"]["toolchain:x"][0]["bad"]), (self.PIN, self.A))
+        self.assertEqual((state["starts"]["framework:y"][0]["good"], state["starts"]["framework:y"][0]["bad"]), (self.A, self.B))
+        state = self.after(state, self.C, ("framework:y", "regressions", "spinel: b.rb:2: no"))
+        # A failure that is gone is forgotten, and a sentence learned later fills in the range it already had.
+        self.assertEqual(state["starts"], {"framework:y": [{"good": self.A, "bad": self.B, "line": "spinel: b.rb:2: no", "seen": self.C}]})
+
+    def test_another_sentence_is_a_second_start_after_the_roll_that_last_said_the_first(self):
+        state = self.after(self.fresh(), self.A, ("toolchain:x", "regressions", "spinel: /tmp/1/a.rb:1: no"))
+        state = self.after(state, self.B, ("toolchain:x", "regressions", "spinel: /tmp/2/a.rb:1: no"))
+        self.assertEqual(len(state["starts"]["toolchain:x"]), 1)
+        state = self.after(state, self.C, ("toolchain:x", "regressions", "LLVM ERROR: out of memory"))
+        self.assertEqual([(e["good"], e["bad"]) for e in state["starts"]["toolchain:x"]], [(self.PIN, self.A), (self.B, self.C)])
+        for candidate in ("d" * 40, "e" * 40, "f" * 40):
+            state = self.after(state, candidate, ("toolchain:x", "regressions", f"spinel: another sentence at {candidate[0]}"))
+        # The first start is kept however many follow.
+        self.assertEqual(len(state["starts"]["toolchain:x"]), roll.KEPT_STARTS)
+        self.assertEqual(state["starts"]["toolchain:x"][0]["bad"], self.A)
+
+    def test_what_a_roll_could_not_decide_keeps_the_last_roll_that_could(self):
+        state = self.after(self.fresh(), self.A, ("toolchain:x", "undetermined", ""))
+        self.assertEqual((state["unknown"], state["whole"]), ({"toolchain:x": self.PIN}, self.A))
+        state = self.after(state, self.B, ("toolchain:x", "regressions", ""))
+        self.assertEqual((state["starts"]["toolchain:x"][0]["good"], state["starts"]["toolchain:x"][0]["bad"]), (self.PIN, self.B))
+        # A shard without a result names none of its tests: theirs are kept, and the next failure starts after the last whole roll.
+        gap = roll.next_starts(state, {"candidate": self.C, "items": [{"key": "shard:toolchain-2", "heading": "undetermined", "gap": True}]})
+        self.assertEqual((gap["starts"], gap["whole"]), (state["starts"], self.B))
+        late = self.after(gap, "d" * 40, ("toolchain:x", "regressions", ""), ("toolchain:z", "regressions", ""))
+        self.assertEqual(late["starts"]["toolchain:z"][0]["good"], self.B)
+        # What the roll with a shard missing did decide is not kept: the test passed when run again, or fails on the pin too.
+        for heading in ("recovered", "shared"):
+            named = roll.next_starts(
+                state,
+                {"candidate": self.C, "items": [{"key": "shard:toolchain-2", "heading": "undetermined", "gap": True}, {"key": "toolchain:x", "heading": heading, "line": ""}]},
+            )
+            self.assertEqual(named["starts"], {})
+
+    def test_the_starts_of_another_pin_are_not_read(self):
+        state = self.after(self.fresh(), self.A, ("campfire", "regressions", "spinel: h.rb:32: --rbs seed --> contradicted"))
+        report = roll.starts_report(state, commits=lambda good, bad: ["1fa6e47297 Split a splatted call"] * (roll.SHOWN_COMMITS + 2))
+        self.assertIn("- Campfire's build: spinel: h.rb:32: --rbs seed --> contradicted", report)
+        self.assertIn(f"<details><summary>{roll.SHOWN_COMMITS + 2} commits</summary>", report)
+        self.assertIn("- and 2 more", report)
+        # The sentence's own arrow does not end the comment that keeps the state.
+        self.assertEqual(roll.read_starts(report, self.PIN), state)
+        self.assertEqual(roll.read_starts(report, self.A), {"pin": self.A, "whole": self.A, "unknown": {}, "starts": {}})
+        self.assertEqual(roll.read_starts("<!-- spinel-roll-starts: {not json -->", self.PIN), self.fresh())
+        self.assertNotIn("Where each failure starts", roll.starts_report(self.fresh()))
+        for n, candidate in enumerate("bcde"):
+            state = self.after(state, candidate * 40, *((f"toolchain:t{i}", "regressions", "") for i in range(n + 1)), ("campfire", "regressions", ""))
+        many = roll.starts_report(state, commits=lambda good, bad: ["1fa6e47297 Split a splatted call"])
+        self.assertEqual((many.count("#### `"), many.count("<details>")), (5, roll.LISTED_RANGES))
+
+    def test_one_sentence_that_stops_many_tests_is_said_once(self):
+        items = [(f"toolchain:t{i:02d}", "regressions", f"spinel: /tmp/{i}/headers.rb:32: --rbs seed contradicted") for i in range(roll.NAMED_TESTS + 3)]
+        state = self.after(self.fresh(), self.A, *items, ("toolchain:alone", "regressions", "LLVM ERROR: out of memory"), ("framework:q1", "regressions", ""), ("framework:q2", "regressions", ""))
+        report = roll.starts_report(state, commits=lambda good, bad: None)
+        self.assertIn(f"- {roll.NAMED_TESTS + 3} tests: spinel: /tmp/0/headers.rb:32: --rbs seed contradicted\n  - `t00` (toolchain), `t01` (toolchain)", report)
+        self.assertIn("`t11` (toolchain), and 3 more\n", report)
+        self.assertIn("- `alone` (toolchain): LLVM ERROR: out of memory", report)
+        self.assertIn("- 2 tests, with no sentence quoted\n  - `q1` (framework), `q2` (framework)", report)
+        self.assertEqual(report.count("headers.rb:32"), 2)
+        # The directory of the first is kept for all: it was the run's own, and the sentence is what is compared.
+        kept = roll.read_starts(report, self.PIN)
+        self.assertEqual(kept["starts"]["toolchain:t05"][0]["line"], "spinel: /tmp/0/headers.rb:32: --rbs seed contradicted")
+        self.assertEqual({key: [dict(e, line="") for e in entries] for key, entries in kept["starts"].items()}, {key: [dict(e, line="") for e in entries] for key, entries in state["starts"].items()})
+        self.assertEqual(len(self.after(kept, self.B, *items)["starts"]["toolchain:t05"]), 1)
+
+    def test_what_is_kept_and_what_is_written_fit_an_issue(self):
+        many = [(f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:{i}: a sentence of its own, {'x' * 200}") for i in range(40)]
+        unknown = [(f"toolchain:{'u' * 60}{i:04d}", "undetermined", "") for i in range(400)]
+        state = self.after(self.fresh(), self.A, *many, *unknown)
+        self.assertEqual((len(state["starts"]), len(state["unknown"])), (40, 400))
+        kept = roll.read_starts(roll.starts_report(state, commits=lambda good, bad: None), self.PIN)
+        # What was not decided is let go first: its tests start again from the last whole roll.
+        self.assertEqual((kept["starts"], kept["unknown"], kept["whole"]), (state["starts"], {}, self.A))
+        huge = self.after(self.fresh(), self.A, *((f"toolchain:{'t' * 60}{i:04d}", "regressions", f"spinel: a.rb:{i}: {'x' * 250}") for i in range(300)))
+        self.assertLessEqual(len(roll.kept_starts(huge)), roll.KEPT_CHARACTERS)
+        self.assertEqual(roll.read_starts(roll.starts_report(huge, commits=lambda good, bad: None), self.PIN)["starts"], {})
+        tail = roll.starts_report(self.after(self.fresh(), self.A, ("toolchain:x", "regressions", "spinel: a.rb:1: no")), commits=lambda good, bad: None) + "\n[The run](https://example.com/run)\n"
+        head = "## Spinel roll: blocked\n\nCandidate `c`, pinned `b`.\n\n### Fail on the candidate, pass on the pinned revision\n\n" + "".join(f"- `t{i}` (toolchain shard 1): {'y' * 300}\n" for i in range(150))
+        head += "\n### Not decided\n\n" + "".join(f"- `u{i}` (toolchain shard 2): not run again\n" for i in range(250))
+        fitted = roll.fit(head + tail)
+        self.assertLessEqual(len(fitted), roll.ISSUE_CHARACTERS)
+        self.assertTrue(fitted.endswith(tail))
+        self.assertIn("### Not decided\n\n- `u0` (toolchain shard 2): not run again\n", fitted)
+        self.assertRegex(fitted, r"- and \d+ more: the run's summary names them all\n\n### Not decided")
+        self.assertEqual(roll.fit("## Spinel roll: blocked\n\n- one\n" + tail), "## Spinel roll: blocked\n\n- one\n" + tail)
+
+    def test_the_verdict_names_what_each_item_is(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            write_work(directory)
+            (directory / "toolchain-0.json").write_text(json.dumps({"failed": ["x"], "unsettled": [], "unchecked": ["u"]}))
+            write_records(directory / "toolchain-0-baseline.jsonl", [record("x", True)])
+            write_records(directory / "toolchain-0-candidate.jsonl", [record("x", False)])
+            result, _ = roll.verdict(directory, [("toolchain", 0), ("toolchain", 1)], [("spinel-build", "failure")], "c" * 40, "b" * 40)
+            self.assertEqual(
+                result["items"],
+                [
+                    {"key": "lane:spinel-build", "heading": "undetermined", "gap": True},
+                    {"key": "toolchain:x", "heading": "regressions", "line": ""},
+                    {"key": "toolchain:u", "heading": "undetermined", "line": ""},
+                    {"key": "shard:toolchain-1", "heading": "undetermined", "gap": True},
+                ],
+            )
+
+
+class Campfire(unittest.TestCase):
+    REFUSAL = "spinel: app/controllers/messages_controller.rb:29: a typed Hash is passed to `create_with_attachment!`"
+
+    def built(self, directory, emit=0, candidate=None, baseline=None, said=REFUSAL, pinned_said=None):
+        directory = Path(directory)
+        (directory / "emit.status").write_text(f"{emit}\n")
+        (directory / "emit.log").write_text("roundhouse: error: no such app\n")
+        for name, code in (("candidate", candidate), ("baseline", baseline)):
+            if code is not None:
+                (directory / f"{name}.status").write_text(f"{code}\n")
+                (directory / f"{name}.log").write_text(
+                    "spin build\n"
+                    "spinel: warning: --rbs ivar pin @id dropped on Account: ancestor ApplicationRecord holds it as poly\n"
+                    f"{pinned_said if name == 'baseline' and pinned_said else said}\n"
+                    "spinel: 1 refusal, nothing written\nspinel: the generated C is kept at /tmp/x.c\nmake: *** [build] Error 1\n"
+                )
+        (directory / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
+        return roll.campfire_verdict(directory)
+
+    def test_a_build_the_candidate_passes_holds_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=0), (None, ""))
+
+    def test_a_build_only_the_candidate_fails_is_a_regression_and_says_what_was_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=2, baseline=0), ("regressions", f"Campfire's build: {self.REFUSAL}"))
+
+    def test_a_build_both_revisions_fail_is_not_the_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=2, baseline=2)[0], "shared")
+
+    def test_a_build_both_fail_for_another_reason_says_both_and_is_marked(self):
+        seed = "spinel: /tmp/a/runtime/action_dispatch/headers.rb:32: --rbs seed contradicted: Headers#[] is declared to return String"
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(roll.campfire_judged(Path(directory)), ("undetermined", "Campfire's build: no result", False))
+            self.built(directory, candidate=2, baseline=2)
+            self.assertEqual(roll.campfire_judged(directory), ("shared", f"Campfire's build: {self.REFUSAL}", False))
+            self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=self.REFUSAL)
+            self.assertEqual(
+                roll.campfire_judged(directory),
+                ("shared", f"Campfire's build: on the candidate, {seed}; on the pinned revision, {self.REFUSAL}", True),
+            )
+            # The same sentence under another build directory is the same reason.
+            self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=seed.replace("/tmp/a/", "/tmp/b/"))
+            self.assertEqual(roll.campfire_judged(directory), ("shared", f"Campfire's build: {seed}", False))
+            # A path that is the program's own word, not a file's directory, still tells two failures apart.
+            self.assertEqual(roll.both_said("FAIL S#c: GET /users/1/edit returned 500", "FAIL S#c: GET /users/2/edit returned 500")[1], True)
+            self.assertEqual(roll.both_said("/tmp/a/set.rb:637: error: x", "/home/b/set.rb:637: error: x")[1], False)
+            # One long sentence under two directories is cut at two places, and is still one sentence.
+            long = "set.rb:637: error: " + "a general Array is passed " * 20
+            self.assertEqual(roll.both_said(("spinel-dist/" + long)[:300], ("spinel-dist-baseline/" + long)[:300])[1], False)
+            self.assertEqual(roll.both_said(("spinel-dist/" + long)[:300], ("spinel-dist-baseline/" + long.replace("Array", "Hash"))[:300])[1], True)
+            write_work(Path(directory))
+            self.built(directory, candidate=2, baseline=2, said=seed, pinned_said=self.REFUSAL)
+            result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertTrue(result["advance"])
+            self.assertEqual(len(result["changed"]), 1)
+            self.assertIn("- Campfire's build: on the candidate, ", roll.changed_report(result, "https://example.com/run"))
+            self.assertEqual(roll.changed_report({**result, "changed": []}, "https://example.com/run"), "")
+
+    def test_an_emit_that_fails_is_not_the_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key, note = self.built(directory, emit=1)
+            self.assertEqual(key, "shared")
+            self.assertIn("no such app", note)
+
+    def test_what_is_quoted_is_the_refusal_not_a_warning_before_it_nor_makes_last_word(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "build.log"
+            log.write_text("spinel: warning: a seed is ignored\nspinel: 2 refusals, nothing written\nmake: *** [build] Error 1\n")
+            self.assertEqual(roll.said(log), "spinel: 2 refusals, nothing written")
+            log.write_text("cc -c app.c\napp.c:12:3: error: use of undeclared identifier 'x'\nwarning: unused\nmake: *** [build] Error 1\n")
+            self.assertEqual(roll.said(log), "app.c:12:3: error: use of undeclared identifier 'x'")
+            log.write_text("Killed\n")
+            self.assertEqual(roll.said(log), "Killed")
+            self.assertEqual(roll.said(Path(directory) / "absent.log"), "no output")
+
+    def test_a_build_without_an_answer_holds_the_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(roll.campfire_verdict(directory), ("undetermined", "Campfire's build: no result"))
+            self.assertEqual(self.built(directory)[0], "undetermined")
+            self.assertEqual(self.built(directory, candidate=124)[0], "undetermined")
+
+    def test_a_pinned_build_that_was_stopped_has_not_shown_it_fails_too(self):
+        for code in (124, 137):
+            with tempfile.TemporaryDirectory() as directory:
+                key, note = self.built(directory, candidate=2, baseline=code)
+                self.assertEqual(key, "undetermined", f"exit {code} is timeout(1)'s, not the build's")
+                self.assertIn("was stopped at the build's limit on the pinned revision", note)
+                self.assertIn(self.REFUSAL, note)
+
+    def test_a_candidate_stopped_at_the_limit_that_the_pinned_revision_builds_within_is_held(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.built(directory, candidate=124, baseline=0), ("regressions", "Campfire's build: stopped at the build's limit"))
+
+    def test_an_emit_without_a_result_is_not_read_as_a_failure_both_share(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "campfire.json").write_text(json.dumps(roll.read_campfire(directory)))
+            self.assertEqual(roll.campfire_verdict(directory), ("undetermined", "Campfire's build: the emit left no result"))
+
+    def test_the_verdict_reads_campfire_only_where_it_was_built(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write_work(directory)
+            result, _ = roll.verdict(directory, [], [], "c" * 40, "b" * 40)
+            self.assertTrue(result["advance"])
+            result, report = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertFalse(result["advance"])
+            self.assertIn("Campfire's build: no result", report)
+            self.built(directory, candidate=2, baseline=0)
+            result, report = roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)
+            self.assertFalse(result["advance"])
+            self.assertIn(f"- Campfire's build: {self.REFUSAL}", report)
+            self.built(directory, candidate=0)
+            self.assertTrue(roll.verdict(directory, [], [], "c" * 40, "b" * 40, campfire=True)[0]["advance"])
+
+    @unittest.skipUnless(shutil.which("timeout"), "the build step runs under timeout(1)")
+    def test_the_step_builds_on_the_pinned_revision_only_when_the_candidate_fails(self):
+        for candidate_code, expected in ((0, {"candidate": True, "baseline": None}), (2, {"candidate": False, "baseline": True})):
+            with tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                emitter = executable(directory / "roundhouse", '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nmkdir -p "$2"\necho emitted\n')
+                for name, code in (("candidate", candidate_code), ("baseline", 0)):
+                    (directory / name).mkdir()
+                    for tool in ("spinel", "spin", "spinel_rbs_extract", "spinel-cext-build"):
+                        executable(directory / name / tool, "#!/bin/sh\nexit 0\n")
+                    executable(directory / name / "make", f'#!/bin/sh\necho "spinel: refused by {name}"\nexit {code}\n')
+                # What an earlier run left where this one writes: a tree and an answer that are not this run's.
+                (directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").mkdir(parents=True)
+                (directory / "out").mkdir()
+                (directory / "out/baseline.status").write_text("2\n")
+                done = subprocess.run(
+                    ["bash", str(ROOT / "scripts/ci-spinel-roll-campfire.sh"), str(directory / "app"), str(directory / "candidate"), str(directory / "baseline"), str(directory / "out")],
+                    cwd=ROOT,
+                    env={**os.environ, "ROUNDHOUSE_BIN": str(emitter), "RUNNER_TEMP": str(directory / "tmp")},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                built = json.loads((directory / "out/campfire.json").read_text())
+                self.assertTrue(built["emitted"])
+                self.assertEqual({k: (None if built[k] is None else built[k]["ok"]) for k in ("candidate", "baseline")}, expected)
+                if candidate_code:
+                    self.assertEqual(built["candidate"]["said"], "spinel: refused by candidate")
+                self.assertFalse((directory / "tmp/spinel-roll-campfire-work/tree-candidate/stale").exists())
+
+
+class Said(unittest.TestCase):
+    TOOLCHAIN = """2026-12-24T08:01:02.1234567Z test other::passes_natively ... ok
+2026-12-24T08:01:03.1234567Z thread 'other::fails_its_own_assertion' (11) panicked at tests/spinel_toolchain/other.rs:9:5:
+2026-12-24T08:01:03.2234567Z assertion `left == right` failed
+2026-12-24T08:01:04.1234567Z thread 'aasm::aasm_fires_events_and_persists_the_state_natively' (2518) panicked at tests/spinel_toolchain/aasm.rs:25:5:
+2026-12-24T08:01:04.2234567Z exit status: 1 (exited non-zero)
+2026-12-24T08:01:04.3234567Z spinel: runtime/rack_request.rb:87: warning: uninitialized constant CgiIo: defined nowhere in the program
+2026-12-24T08:01:04.4234567Z /home/runner/work/roundhouse/roundhouse/spinel-dist/packages/set/set.rb:637: error: assigning to 'volatile sp_RbVal' from incompatible type 'int'
+2026-12-24T08:01:04.5234567Z spinel: C compilation failed
+2026-12-24T08:01:04.6234567Z spinel: the generated C is kept at /tmp/spinel_out_8975_0.c
+2026-12-24T08:01:05.1234567Z test aasm::aasm_fires_events_and_persists_the_state_natively ... FAILED
+2026-12-24T08:01:06.1234567Z thread 'time_change_usec::a_time_changes_integer_microseconds_natively' (12148) panicked at tests/support/emit_and_run/harness.rs:844:9:
+2026-12-24T08:01:06.2234567Z spinel: runtime/active_support_ext.rb:74: JSON is provided by the bundled json library, which this program does not require: add `require "json"`.
+"""
+    FRAMEWORK = """2026-12-24T08:01:02.1234567Z ##[group]quiet_suite
+2026-12-24T08:01:02.2234567Z test result: ok. 1 passed
+2026-12-24T08:01:02.3234567Z ##[endgroup]
+2026-12-24T08:01:03.1234567Z ##[group]untyped_key_conversion
+2026-12-24T08:01:03.2234567Z thread 'native_keyword_splats_match_rails' (21028) panicked at tests/untyped_key_conversion.rs:304:5:
+2026-12-24T08:01:03.3234567Z --rbs app/models: spinel: runtime/active_support_ext.rb:74: JSON is provided by the bundled json library, which this program does not require
+2026-12-24T08:01:03.4234567Z ##[endgroup]
+2026-12-24T08:01:04.1234567Z ##[error]untyped_key_conversion failed
+"""
+
+    RUN_TIME = """thread 'real_blog_spinel_tests_pass' (3230) panicked at tests/spinel_toolchain.rs:955:9:
+build/test/all_spinel_tests failed
+test real_blog_spinel_tests_pass ... FAILED
+=== stdout ===
+ArticleTest: 4 tests passed
+FAIL ArticlesControllerTest#test_should_get_index: wrong argument type Hash (expected Hash)
+FAIL ArticlesControllerTest#test_should_get_new: wrong argument type Hash (expected Hash)
+test another::runs_natively ... ok
+FAIL OtherTest#test_of_another_program: not this test's
+##[group]toolchain on the baseline (bbbb), 3000s: real_blog_spinel_tests_pass
+thread 'real_blog_spinel_tests_pass' (38426) panicked at tests/spinel_toolchain.rs:955:9:
+spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`
+##[endgroup]
+"""
+
+    def quoted(self, text, kind, name, revision=None):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "shard.log"
+            log.write_text(text)
+            return roll.said_by(log, kind, name, revision)
+
+    def test_a_program_that_was_built_and_failed_is_quoted_from_its_first_failure(self):
+        first = "FAIL ArticlesControllerTest#test_should_get_index: wrong argument type Hash (expected Hash)"
+        self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass", "candidate"), first)
+        self.assertEqual(self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass"), first)
+
+    def test_each_revision_is_quoted_from_its_own_run(self):
+        self.assertEqual(
+            self.quoted(self.RUN_TIME, "toolchain", "real_blog_spinel_tests_pass", "baseline"),
+            "spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`",
+        )
+        self.assertEqual(self.quoted(self.TOOLCHAIN, "toolchain", "aasm::aasm_fires_events_and_persists_the_state_natively", "baseline"), "")
+
+    def test_a_failure_both_share_says_what_each_revision_said(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            name = "real_blog_spinel_tests_pass"
+            write_work(directory)
+            (directory / "toolchain-0.json").write_text(json.dumps({"failed": [name], "unsettled": [], "unchecked": []}))
+            write_records(directory / "toolchain-0-baseline.jsonl", [record(name, False)])
+            (directory / "logs").mkdir()
+            (directory / "logs/toolchain-0.log").write_text(self.RUN_TIME)
+            result, report = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40, logs=directory / "logs")
+            line = (
+                f"`{name}` (toolchain shard 0): on the candidate, FAIL ArticlesControllerTest#test_should_get_index: wrong argument type Hash (expected Hash); "
+                "on the pinned revision, spinel: real-blog/app/models/article.rb:3: a typed Hash is passed to `create!`"
+            )
+            self.assertIn(f"### Fail on both revisions\n\n- {line}", report)
+            self.assertEqual((result["advance"], result["changed"]), (True, [line]))
+            # Without the log the name stands alone, and nothing is said to have changed.
+            result, report = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40)
+            self.assertIn(f"- `{name}` (toolchain shard 0)\n", report)
+            self.assertEqual(result["changed"], [])
+
+    def test_a_test_is_quoted_from_its_own_lines_and_not_a_warning(self):
+        self.assertEqual(
+            self.quoted(self.TOOLCHAIN, "toolchain", "aasm::aasm_fires_events_and_persists_the_state_natively"),
+            "/home/runner/work/roundhouse/roundhouse/spinel-dist/packages/set/set.rb:637: error: assigning to 'volatile sp_RbVal' from incompatible type 'int'",
+        )
+        self.assertIn("JSON is provided by the bundled json library", self.quoted(self.TOOLCHAIN, "toolchain", "time_change_usec::a_time_changes_integer_microseconds_natively"))
+
+    def test_a_compiler_that_ran_out_of_memory_is_quoted_before_spinels_summary(self):
+        log = (
+            "thread 'aasm::aasm_fires_events_and_persists_the_state_natively' (2726) panicked at tests/spinel_toolchain/aasm.rs:25:5:\n"
+            "spinel: runtime/tep/app.rb:122: warning: uninitialized constant Main\n"
+            "LLVM ERROR: out of memory\n"
+            "Allocation failed\n"
+            "spinel: C compilation failed\n"
+            "test aasm::aasm_fires_events_and_persists_the_state_natively ... FAILED\n"
+        )
+        self.assertEqual(self.quoted(log, "toolchain", "aasm::aasm_fires_events_and_persists_the_state_natively"), "LLVM ERROR: out of memory")
+
+    def test_a_test_that_failed_its_own_assertion_has_nothing_of_the_compilers_to_quote(self):
+        self.assertEqual(self.quoted(self.TOOLCHAIN, "toolchain", "other::fails_its_own_assertion"), "")
+        self.assertEqual(self.quoted(self.TOOLCHAIN, "toolchain", "absent::test"), "")
+        self.assertEqual(roll.said_by(Path("no/such.log"), "toolchain", "x"), "")
+
+    def test_an_assertion_that_prints_the_word_error_is_not_the_compilers(self):
+        log = (
+            "thread 'api_parity_round3::api_parity_round3_fixes_run_on_spinel' (7) panicked at tests/spinel_toolchain/api_parity_round3.rs:169:5:\n"
+            "assertion `left == right` failed\n"
+            '  left: "{\\"error\\":\\"not found\\"}"\n'
+            ' right: "{\\"error\\":\\"missing\\"}"\n'
+            "test api_parity_round3::api_parity_round3_fixes_run_on_spinel ... FAILED\n"
+        )
+        self.assertEqual(self.quoted(log, "toolchain", "api_parity_round3::api_parity_round3_fixes_run_on_spinel"), "")
+
+    def test_a_test_with_only_warnings_keeps_the_plain_word(self):
+        log = (
+            "thread 'quiet::runs_natively' (7) panicked at tests/spinel_toolchain/quiet.rs:9:5:\n"
+            "spinel: runtime/tep/app.rb:122: warning: uninitialized constant Main\n"
+            "spinel: warning: --rbs ivar pin @id dropped on Account\n"
+            "test quiet::runs_natively ... FAILED\n"
+        )
+        self.assertEqual(self.quoted(log, "toolchain", "quiet::runs_natively"), "")
+
+    def test_a_suite_is_quoted_from_its_own_group(self):
+        self.assertIn("runtime/active_support_ext.rb:74: JSON is provided", self.quoted(self.FRAMEWORK, "framework", "untyped_key_conversion"))
+        self.assertEqual(self.quoted(self.FRAMEWORK, "framework", "quiet_suite"), "")
+
+    def test_the_report_quotes_a_regression_where_the_shards_log_is_there(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            name = "aasm::aasm_fires_events_and_persists_the_state_natively"
+            write_work(directory)
+            (directory / "toolchain-0.json").write_text(json.dumps({"failed": [name], "unsettled": [], "unchecked": []}))
+            write_records(directory / "toolchain-0-baseline.jsonl", [record(name, True)])
+            write_records(directory / "toolchain-0-candidate.jsonl", [record(name, False)])
+            _, bare = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40)
+            self.assertIn(f"- `{name}` (toolchain shard 0): failed", bare)
+            (directory / "logs").mkdir()
+            (directory / "logs/toolchain-0.log").write_text(self.TOOLCHAIN)
+            _, quoted = roll.verdict(directory, [("toolchain", 0)], [], "c" * 40, "b" * 40, logs=directory / "logs")
+            self.assertIn(f"- `{name}` (toolchain shard 0): /home/runner/work/roundhouse/roundhouse/spinel-dist/packages/set/set.rb:637: error: assigning", quoted)
 
 
 class WorkCount(unittest.TestCase):

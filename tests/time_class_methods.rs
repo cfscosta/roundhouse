@@ -104,7 +104,7 @@ fn class_parsers_and_constructors_return_values_not_formatter_strings() {
         assert_eq!(method.body.ty, Some(Ty::Time), "{name}");
     }
     for (name, expected) in [("formatted", Ty::Str), ("xml_formatted", Ty::Str), ("offset", Ty::Int),
-        ("class_alias", Ty::Time), ("zone_local", Ty::Time), ("zone_today", Ty::Time),
+        ("class_alias", Ty::Time), ("zone_local", Ty::Time), ("zone_today", Ty::Date),
         ("zone_now", Ty::Time), ("zone_at", Ty::Time), ("zone_year", Ty::Int)] {
         let method = app.models[0].methods().find(|m| m.name.as_str() == name).unwrap();
         assert_eq!(method.body.ty, Some(expected), "{name}");

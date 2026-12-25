@@ -17,6 +17,28 @@ module ActionController
   module JsonRender
     STRICT_GENERATE = { strict: true }.freeze
 
+    if defined?(::JSON::Coder)
+      # Single-pass C encoder for plain Hash/Array/String/Integer/Float/Symbol/
+      # bool/nil payloads that also handles Time and custom as_json leaves
+      # without raising JSON::GeneratorError or cloning parent Hashes.
+      FAST_CODER = ::JSON::Coder.new do |obj, is_key = false|
+        next obj.to_s if is_key
+        case obj
+        when ::Time
+          obj.respond_to?(:as_json) ? obj.as_json : ActiveSupport::JSON.time_json(obj)
+        when ::Hash, ::Array
+          jsonify_structural(obj)
+        when ::String
+          val = obj.respond_to?(:as_json) ? obj.as_json : obj
+          val.is_a?(::String) ? ::String.new(val) : jsonify_structural(val)
+        when ::Float
+          obj.finite? ? obj : nil
+        else
+          obj.respond_to?(:as_json) ? jsonify_structural(obj.as_json) : obj.to_s
+        end
+      end
+    end
+
     def self.encode(value, escape = Rails.application.action_controller_escape_json_responses)
       JsonBuilder.escape_json_response(encode_raw_json(value), escape)
     end
@@ -26,7 +48,11 @@ module ActionController
     end
 
     def self.encode_raw_json(value)
-      ::JSON.generate(value, STRICT_GENERATE)
+      if defined?(FAST_CODER)
+        FAST_CODER.dump(value)
+      else
+        ::JSON.generate(value, STRICT_GENERATE)
+      end
     rescue ::JSON::GeneratorError, ::JSON::NestingError
       jsonified = jsonify(value)
       begin

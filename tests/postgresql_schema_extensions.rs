@@ -442,3 +442,22 @@ fn a_keyword_splat_on_disable_extension_is_refused() {
         assert!(error.contains("disable_extension") && error.contains("**"), "{splat}: {error}");
     }
 }
+
+/// Ruby keeps the last of repeated keywords, and `key => :cascade` is an
+/// ordinary one: on ActiveRecord 8.1.4.1 each of these runs `DROP ... CASCADE`.
+#[test]
+fn a_repeated_or_computed_force_is_refused() {
+    let cube = "    key = :force\n    enable_extension \"cube\"\n    enable_extension \"earthdistance\"\n    disable_extension \"cube\", ";
+    let schema = "    key = :force\n    create_schema \"extensions\"\n    enable_extension \"extensions.pgcrypto\"\n    create_schema \"extensions\", ";
+    for (body, call) in [
+        (format!("{cube}force: false, force: :cascade"), "disable_extension"),
+        (format!("{cube}key => :cascade"), "disable_extension"),
+        (format!("{schema}force: false, force: true"), "create_schema"),
+        (format!("{schema}key => true"), "create_schema"),
+    ] {
+        let error = folded_database_objects(&body).expect_err("a cascading drop is refused");
+        assert!(error.contains(call), "{body}: {error}");
+    }
+    let ddl = folded_database_objects(&format!("{cube}force: :cascade, force: false"));
+    assert_eq!(ddl, Ok(vec![r#"CREATE EXTENSION IF NOT EXISTS "earthdistance""#.to_string()]));
+}

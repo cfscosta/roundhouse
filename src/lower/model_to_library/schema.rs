@@ -1025,6 +1025,16 @@ pub(super) fn push_schema_methods(
         let api = attribute_api_names(model, table);
         if !api.is_empty() {
             let sym_array = Ty::Array { elem: std::sync::Arc::new(Ty::Sym) };
+            let casting: Vec<Symbol> = api
+                .iter()
+                .filter(|a| {
+                    !super::associations::model_defines_instance_method(
+                        model,
+                        &Symbol::from(format!("{}=", a.as_str())),
+                    )
+                })
+                .cloned()
+                .collect();
             let body = with_ty(
                 Expr::new(Span::synthetic(), ExprNode::Array { elements: api.into_iter().map(lit_sym).collect(), style: ArrayStyle::Brackets }),
                 sym_array.clone(),
@@ -1038,6 +1048,27 @@ pub(super) fn push_schema_methods(
                 receiver: MethodReceiver::Class,
                 params: Vec::new(),
                 body,
+                signature: Some(fn_sig(vec![], sym_array.clone())),
+                effects: EffectSet::default(),
+                enclosing_class: Some(owner.0.clone()),
+                kind: AccessorKind::Method,
+                is_async: false,
+                mutates_self: false,
+                block_param: None,
+            });
+            let casting_body = with_ty(
+                Expr::new(Span::synthetic(), ExprNode::Array { elements: casting.into_iter().map(lit_sym).collect(), style: ArrayStyle::Brackets }),
+                sym_array.clone(),
+            );
+            methods.push(MethodDef {
+                visibility: crate::dialect::MethodVisibility::Public,
+                unsupported_formals: None,
+                has_anonymous_block: false,
+                name_span: Span::synthetic(),
+                name: Symbol::from("schema_attribute_api_casting_names"),
+                receiver: MethodReceiver::Class,
+                params: Vec::new(),
+                body: casting_body,
                 signature: Some(fn_sig(vec![], sym_array)),
                 effects: EffectSet::default(),
                 enclosing_class: Some(owner.0.clone()),
@@ -3935,7 +3966,10 @@ fn synth_initialize(
                 // zoned, travelled clock this branch's targets carry), as they
                 // are in a method body. No app `to_fs` formats are in reach.
                 let mut attr_default = attr_default.clone();
-                crate::lower::fused::walk_postorder(&mut attr_default, &mut |e| crate::lower::time_calendar::rewrite_node(e));
+                crate::lower::fused::walk_postorder(&mut attr_default, &mut |e| {
+                    crate::lower::time_calendar::rewrite_string_to_date(e);
+                    crate::lower::time_calendar::rewrite_node(e);
+                });
                 crate::lower::time_current::rewrite_time_current(&mut attr_default, &Default::default(), true);
                 let assign = Expr::new(Span::synthetic(), ExprNode::Send {
                     recv: Some(self_ref()),
@@ -7223,6 +7257,7 @@ fn mass_assigned_column(model: &Model, col: &Column, value: Expr) -> Option<(Str
         value
     } else {
         let cast = match ty_of_column(&col.col_type) {
+            Ty::Int if matches!(col.col_type, crate::schema::ColumnType::BigInt) => "cast_bigint",
             Ty::Int => "cast_integer",
             Ty::Float => "cast_float",
             Ty::Bool => "cast_boolean",

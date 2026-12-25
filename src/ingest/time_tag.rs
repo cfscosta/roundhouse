@@ -8,7 +8,8 @@
 //!
 //! that is `tag.time("text", datetime: t.iso8601, **opts)`, with `datetime`
 //! first and `format:` dropped (Rails deletes it; it only picks the default
-//! text). A call whose options give `datetime:` (Rails still evaluates
+//! text, and is kept in `App::time_tag_calls`). A text that may be `nil`
+//! when it renders gets that default text in `lower::time_tag_text`. A call whose options give `datetime:` (Rails still evaluates
 //! `t.iso8601` before that value wins), have a computed key or a computed
 //! `format:` value (Rails evaluates it), whose text is a literal `nil` or
 //! `false` (Rails falls back to its default text), whose block takes
@@ -50,11 +51,23 @@ pub fn lower_time_tags(app: &mut App) {
     app.time_tag_calls.extend(calls);
 }
 
-fn rewrite(e: &mut Expr, calls: &mut Vec<crate::span::Span>) {
+fn rewrite(e: &mut Expr, calls: &mut Vec<(crate::span::Span, Option<Literal>)>) {
     e.node.for_each_child_mut(&mut |child| rewrite(child, calls));
     if let Some(Ok(built)) = lowering(e) {
-        calls.push(e.span);
+        calls.push((e.span, given_format(e)));
         *e = built;
+    }
+}
+
+fn given_format(call: &Expr) -> Option<Literal> {
+    let ExprNode::Send { args, .. } = &*call.node else { return None };
+    let ExprNode::Hash { entries, .. } = &*args.last()?.node else { return None };
+    let last = entries.iter().rev().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "format"));
+    match &*last?.1.node {
+        // Not a nil or false one: Rails reads `options.delete(:format) || :long`.
+        ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } } => None,
+        ExprNode::Lit { value } => Some(value.clone()),
+        _ => None,
     }
 }
 

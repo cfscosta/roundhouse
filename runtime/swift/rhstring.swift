@@ -1,5 +1,18 @@
 import Foundation
 
+/// Ruby's Integer#/ and #%: the quotient is floored and the remainder takes the divisor's sign; Swift's own truncate.
+enum RhInt {
+    static func floorDiv(_ a: Int, _ b: Int) -> Int {
+        let q = a / b
+        return a % b != 0 && (a < 0) != (b < 0) ? q - 1 : q
+    }
+
+    static func floorMod(_ a: Int, _ b: Int) -> Int {
+        let m = a % b
+        return m != 0 && (m < 0) != (b < 0) ? m + b : m
+    }
+}
+
 enum RhString {
     // Ruby's String#[](index): a one-character String, nil past the end
     static func at(_ s: String, _ index: Int) -> String? {

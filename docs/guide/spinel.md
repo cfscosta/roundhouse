@@ -279,7 +279,7 @@ RUN apt-get update -qq && \
     apt-get install --no-install-recommends -y clang make libsqlite3-dev libjemalloc-dev libvips-dev && \
     rm -rf /var/lib/apt/lists/*
 COPY pack /src
-RUN make -C /src -j"$(nproc)" CC=clang
+RUN make -C /src -j"$(nproc)" CC="clang -fbracket-depth=4096"
 
 FROM debian:trixie-slim
 RUN apt-get update -qq && \

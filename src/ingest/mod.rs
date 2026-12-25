@@ -66,6 +66,7 @@ pub(crate) mod source_gem_autoload;
 mod metal_actions;
 mod uncalled_definers;
 mod job_class_lookup;
+mod schema_conditions;
 mod settled_conditionals;
 mod dry_monads;
 mod dry_validation;
@@ -91,11 +92,12 @@ mod json_response_config;
 mod active_job_config;
 mod caches_page;
 mod boot_program;
+mod seed_helpers;
 mod engine_config;
 mod engine_helpers;
 mod interpolated_renders;
 mod controller_csp;
-mod simple_format_sanitize;
+pub(crate) mod simple_format_sanitize;
 pub(crate) mod sitemap_config;
 mod render_layout_choice;
 mod container_specialize;
@@ -103,6 +105,7 @@ mod controller_class_methods;
 mod controller_delegates;
 mod active_model_super;
 mod queue_adapter_reader;
+mod included_blocks;
 mod library_concern_items;
 mod unreached_gem_modules;
 mod gem_load_program;
@@ -152,7 +155,7 @@ mod acts_as_votable;
 mod discard;
 mod to_param_macro;
 mod model_callbacks;
-mod multi_constants;
+pub(crate) mod multi_constants;
 mod model_delegate;
 pub mod thread_mattr;
 pub mod model;
@@ -188,6 +191,7 @@ pub mod initializer_ledger;
 pub mod roda_app;
 pub mod routes;
 pub mod singleton_class;
+pub(crate) mod singleton_mixins;
 pub mod schema;
 pub mod sequel_migration;
 pub mod sequel_model;
@@ -304,6 +308,7 @@ pub(crate) fn rails_application_class() -> crate::dialect::LibraryClass {
         includes: Vec::new(),
         include_spans: Vec::new(),
         include_statements: Vec::new(),
+        ran: Vec::new(),
         methods: Vec::new(),
         nullable_columns: Vec::new(),
         unopened_name_segments: Vec::new(),

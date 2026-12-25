@@ -315,6 +315,7 @@ fn carry_receiver_mixins(body: Node<'_>, hook: &str, scope: &[String], file: &st
                     includes: Vec::new(),
                     include_spans: Vec::new(),
                     include_statements: Vec::new(),
+                    ran: Vec::new(),
                     methods: Vec::new(),
                     nullable_columns: Vec::new(),
                     unopened_name_segments: Vec::new(),
@@ -342,18 +343,25 @@ fn carry_receiver_mixins(body: Node<'_>, hook: &str, scope: &[String], file: &st
 }
 
 /// The enclosing `module`/`class` names around `offset`, outermost first.
+// One full name per body, not one entry per segment: `module Vendor::Rails` does not open `Vendor`.
 fn scope_at(root: &Node<'_>, offset: usize) -> Vec<String> {
     struct Scope {
         offset: usize,
         stack: Vec<String>,
         found: Option<Vec<String>>,
     }
+    impl Scope {
+        fn open(&mut self, path: Vec<String>, written: &Node<'_>) {
+            let outer = self.stack.last().filter(|_| !super::util::is_rooted(written));
+            self.stack.push(outer.into_iter().cloned().chain(path).collect::<Vec<_>>().join("::"));
+        }
+    }
     impl<'pr> ruby_prism::Visit<'pr> for Scope {
         fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
             let loc = node.location();
             if loc.start_offset() <= self.offset && self.offset < loc.end_offset() {
                 let depth = self.stack.len();
-                self.stack.extend(super::util::module_name_path(node).unwrap_or_default());
+                self.open(super::util::module_name_path(node).unwrap_or_default(), &node.constant_path());
                 self.found = Some(self.stack.clone());
                 ruby_prism::visit_module_node(self, node);
                 self.stack.truncate(depth);
@@ -363,7 +371,7 @@ fn scope_at(root: &Node<'_>, offset: usize) -> Vec<String> {
             let loc = node.location();
             if loc.start_offset() <= self.offset && self.offset < loc.end_offset() {
                 let depth = self.stack.len();
-                self.stack.extend(class_name_path(node).unwrap_or_default());
+                self.open(class_name_path(node).unwrap_or_default(), &node.constant_path());
                 self.found = Some(self.stack.clone());
                 ruby_prism::visit_class_node(self, node);
                 self.stack.truncate(depth);
@@ -385,8 +393,8 @@ fn resolve_lexically(written: &[String], rooted: bool, scope: &[String], app: &A
             || framework_kind(name).is_some()
     };
     if !rooted {
-        for depth in (1..=scope.len()).rev() {
-            let candidate: Vec<String> = scope[..depth].iter().chain(written.iter()).cloned().collect();
+        for outer in scope.iter().rev() {
+            let candidate: Vec<String> = outer.split("::").map(String::from).chain(written.iter().cloned()).collect();
             if known(&candidate.join("::")) {
                 return Some(candidate);
             }
@@ -500,6 +508,7 @@ fn carry_framework_include(call: &ruby_prism::CallNode<'_>, scope: &[String], fi
         Ok(mut classes) => {
             for lc in &mut classes {
                 lc.include_spans = vec![call_span; lc.includes.len()];
+                lc.ran = vec![crate::class_body::BodyStatement::own(call_span)];
                 if !lc.include_statements.is_empty() {
                     lc.include_statements =
                         crate::dialect::include_statements::of_spans(&lc.include_spans);

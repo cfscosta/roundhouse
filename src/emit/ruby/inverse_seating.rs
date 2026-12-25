@@ -11,6 +11,10 @@
 //! target alone). The inverse is the automatic one Rails finds
 //! (`scope_chain::automatic_inverse`, `belongs_to_inverse`).
 //!
+//! A list a relation was built off also says how a record created through
+//! it is saved (`Relation#save_in_list`): one that runs `through:` a join
+//! saves the join's row with the record, as Rails' `insert_record` does.
+//!
 //! Ruby family only, and an emit pass rather than a shared lowering:
 //! the seated record holds its owner by reference, which the strict
 //! targets' records do not model.
@@ -19,6 +23,7 @@ use crate::App;
 use crate::dialect::{Association, LibraryClass, MethodDef, MethodReceiver};
 use crate::expr::{Expr, ExprNode, LValue};
 use crate::ident::{ClassId, Symbol, VarId};
+use crate::ingest::has_many_hold::{plain_join, PlainJoin};
 use crate::lower::scope_chain::{automatic_inverse, belongs_to_inverse, explicit_inverse};
 
 /// How many records the seated method hands over.
@@ -64,6 +69,8 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
         // A name a nearer class declares is that class's, inverse or not
         // (a scoped redeclaration has none).
         let mut from_queries: Vec<&Inverse> = Vec::new();
+        // Each has_many `through:` a join, with the class that declares it.
+        let mut joined: Vec<(&Symbol, &ClassId, PlainJoin)> = Vec::new();
         let mut declared: Vec<&Symbol> = Vec::new();
         let mut at = Some(model);
         while let Some(m) = at {
@@ -72,11 +79,21 @@ pub(crate) fn apply(lcs: &mut [LibraryClass], app: &App) {
                     from_queries.push(inv);
                 }
             }
+            let mut nearest: Vec<&Association> = Vec::new();
+            for assoc in m.associations().collect::<Vec<_>>().into_iter().rev() {
+                if !declared.contains(&assoc.name()) && !nearest.iter().any(|a| a.name() == assoc.name()) {
+                    nearest.push(assoc);
+                }
+            }
+            joined.extend(nearest.iter().filter_map(|a| Some((a.name(), &m.name, plain_join(&app.models, m, a)?))));
             declared.extend(m.associations().map(|a| a.name()));
             at = m.parent.as_ref().and_then(|p| app.models.iter().find(|pm| &pm.name == p));
         }
         if !from_queries.is_empty() {
             push_parsed(lc, &set_inverse_from_queries_source(&from_queries));
+        }
+        if !joined.is_empty() {
+            push_parsed(lc, &save_in_list_source(&joined));
         }
         // The seat each inverse this model is the target of calls.
         let mut seated: Vec<&Symbol> = Vec::new();
@@ -188,6 +205,34 @@ fn set_inverse_from_queries_source(arms: &[&Inverse]) -> String {
         ));
     }
     src.push_str("  end\nend\n");
+    src
+}
+
+/// The owner's `_save_in_list`: a record created through a has_many that
+/// runs `through:` a join is saved with the join's row, or neither is. The
+/// row is given the records themselves: read by their keys, one outside its
+/// model's default scope would not be found.
+fn save_in_list_source(joined: &[(&Symbol, &ClassId, PlainJoin)]) -> String {
+    // A list already loaded reads its rows again, unless one has changes to keep.
+    let reread = |list: &Symbol, added: &str| {
+        format!(
+            "        if @{list}_loaded && {list}_target.any? {{ |kept| kept.changed? }}\n          @{list}_cache = {list}_target + [{added}]\n        else\n          @{list}_loaded = false\n        end\n"
+        )
+    };
+    let mut src = String::from("def _save_in_list(name, record, bang)\n  saved = false\n  case name\n");
+    for (name, class, join) in joined {
+        let class = &class.0;
+        let PlainJoin { hop, join, owner_fk, owner, interface, source, .. } = join;
+        let owned = owner.as_ref().map_or_else(|| format!("{owner_fk} = id"), |o| format!("{o} = self"));
+        let owner_type = interface.as_ref().map(|i| format!("        row.{i}_type = \"{class}\"\n")).unwrap_or_default();
+        src.push_str(&format!(
+            "  when :{name}\n    {class}.transaction do\n      record.save! if bang\n      saved = bang || record.save\n      if saved\n        row = {}.new\n        row.{owned}\n{owner_type}        row.{source} = record\n        row.save!\n{}{}      end\n      raise ActiveRecord::Rollback unless saved\n    end\n",
+            join.0,
+            reread(name, "record"),
+            reread(hop, "row"),
+        ));
+    }
+    src.push_str("  else\n    record.save! if bang\n    saved = bang || record.save\n  end\n  saved\nend\n");
     src
 }
 

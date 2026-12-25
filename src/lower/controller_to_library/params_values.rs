@@ -193,6 +193,41 @@ pub(super) fn methods(spec: &ParamsSpec) -> Vec<MethodDef> {
 "#));
         signatures.push_str(&format!("  def compact: () -> {owner}\n"));
     }
+    if spec.lookup_methods.contains(&Symbol::from("reverse_merge")) {
+        let (named, keeps_named, named_ty) = if spec.names_multiparameter() {
+            (", named", " && !named.include?(key)", ", Array[String]")
+        } else {
+            ("", "", "")
+        };
+        source.push_str(&format!(r#"
+  def __rh_reverse_merge(defaults, forced, compact{named})
+    values = defaults.dup
+    self.__rh_values.each do |key, value|
+      kept = !(compact && value.nil?)
+      forced.each do |name|
+        kept = false if (key == name || Params.multiparameter_key(key, name)){keeps_named}
+      end
+      values[key] = value if kept
+    end
+    self.__rh_permitted_values = values
+    self
+  end
+"#));
+        source.push_str(r#"
+  def self.__rh_written_provided(values, key)
+    values.key?(key) || Params.scalar_provided(values, key)
+  end
+
+  def self.__rh_written_value(values, key)
+    cast = Params.multiparameter_cast(values, key)
+    return cast if cast != ""
+    values.fetch(key, nil)
+  end
+"#);
+        signatures.push_str(&format!("  def __rh_reverse_merge: (Hash[String, Roundhouse::ParamValue], Array[String], bool{named_ty}) -> {owner}\n"));
+        signatures.push_str("  def self.__rh_written_provided: (Hash[String, Roundhouse::ParamValue], String) -> bool\n");
+        signatures.push_str("  def self.__rh_written_value: (Hash[String, Roundhouse::ParamValue], String) -> Roundhouse::ParamValue\n");
+    }
     if spec.wants_to_attrs {
         source.push_str(r#"
   def to_attrs
@@ -248,7 +283,7 @@ end
         .into_iter().flat_map(|class| class.methods)
         .map(|mut method| {
             method.enclosing_class = Some(spec.class_id.0.clone());
-            if matches!(method.name.as_str(), "delete" | "[]=") {
+            if matches!(method.name.as_str(), "delete" | "[]=" | "__rh_reverse_merge") {
                 method.mutates_self = true;
             }
             if method.receiver == MethodReceiver::Instance && method.name.as_str() == "initialize" {

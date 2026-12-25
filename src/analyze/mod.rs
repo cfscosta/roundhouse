@@ -32,6 +32,7 @@ pub(crate) use enum_raw_input::{generated_reads, raw_input_columns, roda_generat
 mod body;
 pub(crate) use body::some_operands_take_it;
 mod class_configuration;
+mod class_state;
 mod data;
 mod database_identity;
 mod class_new;
@@ -56,11 +57,12 @@ pub const ACTIVE_JOB_RUBY_FIELDS: &[&str] = &[
 ];
 mod test_module;
 mod render;
+mod jbuilder_locals;
 mod ivar_set;
 pub(crate) use ivar_set::controller_name_of;
 mod effects;
 pub(crate) mod diagnostics;
-pub(crate) use diagnostics::datetime_local_time_reads;
+pub(crate) use diagnostics::{datetime_local_time_reads, reparsed_bound};
 pub mod open_classes;
 pub(crate) mod forwarding;
 mod private_calls;
@@ -87,7 +89,7 @@ pub use diagnostics::{diagnose, diagnose_helper_modules, diagnose_with_coverage,
 pub use forwarding::dedup_keyword_refusals;
 
 pub use body::{stamp_expected_on_empty_return_tail, BodyTyper, ClassInfo, ConstScope, Ctx};
-pub(crate) use body::PARAM_VALUE;
+pub(crate) use body::{PARAM_VALUE, is_param_value};
 use render::{
     collect_action_render_views, collect_content_partial_literals,
     collect_dynamic_render_ivars, content_partial_view_name,
@@ -986,6 +988,9 @@ impl Analyzer {
                 ("update_column", Ty::Bool),
                 ("update_columns", Ty::Bool),
                 ("update_attribute", Ty::Bool),
+                // The record itself, as `Base` in connection.rb answers a self call.
+                ("increment!", Ty::Untyped),
+                ("decrement!", Ty::Untyped),
                 // Untyped, not a column type: the column is named only at run time.
                 ("read_attribute", Ty::Untyped),
                 ("write_attribute", Ty::Untyped),
@@ -1250,7 +1255,7 @@ impl Analyzer {
         registry::ar::register_action_text(&mut classes);
         registry::ar::register_action_cable(&mut classes);
         if crate::ingest::paperclip::used(app) {
-            registry::ar::register_paperclip(&mut classes, app.paperclip_stores);
+            registry::ar::register_paperclip(&mut classes, app.paperclip_stores, app.paperclip_bucket);
         }
         if crate::lower::aws_s3::locked(app) {
             registry::ar::register_aws_s3(&mut classes);
@@ -1393,36 +1398,92 @@ impl Analyzer {
                 info.app_declared = true;
             }
         }
-        let by_name: HashMap<&ClassId, &crate::dialect::LibraryClass> =
-            app.library_classes.iter().map(|lc| (&lc.name, lc)).collect();
+        let mut by_name: HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>> = HashMap::default();
         for lc in &app.library_classes {
-            let mut current = Some(lc);
+            by_name.entry(&lc.name).or_default().push(lc);
+        }
+        fn has_included_initialize(
+            defs: &[&crate::dialect::LibraryClass],
+            by_name: &HashMap<&ClassId, Vec<&crate::dialect::LibraryClass>>,
+            seen: &mut crate::det::HashSet<ClassId>,
+        ) -> bool {
+            for class in defs {
+                for inc in &class.includes {
+                    if !seen.insert(inc.clone()) {
+                        continue;
+                    }
+                    if let Some(mod_defs) = by_name.get(inc) {
+                        if mod_defs.iter().any(|m| {
+                            m.methods.iter().any(|md| {
+                                md.name.as_str() == "initialize"
+                                    && md.receiver == crate::dialect::MethodReceiver::Instance
+                            })
+                        }) || has_included_initialize(mod_defs, by_name, seen)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        for name in by_name.keys() {
+            let mut current: Option<&ClassId> = Some(*name);
             for _ in 0..32 {
-                let Some(class) = current else { break };
-                // A class-side `new` of its own decides what `new` takes.
-                if class.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == crate::dialect::MethodReceiver::Class) {
+                let Some(cur_id) = current else { break };
+                let Some(defs) = by_name.get(cur_id) else { break };
+                // A class-side `new` in any reopening decides what `new` takes.
+                if defs.iter().any(|class| {
+                    class.methods.iter().any(|m| m.name.as_str() == "new" && m.receiver == crate::dialect::MethodReceiver::Class)
+                }) {
                     break;
                 }
-                if matches!(
-                    class.origin,
+                // Not the struct's constructor any more: a subclass, reopening, or
+                // included module's own `initialize` decides what `new` takes.
+                if defs.iter().any(|class| {
+                    class.origin.is_none()
+                        && class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance)
+                }) || has_included_initialize(defs, &by_name, &mut crate::det::HashSet::default())
+                {
+                    break;
+                }
+                let struct_origin = defs.iter().find_map(|class| class.origin.as_ref());
+                match struct_origin {
                     Some(
-                        crate::dialect::LibraryClassOrigin::StructSuperclass { .. }
+                        crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: false, .. }
                             // Omitted `keyword_init`, Ruby binds keywords by member name; written
                             // `false`, it passes them as one Hash to the first member. Inference
                             // binds them by name either way, so both stay refused.
                             | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: false, .. }
-                    )
-                ) {
-                    if let Some(info) = classes.get_mut(&lc.name) {
-                        info.positional_struct = true;
+                    ) => {
+                        if let Some(info) = classes.get_mut(*name) {
+                            info.positional_struct = true;
+                        }
+                        break;
                     }
-                    break;
+                    Some(
+                        crate::dialect::LibraryClassOrigin::StructSuperclass { keyword_init: true, .. }
+                            | crate::dialect::LibraryClassOrigin::StructConstant { keyword_init: true, .. }
+                    ) => {
+                        // Predicate-member structs synthesize `def initialize(**attrs)`
+                        // which already accepts String keys and arbitrary kwargs.
+                        let takes_kwrest = defs.iter().any(|class| {
+                            class.methods.iter().any(|m| {
+                                m.name.as_str() == "initialize"
+                                    && m.receiver == crate::dialect::MethodReceiver::Instance
+                                    && m.params.iter().any(|p| p.from_kwrest || (p.keyword && p.rest))
+                            })
+                        });
+                        if !takes_kwrest
+                            && let Some(info) = classes.get_mut(*name)
+                        {
+                            info.keyword_struct = true;
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
-                // Not the struct's constructor any more: a subclass's own `initialize` (campfire's `Sound::Image`) decides what `new` takes.
-                if class.methods.iter().any(|m| m.name.as_str() == "initialize" && m.receiver == crate::dialect::MethodReceiver::Instance) {
-                    break;
-                }
-                current = class.parent.as_ref().and_then(|p| by_name.get(p).copied());
+                current = defs.iter().find_map(|class| class.parent.as_ref());
             }
         }
         // Not wholly the app's: declaring a constant an unmodeled gem defines reopens it.
@@ -2685,7 +2746,16 @@ impl Analyzer {
             let owner = if lc.is_file_constants() { ClassId(Symbol::from("Object")) } else { lc.name.clone() };
             for (name, value) in &lc.constants {
                 let self_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
-                let id = declaration_id(name, value);
+                let id = declaration_id(name, value).or_else(|| {
+                    matches!(lc.origin, Some(crate::dialect::LibraryClassOrigin::DataFactory { .. }))
+                        .then(|| {
+                            rubydex::model::ids::declaration_id_from_lookup_name(&format!(
+                                "{}::{}",
+                                owner.0.as_str(),
+                                name.as_str()
+                            ))
+                        })
+                });
                 entries.push((self_ty, name.clone(), id, value.clone(), true));
             }
         }
@@ -3063,6 +3133,7 @@ impl Analyzer {
         // each one before controllers so a round carries model returns
         // into controller bodies. Dispatch reads the registry.
         let _typing_models = crate::timings::begin("typing: models");
+        let superclasses = class_state::superclasses(app);
         for model in &mut app.models {
             // A model the round did not move feeds nothing but the
             // registry, and the harvest at the top of the round already
@@ -3171,16 +3242,7 @@ impl Analyzer {
             }
             let model_name = model.name.clone();
             for method in model.methods_mut() {
-                // A default is part of the parameter's type. Typed before
-                // seeding so `value = nil` is `Nil` when no call site has
-                // said otherwise, and a later site can union with it.
-                for param in &mut method.params {
-                    if let Some(default) = &mut param.default {
-                        self.body_typer().analyze_expr(default, &class_ctx);
-                    }
-                }
-                let mctx = self.seed_method_params(&class_ctx, &model_name, method, true);
-                self.body_typer().analyze_method_body(&mut method.body, &mctx);
+                self.analyze_method_with_defaults(&class_ctx, &model_name, method, true);
             }
 
             // Pass B: gather every ivar assignment across the model's
@@ -3189,23 +3251,30 @@ impl Analyzer {
             // *before* the assignment lexically (e.g. the left side of
             // `@x ||= ...` lowered to `@x || (@x = ...)`) still resolve
             // cleanly.
-            let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
             let methods: Vec<&crate::dialect::MethodDef> = model.methods().collect();
-            extract_methods_ivar_assignments(methods.iter().copied(), methods.iter().copied(), &mut flow_ivars, app.pins_unresolved_params);
+            let mut flow_ivars = class_state::instance_writes(methods.iter().copied(), app.pins_unresolved_params);
             for scope in model.scopes() {
                 extract_ivar_assignments(&scope.body, &mut flow_ivars);
             }
-            // Not in the shared map: the class body's `@x = …` is the class object's, which only its `def self.x` reads.
-            let mut class_body_ivars: HashMap<Symbol, Ty> = HashMap::default();
-            for item in &model.body {
-                if let ModelBodyItem::Unknown { expr, .. } = item
-                    && crate::lower::model_to_library::writes_class_ivar(expr)
-                {
-                    extract_ivar_assignments(expr, &mut class_body_ivars);
-                }
-            }
+            // The class object's own (`class_state`): what the class body's
+            // `@x = …` sets, and its class methods.
+            let class_body: Vec<&Expr> = model
+                .body
+                .iter()
+                .filter_map(|item| match item {
+                    ModelBodyItem::Unknown { expr, .. } if crate::lower::model_to_library::writes_class_ivar(expr) => Some(expr),
+                    _ => None,
+                })
+                .collect();
+            let statements = model.body.iter().filter_map(|item| match item {
+                ModelBodyItem::Unknown { expr, .. } => Some(expr),
+                _ => None,
+            });
+            let statements_ran = crate::class_body::of_model(model);
+            let ran = crate::class_body::ClassBody { file: Some(model.span.file), statements: &statements_ran };
+            let class_side = class_state::class_bindings(model.name.0.as_str(), ran, methods.iter().copied(), class_body, statements, superclasses.contains(model.name.0.as_str()), app.pins_unresolved_params);
 
-            if !flow_ivars.is_empty() || !class_body_ivars.is_empty() {
+            if !flow_ivars.is_empty() || !class_side.is_empty() {
                 // Re-seed ctx with discovered ivars alongside @attributes.
                 // Memoizing ivars become `Union<T, Nil>` to reflect that
                 // the read can be nil before the first assignment.
@@ -3217,22 +3286,14 @@ impl Analyzer {
                         && !expr_calls_super(&m.body)
                 });
                 let mut reseeded = class_ivars;
-                let initialized = ivars_initialized_by(model.methods());
-                for (name, ty) in flow_ivars {
-                    // `initialize` sets its own ivars before any other method
-                    // runs (see the library-class pass).
-                    let union_ty = if initialized.contains(&name) && !ty.is_open() {
-                        ty
-                    } else {
-                        crate::analyze::body::union_of(ty, Ty::Nil)
-                    };
+                for (name, ty) in class_state::instance_bindings(flow_ivars, model.methods(), |_| false) {
                     // The app's own `@errors = nil` adds to what `errors` fills, and does not replace it.
                     let framework = reseeded.get(&name).filter(|_| tableless && !defines_own_errors && name.as_str() == "errors").cloned();
-                    let union_ty = match framework {
-                        Some(seed) => crate::analyze::body::union_of(seed, union_ty),
-                        None => union_ty,
+                    let ty = match framework {
+                        Some(seed) => crate::analyze::body::union_of(seed, ty),
+                        None => ty,
                     };
-                    reseeded.insert(name, union_ty);
+                    reseeded.insert(name, ty);
                 }
                 let reseeded_ctx = Ctx {
                     self_ty: Some(Ty::Class { id: model.name.clone(), args: vec![].into() }),
@@ -3247,24 +3308,8 @@ impl Analyzer {
                     annotate_self_dispatch: false, in_view: false, view_name: None, class_side: false, claimed_macro_template: false, instance_body: false, method_body: false, building_self: false, live_class_locals: Default::default(), has_many_locals: Default::default(), super_method: None, helper_body: false,
                 };
 
-                // The class body has run before any class method does, so its writes are not nilable there.
-                // Nor do an instance method's writes reach the class object's ivars.
-                let mut class_method_ivars: HashMap<Symbol, Ty> = HashMap::default();
-                extract_methods_ivar_assignments(
-                    methods.iter().copied().filter(|m| m.receiver == MethodReceiver::Class),
-                    methods.iter().copied(),
-                    &mut class_method_ivars,
-                    app.pins_unresolved_params,
-                );
                 let mut class_side_ctx = reseeded_ctx.clone();
-                for (name, ty) in class_body_ivars {
-                    // Merged: a class method's own write (`@state = "ready"`) is a value too.
-                    let merged = match class_method_ivars.get(&name) {
-                        Some(written) => crate::analyze::body::union_of(written.clone(), ty),
-                        None => ty,
-                    };
-                    class_side_ctx.ivar_bindings.insert(name, merged);
-                }
+                class_side_ctx.ivar_bindings = class_side;
                 for scope in model.scopes_mut() {
                     self.body_typer().analyze_expr(&mut scope.body, &reseeded_ctx);
                 }
@@ -3398,13 +3443,7 @@ impl Analyzer {
                     }
                     _ => None,
                 }) {
-                    for p in &mut method.params {
-                        if let Some(default) = &mut p.default {
-                            self.body_typer().analyze_expr(default, &ctx);
-                        }
-                    }
-                    let mctx = self.seed_method_params(&ctx, &ctrl_id, method, false);
-                    self.body_typer().analyze_method_body(&mut method.body, &mctx);
+                    self.analyze_method_with_defaults(&ctx, &ctrl_id, method, false);
                 }
             }
 
@@ -4742,6 +4781,7 @@ impl Analyzer {
         // Identify mailers by parent chain up front; the harvest itself
         // rides the library-class typing loop below, after each method
         // body has been typed once.
+        let superclasses = class_state::superclasses(app);
         let mailer_names: crate::det::HashSet<ClassId> = {
             let parent_of: HashMap<&ClassId, Option<&ClassId>> = app
                 .library_classes
@@ -5001,17 +5041,12 @@ impl Analyzer {
                 }
             }
 
-            let mut class_body_ivars: HashMap<Symbol, Ty> = HashMap::default();
-            for initializer in &lc.class_ivar_initializers {
-                extract_ivar_assignments_in(initializer, &mut class_body_ivars, &ivar_set::IvarNameEnv::NONE);
-            }
-            let mut flow_ivars: HashMap<Symbol, Ty> = HashMap::default();
-            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut flow_ivars, app.pins_unresolved_params);
-            // Not started empty: a reader's index write (`stores[k] = v`) would type `@stores = Concurrent::Map.new` as a Hash.
-            // Only the class side reads it: an instance's ivar of the name is another variable.
-            let mut class_side_flow = class_body_ivars.clone();
-            extract_methods_ivar_assignments(&lc.methods, &lc.methods, &mut class_side_flow, app.pins_unresolved_params);
-            class_side_flow.retain(|name, _| class_body_ivars.contains_key(name));
+            // Each side's variables (`class_state`): an instance's, as its
+            // methods write them, and the class object's.
+            let mut flow_ivars = class_state::instance_writes(&lc.methods, app.pins_unresolved_params);
+            let statements = lc.constants.iter().map(|(_, value)| value).chain(&lc.class_ivar_initializers).chain(&lc.unknown_calls);
+            let ran = crate::class_body::ClassBody { file: None, statements: &lc.ran };
+            let class_side_flow = class_state::class_bindings(lc_name.0.as_str(), ran, &lc.methods, &lc.class_ivar_initializers, statements, superclasses.contains(lc_name.0.as_str()), app.pins_unresolved_params);
             if mailer_names.contains(&lc_name) {
                 let mut pending: Vec<ClassId> = lc.includes.clone();
                 let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
@@ -5123,36 +5158,14 @@ impl Analyzer {
                 }
             }
 
-            let initialized = ivars_initialized_by(lc.methods.iter());
             if retype && (!flow_ivars.is_empty() || !class_side_flow.is_empty()) {
-                let mut class_flow = flow_ivars.clone();
-                class_flow.extend(class_side_flow);
-                let mut reseeded: HashMap<Symbol, Ty> = HashMap::default();
-                let mut class_reseeded: HashMap<Symbol, Ty> = HashMap::default();
-                for (side_flow, out) in [(flow_ivars, &mut reseeded), (class_flow, &mut class_reseeded)] {
-                for (name, ty) in side_flow {
-                    // Nil-widening is right for a class whose ivars are
-                    // set by SOME path through its own methods; it is
-                    // wrong for CurrentAttributes, where the writes are
-                    // the request's own setup and every read runs after
-                    // them. Widening there would trade one
-                    // `has no known type` for a `no known method … on
-                    // Union { User, Nil }` on the very next hop — the
-                    // same reasoning the controller-wide seed's
-                    // `strip_nil` already carries.
-                    // Nor for an ivar `initialize` assigns as one of its own
-                    // statements: it is set before any other method can run,
-                    // so `@total = T.let(attrs[:total], Money)` reads as a
-                    // `Money` everywhere, not `Money?`. The union with the
-                    // other writes already keeps a `nil` some method writes.
-                    let seeded = if is_current_attributes || (initialized.contains(&name) && !ty.is_open()) {
-                        ty
-                    } else {
-                        crate::analyze::body::union_of(ty, Ty::Nil)
-                    };
-                    out.insert(name, seeded);
-                }
-                }
+                // Not nilable for CurrentAttributes, where the writes are
+                // the request's own setup and every read runs after them:
+                // widening would trade one `has no known type` for a `no
+                // known method … on Union { User, Nil }` on the next hop,
+                // the controller-wide seed's `strip_nil` reasoning.
+                let reseeded = class_state::instance_bindings(flow_ivars, lc.methods.iter(), |_| is_current_attributes);
+                let class_reseeded = class_side_flow;
                 let reseeded_ctx = Ctx {
                     self_ty: class_ctx.self_ty.clone(),
                     lexical_self: None,
@@ -5553,6 +5566,28 @@ impl Analyzer {
             }
             self.body_typer().analyze_expr(&mut view.body, &view_ctx);
         };
+        // A local a render passes is that local, even where no site types
+        // it: Rails mixes the view context's readers beneath a template's
+        // locals. Left unbound, a partial's `request` typed as the helper's
+        // `ActionDispatch::Request`, and the rounds below handed that on as
+        // a known type whenever one partial forwarded `request:` to another.
+        // Bound untyped until a call site types it.
+        {
+            let mut passed: HashMap<Symbol, HashMap<Symbol, Ty>> = HashMap::default();
+            for view in app.views.iter() {
+                extract_partial_render_sites(&view.body, &view.name, &mut passed, &mut Vec::new());
+            }
+            for (partial, locals) in passed {
+                if !is_partial_view_name(&partial) {
+                    continue;
+                }
+                for local in locals.into_keys() {
+                    if matches!(local.as_str(), "request" | "params" | "session" | "cookies" | "flash" | "controller") {
+                        partial_locals_by_name.entry(partial.clone()).or_default().entry(local).or_insert(Ty::Untyped);
+                    }
+                }
+            }
+        }
         // Each partial types against the registry and the seeds above alone, so the partials are typed side by side.
         let mut partials: Vec<&mut crate::dialect::View> = app.views.iter_mut().filter(|view| is_partial_view_name(&view.name)).collect();
         parallel::map(&mut partials, |view| type_partial(view, &partial_locals_by_name));
@@ -5615,7 +5650,8 @@ impl Analyzer {
                 type_partial(view, &partial_locals_by_name)
             });
         }
-
+        let outside = jbuilder_locals::outside_sites(app, &partial_locals_by_name);
+        jbuilder_locals::settle(&mut app.views, &app.models, &outside, &untyped_partials, &type_partial);
         // Record the render-site local types on the App. They already
         // seeded each partial's body typing above; persisting them is
         // what lets the view LOWERER stamp the same fact into the
@@ -5824,6 +5860,36 @@ impl Analyzer {
             let owner = lookup.get(&id).cloned().unwrap_or_else(|| id.clone());
             (id, (owner, body::union_many(values)))
         }).collect()
+    }
+
+    fn analyze_method_with_defaults(
+        &self,
+        base: &Ctx,
+        owner: &ClassId,
+        method: &mut crate::dialect::MethodDef,
+        dsl_macro_host: bool,
+    ) {
+        // Defaults run on the method's self and can read earlier arguments.
+        // Seed again so the body sees the inferred types of omitted arguments.
+        let mut ctx = self.seed_method_params(base, owner, method, dsl_macro_host);
+        if method.params.iter().any(|p| p.default.is_some()) {
+            // Walking backwards leaves exactly the earlier parameters in
+            // scope. A later name can still be a bare call on self here.
+            if let Some(block) = &method.block_param {
+                ctx.local_bindings.remove(&block.name);
+            }
+            for param in method.params.iter_mut().rev() {
+                ctx.local_bindings.remove(&param.name);
+                ctx.class_objects.remove(&param.name);
+                ctx.query_class_objects.remove(&param.name);
+                ctx.unseen_params.remove(&param.name);
+                if let Some(default) = &mut param.default {
+                    self.body_typer().analyze_expr(default, &ctx);
+                }
+            }
+            ctx = self.seed_method_params(base, owner, method, dsl_macro_host);
+        }
+        self.body_typer().analyze_method_body(&mut method.body, &ctx);
     }
 
     fn seed_method_params(
@@ -6647,14 +6713,17 @@ impl Analyzer {
     /// is, onto the class-side table, with the class's own methods winning.
     /// `extend self` is the module-function idiom, handled at ingest.
     fn fold_extended_modules(&mut self, app: &App) {
-        let mut wanted: Vec<(ClassId, Vec<ClassId>)> = Vec::new();
+        let mut wanted: Vec<(ClassId, Vec<(ClassId, bool)>)> = Vec::new();
         let extends_of = |exprs: &mut dyn Iterator<Item = &Expr>| {
-            let mut out: Vec<ClassId> = Vec::new();
+            let mut out: Vec<(ClassId, bool)> = Vec::new();
             for expr in exprs {
-                let ExprNode::Send { recv: None, method, args, .. } = &*expr.node else { continue };
-                if method.as_str() != "extend" {
-                    continue;
-                }
+                let (prepended, args) = match (&*expr.node, crate::ingest::singleton_mixins::mixed_in(expr)) {
+                    (ExprNode::Send { recv: None, method, args, .. }, _) if method.as_str() == "extend" => (false, args.as_slice()),
+                    (_, Some((true, modules))) if expr.decisions & crate::expr::BODY_STATEMENT != 0 => (true, modules),
+                    _ => continue,
+                };
+                // Not in the written order: `prepend A, B` puts A ahead, and the fold's last module wins.
+                let args: Vec<&Expr> = if prepended { args.iter().rev().collect() } else { args.iter().collect() };
                 for arg in args {
                     let ExprNode::Const { path } = &*arg.node else { continue };
                     // Rubydex resolved the written name in its real
@@ -6664,10 +6733,12 @@ impl Analyzer {
                         .unwrap_or_else(|| mixin_path_id(path));
                     let resolved = self.classes.contains_key(&id).then_some(id);
                     if let Some(id) = resolved {
-                        out.push(id);
+                        out.push((id, prepended));
                     }
                 }
             }
+            // Not an `extend` written after a `prepend`: the prepended module still comes ahead.
+            out.sort_by_key(|(_, prepended)| *prepended);
             out
         };
         for model in &app.models {
@@ -6691,7 +6762,7 @@ impl Analyzer {
         for (id, modules) in wanted {
             // The concern fold already includes nested methods with Ruby's
             // precedence. Walking those modules again would overwrite overrides.
-            for m in modules {
+            for (m, prepended) in modules {
                 if !module_ids.contains(&m) {
                     continue;
                 }
@@ -6703,7 +6774,7 @@ impl Analyzer {
                     // Not over an entry but the gem's `import`, which is `ActiveRecord::Base`'s: an extension is nearer.
                     let gem_seed = !cls.source_class_methods.contains(&name)
                         && cls.class_methods.get(&name).is_some_and(|ty| crate::lower::activerecord_import::is_seed(&name, ty));
-                    if cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
+                    if !prepended && cls.class_methods.contains_key(&name) && !folded.1.contains(&name) && !gem_seed {
                         continue;
                     }
                     cls.class_methods.insert(name.clone(), ty);
@@ -7209,6 +7280,18 @@ impl Analyzer {
         struct Work<'a> {
             owner: Option<&'a ClassId>, roots: Vec<(&'a Expr, bool)>, params: Vec<Symbol>, caller: Option<&'a Symbol>,
         }
+        impl<'a> Work<'a> {
+            // A sibling may have its only caller in a positional or keyword
+            // default. Keep these sends on the same side of self as the body,
+            // including their dependencies for incremental retyping.
+            fn method(owner: &'a ClassId, method: &'a crate::dialect::MethodDef) -> Self {
+                let class_body = method.receiver == MethodReceiver::Class;
+                let roots = method.params.iter().filter_map(|p| p.default.as_ref())
+                    .chain(std::iter::once(&method.body)).map(|expr| (expr, class_body)).collect();
+                let params = method.params.iter().map(|p| p.name.clone()).collect();
+                Self { owner: Some(owner), roots, params, caller: Some(&method.name) }
+            }
+        }
         let mut work = Vec::new();
         let tables = self.unify_memo.tables(|| (Self::param_shapes(app), Self::defined_methods(app)));
         let (params_by_method, defined) = (&tables.0, &tables.1);
@@ -7219,8 +7302,7 @@ impl Analyzer {
         self.callers_by_target.clear();
         for model in &app.models {
             for method in model.methods() {
-                let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&model.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
+                work.push(Work::method(&model.name, method));
             }
             for scope_item in model.scopes() {
                 let roots = vec![(&scope_item.body, true)];
@@ -7253,8 +7335,7 @@ impl Analyzer {
         }
         for lc in &app.library_classes {
             for method in &lc.methods {
-                let roots = vec![(&method.body, method.receiver == MethodReceiver::Class)];
-                work.push(Work { owner: Some(&lc.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
+                work.push(Work::method(&lc.name, method));
             }
         }
         for controller in &app.controllers {
@@ -7268,12 +7349,7 @@ impl Analyzer {
                 work.push(Work { owner: Some(&controller.name), roots, params, caller: Some(&action.name) });
             }
             for method in controller.class_methods() {
-                let mut roots = Vec::new();
-                for default in method.params.iter().filter_map(|p| p.default.as_ref()) {
-                    roots.push((default, true));
-                }
-                roots.push((&method.body, true));
-                work.push(Work { owner: Some(&controller.name), roots, params: method.params.iter().map(|p| p.name.clone()).collect(), caller: Some(&method.name) });
+                work.push(Work::method(&controller.name, method));
             }
             // A class-body macro call (`preload_site_configs %w[a], only:
             // :show`) is the call site that types the class method.
@@ -8540,10 +8616,17 @@ impl Analyzer {
                     // `StoriesPaginator.new(scope, …)` passed a typed
                     // `Relation[Story]` and the paginator's `@scope`
                     // still answered `Array[untyped]` to every caller.
-                    // Only a CONSTANT receiver: an instance answering
-                    // `new` is some other method entirely.
+                    // A CONSTANT receiver, or the class itself: a bare
+                    // `new(…)` / `self.new(…)` in a class method (a value
+                    // object's own `def self.parse = new(…)` factory) is the
+                    // same `Class#new`. An instance answering `new` is some
+                    // other method entirely, and a module has no constructor.
+                    let class_side_new = class_body
+                        && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+                        && self_class.is_some_and(|id| self.classes.get(id).is_some_and(|c| !c.is_module));
                     let record_initialize = method.as_str() == "new"
-                        && recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. }));
+                        && (class_side_new
+                            || recv.as_ref().is_some_and(|r| matches!(&*r.node, ExprNode::Const { .. })));
                     let sent = match args.first().map(|a| &*a.node) {
                         Some(ExprNode::Lit { value: Literal::Sym { value } })
                             if matches!(method.as_str(), "send" | "__send__" | "public_send") =>
@@ -8580,7 +8663,26 @@ impl Analyzer {
                 }
                 if let Some(r) = recv { self.collect_send_sites(r, self_class, class_body, helpers, fwd, caller, out); }
                 for a in args { self.collect_send_sites(a, self_class, class_body, helpers, fwd, caller, out); }
-                if let Some(b) = block { self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out); }
+                if let Some(b) = block {
+                    // An eval block's bare sends use its receiver, not the
+                    // enclosing method's self. Arguments above still use the caller.
+                    if let Some(r) = recv
+                        && !matches!(&*r.node, ExprNode::SelfRef)
+                        && !matches!(r.ty, Some(Ty::SelfInstance))
+                        && self.body_typer().rebinds_block_self(r.ty.as_ref(), method, r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0)
+                    {
+                        let class_side = r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0 || singleton_of(r.ty.as_ref()).is_some();
+                        let owners = r.ty.as_ref().map(eval_block_owners).unwrap_or_default();
+                        if owners.is_empty() {
+                            self.collect_send_sites(b, None, class_side, &HashMap::default(), fwd, None, out);
+                        }
+                        for owner in &owners {
+                            self.collect_send_sites(b, Some(owner), class_side, helpers, fwd, None, out);
+                        }
+                    } else {
+                        self.collect_send_sites(b, self_class, class_body, helpers, fwd, caller, out);
+                    }
+                }
             }
             ExprNode::Seq { exprs } | ExprNode::Array { elements: exprs, .. } => {
                 for e in exprs { self.collect_send_sites(e, self_class, class_body, helpers, fwd, caller, out); }
@@ -10699,6 +10801,19 @@ fn class_object_arg_ty(arg: &Expr, ty: Ty) -> Ty {
     }
 }
 
+// In an eval block self is the receiver itself, including a reopened
+// core class. An Array contributes Array here, never its element type.
+fn eval_block_owners(ty: &Ty) -> Vec<ClassId> {
+    match ty {
+        Ty::Union { variants } => variants.iter().flat_map(eval_block_owners).collect(),
+        Ty::Bool => vec![ClassId("TrueClass".into()), ClassId("FalseClass".into())],
+        _ => match crate::lower::send_dispatch::builtin_class(ty) {
+            Some(name) => vec![ClassId(name.into())],
+            None => direct_class_ids(ty),
+        },
+    }
+}
+
 /// Class ids a typed call receiver contributes to param unify and the
 /// reverse call graph. Mirrors the receivers dispatch actually chases:
 /// bare Class, Relation→model, Array elem, and Class arms of a Union.
@@ -11751,6 +11866,7 @@ mod source_method_index_tests {
             includes: includes.iter().map(|i| id(i)).collect(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -13719,7 +13835,7 @@ fn register_ar_attributes(body: &[ModelBodyItem], methods: &mut HashMap<Symbol, 
     for (name, ty) in crate::lower::model_to_library::markers::attribute_api_decls(body) {
         let ty = ty
             .as_ref()
-            .and_then(|t| typed_store_ty(t.as_str()))
+            .and_then(|t| api_attribute_ty(t.as_str()))
             .unwrap_or(Ty::Untyped);
         methods.entry(name.clone()).or_insert(ar_attribute_reader_ty(&ty));
         let setter = Symbol::from(format!("{}=", name.as_str()));
@@ -13746,7 +13862,7 @@ fn synthesized_reader_ty(item: &ModelBodyItem, name: &Symbol) -> Ty {
     crate::lower::model_to_library::markers::attribute_api_decls(std::slice::from_ref(item))
         .into_iter()
         .find(|(declared, _)| declared == name)
-        .map(|(_, ty)| ar_attribute_reader_ty(&ty.as_ref().and_then(|t| typed_store_ty(t.as_str())).unwrap_or(Ty::Untyped)))
+        .map(|(_, ty)| ar_attribute_reader_ty(&ty.as_ref().and_then(|t| api_attribute_ty(t.as_str())).unwrap_or(Ty::Untyped)))
         .unwrap_or(Ty::Untyped)
 }
 
@@ -13809,6 +13925,7 @@ fn register_serialized_columns(body: &[ModelBodyItem], methods: &mut HashMap<Sym
         for name in args.iter().map_while(name_arg) {
             methods.insert(name.clone(), Ty::Untyped);
             methods.insert(Symbol::from(format!("{}=", name.as_str())), Ty::Untyped);
+            methods.insert(Symbol::from(format!("_read_{}_raw", name.as_str())), Ty::Untyped);
         }
     }
 }
@@ -13901,7 +14018,7 @@ fn register_typed_store_decls(expr: &Expr, methods: &mut HashMap<Symbol, Ty>) {
 }
 
 /// A `typed_store` column type → its Roundhouse `Ty`. `any` is the
-/// untyped escape (`Ty::Untyped`); `datetime`/`time`/`date` fold into the
+/// untyped escape (`Ty::Untyped`); `datetime`/`time` fold into the
 /// first-class `Ty::Time`. Anything unrecognized returns `None` and
 /// stays unregistered.
 pub(crate) fn typed_store_ty(type_method: &str) -> Option<Ty> {
@@ -13911,9 +14028,15 @@ pub(crate) fn typed_store_ty(type_method: &str) -> Option<Ty> {
         "integer" | "big_integer" => Ty::Int,
         "float" | "decimal" => Ty::Float,
         "any" => Ty::Untyped,
-        "datetime" | "time" | "date" => Ty::Time,
+        "datetime" | "time" => Ty::Time,
+        "date" => Ty::Date,
         _ => return None,
     })
+}
+
+// Not `typed_store_ty`'s `Date`: an `attribute :x, :date` reader is still typed `Time`.
+fn api_attribute_ty(type_name: &str) -> Option<Ty> {
+    if type_name == "date" { Some(Ty::Time) } else { typed_store_ty(type_name) }
 }
 
 /// True when a `typed_store` declaration carries `array: true` — the
@@ -14693,6 +14816,7 @@ mod concern_method_snapshot_tests {
             includes: includes.iter().map(|n| ClassId(Symbol::from(*n))).collect(),
             include_spans: Vec::new(),
             include_statements: Vec::new(),
+            ran: Vec::new(),
             methods,
             nullable_columns: Vec::new(),
             unopened_name_segments: Vec::new(),
@@ -14889,7 +15013,7 @@ impl Analyzer {
     /// is measured on a copy. Destructured without `..`, so a new field has
     /// to be listed here; `Copy` fields own no heap.
     pub fn census_drop(self) -> HashMap<ClassId, ClassInfo> {
-        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _ } = self;
+        let Analyzer { classes, module_self_types, upload_array_fields, materialized_associations, inferred_params, open_param_slots, pinned_param_slots, defaulted_param_slots, seeding_unseen_params: _, deferring_pending_slots: _, unseen_or_assign_classes, test_call_arities, declared_signatures, adapter, concern_folded, host_folded, inquirers, i18n, helper_modules, helper_index, open_classes, refined_action_bindings, const_resolver, source_indexed, typed_constants, data_factories, class_factories, constant_predicates, data_factories_without_custom_initialize, view_seeds, callers_by_target, controller_action_meta_cache, fixpoint_rounds, fixpoint_checks, settle, written_ivars, class_ivar_writes, site_cache, retyped_since_unify, settled_constants, surveys, retyped_since_survey, unify_memo, session_key_types, ractor_lowered: _, native_object_extend: _, app_defines_as_json: _, predicate_bodies, relation_params, class_object_params, sole_includers } = self;
         let mut freed: Vec<(&str, i64)> = vec![
             ("classes (kept)", crate::memory_census::live_delta(|| classes.clone())),
             ("module_self_types", crate::memory_census::freed_by(|| drop(module_self_types))),
@@ -14933,6 +15057,10 @@ impl Analyzer {
             ("surveys", crate::memory_census::freed_by(|| drop(surveys))),
             ("retyped_since_survey", crate::memory_census::freed_by(|| drop(retyped_since_survey))),
             ("unify_memo", crate::memory_census::freed_by(|| drop(unify_memo))),
+            ("predicate_bodies", crate::memory_census::freed_by(|| drop(predicate_bodies))),
+            ("relation_params", crate::memory_census::freed_by(|| drop(relation_params))),
+            ("class_object_params", crate::memory_census::freed_by(|| drop(class_object_params))),
+            ("sole_includers", crate::memory_census::freed_by(|| drop(sole_includers))),
         ];
         let total: i64 = freed.iter().map(|(_, bytes)| bytes).sum();
         freed.sort_by_key(|(name, bytes)| (-bytes, *name));

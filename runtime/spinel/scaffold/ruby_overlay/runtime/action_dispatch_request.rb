@@ -85,9 +85,11 @@ module ActionDispatch
     end
 
     # `request.headers["Accept-Encoding"]` — the shared
-    # `ActionDispatch::Http::Headers` over this request's env.
+    # `ActionDispatch::Http::Headers` over this request's env. One per request,
+    # as Rails keeps it (`@headers ||=`): it holds the env itself, so every
+    # read and write through it is the env's (Campfire asks five times a page).
     def headers
-      ActionDispatch::Http::Headers.new(env)
+      @headers ||= ActionDispatch::Http::Headers.new(env)
     end
 
     # Rack::Request::Env header accessors — see the twin in
@@ -142,8 +144,14 @@ module ActionDispatch
       @path_parameters = RequestPathParameters.new(values)
     end
 
+    # A verb already upper case is the env's own String, as Rack answers it: `get?` and `head?` ask several times a
+    # request, and `upcase` copies.
     def request_method
-      (@env["REQUEST_METHOD"] || "GET").upcase
+      method = @env["REQUEST_METHOD"] || "GET"
+      case method
+      when "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" then method
+      else method.upcase
+      end
     end
 
     def get? = request_method == "GET"
@@ -234,9 +242,11 @@ module ActionDispatch
 
     def format=(value)
       @format = value.to_s
+      @format_mime = nil
     end
 
     def format
+      return @format_mime unless @format_mime.nil?
       if @format.nil?
         @format = ActionDispatch::MimeNegotiation.format_name(
           @params["format"].to_s,
@@ -245,7 +255,8 @@ module ActionDispatch
           @env["CONTENT_TYPE"].to_s
         )
       end
-      Mime::Type.lookup_by_extension(@format.to_s) || Mime::Type.new("text/html", :html)
+      @format_mime = Mime::Type.lookup_by_extension(@format.to_s) ||
+                     (defined?(Mime::Type::RH_HTML) ? Mime::Type::RH_HTML : Mime::Type.new("text/html", :html))
     end
 
     # Rack::Request#media_type & ActionDispatch::Request#content_mime_type.
@@ -260,6 +271,16 @@ module ActionDispatch
       mt = media_type
       return nil if mt.nil?
       Mime::Type.lookup(mt)
+    end
+
+    FORM_DATA_MEDIA_TYPES = [
+      "application/x-www-form-urlencoded",
+      "multipart/form-data"
+    ].freeze
+
+    def form_data?
+      type = media_type
+      (request_method == "POST" && type.nil?) || FORM_DATA_MEDIA_TYPES.include?(type)
     end
 
     def content_type
@@ -1138,5 +1159,49 @@ class Hash
       end
     end
     out
+  end
+end
+
+if defined?(Mime::Type) && Mime::Type.const_defined?(:CANONICAL, false) && Mime::Type.const_defined?(:EXTENSIONS, false)
+  module Mime
+    class Type
+      RH_BY_CANONICAL = begin
+        map = {}
+        SYMBOLS.each do |canonical, sym|
+          map[canonical] = new(canonical, sym).freeze
+        end
+        map.freeze
+      end
+
+      RH_BY_EXTENSION = begin
+        map = {}
+        EXTENSIONS.each do |ext, canonical|
+          t = RH_BY_CANONICAL[canonical]
+          map[ext] = t unless t.nil?
+        end
+        map.freeze
+      end
+
+      RH_HTML = RH_BY_CANONICAL["text/html"] || new("text/html", :html).freeze
+
+      def self.lookup(string)
+        canonical = CANONICAL[string]
+        if canonical.nil?
+          head = string.split(";", 2)[0]
+          base = head.nil? ? "" : head.rstrip
+          canonical = CANONICAL[base]
+          unless canonical.nil?
+            return RH_BY_CANONICAL[canonical] || new(canonical, SYMBOLS[canonical])
+          end
+          raise InvalidMimeType, "#{string.inspect} is not a valid MIME type" unless valid?(base)
+          return new(base, nil)
+        end
+        RH_BY_CANONICAL[canonical] || new(canonical, SYMBOLS[canonical])
+      end
+
+      def self.lookup_by_extension(extension)
+        RH_BY_EXTENSION[extension.to_s]
+      end
+    end
   end
 end

@@ -183,6 +183,15 @@ pub(super) fn resolve(app: &mut App, sources: &[SourceFile], resolver: &ConstRes
     }
 }
 
+/// The modules `extend` / `prepend` calls name, as Rubydex resolved them
+/// where they are written.
+pub(super) fn resolve_mixins(calls: &mut [Expr], sources: &[SourceFile], resolver: &ConstResolver) {
+    let names = Names { sources, resolver };
+    for call in calls {
+        names.rewrite_mixin_call(call, &["extend", "prepend"]);
+    }
+}
+
 struct Names<'a> {
     sources: &'a [SourceFile],
     resolver: &'a ConstResolver,
@@ -324,8 +333,9 @@ impl Names<'_> {
     /// `prepend` captured verbatim in its `unknown_calls`. A rooted
     /// `::X` is absolute as written.
     fn rewrite_mixin_call(&self, expr: &mut Expr, methods: &[&str]) {
-        let ExprNode::Send { recv: None, method, args, .. } = &mut *expr.node else { return };
-        if !methods.contains(&method.as_str()) {
+        let on_singleton_class = super::singleton_mixins::mixed_in(expr).is_some();
+        let ExprNode::Send { recv, method, args, .. } = &mut *expr.node else { return };
+        if !(recv.is_none() || on_singleton_class) || !methods.contains(&method.as_str()) {
             return;
         }
         for arg in args.iter_mut() {

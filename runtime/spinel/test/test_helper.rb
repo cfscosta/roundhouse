@@ -2266,6 +2266,10 @@ module ActionView
       super
       ActionController::Current.controller = ActionController::Base.new
     end
+
+    def safe_join(array, sep = "")
+      ActionView::ViewHelpers.safe_join(array, sep)
+    end
   end
 end
 
@@ -2768,6 +2772,10 @@ module RequestDispatch
     dispatch_request("HEAD", path, params, xhr_headers(headers, xhr), as, env)
   end
 
+  def options(path, params: {}, headers: {}, env: {}, xhr: false, as: nil)
+    dispatch_request("OPTIONS", path, params, xhr_headers(headers, xhr), as, env)
+  end
+
   # Rails' `xhr: true` on an integration verb (`Integration::Session#
   # process`): the request says it is an XMLHttpRequest and, unless the
   # test named an Accept under any spelling (`"Accept"`, `HTTP_ACCEPT`:
@@ -2846,6 +2854,14 @@ module RequestDispatch
   def flash
     @__flash = ActionDispatch::Flash.new if @__flash.nil?
     @__flash
+  end
+
+  # The integration session's `ActionDispatch::Session`, shared across
+  # requests in the same test and reset by `reset!`, matching Rails'
+  # `ActionDispatch::Integration::Session#session`.
+  def session
+    @__session = ActionDispatch::Session.new if @__session.nil?
+    @__session
   end
 
   # `host! "once.campfire.test"` — the Host every subsequent request in
@@ -3711,7 +3727,7 @@ module RequestDispatch
   # target can compile on a value it cannot type. The root arrives
   # untyped by construction — it is whatever HTML library the app's own
   # test reached for.
-  def assert_select(selector_or_root, content_or_opts = nil, opts = nil, &block)
+  def assert_select(selector_or_root, content_or_opts = nil, opts = nil, extra_opts = nil, &block)
     if selector_or_root.is_a?(String)
       body = @__response.body.to_s
       selector = selector_or_root
@@ -3719,7 +3735,8 @@ module RequestDispatch
       body = selector_or_root.to_s
       selector = content_or_opts
       content_or_opts = opts
-      opts = nil
+      opts = extra_opts
+      extra_opts = nil
     end
     # Rails' substitution values: a `?` in an attribute predicate
     # (`"#row[data-n=?]", value`) takes the argument after the selector,
@@ -3729,7 +3746,7 @@ module RequestDispatch
     if selector.to_s.include?("=?]") && content_or_opts.is_a?(String)
       selector = selector.to_s.sub("=?]", "=\"#{content_or_opts}\"]")
       content_or_opts = opts
-      opts = nil
+      opts = extra_opts
     end
     nodes = Dom.select(Dom.parse(body), selector)
     options = content_or_opts.is_a?(Hash) ? content_or_opts : opts

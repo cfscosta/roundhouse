@@ -30,21 +30,36 @@ use crate::det::HashSet;
 pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_target::BuildTarget) {
     let skip_exclude = super::exclude_predicate::app_defines_exclude(app);
     let skip_in = super::in_predicate::app_defines_in(app);
+    let skip_to_date = super::inquiry::app_string_methods(app).contains(&crate::ident::Symbol::from("to_date"));
     let skip_including = super::including::app_defines_including(app);
     let skip_string_access = app.native_object_extend;
     let token_generators = super::secure_token::Generators::of(app);
     let fold = super::errors_full_messages::Fold::of(app, target == crate::build_target::BuildTarget::Ruby);
+    let bang_save_after_validation = matches!(
+        target,
+        crate::build_target::BuildTarget::Ruby
+            | crate::build_target::BuildTarget::Jruby
+            | crate::build_target::BuildTarget::Spinel
+    );
 
     let controllers: HashSet<crate::ident::ClassId> = app.controllers.iter().map(|c| c.name.clone()).collect();
     let own_redirect_back = app.controllers.iter().any(|c| c.actions().any(|a| a.name.as_str() == "redirect_back"));
+    let types_stand = matches!(
+        target,
+        crate::build_target::BuildTarget::Spinel | crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby
+    ) && super::render_content_type::app_sets_content_type(app);
     super::for_each_owned_hook_body(app, &mut |owner, body| {
         let site = (owner, &fold);
         let tokens = (owner, &token_generators);
+        let types_stand = types_stand && owner.is_some_and(|o| controllers.contains(o));
         let in_controller = !own_redirect_back && owner.is_some_and(|o| controllers.contains(o));
         walk_postorder(body, &mut |e| {
-            rewrite_hook_node(e, skip_exclude, skip_in, skip_including, skip_string_access, &tokens, &site);
+            rewrite_hook_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, bang_save_after_validation, &tokens, &site);
             if in_controller {
                 super::redirect_back::rewrite_node(e);
+            }
+            if types_stand {
+                super::render_content_type::rewrite_node(e);
             }
         });
     });
@@ -52,12 +67,12 @@ pub fn apply_fused_independent_rewrites(app: &mut App, target: crate::build_targ
         let site = (None, &fold);
         let tokens = (None, &token_generators);
         walk_postorder(&mut view.body, &mut |e| {
-            rewrite_view_node(e, skip_exclude, skip_in, skip_including, skip_string_access, &tokens, &site);
+            rewrite_view_node(e, skip_exclude, skip_in, skip_to_date, skip_including, skip_string_access, &tokens, &site);
         });
     }
     super::for_each_test_body(app, &mut |body| {
         let site = (None, &fold);
-        walk_postorder(body, &mut |e| rewrite_test_node(e, skip_string_access, &site));
+        walk_postorder(body, &mut |e| rewrite_test_node(e, skip_string_access, bang_save_after_validation, &site));
     });
     // Every emit-bound root of a test module is a generator call site —
     // a helper's parameter default (`def token(value =
@@ -324,7 +339,7 @@ pub fn apply_fused_pre_tag_rewrites(app: &mut App, target: crate::build_target::
         }
     }
 
-    let sums = super::sum_symbol::SumContext::of(app);
+    let sums = super::sum_symbol::SumContext::of(app, ruby_family);
     super::for_each_sided_hook_body(app, &mut |owner, side, body| {
         // `self` is a record in a model's instance method.
         let record = owner.filter(|_| side == Some(crate::dialect::MethodReceiver::Instance));
@@ -537,14 +552,16 @@ fn rewrite_hook_node(
     e: &mut Expr,
     skip_exclude: bool,
     skip_in: bool,
+    skip_to_date: bool,
     skip_including: bool,
     skip_string_access: bool,
+    bang_save_after_validation: bool,
     tokens: &super::secure_token::Site<'_>,
     full_messages: &super::errors_full_messages::Site<'_>,
 ) {
     super::pathname_ctor::rewrite_node(e);
     super::array_ordinal::rewrite_node(e);
-    super::save_without_validation::rewrite_node(e);
+    super::save_without_validation::rewrite_node_for(e, bang_save_after_validation);
     super::random_formatter::rewrite_node(e);
     super::number_to_fs::rewrite_node(e);
     super::string_core_ext::rewrite_fused_node(e);
@@ -582,6 +599,9 @@ fn rewrite_hook_node(
     // Last: produces `ActiveSupport.*` / Range nodes no earlier fused
     // rewrite keys on. `where_range_split` still runs sequentially
     // afterwards and walks those Ranges.
+    if !skip_to_date {
+        super::time_calendar::rewrite_string_to_date(e);
+    }
     super::time_calendar::rewrite_node(e);
 }
 
@@ -589,6 +609,7 @@ fn rewrite_view_node(
     e: &mut Expr,
     skip_exclude: bool,
     skip_in: bool,
+    skip_to_date: bool,
     skip_including: bool,
     skip_string_access: bool,
     tokens: &super::secure_token::Site<'_>,
@@ -625,11 +646,14 @@ fn rewrite_view_node(
     super::arel_attribute::rewrite_node(e);
     super::errors_full_messages::rewrite_node(e, full_messages);
     super::each_with_index::rewrite_node(e);
+    if !skip_to_date {
+        super::time_calendar::rewrite_string_to_date(e);
+    }
     super::time_calendar::rewrite_node(e);
 }
 
-fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, full_messages: &super::errors_full_messages::Site<'_>) {
-    super::save_without_validation::rewrite_node(e);
+fn rewrite_test_node(e: &mut Expr, skip_string_access: bool, bang_save_after_validation: bool, full_messages: &super::errors_full_messages::Site<'_>) {
+    super::save_without_validation::rewrite_node_for(e, bang_save_after_validation);
     super::preloader::rewrite_node(e);
     super::bigdecimal::rewrite_node(e);
     super::range_enumerable::rewrite_node(e);

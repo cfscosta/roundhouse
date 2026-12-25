@@ -122,6 +122,9 @@ module ActiveRecord
     def initialize: (?String message) -> void
   end
 
+  class DeleteRestrictionError < ActiveRecordError
+  end
+
   class SerializationTypeMismatch < ActiveRecordError
     def initialize: (?String message) -> void
   end
@@ -131,5 +134,8 @@ module ActiveRecord
   class RecordInvalid < ActiveRecordError
     def record: () -> Base
     def initialize: (Base record) -> void
+  end
+
+  class IrreversibleMigration < ActiveRecordError
   end
 end

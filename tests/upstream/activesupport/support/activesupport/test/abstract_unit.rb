@@ -5,6 +5,12 @@
 # Not something the emitted tree lacks: a compiled app's own `to_d` is lowered, and these files are not compiled.
 require "bigdecimal/util"
 
+# The app's boot sets one. Active Support's own tests run with none, and `Date.tomorrow` is then the machine's.
+ActiveSupport::DEFAULT_ZONE.clear
+
+# The runtime's own class for one; `check` reports an app that names Rails'.
+ActiveSupport::SafeBuffer = SafeString unless defined?(ActiveSupport::SafeBuffer)
+
 module ActiveSupport
   remove_const(:TestCase) if const_defined?(:TestCase, false)
 
@@ -38,6 +44,11 @@ module ActiveSupport
     alias assert_not_kind_of refute_kind_of
     alias assert_not_operator refute_operator
     alias assert_no_match refute_match
+
+    def assert_no_difference(expression)
+      before = expression.call
+      yield.tap { assert_equal before, expression.call }
+    end
 
     def assert_not(value, message = nil) = assert(!value, message)
     def assert_nothing_raised(*) = yield.tap { self.assertions += 1 }

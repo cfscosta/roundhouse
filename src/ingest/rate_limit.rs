@@ -403,7 +403,7 @@ fn controller_defines_controller_path(
             }
             ControllerBodyItem::Unknown { expr, .. } => {
                 if let ExprNode::Send { recv, method, args, .. } = &*expr.node {
-                    if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) {
+                    if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) || prepends_singleton(expr) {
                         match method.as_str() {
                             "define_singleton_method" => {
                                 if let Some(first) = args.first() {
@@ -419,7 +419,7 @@ fn controller_defines_controller_path(
                                 }
                             }
                             "prepend" => {
-                                let singleton = expr.decisions & crate::expr::SINGLETON_BODY != 0;
+                                let singleton = expr.decisions & crate::expr::SINGLETON_BODY != 0 || prepends_singleton(expr);
                                 for arg in args {
                                     let ExprNode::Const { path } = &*arg.node else {
                                         return true;
@@ -672,7 +672,7 @@ fn library_class_overrides_controller_path(
     }
     for expr in &class.unknown_calls {
         if let ExprNode::Send { recv, method, args, .. } = &*expr.node
-            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+            && (recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) || prepends_singleton(expr))
         {
             match method.as_str() {
                 "define_singleton_method" => {
@@ -688,7 +688,7 @@ fn library_class_overrides_controller_path(
                     }
                 }
                 "prepend" => {
-                    let singleton = expr.decisions & crate::expr::SINGLETON_BODY != 0;
+                    let singleton = expr.decisions & crate::expr::SINGLETON_BODY != 0 || prepends_singleton(expr);
                     for arg in args {
                         let ExprNode::Const { path } = &*arg.node else {
                             return true;
@@ -953,7 +953,7 @@ pub(super) fn install_boot_stores(
             app.library_classes.push(LibraryClass {
                 name: crate::ident::ClassId(Symbol::from("Object")),
                 is_module: false, parent: None, parent_span: crate::span::Span::synthetic(),
-                includes: Vec::new(), include_spans: Vec::new(), include_statements: Vec::new(), methods: Vec::new(),
+                includes: Vec::new(), include_spans: Vec::new(), include_statements: Vec::new(), ran: Vec::new(), methods: Vec::new(),
                 nullable_columns: Vec::new(),
                 unopened_name_segments: Vec::new(), origin: None, constants,
                 conditional_definitions: Vec::new(), unknown_calls: Vec::new(), class_ivar_initializers: Vec::new(),
@@ -2789,4 +2789,8 @@ end"#);
         let methods = limits.iter().map(method_source).collect::<String>();
         assert!(append_private_actions(&mut c, "<rate_limit>", &methods));
     }
+}
+
+fn prepends_singleton(expr: &Expr) -> bool {
+    super::singleton_mixins::mixed_in(expr).is_some_and(|(prepends, _)| prepends)
 }

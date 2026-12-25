@@ -8,8 +8,79 @@
 # to call (elixir CI: `undefined function find_by/1` in every model).
 # Class-method inheritance makes this reach every model on CRuby. When
 # lobsters comes up on another target, that target grows its own variant.
+module ActiveModel
+  class ForbiddenAttributesError < StandardError
+  end unless const_defined?(:ForbiddenAttributesError, false)
+end
+
 module ActiveRecord
   class Base
+    EMPTY_SCHEMA_SYMBOLS = [].freeze
+    EMPTY_SCHEMA_HASH = {}.freeze
+
+    def self.schema_coded_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_enum_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_uuid_query_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_json_coder_columns
+      EMPTY_SCHEMA_SYMBOLS
+    end
+
+    def self.schema_column_types
+      EMPTY_SCHEMA_HASH
+    end
+
+    def self.schema_integer_query_limits
+      EMPTY_SCHEMA_HASH
+    end
+
+    def self._rh_assoc_proxy_slots(name)
+      epoch = ActiveRecord::Base._rh_assoc_slots_epoch
+      if @_rh_assoc_slots_epoch != epoch
+        @_rh_assoc_slots_epoch = epoch
+        @_rh_assoc_slots = {}
+      end
+      cache = (@_rh_assoc_slots ||= {})
+      slots = cache[name]
+      return slots unless slots.nil?
+      sname = name.to_s
+      # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
+      slots = if sname.start_with?("rich_text_") && method_defined?(:"#{sname}_loaded?")
+        attr = sname.delete_prefix("rich_text_")
+        [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", -sname].freeze
+      elsif method_defined?(:"rich_text_#{sname}_loaded?")
+        [:"@__rich_text_#{sname}_loaded", :"@__rich_text_#{sname}", -"rich_text_#{sname}"].freeze
+      else
+        [:"@#{sname}_loaded", :"@#{sname}_cache", -sname].freeze
+      end
+      key = name.is_a?(Symbol) ? name : -sname
+      cache[key] = slots
+    end
+
+    alias_method :_shared_assign_attributes_hash, :_assign_attributes_hash if method_defined?(:_assign_attributes_hash) && !method_defined?(:_shared_assign_attributes_hash)
+
+    def _assign_attributes_hash(attributes)
+      if !attributes.is_a?(Hash) && !attributes.is_a?(Array)
+        if attributes.instance_variable_defined?(:@__rh_permitted_values)
+          attributes = attributes.to_h
+        elsif attributes.respond_to?(:permitted?)
+          raise ActiveModel::ForbiddenAttributesError unless attributes.permitted?
+          attributes = attributes.to_h
+        elsif attributes.respond_to?(:to_hash)
+          attributes = attributes.to_hash
+        end
+      end
+      _shared_assign_attributes_hash(attributes)
+    end
+
     class << self
       alias_method :_shared_find_by, :find_by
     end
@@ -122,94 +193,45 @@ module ActiveRecord
       alias_method :sanitize_sql_array, :sanitize_sql
     end
 
+    POSITIONAL_SQL_TOKEN_RE = /'(?:''|[^'])*(?:'|\z)|"(?:""|[^"])*(?:"|\z)|\?/.freeze
+    NAMED_SQL_TOKEN_RE = /'(?:''|[^'])*(?:'|\z)|"(?:""|[^"])*(?:"|\z)|--[^\n]*|\/\*[\s\S]*?(?:\*\/|\z)|::+|:[A-Za-z_][A-Za-z0-9_]*/.freeze
+
     def self._sanitize_sql_positional_unicode(sql, statement)
-      out = +""
+      return sql.empty? ? "" : sql.dup unless sql.include?("?")
       bind = 1
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i]
-        if ch == "'" || ch == "\""
-          quote = ch
-          out << ch
-          i += 1
-          while i < n
-            c = sql[i]
-            out << c
-            i += 1
-            if c == quote
-              if i < n && sql[i] == quote
-                out << sql[i]
-                i += 1
-              else
-                break
-              end
-            end
-          end
-        elsif ch == "?"
-          if bind < statement.length
-            out << _escape_sql_bind(statement[bind])
+      len = statement.length
+      sql.gsub(POSITIONAL_SQL_TOKEN_RE) do |tok|
+        if tok == "?"
+          if bind < len
+            val = _escape_sql_bind(statement[bind])
             bind += 1
+            val
+          else
+            ""
           end
-          i += 1
         else
-          out << ch
-          i += 1
+          tok
         end
       end
-      out.empty? ? "" : out
     end
 
     def self._sanitize_sql_named(sql, values)
-      out = +""
-      i = 0
-      n = sql.length
-      while i < n
-        ch = sql[i]
-        if ch == "'" || ch == "\""
-          quote = ch
-          out << ch
-          i += 1
-          while i < n
-            c = sql[i]
-            out << c
-            i += 1
-            if c == quote
-              if i < n && sql[i] == quote
-                out << sql[i]
-                i += 1
-              else
-                break
-              end
-            end
-          end
-        elsif ch == ":"
-          if i + 1 < n && sql[i + 1] == ":"
-            out << "::"
-            i += 2
-          elsif (i == 0 || sql[i - 1] != ":") && i + 1 < n && sql[i + 1].match?(/[A-Za-z_]/)
-            j = i + 1
-            j += 1 while j < n && sql[j].match?(/[A-Za-z0-9_]/)
-            key_str = sql[i + 1, j - i - 1]
-            key_sym = key_str.to_sym
-            if values.key?(key_sym)
-              out << _escape_sql_bind(values[key_sym])
-            elsif values.key?(key_str)
-              out << _escape_sql_bind(values[key_str])
-            else
-              raise ActiveRecord::StatementInvalid, "missing value for :#{key_str} in #{sql}"
-            end
-            i = j
+      return sql.empty? ? "" : sql.dup unless sql.include?(":")
+      sql.gsub(NAMED_SQL_TOKEN_RE) do |tok|
+        if tok.getbyte(0) == 58 && tok.getbyte(1) != 58
+          key_str = tok.byteslice(1, tok.bytesize - 1)
+          key_sym = key_str.to_sym
+          if values.key?(key_sym)
+            _escape_sql_bind(values[key_sym])
+          elsif values.key?(key_str)
+            _escape_sql_bind(values[key_str])
           else
-            out << ch
-            i += 1
+            raise ActiveRecord::StatementInvalid, "missing value for :#{key_str} in #{sql}"
           end
         else
-          out << ch
-          i += 1
+          tok
         end
       end
-      out.empty? ? "" : out
     end
 
     # Rails record equality: same class + same persisted id (AR core's
@@ -563,9 +585,9 @@ module ActiveRecord
         msg = if !options[:message].nil?
           raw = options[:message]
           raw = raw.call if raw.respond_to?(:call)
-          raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options) : raw.to_s
+          raw.is_a?(Symbol) ? _resolve_error_symbol(raw, options, attr) : raw.to_s
         elsif symbolic
-          _resolve_error_symbol(type, options)
+          _resolve_error_symbol(type, options, attr)
         elsif type.respond_to?(:call)
           type.call.to_s
         else
@@ -573,6 +595,25 @@ module ActiveRecord
         end
         optionless = options.all? { |k, _| k == :message || k == :strict }
         _append_error_detail(attr, type, msg, optionless)
+      end
+
+      def generate_message(attribute, type = :invalid, options = {})
+        opts = options.is_a?(Hash) ? options : {}
+        if opts.key?(:message) && !opts[:message].nil?
+          raw = opts[:message]
+          if raw.is_a?(Symbol)
+            type = raw
+          elsif raw.respond_to?(:call)
+            return raw.arity == 2 ? raw.call(@record, opts).to_s : raw.call.to_s
+          else
+            return raw.to_s
+          end
+        end
+        if type.respond_to?(:call)
+          return type.arity == 2 ? type.call(@record, opts).to_s : type.call.to_s
+        end
+        return type.to_s unless type.is_a?(Symbol)
+        _resolve_error_symbol(type, opts, attribute.to_s)
       end
 
       private
@@ -621,15 +662,58 @@ module ActiveRecord
         entries
       end
 
-      def _resolve_error_symbol(sym, options)
-        if defined?(::I18n) && ::I18n.respond_to?(:t)
-          opts = options.reject { |k, _| k == :message || k == :strict }
-          translated = begin
-            ::I18n.t(:"errors.messages.#{sym}", **opts, default: :"__rh_missing__")
-          rescue StandardError
-            :"__rh_missing__"
+      def _error_i18n_model_keys
+        klass = @record.class
+        keys = []
+        while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
+          if klass.respond_to?(:model_name) && klass.model_name.respond_to?(:i18n_key)
+            keys << klass.model_name.i18n_key.to_s
+          elsif klass.name
+            keys << klass.name.to_s.gsub("::", "/").gsub(/([A-Z\d]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
           end
-          return translated.to_s unless translated == :"__rh_missing__"
+          break unless klass.respond_to?(:superclass)
+          klass = klass.superclass
+        end
+        keys.uniq
+      end
+
+      def _error_i18n_candidate_keys(sym, attribute)
+        scope = @record.class.respond_to?(:i18n_scope) ? @record.class.i18n_scope.to_s : "activerecord"
+        attr = attribute.nil? ? nil : attribute.to_s
+        keys = []
+        _error_i18n_model_keys.each do |mk|
+          keys << "#{scope}.errors.models.#{mk}.attributes.#{attr}.#{sym}" unless attr.nil? || attr.empty?
+          keys << "#{scope}.errors.models.#{mk}.#{sym}"
+        end
+        keys << "#{scope}.errors.messages.#{sym}"
+        keys << "errors.attributes.#{attr}.#{sym}" unless attr.nil? || attr.empty?
+        keys << "errors.messages.#{sym}"
+        keys
+      end
+
+      def _resolve_error_symbol(sym, options, attribute = nil)
+        opts = options.is_a?(Hash) ? options.reject { |k, _| k == :message || k == :strict } : {}
+        keys = _error_i18n_candidate_keys(sym, attribute)
+        if !(defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup)) && File.exist?(File.expand_path("i18n_locale.rb", __dir__))
+          require_relative "i18n_locale"
+        end
+        if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
+          loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
+          count = opts[:count]
+          keys.each do |key|
+            text = ::I18n.runtime_lookup(loc, key, count)
+            next if text.nil?
+            return ::I18n.respond_to?(:interpolate_runtime) ? ::I18n.interpolate_runtime(text, opts, false).to_s : text.to_s
+          end
+        elsif defined?(::I18n) && ::I18n.respond_to?(:t)
+          keys.each do |key|
+            translated = begin
+              ::I18n.t(key.to_sym, **opts, default: :"__rh_missing__")
+            rescue StandardError
+              :"__rh_missing__"
+            end
+            return translated.to_s unless translated == :"__rh_missing__"
+          end
         end
         DEFAULT_ERROR_MESSAGES.fetch(sym) { sym.to_s.tr("_", " ") }
       end
@@ -654,12 +738,63 @@ module ActiveRecord
       @destroyed = false
     end
 
+    # Accept arbitrary forwarded arguments (`def create_or_update(...); super; end`)
+    # from concerns and subclasses overriding Rails' `ActiveRecord::Persistence#create_or_update`.
+    def create_or_update(*, **, &)
+      _perform_create_or_update
+    end
+
+    # Current-locale I18n attribute name lookup for CRuby/JRuby (honoring
+    # dynamic `I18n.locale` changes and ancestor model keys while letting
+    # subclasses override `self.human_attribute_name` directly).
+    def self.human_attribute_name(attr, options = {})
+      attr_str = attr.to_s
+      if defined?(::I18n) && ::I18n.respond_to?(:runtime_lookup) && ::I18n.respond_to?(:locale)
+        loc = ::I18n.respond_to?(:locale_name) ? ::I18n.locale_name(::I18n.locale) : ::I18n.locale.to_s
+        scope = respond_to?(:i18n_scope) ? i18n_scope.to_s : "activerecord"
+        klass = self
+        while klass && klass != ActiveRecord::Base && klass != Object && klass != BasicObject
+          mk = if klass.respond_to?(:model_name) && klass.model_name.respond_to?(:i18n_key)
+            klass.model_name.i18n_key.to_s
+          elsif klass.name
+            klass.name.to_s.gsub("::", "/").gsub(/([A-Z\d]+)([A-Z][a-z])/, '\1_\2').gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
+          end
+          if mk
+            found = ::I18n.runtime_lookup(loc, "#{scope}.attributes.#{mk}.#{attr_str}", nil)
+            return found.to_s unless found.nil?
+          end
+          break unless klass.respond_to?(:superclass)
+          klass = klass.superclass
+        end
+        found = ::I18n.runtime_lookup(loc, "attributes.#{attr_str}", nil)
+        return found.to_s unless found.nil?
+      end
+      if options.is_a?(Hash) && options.key?(:default) && !options[:default].nil?
+        return options[:default].to_s
+      end
+      ActiveSupport.humanize(attr_str.tr(".", "_"))
+    end
+
+    def _restrict_dependent_destroy_error(assoc_name, kind, human_record)
+      record_label = if self.class.respond_to?(:human_attribute_name)
+        self.class.human_attribute_name(assoc_name).downcase
+      else
+        human_record
+      end
+      errors.add(:base, :"restrict_dependent_destroy.#{kind}", record: record_label)
+      nil
+    end
+
     NO_ATTRIBUTE_API_NAMES = [].freeze
 
     # The shared body (base.rb) builds this empty list at each ask, and a chain on an association asks
     # `has_attribute?` of each row it loads. A model with `attribute` names answers its own, frozen by
     # `emit::ruby::record_reads`.
     def self.schema_attribute_api_names
+      NO_ATTRIBUTE_API_NAMES
+    end
+
+    def self.schema_attribute_api_casting_names
       NO_ATTRIBUTE_API_NAMES
     end
 
@@ -688,14 +823,438 @@ module ActiveRecord
       snap.instance_of?(Hash) && !snap.compare_by_identity? ? snap : {}.merge!(snap)
     end
 
-    # `_note_hydrated` with the row's `attributes` in hand, kept as the baseline without a copy. The model's
-    # factories call it where the compiler sees that `attributes` builds a new Hash of plain values at each call
-    # (src/emit/ruby/record_reads.rs).
-    def _note_hydrated_as(row)
-      @__last_saved_attributes = row
+    # Whether `attributes` is, for a row of this class, the method the compiler wrote for its model, which the model
+    # marks with an alias (src/emit/ruby/record_reads.rs). A subclass, a module or a macro of the app may write
+    # another. Ruby is asked once per class, at its first row.
+    def self._attributes_as_written?
+      return @__attributes_as_written unless @__attributes_as_written.nil?
+      @__attributes_as_written = instance_method(:attributes) == instance_method(:_attributes_as_written)
+    end
+
+    # The same of the rest of the baseline: the copy and the typed_store texts are the ones written here.
+    def self._baseline_as_written?
+      return @__baseline_as_written unless @__baseline_as_written.nil?
+      here = %i[_attributes_snapshot _typed_store_stored].all? { |name| instance_method(name).owner.equal?(ActiveRecord::Base) }
+      @__baseline_as_written = here && _attributes_as_written?
+    end
+
+    # `_note_hydrated` for a model whose `attributes`, as the compiler wrote it, builds a new Hash of plain values at
+    # each call: that Hash is the baseline, without a copy.
+    def _note_hydrated_as_built
+      return _note_hydrated unless self.class._baseline_as_written?
+      @__last_saved_attributes = attributes
+      @__rh_raw_row = nil
+      @__rh_raw_cols = nil
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       nil
+    end
+
+    def _clear_lazy_dirty
+      @__rh_raw_row = nil
+      @__rh_raw_cols = nil
+      nil
+    end
+
+    def _has_dirty_baseline?
+      !@__last_saved_attributes.nil? || !@__rh_raw_row.nil?
+    end
+
+    # Lazy Dirty baseline for records hydrated directly from a DB row: zero
+    # Hash/RawBaseline allocation on read-only rows, materialized identically
+    # via `_attributes_snapshot` on first Dirty/save/rollback access.
+    def _dirty_baseline
+      base = @__last_saved_attributes
+      return base unless base.nil?
+      raw = @__rh_raw_row
+      return nil if raw.nil?
+      cols = @__rh_raw_cols
+      @__rh_raw_row = nil
+      @__rh_raw_cols = nil
+      @__last_saved_attributes = if cols
+        self.class._rh_snapshot_from_selected_row(cols, raw)
+      else
+        self.class._rh_snapshot_from_row(raw)
+      end
+    end
+
+    def id_previously_changed?
+      @id_previously_changed == true
+    end
+
+    def previously_new_record?
+      @id_previously_changed == true
+    end
+
+    def _restore_attribute_and_unloaded(name)
+      wrote = @__unloaded_writes
+      was_unloaded = !wrote.nil? && wrote.include?(name)
+      restore_attribute!(name)
+      if was_unloaded
+        live = @__unloaded_writes
+        unless live.nil?
+          live.delete(name)
+          @__unloaded_writes = nil if live.empty?
+        end
+        column = name.to_sym
+        unloaded = @__unloaded_columns
+        if unloaded.nil?
+          @__unloaded_columns = { column => true }
+        elsif unloaded.is_a?(Hash)
+          if unloaded.frozen?
+            unloaded = unloaded.dup
+            @__unloaded_columns = unloaded
+          end
+          unloaded[column] = true
+        else
+          if unloaded.frozen?
+            unloaded = unloaded.dup
+            @__unloaded_columns = unloaded
+          end
+          unloaded.push(column) unless unloaded.include?(column)
+        end
+      end
+      nil
+    end
+
+    # Copy-on-write `_note_loaded` so partial-SELECT rows can share one frozen
+    # `@__unloaded_columns` Hash (O(1) `#include?`) or Array without per-row allocations.
+    def _note_loaded(name)
+      unloaded = @__unloaded_columns
+      return nil if unloaded.nil?
+      return nil unless unloaded.include?(name)
+      if unloaded.frozen?
+        unloaded = unloaded.dup
+        @__unloaded_columns = unloaded
+      end
+      unloaded.delete(name)
+      @__unloaded_columns = nil if unloaded.empty?
+      wrote = @__unloaded_writes
+      key = name.to_s
+      if wrote.nil?
+        @__unloaded_writes = [key]
+      else
+        wrote.push(key) unless wrote.include?(key)
+      end
+      nil
+    end
+
+    def self._rh_snapshot_from_row(raw)
+      allocate._hydrate_from_row_cols(raw)._attributes_snapshot
+    end
+
+    def self._rh_selected_plan(cols, types)
+      cache = (@__rh_selected_plans ||= {})
+      key = types ? [cols, types] : cols
+      hit = cache[key]
+      return hit unless hit.nil?
+      specs = _rh_hydrate_specs
+      pk = primary_key.to_s
+      api_writers = nil
+      if respond_to?(:schema_attribute_api_casting_names)
+        api_names = schema_attribute_api_casting_names
+        if api_names && !api_names.empty?
+          api_writers = {}
+          api_names.each do |a|
+            w = :"#{a}="
+            api_writers[a.to_s] = w if method_defined?(w)
+          end
+        end
+      end
+      # Last column wins for duplicate names, matching `SqliteAdapter.each_row`.
+      last_col_idx = {}
+      i = 0
+      n = cols.length
+      while i < n
+        last_col_idx[cols[i]] = i
+        i += 1
+      end
+      col_ops = []
+      alias_ops = []
+      declared_ops = []
+      present = {}
+      last_col_idx.each do |col_name, idx|
+        if (spec = specs[col_name])
+          present[col_name] = true
+          col_ops << [idx, spec[0], spec[1]].freeze
+        else
+          col_type = types ? types[idx] : nil
+          if api_writers && (writer = api_writers[col_name])
+            declared_ops << [idx, writer, col_type].freeze
+          end
+          alias_ops << [idx, col_name.freeze, col_type].freeze
+        end
+      end
+      missing = nil
+      schema_columns.each do |c|
+        s = c.to_s
+        next if present.key?(s) || s == pk
+        (missing ||= {})[c] = true
+      end
+      unloaded = missing.nil? ? nil : missing.freeze
+      missing_pk_ivar = nil
+      if !pk.empty? && !present.key?(pk)
+        pk_spec = specs[pk]
+        missing_pk_ivar = pk_spec ? pk_spec[1] : (:"@#{pk}" if schema_columns.include?(pk.to_sym))
+      end
+      alias_names = alias_ops.empty? ? nil : alias_ops.map { |a| a[1] }.freeze
+      alias_types = alias_ops.empty? ? nil : alias_ops.map { |a| a[2] }.freeze
+      declared_types = declared_ops.empty? ? nil : declared_ops.map { |d| d[2] }.freeze
+      compiled_batch = _rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
+      plan = [
+        col_ops.freeze,
+        alias_ops.empty? ? nil : alias_ops.freeze,
+        unloaded,
+        declared_ops.empty? ? nil : declared_ops.freeze,
+        missing_pk_ivar,
+        compiled_batch,
+        alias_names,
+        alias_types,
+        declared_types
+      ].freeze
+      cache.clear if cache.size >= 64
+      cache[key] = plan
+    end
+
+    RH_MAX_COMPILED_SELECTED_PLANS = 32
+    RH_VALID_IVAR_RE = /\A@[A-Za-z_][A-Za-z0-9_]*\z/.freeze
+    RH_VALID_SETTER_RE = /\A[A-Za-z_][A-Za-z0-9_]*=\z/.freeze
+    RH_SEL_COMPILE_MUTEX = Mutex.new
+
+    def self._rh_compile_selected_hydrator(col_ops, alias_ops, unloaded, declared_ops, missing_pk_ivar)
+      RH_SEL_COMPILE_MUTEX.synchronize do
+        count = @_rh_sel_compiled_count || 0
+        return nil if count >= RH_MAX_COMPILED_SELECTED_PLANS
+        return nil if missing_pk_ivar && !RH_VALID_IVAR_RE.match?(missing_pk_ivar.name)
+        col_ops.each do |op|
+          if op[1] == :array_raw
+            return nil unless RH_VALID_SETTER_RE.match?(op[2].name)
+          else
+            return nil unless RH_VALID_IVAR_RE.match?(op[2].name)
+          end
+        end
+        declared_ops.each do |dop|
+          return nil unless RH_VALID_SETTER_RE.match?(dop[1].name)
+        end
+
+        id = count
+        @_rh_sel_compiled_count = count + 1
+        inst_name = :"__rh_sel_hyd_#{id}"
+        batch_name = :"__rh_sel_batch_#{id}"
+        lazy_dirty = respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+        after_init = respond_to?(:_rh_hydrate_after_initialize?) && _rh_hydrate_after_initialize?
+
+        lines = +"def #{inst_name}(raw, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+        lines << "  @persisted = true\n"
+        lines << "  @destroyed = false\n"
+        lines << "  @__unloaded_columns = unloaded\n" unless unloaded.nil?
+        lines << "  #{missing_pk_ivar.name} = nil\n" unless missing_pk_ivar.nil?
+        col_ops.each do |op|
+          idx = op[0].to_i
+          kind = op[1]
+          target = op[2].name
+          case kind
+          when :int
+            lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Integer) ? __v : ::Db._row_int(__v)\n"
+          when :int_opt
+            lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Integer)) ? __v : ::Db._row_int_opt(__v)\n"
+          when :text
+            lines << "  __v = raw[#{idx}]; #{target} = (__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text(__v)\n"
+          when :text_opt
+            lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v))\n"
+          when :bool
+            lines << "  __v = raw[#{idx}]; #{target} = __v == 1 ? true : (__v == 0 ? false : ::Db._row_bool(__v))\n"
+          when :bool_opt
+            lines << "  __v = raw[#{idx}]; #{target} = __v.nil? ? nil : (__v == 1 ? true : (__v == 0 ? false : ::Db._row_bool_opt(__v)))\n"
+          when :float
+            lines << "  __v = raw[#{idx}]; #{target} = __v.instance_of?(::Float) ? __v : ::Db._row_float(__v)\n"
+          when :float_opt
+            lines << "  __v = raw[#{idx}]; #{target} = (__v.nil? || __v.instance_of?(::Float)) ? __v : ::Db._row_float_opt(__v)\n"
+          when :binary
+            lines << "  #{target} = ::Db._row_binary(raw[#{idx}])\n"
+          when :binary_opt
+            lines << "  #{target} = ::Db._row_binary_opt(raw[#{idx}])\n"
+          when :array_raw
+            lines << "  __v = raw[#{idx}]; send(:#{target}, __v.nil? ? nil : ((__v.instance_of?(::String) && __v.encoding != ::Encoding::BINARY) ? __v : ::Db._row_text_opt(__v)))\n"
+          else
+            lines << "  #{target} = raw[#{idx}]\n"
+          end
+        end
+        unless alias_ops.empty?
+          lines << "  aliases = {}\n"
+          alias_ops.each_with_index do |aop, j|
+            lines << "  aliases[alias_names[#{j}]] = ::Db._row_value(raw[#{aop[0].to_i}], alias_types[#{j}])\n"
+          end
+          lines << "  @__selected_aliases = aliases\n"
+        end
+        unless declared_ops.empty?
+          declared_ops.each_with_index do |dop, k|
+            lines << "  send(:#{dop[1].name}, ::Db._row_value(raw[#{dop[0].to_i}], declared_types[#{k}]))\n"
+          end
+        end
+        lines << "  if track_dirty\n"
+        if lazy_dirty
+          lines << "    @__rh_raw_row = raw\n"
+          lines << "    @__rh_raw_cols = cols\n"
+        else
+          lines << "    _note_hydrated\n"
+        end
+        lines << "    after_initialize\n" if after_init
+        lines << "  end\n"
+        lines << "  self\n"
+        lines << "end\n"
+        lines << "def self.#{batch_name}(rows, cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+        lines << "  n = rows.length\n"
+        lines << "  return [] if n == 0\n"
+        lines << "  out = ::Array.new(n)\n"
+        lines << "  i = 0\n"
+        lines << "  while i < n\n"
+        lines << "    out[i] = allocate.#{inst_name}(rows[i], cols, unloaded, alias_names, alias_types, declared_types, track_dirty)\n"
+        lines << "    i += 1\n"
+        lines << "  end\n"
+        lines << "  out\n"
+        lines << "end\n"
+        class_eval(lines, __FILE__, __LINE__)
+        batch_name
+      end
+    rescue SyntaxError
+      nil
+    end
+    private_class_method :_rh_compile_selected_hydrator
+
+    def self._rh_hydrate_selected_instance(plan, raw, cols, track_dirty)
+      rec = allocate
+      rec.instance_variable_set(:@persisted, true)
+      rec.instance_variable_set(:@destroyed, false)
+      col_ops = plan[0]
+      alias_ops = plan[1]
+      unloaded = plan[2]
+      declared_ops = plan[3]
+      missing_pk_ivar = plan[4]
+      rec.instance_variable_set(:@__unloaded_columns, unloaded) unless unloaded.nil?
+      rec.instance_variable_set(missing_pk_ivar, nil) unless missing_pk_ivar.nil?
+      i = 0
+      n = col_ops.length
+      while i < n
+        op = col_ops[i]
+        v = raw[op[0]]
+        val = case op[1]
+        when :int
+          v.is_a?(::Integer) ? v : ::Db._row_int(v)
+        when :int_opt
+          v.nil? || v.is_a?(::Integer) ? v : ::Db._row_int_opt(v)
+        when :text
+          v.is_a?(::String) && v.encoding != ::Encoding::BINARY ? v : ::Db._row_text(v)
+        when :text_opt
+          v.nil? ? nil : (v.is_a?(::String) && v.encoding != ::Encoding::BINARY ? v : ::Db._row_text_opt(v))
+        when :bool
+          v == 1 ? true : (v == 0 ? false : ::Db._row_bool(v))
+        when :bool_opt
+          v.nil? ? nil : (v == 1 ? true : (v == 0 ? false : ::Db._row_bool_opt(v)))
+        when :float
+          v.is_a?(::Float) ? v : ::Db._row_float(v)
+        when :float_opt
+          v.nil? || v.is_a?(::Float) ? v : ::Db._row_float_opt(v)
+        when :binary
+          ::Db._row_binary(v)
+        when :binary_opt
+          ::Db._row_binary_opt(v)
+        when :array_raw
+          rec.send(op[2], v.nil? ? nil : (v.is_a?(::String) && v.encoding != ::Encoding::BINARY ? v : ::Db._row_text_opt(v)))
+          i += 1
+          next
+        else
+          v
+        end
+        rec.instance_variable_set(op[2], val)
+        i += 1
+      end
+      if alias_ops
+        aliases = {}
+        j = 0
+        m = alias_ops.length
+        while j < m
+          aop = alias_ops[j]
+          aliases[aop[1]] = ::Db._row_value(raw[aop[0]], aop[2])
+          j += 1
+        end
+        rec.instance_variable_set(:@__selected_aliases, aliases)
+      end
+      if declared_ops
+        k = 0
+        dn = declared_ops.length
+        while k < dn
+          dop = declared_ops[k]
+          rec.send(dop[1], ::Db._row_value(raw[dop[0]], dop[2]))
+          k += 1
+        end
+      end
+      if track_dirty
+        if respond_to?(:_rh_lazy_dirty_eligible?) && _rh_lazy_dirty_eligible?
+          rec.instance_variable_set(:@__rh_raw_row, raw)
+          rec.instance_variable_set(:@__rh_raw_cols, cols)
+        else
+          rec._note_hydrated
+        end
+        rec.after_initialize if respond_to?(:_rh_hydrate_after_initialize?) && _rh_hydrate_after_initialize?
+      end
+      rec
+    end
+
+    def self._rh_snapshot_from_selected_row(cols, raw)
+      plan = _rh_selected_plan(cols, nil)
+      _rh_hydrate_selected_instance(plan, raw, cols, false)._attributes_snapshot
+    end
+
+    def self._hydrate_selected_all(sql)
+      sql_listen = defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.sql_listening?
+      if sql_listen
+        prev_qname = Thread.current[:__rh_sql_query_name]
+        Thread.current[:__rh_sql_query_name] = _rh_load_name
+      end
+      listening = defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.instantiation_listening? &&
+                  !Thread.current[:__rh_instantiation_batched]
+      if listening
+        prev = Thread.current[:__rh_instantiation_batched]
+        Thread.current[:__rh_instantiation_batched] = true
+        start = ActiveSupport::Notifications.monotonic_now
+      end
+      records = []
+      begin
+        if !_rh_direct_hydration_blocked? && defined?(::SqliteAdapter) && ::ActiveRecord.adapter == ::SqliteAdapter && defined?(::Db) && ::Db.respond_to?(:_fetch_rows_with_meta)
+          rows, cols, types = ::Db._fetch_rows_with_meta(sql)
+          unless rows.empty?
+            plan = _rh_selected_plan(cols, types)
+            batch_method = plan[5]
+            if batch_method
+              records = __send__(batch_method, rows, cols, plan[2], plan[6], plan[7], plan[8], true)
+            else
+              n = rows.length
+              records = ::Array.new(n)
+              i = 0
+              while i < n
+                records[i] = _rh_hydrate_selected_instance(plan, rows[i], cols, true)
+                i += 1
+              end
+            end
+          end
+        else
+          ActiveRecord.adapter.each_row(sql) { |row| records << instantiate(row) }
+        end
+      ensure
+        Thread.current[:__rh_instantiation_batched] = prev if listening
+        Thread.current[:__rh_sql_query_name] = prev_qname if sql_listen
+      end
+      if listening && !records.empty?
+        ActiveSupport::Notifications.publish(
+          "instantiation.active_record",
+          start,
+          ActiveSupport::Notifications.monotonic_now,
+          { record_count: records.length, class_name: name }
+        )
+      end
+      records
     end
 
     # Rails' `ActiveModel::Dirty` per-attribute change readers (`attribute_change_to_be_saved`
@@ -998,7 +1557,7 @@ module ActiveRecord
     end
 
     def changes_to_save
-      previous = @__last_saved_attributes
+      previous = _dirty_baseline
       defaults = previous.nil? ? self.class._new_record_defaults_snapshot : nil
       touched = @__touched_updated_at
       forced = @__forced_changes
@@ -1028,7 +1587,7 @@ module ActiveRecord
     end
 
     def __track_saved_changes(was_new)
-      previous = @__last_saved_attributes
+      previous = _dirty_baseline
       current = attributes
       forced = @__forced_changes
       changes = {}
@@ -1040,6 +1599,8 @@ module ActiveRecord
       end
       @__before_last_save = previous
       @__last_saved_attributes = _attributes_snapshot
+      @__rh_raw_row = nil
+      @__rh_raw_cols = nil
       @__touched_updated_at = nil
       @__unloaded_writes = nil
       @__forced_changes = nil
@@ -1303,7 +1864,7 @@ module ActiveRecord
       missing = nil
       non_pk_pairs.each do |pair|
         unless row.key?(pair[1])
-          (missing ||= []) << pair[0]
+          (missing ||= {})[pair[0]] = true
         end
       end
       @__unloaded_columns = missing
@@ -1326,14 +1887,17 @@ module ActiveRecord
     def has_attribute?(name)
       return true if super
       selected = @__selected_aliases
-      !selected.nil? && selected.key?(name.to_s)
+      return false if selected.nil?
+      selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)
     end
 
     def respond_to?(name, include_all = false)
-      if self.class.respond_to?(:_rh_selected_alias_reader?) &&
-         self.class._rh_selected_alias_reader?(name.to_s)
-        selected = @__selected_aliases
-        return !selected.nil? && selected.key?(name.to_s)
+      if self.class.respond_to?(:_rh_selected_alias_reader?)
+        key = name.is_a?(Symbol) ? name.name : name.to_s
+        if self.class._rh_selected_alias_reader?(key)
+          selected = @__selected_aliases
+          return !selected.nil? && selected.key?(key)
+        end
       end
       super
     end
@@ -1341,14 +1905,17 @@ module ActiveRecord
     def method_missing(name, *args, &block)
       if args.empty? && block.nil?
         selected = @__selected_aliases
-        return selected[name.to_s] if !selected.nil? && selected.key?(name.to_s)
+        unless selected.nil?
+          key = name.is_a?(Symbol) ? name.name : name.to_s
+          return selected[key] if selected.key?(key)
+        end
       end
       super
     end
 
     def respond_to_missing?(name, include_private = false)
       selected = @__selected_aliases
-      (!selected.nil? && selected.key?(name.to_s)) || super
+      (!selected.nil? && selected.key?(name.is_a?(Symbol) ? name.name : name.to_s)) || super
     end
   end
   Base.prepend(DynamicSelectedAliases)
@@ -1368,8 +1935,10 @@ module ActiveRecord
     class AssociationProxy
       def initialize(owner, name)
         @owner = owner
-        @name = name.to_s
-        @loaded_ivar, @cache_ivar, @reader_name = resolve_slots(@owner, @name)
+        slots = owner.class._rh_assoc_proxy_slots(name)
+        @loaded_ivar = slots[0]
+        @cache_ivar = slots[1]
+        @reader_name = slots[2]
       end
 
       def loaded?
@@ -1393,19 +1962,6 @@ module ActiveRecord
         @owner.instance_variable_set(@loaded_ivar, false)
         @owner.instance_variable_set(@cache_ivar, nil)
         nil
-      end
-
-      private
-
-      def resolve_slots(owner, name)
-        # Not respond_to?: an app's `respond_to_missing?` that takes every predicate made each association rich text.
-        if name.start_with?("rich_text_") && owner.class.method_defined?(:"#{name}_loaded?")
-          attr = name.delete_prefix("rich_text_")
-          return [:"@__rich_text_#{attr}_loaded", :"@__rich_text_#{attr}", name]
-        elsif owner.class.method_defined?(:"rich_text_#{name}_loaded?")
-          return [:"@__rich_text_#{name}_loaded", :"@__rich_text_#{name}", "rich_text_#{name}"]
-        end
-        [:"@#{name}_loaded", :"@#{name}_cache", name]
       end
     end
   end
@@ -1470,20 +2026,27 @@ module ActiveRecord
   if const_defined?(:Relation)
     module RelationSqlLoadName
       def load_records
+        return super unless defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.sql_listening?
+        scoped = true
         prev_name = Thread.current[:__rh_sql_query_name]
         prev_cols = Thread.current[:__rh_sql_wildcard_cols]
         prev_tbl = Thread.current[:__rh_sql_wildcard_table]
-        Thread.current[:__rh_sql_query_name] = "#{@model.name} Load" if @model && @model.respond_to?(:name)
-        if @select_sql.nil? && @from.nil? && @model && @model.respond_to?(:_columns_sql) &&
-           !(@model.respond_to?(:ignored_columns) && !@model.ignored_columns.empty?)
-          Thread.current[:__rh_sql_wildcard_cols] = @model._columns_sql
-          Thread.current[:__rh_sql_wildcard_table] = @table
+        if @model
+          qname = @model.respond_to?(:_rh_load_name) ? @model._rh_load_name : (@model.respond_to?(:name) && @model.name ? "#{@model.name} Load" : nil)
+          Thread.current[:__rh_sql_query_name] = qname if qname
+          if @select_sql.nil? && @from.nil? && @model.respond_to?(:_columns_sql) &&
+             !(@model.respond_to?(:ignored_columns) && !@model.ignored_columns.empty?)
+            Thread.current[:__rh_sql_wildcard_cols] = @model._columns_sql
+            Thread.current[:__rh_sql_wildcard_table] = @table
+          end
         end
         super
       ensure
-        Thread.current[:__rh_sql_query_name] = prev_name
-        Thread.current[:__rh_sql_wildcard_cols] = prev_cols
-        Thread.current[:__rh_sql_wildcard_table] = prev_tbl
+        if scoped
+          Thread.current[:__rh_sql_query_name] = prev_name
+          Thread.current[:__rh_sql_wildcard_cols] = prev_cols
+          Thread.current[:__rh_sql_wildcard_table] = prev_tbl
+        end
       end
     end
     Relation.prepend(RelationSqlLoadName)
@@ -1515,67 +2078,169 @@ end
 # so SQL assertions and log subscribers see the same shape Rails emits.
 if defined?(ActiveSupport::Notifications)
   module ActiveSupportNotificationsSqlName
-    def _rh_normalize_notification_sql(sql)
+    NORM_IDENT_RE = /\A[a-z_][a-z0-9_]*\z/.freeze
+    NORM_COUNT_RE = /\ASELECT COUNT\(\*\) AS n FROM "?([a-z_][a-z0-9_]*)"?(\s|\z)/.freeze
+    NORM_WHERE_IN_RE = /("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s+IN\s*\()(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)(\))/i.freeze
+    NORM_WHERE_EQ_RE = /("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s*=\s*)-?\d+(?=\s|\)|;|\z)/i.freeze
+    NORM_SQL_CACHE_CAP = 1024
+    NORM_HEAD_CACHE_CAP = 256
+    NORM_CACHE_MUTEX = Mutex.new
+    NORM_SQL_CACHE = {}
+    NORM_HEAD_CACHE = {}
+    NORM_TBL_DOT_RES = {}
+    NORM_COL_TAIL_RES = {}
+
+    def _rh_table_has_ignored_columns?(tbl)
+      defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:_cruby_models_for_table) &&
+        ActiveRecord::Base._cruby_models_for_table(tbl).any? { |m| m.respond_to?(:ignored_columns) && !m.ignored_columns.empty? }
+    end
+
+    def _rh_select_head_table(head)
+      hit = NORM_CACHE_MUTEX.synchronize { NORM_HEAD_CACHE[head] }
+      return hit == :none ? nil : hit unless hit.nil?
+      tbl = nil
+      if head.start_with?('SELECT "')
+        q2 = head.byteindex('"."id" AS id, "', 8)
+        if q2
+          cand = head.byteslice(8, q2 - 8)
+          if NORM_IDENT_RE.match?(cand)
+            col_re = NORM_CACHE_MUTEX.synchronize do
+              NORM_COL_TAIL_RES[cand] ||= /\A(?:, "#{Regexp.escape(cand)}"\."[a-z_][a-z0-9_]*" AS [a-z_][a-z0-9_]*)+\z/
+            end
+            tail_cols = head.byteslice(q2 + 12, head.bytesize - (q2 + 12))
+            tbl = -cand if col_re.match?(tail_cols)
+          end
+        end
+      end
+      NORM_CACHE_MUTEX.synchronize do
+        NORM_HEAD_CACHE.clear if NORM_HEAD_CACHE.size >= NORM_HEAD_CACHE_CAP
+        NORM_HEAD_CACHE[-head] = tbl.nil? ? :none : tbl
+      end
+      tbl
+    end
+
+    def _rh_normalize_notification_sql(sql, cols = Thread.current[:__rh_sql_wildcard_cols], tbl = Thread.current[:__rh_sql_wildcard_table])
       return sql unless sql.is_a?(String)
+      cacheable = sql.bytesize <= 24_576
+      if cacheable
+        cache_key = cols ? (tbl ? "#{cols}\0#{tbl}\0#{sql}" : sql) : sql
+        cached = NORM_CACHE_MUTEX.synchronize { NORM_SQL_CACHE[cache_key] }
+        if cached
+          dep_tbl = cached[1]
+          if dep_tbl.nil? || (_rh_table_has_ignored_columns?(dep_tbl) != cached[2])
+            return cached[0]
+          end
+        end
+      end
       out = sql
-      cols = Thread.current[:__rh_sql_wildcard_cols]
-      tbl = Thread.current[:__rh_sql_wildcard_table]
+      dep_tbl = nil
+      was_collapsed = false
       if cols && tbl
         prefix = "SELECT #{cols} FROM "
         if out.start_with?(prefix)
           rest = out.byteslice(prefix.bytesize, out.bytesize - prefix.bytesize)
-          rest = rest.sub(/\A#{Regexp.escape(tbl)}(?=\s|\z)/, %("#{tbl}")) if rest
-          out = %(SELECT "#{tbl}".* FROM #{rest})
+          if rest
+            tlen = tbl.bytesize
+            if rest.start_with?(tbl) && (rest.bytesize == tlen || rest.getbyte(tlen) <= 32)
+              rest = %("#{tbl}"#{rest.byteslice(tlen, rest.bytesize - tlen)})
+            end
+            out = %(SELECT "#{tbl}".* FROM #{rest})
+          end
         end
       end
       # Adapter-emitted find_by_ids / preload SQL (`SELECT "t"."c" AS c, ... FROM t WHERE t.id ...`):
       # collapse full-table `"t"."col" AS col` projections and quote unquoted `FROM t` / `t.col`.
-      if out.equal?(sql) && out =~ /\ASELECT "([a-z_][a-z0-9_]*)"\."id" AS id(?:, "\1"\."[a-z_][a-z0-9_]*" AS [a-z_][a-z0-9_]*)+ FROM "?(\1)"?(\s|\z)/
-        t = $1
-        after_from = $3 + $'
-        has_ignored = defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:_cruby_models_for_table) &&
-          ActiveRecord::Base._cruby_models_for_table(t).any? { |m| m.respond_to?(:ignored_columns) && !m.ignored_columns.empty? }
-        unless has_ignored
-          after_from = after_from.gsub(/\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/, %("#{t}"."\\1"))
-          out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
+      if out.equal?(sql) && out.start_with?('SELECT "')
+        from_idx = out.byteindex(" FROM ")
+        if from_idx
+          head = out.byteslice(0, from_idx)
+          t = _rh_select_head_table(head)
+          if t
+            after_raw = out.byteslice(from_idx + 6, out.bytesize - (from_idx + 6))
+            tlen = t.bytesize
+            after_from = if after_raw.start_with?(t) && (after_raw.bytesize == tlen || ((b = after_raw.getbyte(tlen)) == 32 || (b >= 9 && b <= 13)))
+              after_raw.byteslice(tlen, after_raw.bytesize - tlen)
+            elsif after_raw.start_with?(%("#{t}")) && (after_raw.bytesize == tlen + 2 || ((b = after_raw.getbyte(tlen + 2)) == 32 || (b >= 9 && b <= 13)))
+              after_raw.byteslice(tlen + 2, after_raw.bytesize - (tlen + 2))
+            end
+            if after_from
+              dep_tbl = t
+              unless _rh_table_has_ignored_columns?(t)
+                dot_re = NORM_CACHE_MUTEX.synchronize do
+                  NORM_TBL_DOT_RES[t] ||= /\b#{Regexp.escape(t)}\.([a-z_][a-z0-9_]*)\b/
+                end
+                after_from = after_from.gsub(dot_re, %("#{t}"."\\1")) if after_from.include?("#{t}.")
+                out = %(SELECT "#{t}".* FROM "#{t}"#{after_from})
+                was_collapsed = true
+              end
+            end
+          end
         end
       end
       # Normalize compiled `SELECT COUNT(*) AS n FROM t` to Rails' `SELECT COUNT(*) FROM "t"`.
-      if out =~ /\ASELECT COUNT\(\*\) AS n FROM "?([a-z_][a-z0-9_]*)"?(\s|\z)/
+      if out.start_with?("SELECT COUNT(*) AS n FROM ") && out =~ NORM_COUNT_RE
         out = %(SELECT COUNT(*) FROM "#{$1}"#{$2}#{$'})
       end
       # Normalize inlined integer literals in quoted-column `WHERE` predicates
       # (`"t"."c" IN (1, 2)` -> `"t"."c" IN (?, ?)`, `"t"."c" = 1` -> `"t"."c" = ?`)
       # to match Rails' bound-parameter SQL shape in `sql.active_record` notifications.
-      if out.include?(" WHERE ")
-        head, tail = out.split(" WHERE ", 2)
-        norm_tail = tail
-          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s+IN\s*\()(\s*-?\d+(?:\s*,\s*-?\d+)*\s*)(\))/i) do
-            prefix_in, nums, suffix_in = $1, $2, $3
-            count = nums.split(",").length
-            "#{prefix_in}#{Array.new(count, "?").join(", ")}#{suffix_in}"
+      if (w_idx = out.byteindex(" WHERE "))
+        tail = out.byteslice(w_idx + 7, out.bytesize - (w_idx + 7))
+        if tail.include?('"."')
+          norm_tail = tail
+          if norm_tail.include?("(")
+            norm_tail = norm_tail.gsub(NORM_WHERE_IN_RE) do
+              prefix_in = $1
+              nums = $2
+              suffix_in = $3
+              count = nums.count(",") + 1
+              count == 1 ? "#{prefix_in}?#{suffix_in}" : "#{prefix_in}?#{", ?" * (count - 1)}#{suffix_in}"
+            end
           end
-          .gsub(/("[a-z_][a-z0-9_]*"\."[a-z_][a-z0-9_]*"\s*=\s*)-?\d+(?=\s|\)|;|\z)/i, '\1?')
-        out = "#{head} WHERE #{norm_tail}" unless norm_tail == tail
+          if norm_tail.include?("=")
+            norm_tail = norm_tail.gsub(NORM_WHERE_EQ_RE, '\1?')
+          end
+          out = "#{out.byteslice(0, w_idx)} WHERE #{norm_tail}" unless norm_tail.equal?(tail) || norm_tail == tail
+        end
+      end
+      if cacheable
+        frozen_out = out.frozen? ? out : out.dup.freeze
+        NORM_CACHE_MUTEX.synchronize do
+          NORM_SQL_CACHE.clear if NORM_SQL_CACHE.size >= NORM_SQL_CACHE_CAP
+          NORM_SQL_CACHE[cache_key] = [frozen_out, dep_tbl, was_collapsed].freeze
+        end
+        out = frozen_out
       end
       out
     end
 
     def publish(name, started, finished, payload)
       if name == "sql.active_record" && payload.is_a?(Hash)
-        new_name = if payload[:name].nil? || payload[:name] == "SQL"
-          qn = Thread.current[:__rh_sql_query_name]
-          qn && qn != "SQL" ? qn : nil
-        end
-        orig_sql = payload[:sql]
-        norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
-        if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
-          payload = payload.dup
-          if !payload.key?(:binds) && orig_sql && respond_to?(:sql_binds_for)
-            payload[:binds] = sql_binds_for(orig_sql)
+        unless payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && payload.__rh_sql_normalized?
+          new_name = if payload[:name].nil? || payload[:name] == "SQL"
+            qn = Thread.current[:__rh_sql_query_name]
+            qn && qn != "SQL" ? qn : nil
           end
-          payload[:name] = new_name if new_name
-          payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+          orig_sql = payload[:sql]
+          norm_sql = orig_sql ? _rh_normalize_notification_sql(orig_sql) : nil
+          if new_name || (norm_sql && !norm_sql.equal?(orig_sql))
+            if !payload.is_a?(ActiveSupport::Notifications::LazySqlPayload) && !payload.key?(:binds)
+              was_frozen = payload.frozen?
+              lazy = ActiveSupport::Notifications::LazySqlPayload.from_hash(was_frozen ? payload.dup : payload, orig_sql)
+              lazy[:name] = new_name if new_name
+              lazy[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+              lazy.__rh_mark_sql_normalized!
+              lazy.freeze if was_frozen
+              payload = lazy
+            else
+              was_frozen = payload.frozen?
+              payload = payload.dup
+              payload[:name] = new_name if new_name
+              payload[:sql] = norm_sql if norm_sql && !norm_sql.equal?(orig_sql)
+              payload.__rh_mark_sql_normalized! if payload.is_a?(ActiveSupport::Notifications::LazySqlPayload)
+              payload.freeze if was_frozen
+            end
+          end
         end
       end
       super(name, started, finished, payload)
@@ -1593,6 +2258,15 @@ if defined?(ActiveSupport)
   # calls do not re-open and re-parse `/usr/share/zoneinfo/...` on every timestamp.
   # Keyed by `[tzdir, iana]` so tests overriding `ENV["TZDIR"]` stay isolated, and
   # only valid `TimeZoneData` instances are cached (invalid names still raise).
+  if ActiveSupport.const_defined?(:TimeZoneData)
+    module ActiveSupportTimeZoneDataFrozenName
+      def initialize(name, *rest)
+        super(name.is_a?(String) && !name.frozen? ? -name.dup : name, *rest)
+      end
+    end
+    ActiveSupport::TimeZoneData.prepend(ActiveSupportTimeZoneDataFrozenName)
+  end
+
   if ActiveSupport.respond_to?(:find_zone!)
     module ActiveSupportFindZoneCache
       ZONE_CACHE = {}
@@ -1605,7 +2279,7 @@ if defined?(ActiveSupport)
         key = "#{dir}\0#{iana}"
         hit = ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] }
         return hit unless hit.nil?
-        data = super(zone)
+        data = super(raw.frozen? ? raw : -raw.dup)
         ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] ||= data }
       end
     end
@@ -1613,6 +2287,18 @@ if defined?(ActiveSupport)
   end
 
   module ActiveSupport
+    # Store non-UTC explicit zones for Time objects in a WeakMap instead of
+    # attaching ivars to `Time` instances (which allocates a `FL_EXIVAR` global
+    # side-table slot on every hydrated timestamp).
+    RH_TIME_ZONES = ObjectSpace::WeakMap.new
+    RH_TIME_ZONE_NAMES = {}
+    RH_TIME_ZONE_NAMES_MUTEX = Mutex.new
+
+    def self.retain_time_zone_name(name)
+      s = name.to_s
+      RH_TIME_ZONE_NAMES[s] || RH_TIME_ZONE_NAMES_MUTEX.synchronize { RH_TIME_ZONE_NAMES[s] ||= -s }
+    end
+
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
       guess = Time.utc(y, mo, d, h, mi, s).to_i
       epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
@@ -1636,32 +2322,152 @@ if defined?(ActiveSupport)
       present_in_zone(Time.at(epoch, nsec, :nsec), zone)
     end
 
-    def self.present_in_zone(t, zone)
-      res = if ActiveSupport::JSON.utc_zone_name?(zone.name)
-        t.getutc
-      else
-        t.getlocal(zone.offset_at(t.to_i))
+    class TimeZoneData
+      def _rh_zname
+        @_rh_zname ||= ActiveSupport.retain_time_zone_name(@name)
       end
-      res.instance_variable_set(:@__rh_zone, zone) unless res.frozen?
+
+      def _rh_is_utc?
+        @_rh_is_utc = ActiveSupport::JSON.utc_zone_name?(@name) if @_rh_is_utc.nil?
+        @_rh_is_utc
+      end
+
+      def _rh_canonical_utc?
+        @_rh_canon_utc = (@name == "UTC") if @_rh_canon_utc.nil?
+        @_rh_canon_utc
+      end
+
+      def _rh_offset_at(epoch)
+        if @rule.empty?
+          return @initial_offset if @transitions.empty?
+          return @offsets[-1] if epoch >= @transitions[-1]
+        end
+        offset_at(epoch)
+      end
+    end
+
+    def self.time_zone_name_match?(existing, zname)
+      return false if existing.nil?
+      return true if existing.equal?(zname)
+      existing.is_a?(String) ? existing == zname : existing.name == zname
+    end
+    private_class_method :time_zone_name_match?
+
+    def self.present_in_zone(t, zone)
+      zname = zone.respond_to?(:_rh_zname) ? zone._rh_zname : retain_time_zone_name(zone.name)
+      is_utc = zone.respond_to?(:_rh_is_utc?) ? zone._rh_is_utc? : ActiveSupport::JSON.utc_zone_name?(zname)
+      if is_utc
+        if zname == "UTC"
+          return t.getutc if t.utc? && t.frozen?
+          existing = RH_TIME_ZONES[t]
+          return t if t.utc? && !t.frozen? && existing.nil?
+          res = t.getutc
+          RH_TIME_ZONES.delete(res) unless existing.nil?
+          return res
+        else
+          existing = RH_TIME_ZONES[t]
+          return t if t.utc? && !t.frozen? && time_zone_name_match?(existing, zname)
+          res = t.getutc
+          RH_TIME_ZONES[res] = zname
+          return res
+        end
+      end
+      off = zone.respond_to?(:_rh_offset_at) ? zone._rh_offset_at(t.to_i) : zone.offset_at(t.to_i)
+      existing = RH_TIME_ZONES[t]
+      if time_zone_name_match?(existing, zname) && t.utc_offset == off
+        return t unless t.frozen?
+        res = t.dup
+        RH_TIME_ZONES[res] = zname
+        return res
+      end
+      res = t.getlocal(off)
+      RH_TIME_ZONES[res] = zname
       res
     end
 
+    def self.present_db(t)
+      return nil if t.nil?
+      zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
+      return t.getlocal if zone.nil?
+      if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
+        return t.getutc if t.frozen?
+        return t if RH_TIME_ZONES[t].nil?
+      end
+      present_in_zone(t, zone)
+    end
+
+    def self.present(t)
+      zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
+      return t.getlocal if zone.nil?
+      if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
+        return t.getutc if t.frozen?
+        return t if RH_TIME_ZONES[t].nil?
+      end
+      present_in_zone(t, zone)
+    end
+
     def self.in_time_zone(t, zone)
+      req_name = if zone.nil?
+        nil
+      elsif zone.respond_to?(:offset_at)
+        zone.name
+      else
+        zone.respond_to?(:name) ? zone.name : zone.to_s
+      end
       resolved = if zone.nil?
         current_zone
       elsif zone.respond_to?(:offset_at)
         zone
       else
-        find_zone!(zone.respond_to?(:name) ? zone.name : zone.to_s)
+        find_zone!(req_name)
       end
       if t.is_a?(Date) && !t.is_a?(Time)
         return resolved ? local_time_in_zone(resolved, t.year, t.month, t.day, 0, 0, 0, 0) : Time.local(t.year, t.month, t.day, 0, 0, 0)
       end
-      resolved.nil? ? t.getlocal : present_in_zone(t, resolved)
+      return t.getlocal if resolved.nil?
+      if req_name == "UTC" && ActiveSupport::JSON.utc_zone_name?(resolved.name)
+        existing = RH_TIME_ZONES[t]
+        return t if t.utc? && !t.frozen? && existing.nil?
+        res = t.getutc
+        RH_TIME_ZONES.delete(res) unless existing.nil?
+        return res
+      end
+      present_in_zone(t, resolved)
+    end
+
+    def self.resolve_stored_zone(zone)
+      return nil if zone.nil?
+      return zone unless zone.is_a?(String)
+      cz = current_zone
+      return cz if !cz.nil? && cz.name == zone
+      dz = DEFAULT_ZONE[0]
+      return dz if !dz.nil? && dz.name == zone
+      iana = ZONE_NAMES[zone] || zone
+      if iana == "UTC" || iana == "Etc/UTC" || iana == "Etc/UCT" || iana == "GMT" || iana == "Etc/GMT" ||
+         ActiveSupport::JSON.utc_zone_name?(zone)
+        return TimeZoneData.new(zone, [], [], 0, [], [], [], "UTC", [])
+      end
+      find_zone!(zone)
+    end
+
+    def self.stored_zone_for_time(t)
+      z = RH_TIME_ZONES[t]
+      return nil if z.nil?
+      if t.utc?
+        zname = z.is_a?(String) ? z : z.name
+        return nil unless ActiveSupport::JSON.utc_zone_name?(zname)
+      end
+      resolve_stored_zone(z)
+    end
+    private_class_method :stored_zone_for_time
+
+    # The zone `in_time_zone("Tokyo")` moved it to, which this tree keeps beside the Time.
+    def self.zone_of(t)
+      stored_zone_for_time(t) || current_zone
     end
 
     def self.time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
-      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      zone = stored_zone_for_time(t)
       return local_time_in_zone(zone, y, mo, d, h, mi, s, nsec) unless zone.nil?
       if t.utc?
         return Time.at(Time.utc(y, mo, d, h, mi, s).to_i, nsec, :nsec).getutc
@@ -1680,7 +2486,7 @@ if defined?(ActiveSupport)
     def self.elapsed(t, seconds)
       return t if seconds == 0
       moved = t + seconds
-      zone = t.instance_variable_defined?(:@__rh_zone) ? t.instance_variable_get(:@__rh_zone) : nil
+      zone = stored_zone_for_time(t)
       return present_in_zone(moved, zone) unless zone.nil?
       zone = current_zone
       return moved if t.utc? || zone.nil? || zone.offset_at(t.to_i) != t.utc_offset
@@ -1789,8 +2595,10 @@ if defined?(ActiveSupport)
     module ActiveSupportTimeZoneLocalTag
       def local(*args)
         res = super
-        data = instance_variable_get(:@data)
-        res.instance_variable_set(:@__rh_zone, data) if res.is_a?(Time) && !res.frozen? && data
+        zname = instance_variable_defined?(:@name) ? instance_variable_get(:@name) : nil
+        if res.is_a?(Time) && zname && zname != "UTC"
+          ActiveSupport::RH_TIME_ZONES[res] = ActiveSupport.retain_time_zone_name(zname)
+        end
         res
       end
     end
@@ -1946,7 +2754,7 @@ end
 module ActiveRecord
   module DirtyCreateDefaultsBaseline
     def __track_saved_changes(was_new)
-      if was_new && @__last_saved_attributes.nil?
+      if was_new && _dirty_baseline.nil?
         defaults = self.class._rh_column_defaults
         @__last_saved_attributes = defaults unless defaults.empty?
       end
@@ -1960,19 +2768,23 @@ module ActiveRecord
   # allocation when no listener is subscribed to `"instantiation.active_record"`.
   module HydrateAllInstrumentation
     def _hydrate_all(sql)
-      prev_qname = Thread.current[:__rh_sql_query_name]
-      Thread.current[:__rh_sql_query_name] = "#{name} Load"
+      sql_listen = defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.sql_listening?
+      if sql_listen
+        prev_qname = Thread.current[:__rh_sql_query_name]
+        Thread.current[:__rh_sql_query_name] = _rh_load_name
+      end
       listening = defined?(ActiveSupport::Notifications) &&
-                  ActiveSupport::Notifications.respond_to?(:listening?) &&
-                  ActiveSupport::Notifications.listening?("instantiation.active_record")
-      start = listening ? ActiveSupport::Notifications.monotonic_now : nil
-      prev = Thread.current[:__rh_instantiation_batched]
-      Thread.current[:__rh_instantiation_batched] = true
+                  ActiveSupport::Notifications.instantiation_listening?
+      if listening
+        start = ActiveSupport::Notifications.monotonic_now
+        prev = Thread.current[:__rh_instantiation_batched]
+        Thread.current[:__rh_instantiation_batched] = true
+      end
       begin
         results = super
       ensure
-        Thread.current[:__rh_instantiation_batched] = prev
-        Thread.current[:__rh_sql_query_name] = prev_qname
+        Thread.current[:__rh_instantiation_batched] = prev if listening
+        Thread.current[:__rh_sql_query_name] = prev_qname if sql_listen
       end
       if listening && results.is_a?(Array) && !results.empty?
         ActiveSupport::Notifications.publish(
@@ -1988,10 +2800,9 @@ module ActiveRecord
 
   module FromStmtInstrumentation
     def from_stmt(stmt)
-      listening = !Thread.current[:__rh_instantiation_batched] &&
-                  defined?(ActiveSupport::Notifications) &&
-                  ActiveSupport::Notifications.respond_to?(:listening?) &&
-                  ActiveSupport::Notifications.listening?("instantiation.active_record")
+      listening = defined?(ActiveSupport::Notifications) &&
+                  ActiveSupport::Notifications.instantiation_listening? &&
+                  !Thread.current[:__rh_instantiation_batched]
       start = listening ? ActiveSupport::Notifications.monotonic_now : nil
       rec = super
       if listening && !rec.nil?
@@ -2007,32 +2818,176 @@ module ActiveRecord
   end
 
   class Base
+    EMPTY_MODELS = [].freeze
     @cruby_subclasses = []
+    @__rh_models_by_table = nil
+    @__rh_models_by_table_mutex = Mutex.new
+    @__rh_prepend_epoch = 0
+    @__rh_assoc_slots_epoch = 0
 
     class << self
+      def _rh_load_name
+        n = name
+        return nil if n.nil?
+        @_rh_load_name ||= "#{n} Load".freeze
+      end
+
+      def _rh_assoc_slots_epoch
+        ActiveRecord::Base.instance_variable_get(:@__rh_assoc_slots_epoch)
+      end
+
+      def _rh_prepend_epoch
+        ActiveRecord::Base.instance_variable_get(:@__rh_prepend_epoch)
+      end
+
+      def _rh_bump_direct_hydration_epoch!
+        ActiveRecord::Base.instance_variable_set(:@__rh_prepend_epoch, _rh_prepend_epoch + 1)
+      end
+
+      def _rh_bump_assoc_slots_epoch!
+        ActiveRecord::Base.instance_variable_set(:@__rh_assoc_slots_epoch, _rh_assoc_slots_epoch + 1)
+      end
+
+      def _rh_bump_prepend_epoch!
+        _rh_bump_direct_hydration_epoch!
+        _rh_bump_assoc_slots_epoch!
+      end
+
+      def method_added(method_name)
+        _rh_bump_prepend_epoch!
+        super
+      end
+
+      def method_removed(method_name)
+        _rh_bump_prepend_epoch!
+        super
+      end
+
+      def method_undefined(method_name)
+        _rh_bump_prepend_epoch!
+        super
+      end
+
+      def singleton_method_removed(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def singleton_method_undefined(method_name)
+        _rh_bump_direct_hydration_epoch!
+        super
+      end
+
+      def _rh_record_direct_hydration_baseline
+        @__rh_dh_baseline_recorded = true
+        @__rh_dh_synth_init = instance_method(:initialize)
+        @__rh_dh_synth_after_init = (instance_method(:after_initialize) rescue nil)
+        @__rh_dh_synth_attrs = instance_method(:attributes) if method_defined?(:attributes)
+        @__rh_dh_synth_snap = instance_method(:_attributes_snapshot) if method_defined?(:_attributes_snapshot)
+        @__rh_dh_synth_instantiate = method(:instantiate).unbind if respond_to?(:instantiate)
+        @__rh_dh_synth_writers = if respond_to?(:_rh_direct_hydration_writers)
+          _rh_direct_hydration_writers.map do |w|
+            m = (instance_method(w) rescue nil)
+            [w, (m && m.owner.equal?(self)) ? m : nil].freeze
+          end.freeze
+        else
+          [].freeze
+        end
+        _rh_bump_direct_hydration_epoch!
+        nil
+      end
+
+      def _rh_direct_hydration_blocked?
+        epoch = ActiveRecord::Base._rh_prepend_epoch
+        return @__rh_direct_blocked if @__rh_direct_epoch == epoch
+        blocked = _rh_compute_direct_hydration_blocked?
+        @__rh_direct_blocked = blocked
+        @__rh_direct_epoch = epoch
+        blocked
+      end
+
+      def _rh_compute_direct_hydration_blocked?
+        if respond_to?(:_rh_direct_hydration_owner) && !_rh_direct_hydration_owner.equal?(self)
+          return true
+        end
+        # Allow ActiveRecord::RuntimeCallbacks' own prepended module as long as
+        # it does not intercept `initialize` (i.e. only save/commit/validation
+        # runtime callbacks were added, not `after_initialize`).
+        rc_mod = instance_variable_defined?(:@__runtime_callbacks_module) ? @__runtime_callbacks_module : nil
+        ancestors.each do |anc|
+          break if anc.equal?(self)
+          return true unless rc_mod && anc.equal?(rc_mod) && !rc_mod.method_defined?(:initialize, false)
+        end
+        if respond_to?(:__resolved_runtime_callbacks_for) && !__resolved_runtime_callbacks_for(:after_initialize).empty?
+          return true
+        end
+        new_owner = (method(:new).owner rescue nil)
+        return true unless new_owner == Class || new_owner == ActiveRecord::Base.singleton_class
+        if respond_to?(:_rh_direct_hydration_writers) && !@__rh_dh_baseline_recorded
+          return true
+        end
+        if @__rh_dh_baseline_recorded
+          return true unless (instance_method(:initialize) rescue nil) == @__rh_dh_synth_init
+          return true if @__rh_dh_synth_after_init && (instance_method(:after_initialize) rescue nil) != @__rh_dh_synth_after_init
+          return true if @__rh_dh_synth_attrs && (instance_method(:attributes) rescue nil) != @__rh_dh_synth_attrs
+          return true if @__rh_dh_synth_snap && (instance_method(:_attributes_snapshot) rescue nil) != @__rh_dh_synth_snap
+          return true if @__rh_dh_synth_instantiate && (method(:instantiate).unbind rescue nil) != @__rh_dh_synth_instantiate
+          return true unless (instance_method(:mark_persisted!).owner rescue nil) == ActiveRecord::Base
+          return true unless (instance_method(:_note_hydrated).owner rescue nil) == ActiveRecord::Base
+          @__rh_dh_synth_writers.each do |pair|
+            return true if pair[1].nil?
+            m = (instance_method(pair[0]) rescue nil)
+            return true unless m == pair[1] && m.owner.equal?(self)
+          end
+        end
+        false
+      end
+      private :_rh_compute_direct_hydration_blocked?
+
       def _cruby_subclasses
         ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
       end
 
+      def _cruby_invalidate_table_cache!
+        ActiveRecord::Base.instance_variable_get(:@__rh_models_by_table_mutex).synchronize do
+          ActiveRecord::Base.instance_variable_set(:@__rh_models_by_table, nil)
+        end
+        nil
+      end
+
       def _cruby_models_for_table(table)
         t = table.to_s
-        _cruby_subclasses.select do |klass|
-          next false unless klass.respond_to?(:table_name)
-          begin
-            klass.table_name.to_s == t
-          rescue NotImplementedError
-            false
+        mutex = ActiveRecord::Base.instance_variable_get(:@__rh_models_by_table_mutex)
+        by_table = mutex.synchronize do
+          map = ActiveRecord::Base.instance_variable_get(:@__rh_models_by_table)
+          if map.nil?
+            map = {}
+            _cruby_subclasses.each do |klass|
+              next unless klass.respond_to?(:table_name)
+              begin
+                kt = klass.table_name.to_s
+                (map[kt] ||= []) << klass unless kt.empty?
+              rescue NotImplementedError
+                nil
+              end
+            end
+            map.each_value(&:freeze)
+            ActiveRecord::Base.instance_variable_set(:@__rh_models_by_table, map)
           end
+          map
         end
+        by_table[t] || EMPTY_MODELS
       end
 
       def inherited(subclass)
         super
         subs = ActiveRecord::Base.instance_variable_get(:@cruby_subclasses)
         subs << subclass unless subs.include?(subclass)
+        _cruby_invalidate_table_cache!
       end
 
       def singleton_method_added(method_name)
+        _rh_bump_direct_hydration_epoch!
         super
         if method_name == :_hydrate_all && !@_cruby_hydrate_all_hooked
           @_cruby_hydrate_all_hooked = true
@@ -2040,10 +2995,49 @@ module ActiveRecord
         elsif method_name == :from_stmt && !@_cruby_from_stmt_hooked
           @_cruby_from_stmt_hooked = true
           singleton_class.prepend(ActiveRecord::FromStmtInstrumentation)
+        elsif method_name == :table_name
+          _cruby_invalidate_table_cache!
         end
       end
     end
   end
+
+  # Hook Module#append_features / #prepend_features / #extend_object instead of
+  # overriding ActiveRecord::Base.include / .prepend / .extend directly so
+  # Module-level observers (such as RoundhouseShapeObserver::Recorder) still
+  # observe the real caller frame on `include` and `extend`.
+  module DirectHydrationMixinHook
+    def append_features(base)
+      ActiveRecord::Base._rh_bump_prepend_epoch!
+      super
+    end
+
+    def prepend_features(base)
+      ActiveRecord::Base._rh_bump_prepend_epoch!
+      super
+    end
+
+    def extend_object(obj)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch! if obj.is_a?(Module)
+      super
+    end
+
+    def method_added(method_name)
+      ActiveRecord::Base._rh_bump_prepend_epoch!
+      super
+    end
+
+    def method_removed(method_name)
+      ActiveRecord::Base._rh_bump_prepend_epoch!
+      super
+    end
+
+    def method_undefined(method_name)
+      ActiveRecord::Base._rh_bump_prepend_epoch!
+      super
+    end
+  end
+  ::Module.prepend(DirectHydrationMixinHook) unless ::Module.ancestors.include?(DirectHydrationMixinHook)
 
   class Connection
     # Rails' `DatabaseStatements#select_rows(sql, name = nil, binds = [])`:
@@ -2168,6 +3162,232 @@ module ActiveRecord
       select_all(sql).to_a.first
     end
   end
+
+  class RawConnection
+    # SQLite3::Database#busy_handler_timeout= (milliseconds): forwards to the
+    # active CRuby SQLite3 connection handle when present so request-scoped or
+    # task-scoped lock wait adjustments match Rails' SQLite3 adapter.
+    def busy_handler_timeout=(milliseconds)
+      ms = milliseconds.to_i
+      if defined?(::Db) && ::Db.respond_to?(:current_dbh)
+        dbh = ::Db.current_dbh
+        if dbh && dbh.respond_to?(:busy_handler_timeout=)
+          dbh.busy_handler_timeout = ms
+        elsif dbh && dbh.respond_to?(:busy_timeout=)
+          dbh.busy_timeout = ms
+        end
+      end
+      @busy_handler_timeout = ms
+    end
+    alias_method :busy_timeout=, :busy_handler_timeout=
+
+    def busy_handler_timeout
+      @busy_handler_timeout
+    end
+  end
+
+  module Type
+    class Value
+      def json_encoded?
+        @json_coder || @type == :json
+      end
+
+      def deserialize(value)
+        return nil if value.nil?
+        if json_encoded?
+          return value.is_a?(::String) ? RoundhouseJsonColumn.load(value) : value
+        end
+        case @type
+        when :datetime, :time
+          raw = value.is_a?(::Time) ? value : ActiveSupport.parse_db_time(value.to_s)
+          ActiveSupport.present_db(raw)
+        when :date
+          ActiveSupport.cast_date(value)
+        when :integer
+          ActiveSupport.cast_integer(value)
+        when :float
+          ActiveSupport.cast_float(value)
+        when :decimal
+          ActiveSupport.cast_decimal(value)
+        when :boolean
+          ActiveSupport.cast_boolean(value)
+        when :string, :text
+          value.to_s
+        else
+          value
+        end
+      end
+
+      def cast(value)
+        deserialize(value)
+      end
+    end
+  end
+
+  # Parity methods on `ActiveRecord::ErrorDetail` so lowered `errors.where(...)`
+  # and `errors.details[...]` consumers can inspect `.type`, `.options`, `.details`,
+  # and hash-style `[:error]` / `pluck(:error)` on CRuby/JRuby.
+  class ErrorDetail
+    def type
+      @symbolic ? @kind.to_sym : @kind
+    end
+    alias raw_type type
+
+    def options
+      {}
+    end
+
+    def details
+      { error: type }
+    end
+
+    def [](key)
+      case key
+      when :error, "error", :type, "type" then type
+      when :attribute, "attribute" then @attribute.to_sym
+      when :message, "message" then @message
+      when :full_message, "full_message" then @full_message
+      else nil
+      end
+    end
+  end
+
+  module DatabaseConfigurations
+    # Rails' `ActiveRecord::DatabaseConfigurations::ConnectionUrlResolver`:
+    # parses a `DATABASE_URL` string (`sqlite3:///path/to/db.sqlite3`,
+    # `sqlite3:storage/dev.sqlite3`, `postgres://user:pass@host:5432/db?k=v`)
+    # into a symbolized Hash matching `database.yml` configuration keys.
+    class ConnectionUrlResolver
+      def initialize(url)
+        @url = url.to_s
+      end
+
+      def to_hash
+        return {} if @url.empty?
+        require "uri"
+        if @url =~ /\A(sqlite3?):(\/{0,3})(.*)\z/i
+          slashes = Regexp.last_match(2)
+          raw_path = Regexp.last_match(3)
+          path_part, query_part = raw_path.split("?", 2)
+          db = if slashes == "///" || slashes == "/"
+            "/#{path_part}"
+          elsif slashes == "//" && path_part.start_with?("localhost/")
+            "/#{path_part.delete_prefix("localhost/")}"
+          else
+            path_part
+          end
+          out = { adapter: "sqlite3", database: decode_component(db) }
+          parse_query_into(query_part, out) if query_part
+          return out
+        end
+        uri = URI.parse(@url)
+        adapter = uri.scheme.to_s.tr("-", "_")
+        adapter = "postgresql" if adapter == "postgres"
+        out = {}
+        out[:adapter] = adapter unless adapter.empty?
+        db = decode_component(uri.path.to_s.sub(%r{\A/}, ""))
+        out[:database] = db unless db.empty?
+        host = uri.respond_to?(:hostname) ? uri.hostname : uri.host
+        out[:host] = host if host && !host.empty?
+        out[:port] = uri.port if uri.port
+        out[:username] = decode_component(uri.user) if uri.user
+        out[:password] = decode_component(uri.password) if uri.password
+        parse_query_into(uri.query, out) if uri.query
+        out
+      end
+
+      private
+
+      def decode_component(value)
+        if URI.respond_to?(:decode_uri_component)
+          URI.decode_uri_component(value.to_s)
+        else
+          value.to_s.gsub(/%([0-9A-Fa-f]{2})/) { Regexp.last_match(1).hex.chr(Encoding::UTF_8) }
+        end
+      end
+
+      def parse_query_into(query, out)
+        query.to_s.split("&").each do |pair|
+          next if pair.empty?
+          k, v = pair.split("=", 2)
+          next if k.nil? || k.empty?
+          out[decode_component(k).to_sym] = v.nil? ? "" : decode_component(v)
+        end
+      end
+    end
+  end
+
+  class Base
+    def self.logger
+      return @logger if instance_variable_defined?(:@logger)
+      return superclass.logger if superclass.respond_to?(:logger) && superclass != Object
+      defined?(::Rails) && ::Rails.respond_to?(:logger) ? ::Rails.logger : nil
+    end
+
+    def self.logger=(value)
+      @logger = value
+    end
+
+    def logger
+      self.class.logger
+    end
+
+    class << self
+      alias_method :_scalar_find, :find
+
+      # Support Array and multi-ID `Model.find([1, 2])`, `Model.find([])`, and
+      # `Model.find(1, 2)` via `Relation#find` while keeping single scalar IDs
+      # on the direct fast path.
+      def find(*ids)
+        return _scalar_find(ids[0]) if ids.length == 1 && !ids[0].is_a?(Array)
+        return _scalar_find(nil) if ids.empty?
+        all.find(ids.length == 1 ? ids[0] : ids)
+      end
+
+      def attribute_names
+        (schema_columns + schema_attribute_api_names).map(&:to_s).uniq
+      end
+
+      def quoted_table_name
+        connection.quote_table_name(table_name)
+      end
+
+      alias_method :_shared_written_sql, :_written_sql
+
+      # JSON-encode values written to `t.json` / `serialize ..., coder: JSON`
+      # columns in bulk writes (`upsert`, `upsert_all`, `insert_all`, `update_all`)
+      # so strings, numbers, booleans, arrays, and hashes round-trip as valid JSON.
+      def _written_sql(column, value)
+        if !value.nil? && !(defined?(::Arel::Nodes::Node) && value.is_a?(::Arel::Nodes::Node))
+          col_type = type_for_attribute(column)
+          if col_type && col_type.respond_to?(:json_encoded?) && col_type.json_encoded?
+            return ActiveRecord.adapter.escape_value(col_type.serialize(value))
+          end
+        end
+        _shared_written_sql(column, value)
+      end
+    end
+
+    # Rails' `ActiveRecord::Base#to_json(options = nil)`: route Hash options
+    # (`only:`, `except:`, `methods:`, `include:`) through `as_json(options)`
+    # instead of forwarding them to `JSON::Ext::Generator::State#_configure`.
+    def to_json(options = nil)
+      if defined?(::JSON::State) && options.is_a?(::JSON::State)
+        as_json.to_json(options)
+      elsif options.is_a?(Hash)
+        escape = options.key?(:escape) ? options[:escape] : true
+        as_json_opts = options.key?(:escape) ? options.reject { |k, _| k == :escape } : options
+        payload = as_json_opts.empty? ? as_json : as_json(as_json_opts)
+        if escape == false
+          ActiveSupport::JSON.encode_without_escape(payload)
+        else
+          ActiveSupport::JSON.encode(payload)
+        end
+      else
+        ActiveSupport::JSON.encode(as_json)
+      end
+    end
+  end
 end
 
 # Lazy dirty-tracking baseline for JSON / serialized columns on CRuby/JRuby:
@@ -2177,10 +3397,13 @@ module RoundhouseJsonColumn
   class RawBaseline
     attr_reader :raw
 
-    def initialize(raw, mode, coder = nil)
+    def initialize(raw, mode, coder = nil, deterministic = false, support_unencrypted = nil, json_mode = nil)
       @raw = raw.is_a?(String) ? raw.dup : raw
       @mode = mode
       @coder = coder
+      @deterministic = deterministic
+      @support_unencrypted = support_unencrypted
+      @json_mode = json_mode
     end
 
     def decode
@@ -2191,6 +3414,28 @@ module RoundhouseJsonColumn
         RoundhouseJsonColumn.load_store(@raw)
       when :load_coded
         RoundhouseJsonColumn.load_coded(@coder, @raw)
+      when :decrypt
+        begin
+          ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
+        rescue ActiveRecord::Encryption::Errors::Base
+          @raw
+        end
+      when :decrypt_json
+        plain = begin
+          ActiveRecord::Encryption.decrypt_column(@raw, @deterministic, @support_unencrypted)
+        rescue ActiveRecord::Encryption::Errors::Base
+          return @raw
+        end
+        case @json_mode
+        when :load
+          RoundhouseJsonColumn.load(plain)
+        when :load_store
+          RoundhouseJsonColumn.load_store(plain)
+        when :load_coded
+          RoundhouseJsonColumn.load_coded(@coder, plain)
+        else
+          plain
+        end
       end
     end
   end
@@ -2206,6 +3451,15 @@ module RoundhouseJsonColumn
 
   def self.raw_coded_baseline(coder, raw)
     RawBaseline.new(raw, :load_coded, coder)
+  end
+
+  def self.raw_encrypted_baseline(raw, deterministic, support_unencrypted)
+    return nil if raw.nil?
+    RawBaseline.new(raw, :decrypt, nil, deterministic, support_unencrypted)
+  end
+
+  def self.raw_encrypted_json_baseline(raw, deterministic, support_unencrypted, json_mode, coder = nil)
+    RawBaseline.new(raw, :decrypt_json, coder, deterministic, support_unencrypted, json_mode)
   end
 
   def self.snap_value(value)

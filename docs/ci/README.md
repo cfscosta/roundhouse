@@ -135,6 +135,8 @@ coverage, and test-result artifacts retain failure evidence without matrix
 output races. The runner and its contracts are
 [`ci-unit-tests.py`](../../scripts/ci-unit-tests.py) and
 [`ci_unit_tests_test.py`](../../tests/ci_unit_tests_test.py).
+Listing the archive's tests is stopped after four minutes and run once more; the
+log then shows where each stuck thread waited.
 
 ### Focus labels (narrow fix rounds)
 
@@ -217,28 +219,64 @@ and alone, gets a limit of its own; and the three together get 150 minutes. The 
 both hold:
 
 - no test fails on the candidate that passes on the pinned revision;
+- Campfire builds on the candidate, or does not build on the pinned
+  revision either (`spinel-roll (Campfire build)`, which builds it on the
+  pinned revision only when the candidate's build fails);
 - compiling real-blog does not take over a tenth more work on the candidate,
   in the units of Spinel's counting compiler (`build/spinel-work`), which do
   not depend on the runner;
 - nothing is left undecided: a shard that did not report, a ninth failure in
   one shard, a test the limit stopped on the pinned revision that did not
-  pass on the candidate either, compile work that was not counted, or a failed `spinel-build` or `spinel-compare` (those
+  pass on the candidate either, compile work that was not counted, a Campfire build without an answer, or a failed `spinel-build` or `spinel-compare` (those
   two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is
-Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run
+Roundhouse's, or one Spinel already had. The report quotes what each
+revision said where the shard's log has it: the compiler's refusal, or the
+first `FAIL` line of a program that was built and failed its tests. Where
+the two sentences differ, the candidate may stop somewhere new before the
+failure both share. That does not hold the pin either, but a roll that
+moves it then writes the pair to the issue "A failure the Spinel pin shares
+changed what it says", which stays open until someone closes it.
+
+Otherwise the pin stays, the run
 is red, and the issue "Spinel roll is blocked" is rewritten with the tests
 and a link to the Spinel commits in between. The roll that moves the pin
 closes it, and its commit message records the compile work on both revisions.
 
 The roll does not judge the Campfire Spinel lanes, `spinel-smoke` or
 `sidekiq-live`, so a roll can turn those red. It does not search the range
-for the commit either: the issue names the range and the tests.
+for the commit either, but it keeps the range short. From the pin to the
+candidate grows with every roll that holds, so under "Where each failure
+starts" the issue names, for each failure, the candidate of the roll that
+first saw it and of the roll before, with the Spinel commits between the
+two. A sentence that changes later gets a range of its own. The issue's
+body carries this from one roll to the next (its last line, a comment), so
+closing the issue by hand starts the ranges again from the pin.
 
 A PR that needs a newer Spinel edits `.github/spinel-revision` itself and
 takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that
 changes the roll (`spinel-roll.yml`, `scripts/ci-spinel-roll*`) runs it as
 a dry run: nothing is pushed and no issue is touched.
+
+### A failure on the pinned Spinel
+
+The Spinel lanes are advisory on main and in Full validation: a failure
+there does not turn the run red. With the compiler pinned, the merges
+between two runs are the first place to look for a test that starts to
+fail (not the only one: each run also takes the packages and the runner
+image of its day), so the last job of Full validation (`spinel-pinned`,
+`scripts/ci-spinel-pinned.sh`) writes the issue "Spinel lanes fail on the
+pinned revision": each failing test, what the compiler said in the shard's
+log, the commit of the run before and of this one, and the pull requests
+merged between the two. It rewrites the one issue while anything fails,
+keeps a test the limit stopped or whose shard left no record, and closes
+the issue when every test that ran passes. Where the pin moved inside a
+range the issue says so, since the change may then be Spinel's. A run
+whose commit is older than the one the issue was last written for (a run
+started again by hand) leaves the issue as it is. Nothing else runs for
+it, and neither a failing test nor a failure of the job itself changes the
+run's conclusion.
 
 ### Spinel binaries kept between runs
 
@@ -256,7 +294,7 @@ test still runs each time: what is skipped is its compile, which is most of
 its seconds.
 
 `spinel-objects` gathers what the shards compiled into one store per Spinel
-revision, of at most 300 binaries, and drops those used longest ago. A pull
+revision, of at most 160 binaries, and drops those used longest ago. A pull
 request reads the store `main` saved and saves beside it only what it
 compiled itself (`ci-spinel-objects.py add`, `merge --base`), so a second
 push that leaves a test's tree as it was takes the first push's binary. It
@@ -292,6 +330,15 @@ for its inputs when the store is on (`scratch::dir_named`), not for the
 process. A command the wrapper does not know the outputs of (a flag outside
 its list, no `-o`) compiles as before. A roll's second run on the pinned revision compiles
 without the store, which holds the candidate's binaries.
+
+The stores are trimmed every quarter of an hour (`cache-trim.yml`,
+`scripts/ci-cache-trim.py`): a store of a Spinel revision that is not the
+pin, an hour after it was saved; a save that a newer one of the same
+store replaced; and what a pull request added, once it is closed. The
+repository's caches share 10 GB, and past it GitHub drops whichever was
+used longest ago. Each move of the pin left about 2 GB of stores that no
+run reads, and they pushed out caches every run reads (the Rust builds,
+the suites' recorded seconds).
 
 ### The C compiler in the Spinel lanes
 

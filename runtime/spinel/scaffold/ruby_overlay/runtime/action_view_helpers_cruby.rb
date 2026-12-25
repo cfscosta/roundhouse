@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# CRuby-only spellings of five shared ViewHelpers hot paths.
+# CRuby-only spellings of shared ViewHelpers hot paths.
 #
 # The shared bodies are written in the one shape every target emitter
 # lowers (see the comments on `boolean_attr?` and `needs_url_escape?`
@@ -8,6 +8,7 @@
 # per attribute, 32 scans per URL value, and a new String per attribute
 # appended; every sidebar room link goes through them all. Same output.
 require "cgi/escape"
+require "date"
 
 module ActionView
   module ViewHelpers
@@ -29,6 +30,18 @@ module ActionView
     # One scan with the pattern the gsub that follows uses.
     def self.needs_url_escape?(s)
       s.match?(URL_ESCAPE_PATTERN)
+    end
+
+    # Skip redundant `include?("\"")` after `CGI.escapeHTML` for ordinary
+    # (non-html_safe) strings since `CGI.escapeHTML` already encodes `"`.
+    def self.attr_escape(s)
+      s = s.to_s unless s.is_a?(String)
+      return CGI.escapeHTML(s) if s.instance_of?(String)
+      if s.respond_to?(:html_safe?) && s.html_safe?
+        return s unless s.include?("\"")
+        return s.gsub("\"", "&quot;")
+      end
+      CGI.escapeHTML(s)
     end
 
     # The shared `xml_name_escape`'s rule, with anchored regexps the
@@ -122,7 +135,7 @@ module ActionView
             next if inner_v.nil?
             inner_name = nested_attribute_name(k, inner_k)
             next if inner_name.empty?
-            out << " " << inner_name << "=\"" << attr_escape(inner_v.to_s) << "\""
+            out << " " << inner_name << "=\"" << attr_escape(nested_attr_text(inner_name, inner_v)) << "\""
           end
         elsif boolean_attr?(name)
           out << " " << name << "=\"" << name << "\"" unless v == false
@@ -154,13 +167,18 @@ module ActionView
       multiple ? "#{base}[]" : base
     end
 
-    def self.form_field_id(id_prefix, model_name, field_str)
-      sanitized_obj = model_name.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
-      sanitized_field = field_str.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+    def self.form_field_id(id_prefix, model_name, field_str, *suffixes)
+      sanitized_obj = model_name.to_s.gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
+      sanitized_field = field_str.to_s.sub(/\?\z/, "").gsub(/\]\[|[^-a-zA-Z0-9:.]/, "_").sub(/_$/, "")
       parts = []
-      parts << id_prefix unless id_prefix.empty?
+      parts << id_prefix.to_s unless id_prefix.nil? || id_prefix.to_s.empty?
       parts << sanitized_obj unless sanitized_obj.empty?
       parts << sanitized_field unless sanitized_field.empty?
+      suffixes.each do |suffix|
+        next if suffix.nil?
+        text = suffix.to_s
+        parts << text unless text.empty?
+      end
       parts.join("_")
     end
 
@@ -396,6 +414,82 @@ module ActionView
       else
         " #{name}=\"#{attr_escape(attr_value_text(name, value))}\""
       end
+    end
+
+    # turbo-rails drive & frame helpers for templates/helpers that reach
+    # `ActionView::ViewHelpers` dynamically (including `turbo_frame_tag` with
+    # splatted `**attributes` and `turbo_refreshes_with` inside `content_for`).
+    def self.turbo_refresh_method_tag(method = :replace)
+      m = method.to_s
+      raise ArgumentError, "Invalid refresh method: #{m}" unless m == "replace" || m == "morph"
+      SafeString.new(%(<meta name="turbo-refresh-method" content="#{html_escape(m)}">))
+    end
+
+    def self.turbo_refresh_scroll_tag(scroll = :reset)
+      s = scroll.to_s
+      raise ArgumentError, "Invalid refresh scroll: #{s}" unless s == "reset" || s == "preserve"
+      SafeString.new(%(<meta name="turbo-refresh-scroll" content="#{html_escape(s)}">))
+    end
+
+    def self.turbo_refreshes_with(method: :replace, scroll: :reset)
+      content_for_set(:head, turbo_refresh_method_tag(method).to_s)
+      content_for_set(:head, turbo_refresh_scroll_tag(scroll).to_s)
+      nil
+    end
+
+    def self.turbo_page_requires_reload
+      content_for_set(:head, '<meta name="turbo-visit-control" content="reload">')
+      nil
+    end
+
+    def self.turbo_exempts_page_from_cache
+      content_for_set(:head, '<meta name="turbo-cache-control" content="no-cache">')
+      nil
+    end
+
+    def self.turbo_exempts_page_from_preview
+      content_for_set(:head, '<meta name="turbo-cache-control" content="no-preview">')
+      nil
+    end
+
+    def self.turbo_frame_tag(*ids, src: nil, target: nil, **attributes, &block)
+      attrs = {}
+      attributes.each { |k, v| attrs[k] = v }
+      unless ids.empty?
+        id = if ids.first.is_a?(Class) || ids.first.respond_to?(:to_key)
+          ids.length > 1 ? dom_id(ids[0], ids[1]) : dom_id(ids[0])
+        else
+          ids.map(&:to_s).join("_")
+        end
+        attrs.delete("id")
+        attrs[:id] = id
+      end
+      unless src.nil?
+        attrs.delete("src")
+        resolved_src = if !src.is_a?(String) && (src.respond_to?(:to_model) || src.class.respond_to?(:table_name))
+          url_for(src)
+        else
+          src
+        end
+        attrs[:src] = resolved_src
+      end
+      unless target.nil?
+        attrs.delete("target")
+        attrs[:target] = target
+      end
+      body = if block
+        captured = block.call
+        if captured.is_a?(SafeString)
+          captured.html_safe? ? captured.to_s : html_escape(captured.to_s)
+        elsif captured.is_a?(String)
+          html_escape(captured)
+        else
+          ""
+        end
+      else
+        ""
+      end
+      SafeString.new("<turbo-frame#{render_attrs(attrs)}>#{body}</turbo-frame>")
     end
 
     # Rails' `text_area_tag`: omit default `:name`/`:id` when `opts` supplies
@@ -854,13 +948,25 @@ module ActionView
       if block_given?
         href = url_for(text_or_href).to_s
         given = href_or_opts.is_a?(Hash) ? href_or_opts : EMPTY_HTML_OPTS
-        attrs = render_attrs(given)
-        attrs = "#{attrs} href=\"#{attr_escape(href)}\"" unless given.key?(:href) || given.key?("href")
-        body = yield.to_s
-        "<a#{attrs}>#{html_escape(body)}</a>".html_safe
-      else
-        _rh_shared_link_to(text_or_href, href_or_opts, opts)
+        out = +"<a"
+        out << render_attrs(given) unless given.empty?
+        unless given.key?(:href) || given.key?("href")
+          out << " href=\"" << attr_escape(href) << "\""
+        end
+        out << ">" << html_escape(yield.to_s) << "</a>"
+        return SafeString.new(out)
       end
+      given = opts.is_a?(Hash) ? opts : opts.to_h
+      if given.empty?
+        return "<a href=\"#{html_escape(href_or_opts)}\">#{html_escape(text_or_href)}</a>"
+      end
+      out = +"<a"
+      out << render_attrs(given)
+      unless given.key?(:href) || given.key?("href")
+        out << " href=\"" << html_escape(href_or_opts) << "\""
+      end
+      out << ">" << html_escape(text_or_href) << "</a>"
+      out
     end
   end
 
@@ -914,38 +1020,31 @@ module ActionView
 end
 
 module ActiveSupport
-  if respond_to?(:present_in_zone)
-    class << self
-      alias_method :_rh_shared_present_in_zone, :present_in_zone
-
-      def present_in_zone(t, zone)
-        out = _rh_shared_present_in_zone(t, zone)
-        out.instance_variable_set(:@__rh_time_zone_name, zone.name) unless out.frozen?
-        out
-      end
-    end
-  end
-
   if const_defined?(:TimeZone)
     module TimeZoneLocalNameTag
       def local(*args)
         out = super
-        out.instance_variable_set(:@__rh_time_zone_name, @name) if out.is_a?(Time) && !out.frozen? && @name
+        if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
+          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+        end
         out
       end
     end
 
     class TimeZone
       # Rails' `ActiveSupport::TimeZone#local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)`:
-      # resolves a civil wall-clock tuple in this zone and tags the resulting
-      # `Time` with `@__rh_time_zone_name` so `t.time_zone` round-trips.
+      # resolves a civil wall-clock tuple in this zone and records the zone in
+      # `ActiveSupport::RH_TIME_ZONES` so `t.time_zone` round-trips without
+      # mutating `Time` ivars (`FL_EXIVAR`).
       def local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)
         whole_sec = sec.to_i
         nsec = (((sec - whole_sec) * 1_000_000_000) + (usec.to_f * 1_000)).round
         out = ActiveSupport.use_zone(@name) do
           ActiveSupport.local_time(year, month, day, hour, min, whole_sec, nsec)
         end
-        out.instance_variable_set(:@__rh_time_zone_name, @name) unless out.frozen?
+        if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
+          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+        end
         out
       end unless method_defined?(:local)
     end
@@ -1013,11 +1112,108 @@ end
 # (`helpers = ApplicationController.helpers; helpers.foo(...)`).
 # `ActionController::Base.helpers` itself returns `ActionView::ViewHelpers`,
 # matching Rails where app helpers are mounted on `ApplicationController`.
+module ActionView
+  module ViewHelpers
+    def self.current_page?(options = nil, check_parameters: false, method: nil)
+      req = defined?(ActionController::Current) ? ActionController::Current.request : nil
+      return false if req.nil?
+      target = if options.is_a?(String)
+        options
+      elsif !options.nil? && !options.is_a?(Hash) && respond_to?(:url_for)
+        url_for(options).to_s
+      elsif options.is_a?(Hash)
+        return false
+      elsif options.respond_to?(:to_s)
+        options.to_s
+      else
+        ""
+      end
+      return false if target.empty?
+      req_method = req.respond_to?(:request_method) ? req.request_method.to_s : "GET"
+      if method
+        return false unless req_method.casecmp?(method.to_s)
+        req_method = "GET"
+      end
+      req_path = req.respond_to?(:path) ? req.path.to_s : "/"
+      req_fullpath = req.respond_to?(:fullpath) ? req.fullpath.to_s : req_path
+      req_origin = if req.respond_to?(:base_url)
+        req.base_url.to_s
+      elsif req.respond_to?(:protocol) && req.respond_to?(:host_with_port)
+        "#{req.protocol}#{req.host_with_port}"
+      else
+        "http://www.example.com"
+      end
+      compared_path = check_parameters ? req_fullpath : req_path
+      current_page_match?(req_method, compared_path, req_fullpath, req_origin, target)
+    end
+
+    def self.t(key, **options)
+      translate(key, **options)
+    end
+
+    def self.translate(key, **options)
+      unless defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
+        i18n_path = File.expand_path("i18n_locale.rb", __dir__)
+        require i18n_path if File.file?(i18n_path)
+      end
+      raises = !!options[:raise]
+      if defined?(::I18n) && ::I18n.respond_to?(:translate_runtime)
+        ::I18n.translate_runtime(key, options, "", true, raises)
+      elsif defined?(::I18n) && ::I18n.respond_to?(:t)
+        ::I18n.t(key, **options)
+      else
+        key.to_s
+      end
+    end
+
+    # Rails' own reader, where the shared body raises for a form it does not read.
+    def self.temporal_bound_text(_kind, value)
+      DateTime.parse(value).strftime("%Y-%m-%d %H:%M:%S.%L")
+    rescue StandardError
+      ""
+    end
+  end
+end
+
 module ActionController
   class HelperProxy
     def initialize(modules, method_owners = {})
       @modules = modules
       @method_owners = method_owners
+    end
+
+    def _find_registered_owner(name)
+      owner = @method_owners[name.to_s]
+      return owner if owner && owner.respond_to?(name)
+      @modules.find { |mod| mod.respond_to?(name) }
+    end
+
+    def t(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:t))
+        return kwargs.empty? ? owner.public_send(:t, *args, &block) : owner.public_send(:t, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.translate(*args, **kwargs)
+    end
+
+    def translate(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:translate))
+        return kwargs.empty? ? owner.public_send(:translate, *args, &block) : owner.public_send(:translate, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.translate(*args, **kwargs)
+    end
+
+    def l(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:l))
+        return kwargs.empty? ? owner.public_send(:l, *args, &block) : owner.public_send(:l, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.localize(*args, **kwargs)
+    end
+
+    def localize(*args, **kwargs, &block)
+      if (owner = _find_registered_owner(:localize))
+        return kwargs.empty? ? owner.public_send(:localize, *args, &block) : owner.public_send(:localize, *args, **kwargs, &block)
+      end
+      ActionView::ViewHelpers.localize(*args, **kwargs)
     end
 
     def method_missing(name, *args, **kwargs, &block)

@@ -232,11 +232,22 @@ module I18n
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
     name = key.to_s
-    name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
+    fallback_full = ""
+    if name.start_with?(".") && !lazy_scope.empty?
+      parts = lazy_scope.split("\u001c", 2)
+      primary_scope = parts[0].to_s
+      fallback_scope = parts[1].to_s
+      fallback_full = normalize_key(scope.empty? ? fallback_scope + name : scope + "." + fallback_scope + name) unless fallback_scope.empty?
+      name = primary_scope + name
+    end
     full = normalize_key(scope.empty? ? name : scope + "." + name)
     count = options[:count]
-    found = runtime_lookup(loc, full, count)
     considered = []
+    unless fallback_full.empty?
+      considered << loc + "." + full
+      considered << loc + "." + fallback_full
+    end
+    found = runtime_lookup(loc, full, count, fallback_full)
     defaults = options[:default]
     if found.nil? && !defaults.nil?
       list = defaults.is_a?(Array) ? defaults : [defaults]
@@ -255,7 +266,7 @@ module I18n
     if found.nil?
       shown = loc + "." + full
       return missing_translation_tag(shown, "", raises) if in_view
-      if defaults.is_a?(Array) && !considered.empty?
+      if (defaults.is_a?(Array) || !fallback_full.empty?) && !considered.empty?
         return missing_translation_among(shown, considered.map { |c| "\n- " + c }.join, raises)
       end
       return missing_translation(shown, raises)
@@ -268,25 +279,48 @@ module I18n
   def self.translate_any(key, options, lazy_scope, in_view, raises)
     loc = options.key?(:locale) ? locale_name(options[:locale]) : locale.to_s
     scope = scope_text(options[:scope])
-    name = key.to_s
-    name = lazy_scope + name if name.start_with?(".") && !lazy_scope.empty?
-    full = normalize_key(scope.empty? ? name : scope + "." + name)
+    raw_name = key.to_s
+    name = raw_name
+    fallback_name = ""
+    if raw_name.start_with?(".") && !lazy_scope.empty?
+      parts = lazy_scope.split("\u001c", 2)
+      primary_scope = parts[0].to_s
+      fallback_scope = parts[1].to_s
+      name = primary_scope + raw_name
+      fallback_name = fallback_scope + raw_name unless fallback_scope.empty?
+    end
+    candidates = [normalize_key(scope.empty? ? name : scope + "." + name)]
+    candidates << normalize_key(scope.empty? ? fallback_name : scope + "." + fallback_name) unless fallback_name.empty?
     leaves = runtime_leaves
     opaque = runtime_opaque
     nodes = runtime_nodes
-    # Not each kind over the whole chain: the first locale that has the key answers, whatever it holds there.
-    first = runtime_chain(loc).find { |l| leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full) }
-    unless first.nil?
-      at = first + "." + full
-      kind = opaque.fetch(at, []).first.to_s
-      return translate_items(full, options) if kind == "A"
-      return translate_integer(full, options) if kind == "I"
-      return translate_float(full, options) if kind == "F"
-      return translate_boolean(full, options) if kind == "B"
+    matched_full = ""
+    matched_at = ""
+    runtime_chain(loc).each do |l|
+      next unless matched_at.empty?
+      candidates.each do |full|
+        next unless matched_at.empty?
+        if leaves.key?(l + "." + full) || opaque.key?(l + "." + full) || nodes.key?(l + "." + full)
+          matched_full = full
+          matched_at = l + "." + full
+        end
+      end
+    end
+    unless matched_at.empty?
+      kind = opaque.fetch(matched_at, []).first.to_s
+      if kind == "A"
+        fields = opaque.fetch(matched_at, [])
+        return translate_nullable_items(matched_full, options) if fields.any? { |f| f == "n" }
+        return translate_items(matched_full, options)
+      end
+      return translate_hashes(matched_full, options) if kind == "H"
+      return translate_integer(matched_full, options) if kind == "I"
+      return translate_float(matched_full, options) if kind == "F"
+      return translate_boolean(matched_full, options) if kind == "B"
       # Not `translate_tree` over an Array or number below: it reads Strings only, and would drop them from the Hash.
       # Not without a node there: a value of a kind the catalog does not hold (`[1, 2]`) is no tree, and is refused below.
-      if nodes.key?(at) && !leaves.key?(at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(at + ".") }
-        return translate_tree(full, options)
+      if nodes.key?(matched_at) && !leaves.key?(matched_at) && options[:count].nil? && !opaque.keys.any? { |k| k.start_with?(matched_at + ".") }
+        return translate_tree(matched_full, options)
       end
     end
     translate_runtime(key, options, lazy_scope, in_view, raises)
@@ -334,6 +368,21 @@ module I18n
     items.map { |item| item.start_with?("y") ? item[1, item.length - 1].to_s.to_sym : interpolate_runtime(item[1, item.length - 1].to_s, options, false) }
   end
 
+  def self.translate_nullable_items(full, options)
+    found = opaque_fields(full, options)
+    return [] if found.length < 2
+    items = found[1, found.length - 1] || []
+    items.map do |item|
+      if item == "n"
+        nil
+      elsif item.start_with?("y")
+        item[1, item.length - 1].to_s.to_sym
+      else
+        interpolate_runtime(item[1, item.length - 1].to_s, options, false)
+      end
+    end
+  end
+
   def self.translate_strings(full, options)
     found = opaque_fields(full, options)
     return [] if found.length < 2
@@ -355,6 +404,77 @@ module I18n
 
   def self.translate_boolean(full, options)
     opaque_fields(full, options)[1].to_s == "true"
+  end
+
+  def self.translate_hashes(full, options)
+    found = opaque_fields(full, options)
+    at = 1
+    out = []
+    while at < found.length && found[at] == "{"
+      out << decode_opaque_map(found, at + 1, options)
+      at = opaque_after(found, at)
+    end
+    out
+  end
+
+  # Not a cursor the decoders move: Spinel refuses an Array[Integer] parameter that is written to in a program whose
+  # sends may pass it any Array
+  def self.opaque_after(fields, at)
+    depth = 0
+    here = at
+    while here < fields.length
+      token = fields[here].to_s
+      depth = depth + 1 if token == "{" || token == "["
+      depth = depth - 1 if token == "}" || token == "]"
+      here = here + 1
+      return here if depth <= 0
+    end
+    here
+  end
+
+  def self.decode_opaque_map(fields, from, options)
+    out = {}
+    at = from
+    while at < fields.length && fields[at] != "}"
+      raw_key = fields[at].to_s
+      key = raw_key[1, raw_key.length - 1].to_s.to_sym
+      out[key] = decode_opaque_value(fields, at + 1, options)
+      at = opaque_after(fields, at + 1)
+    end
+    out
+  end
+
+  def self.decode_opaque_array(fields, from, options)
+    out = []
+    at = from
+    while at < fields.length && fields[at] != "]"
+      out << decode_opaque_value(fields, at, options)
+      at = opaque_after(fields, at)
+    end
+    out
+  end
+
+  def self.decode_opaque_value(fields, at, options)
+    return nil if at >= fields.length
+    token = fields[at].to_s
+    if token == "{"
+      decode_opaque_map(fields, at + 1, options)
+    elsif token == "["
+      decode_opaque_array(fields, at + 1, options)
+    elsif token == "n"
+      nil
+    elsif token.start_with?("y")
+      token[1, token.length - 1].to_s.to_sym
+    elsif token.start_with?("i")
+      token[1, token.length - 1].to_s.to_i
+    elsif token.start_with?("f")
+      token[1, token.length - 1].to_s.to_f
+    elsif token.start_with?("b")
+      token[1, token.length - 1].to_s == "true"
+    else
+      raw = token[1, token.length - 1].to_s
+      options[:deep_interpolation] == true ? interpolate_runtime(raw, options, false) : raw
+    end
   end
 
   # An empty mapping in the files (`feed: {}`), which I18n answers as `{}`.
@@ -404,15 +524,18 @@ module I18n
 
   # The translation `full` names in the first locale of `loc`'s chain that
   # has it: a leaf, or the plural form `count` picks from its children.
-  def self.runtime_lookup(loc, full, count)
+  def self.runtime_lookup(loc, full, count, fallback = "")
     leaves = runtime_leaves
+    keys = fallback.empty? ? [full] : [full, fallback]
     runtime_chain(loc).each do |l|
-      text = leaves.fetch(l + "." + full, nil)
-      return text unless text.nil?
-      raise NotImplementedError, "I18n.t(\"#{full}\") answers a value that is not a String, which is not supported" if runtime_opaque.key?(l + "." + full)
-      next unless runtime_nodes.key?(l + "." + full)
-      return plural_form(leaves, l, l + "." + full, count) unless count.nil?
-      subtree_translation(full)
+      keys.each do |k|
+        text = leaves.fetch(l + "." + k, nil)
+        return text unless text.nil?
+        raise NotImplementedError, "I18n.t(\"#{k}\") answers a value that is not a String, which is not supported" if runtime_opaque.key?(l + "." + k)
+        next unless runtime_nodes.key?(l + "." + k)
+        return plural_form(leaves, l, l + "." + k, count) unless count.nil?
+        subtree_translation(k)
+      end
     end
     nil
   end

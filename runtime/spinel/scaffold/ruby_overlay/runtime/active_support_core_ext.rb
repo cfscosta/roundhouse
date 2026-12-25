@@ -47,13 +47,13 @@ class Object
   # could not type; a typed Hash/Array is grounded to the same function
   # by `lower::symbolize_keys`.
   def deep_dup
-    ActiveSupport.deep_dup(self)
+    duplicable? ? dup : self
   end
 
   # ActiveSupport's `Object#in?` (core_ext/object/inclusion.rb).
   unless method_defined?(:in?)
     def in?(another_object)
-      another_object.include?(self)
+      another_object.is_a?(Range) ? another_object.cover?(self) : another_object.include?(self)
     rescue NoMethodError
       raise ArgumentError.new("The parameter passed to #in? must respond to #include?")
     end
@@ -196,7 +196,7 @@ class Numeric
 end
 
 class SafeString < String
-  def initialize(value)
+  def initialize(value = "")
     super(value)
     @html_safe = true
   end
@@ -206,6 +206,8 @@ class SafeString < String
   end
 
   def html_safe
+    return self if @html_safe
+    return dup.html_safe if frozen?
     @html_safe = true
     self
   end
@@ -344,6 +346,10 @@ class SafeString < String
   end
 end
 
+module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
+end
+
 class String
   # Not only rewritten at emit: a receiver a gem hands the app is untyped (lobsters' rack-attack `request.path.starts_with?`).
   alias_method :starts_with?, :start_with? unless method_defined?(:starts_with?)
@@ -378,8 +384,19 @@ class String
   end
 
   # AS specializes String#blank? to treat whitespace-only as blank.
+  # Fast-path non-empty ASCII-compatible strings whose first byte is printable
+  # ASCII (33..126), bypassing the regexp engine on the common non-blank case.
   def blank?
-    empty? || match?(/\A[[:space:]]*\z/)
+    return true if empty?
+    enc = encoding
+    if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
+      b = getbyte(0)
+      return false if b >= 33 && b <= 126 && valid_encoding?
+    end
+    match?(/\A[[:space:]]*\z/)
+  rescue Encoding::CompatibilityError
+    # A UTF-16 or UTF-32 String takes no ASCII pattern.
+    match?(Regexp.new("\\A[[:space:]]*\\z".encode(encoding), Regexp::FIXEDENCODING))
   end
 
   # Rails' non-destructive form returns a squished copy (and marks a SafeString unsafe).
@@ -594,12 +611,14 @@ end
 class Array
   # AS `to_sentence` with its three connector options, :en defaults:
   # "a", "a and b", "a, b, and c".
-  def to_sentence(words_connector: ", ", two_words_connector: " and ", last_word_connector: ", and ")
+  def to_sentence(options = {})
+    options.assert_valid_keys(:words_connector, :two_words_connector, :last_word_connector, :locale)
+    raise ArgumentError, "to_sentence reads no locale here: pass its connectors instead of locale:" if options.key?(:locale)
     case length
-    when 0 then ""
-    when 1 then self[0].to_s
-    when 2 then "#{self[0]}#{two_words_connector}#{self[1]}"
-    else "#{self[0..-2].join(words_connector)}#{last_word_connector}#{self[-1]}"
+    when 0 then +""
+    when 1 then "#{self[0]}"
+    when 2 then "#{self[0]}#{options.fetch(:two_words_connector, " and ")}#{self[1]}"
+    else "#{self[0..-2].join(options.fetch(:words_connector, ", "))}#{options.fetch(:last_word_connector, ", and ")}#{self[-1]}"
     end
   end
 
@@ -641,6 +660,7 @@ class Array
   # defines `==`. Recorded rather than worked around: `Base` documents
   # why it defines no equality protocol.
   def without(*values)
+    values.flatten!(1)
     reject { |x| values.include?(x) }
   end
 
@@ -672,12 +692,22 @@ unless Object.method_defined?(:with_options)
       private
 
       def method_missing(method, *arguments, &block)
-        options = arguments.last.respond_to?(:to_hash) ? deep_merge(@options, arguments.pop.to_hash) : @options
+        options =
+          if arguments.size == 1 && arguments.first.is_a?(::Proc)
+            given = arguments.pop
+            # Rails hands a lone lambda on, wrapped to merge what it answers.
+            return @context.__send__(method, ->(*args) { deep_merge(@options, given.call(*args)) }, &block)
+          elsif arguments.last.respond_to?(:to_hash)
+            deep_merge(@options, arguments.pop.to_hash)
+          else
+            @options
+          end
         @context.__send__(method, *arguments, **options, &block)
       end
 
       # Rails' `Hash#deep_merge`, which this runtime does not reopen Hash with.
       def deep_merge(base, other)
+        return base.deep_merge(other) unless base.respond_to?(:merge)
         base.merge(other) { |_, mine, theirs| mine.is_a?(::Hash) && theirs.is_a?(::Hash) ? deep_merge(mine, theirs) : theirs }
       end
 
@@ -691,7 +721,8 @@ end
 # Not for the app's own calls, which the lowering grounds: a gem's file runs this as it loads (Devise's csrf_cleaner).
 # Not over ActiveSupport itself where a framework test loads it beside this file: its `try` is the one.
 unless Object.method_defined?(:try)
-  class Object
+  require "delegate"
+  module ActiveSupport::Tryable
     def try(*args, &block)
       if args.empty? && block
         block.arity.zero? ? instance_eval(&block) : yield(self)
@@ -709,6 +740,15 @@ unless Object.method_defined?(:try)
     end
   end
 
+  class Object
+    include ActiveSupport::Tryable
+  end
+
+  # A BasicObject: without its own, `try` reaches the wrapped object and misses the delegator's methods.
+  class Delegator
+    include ActiveSupport::Tryable
+  end
+
   class NilClass
     def try(*)
       nil
@@ -723,32 +763,54 @@ end
 # ActiveSupport's `Class#class_attribute` (core_ext/class/attribute.rb), for a call the class body does not write
 # itself, which the ingest lowers: a gem's `self.extended(base)` hook's `base.class_attribute :mappings`.
 unless Class.method_defined?(:class_attribute)
-  class Class
-    def class_attribute(*attrs, instance_accessor: true, instance_reader: instance_accessor, instance_writer: instance_accessor, instance_predicate: true, default: nil)
-      attrs.each do |name|
-        ivar = :"@#{name}"
-        singleton_class.send(:redefine_class_attribute, name, default)
-        singleton_class.define_method(:"#{name}=") do |value|
-          singleton_class.send(:redefine_class_attribute, name, value)
-          value
+  module ActiveSupport
+    module ClassAttribute
+      def self.redefine(owner, name, hidden, value)
+        if owner.singleton_class?
+          on_module = owner.attached_object.is_a?(Module)
+          redefine_method(owner, on_module ? hidden : name, private: on_module) { value }
         end
-        singleton_class.define_method(:"#{name}?") { !!public_send(name) } if instance_predicate
-        if instance_reader
-          define_method(name) { instance_variable_defined?(ivar) ? instance_variable_get(ivar) : self.class.public_send(name) }
-          define_method(:"#{name}?") { !!public_send(name) } if instance_predicate
+        redefine_method(owner.singleton_class, hidden, private: true) { value }
+        redefine_method(owner.singleton_class, "#{hidden}=", private: true) do |new_value|
+          if owner.equal?(self)
+            value = new_value
+          else
+            ::ActiveSupport::ClassAttribute.redefine(self, name, hidden, new_value)
+          end
         end
-        define_method(:"#{name}=") { |value| instance_variable_set(ivar, value) } if instance_writer
+      end
+
+      # Not `define_method` over the old one: Ruby warns of each redefinition under -w, as Rails silences it.
+      def self.redefine_method(owner, name, private: false, &block)
+        owner.send(:remove_method, name) if owner.method_defined?(name, false) || owner.private_method_defined?(name, false)
+        owner.define_method(name, &block)
+        owner.send(:private, name) if private
       end
     end
   end
 
-  class Module
-    private
-
-    # Not `define_method` over the old one: Ruby warns of each redefinition under -w, as Rails silences it.
-    def redefine_class_attribute(name, value)
-      remove_method(name) if method_defined?(name, false) || private_method_defined?(name, false)
-      define_method(name) { value }
+  class Class
+    def class_attribute(*attrs, instance_accessor: true, instance_reader: instance_accessor, instance_writer: instance_accessor, instance_predicate: true, default: nil)
+      attrs.each do |name|
+        raise TypeError, "#{name.inspect} is not a symbol nor a string" unless name.is_a?(Symbol) || name.is_a?(String)
+        hidden = :"__class_attr_#{name}"
+        define = ::ActiveSupport::ClassAttribute.method(:redefine_method)
+        ::ActiveSupport::ClassAttribute.redefine(self, name, hidden, default)
+        # `__send__`, not a plain call: the hidden pair is private and read through `self` of a subclass.
+        define.call(singleton_class, name) { __send__(hidden) }
+        define.call(singleton_class, "#{name}=") { |value| __send__(:"#{hidden}=", value); value }
+        define.call(singleton_class, "#{name}?") { !!public_send(name) } if instance_predicate
+        ivar = :"@#{name}"
+        if instance_reader
+          if singleton_class?
+            define.call(self, name) { singleton_class.public_send(name) }
+          else
+            define.call(self, name) { instance_variable_defined?(ivar) ? instance_variable_get(ivar) : self.class.public_send(name) }
+          end
+          define.call(self, "#{name}?") { !!public_send(name) } if instance_predicate
+        end
+        define.call(self, "#{name}=") { |value| instance_variable_set(ivar, value) } if instance_writer
+      end
     end
   end
 end
@@ -759,7 +821,8 @@ end
 class String
   unless method_defined?(:camelize)
     def camelize(first_letter = :upper)
-      s = sub(/^[a-z\d]*/) { |m| first_letter == :lower ? m : m.capitalize }
+      raise ArgumentError, "Invalid option, use either :upper or :lower." unless first_letter == :upper || first_letter == :lower
+      s = first_letter == :lower ? sub(/\A\w/) { |m| m.downcase } : sub(/^[a-z\d]*/) { |m| m.capitalize }
       s.gsub(%r{(?:_|(/))([a-z\d]*)}i) { "#{$1}#{$2.capitalize}" }.gsub("/", "::")
     end
   end
@@ -774,10 +837,17 @@ class String
   unless method_defined?(:humanize)
     def humanize(capitalize: true, keep_id_suffix: false)
       s = tr("_", " ").lstrip
-      s = s.delete_suffix(" id") unless keep_id_suffix
+      s = s.delete_suffix(" id") if !keep_id_suffix && end_with?("_id")
       s = s.downcase
-      capitalize ? s.sub(/\A\w/) { |m| m.upcase } : s
+      capitalize ? s.sub(/\A[[:alpha:]]/) { |m| m.upcase } : s
     end
+  end
+
+  unless method_defined?(:titleize)
+    def titleize(keep_id_suffix: false)
+      underscore.humanize(keep_id_suffix: keep_id_suffix).gsub(/\b(?<!\w['’`()])[[:lower:]]/) { |m| m.upcase }
+    end
+    alias_method :titlecase, :titleize unless method_defined?(:titlecase)
   end
 
   unless method_defined?(:dasherize)
@@ -820,6 +890,7 @@ class Hash
     end
     alias_method :with_defaults, :reverse_merge
     alias_method :with_defaults!, :reverse_merge!
+    alias_method :reverse_update, :reverse_merge!
   end
 
   unless method_defined?(:deep_merge)
@@ -1028,6 +1099,39 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
         super(convert_key(key))
       end
 
+      def assoc(key)
+        super(convert_key(key))
+      end
+
+      def default(key = (no_key = true))
+        no_key ? super() : super(convert_key(key))
+      end
+
+      def nested_under_indifferent_access
+        self
+      end
+
+      # Not Hash's: that one looks the key up in C, past this class's `[]`.
+      def to_proc = proc { |key| self[key] }
+
+      # Not no-ops: an Integer key is kept as given until one of these.
+      def stringify_keys = transform_keys(&:to_s)
+      def stringify_keys! = transform_keys!(&:to_s)
+      def deep_stringify_keys = deep_transform_keys(&:to_s)
+      def deep_stringify_keys! = deep_transform_keys!(&:to_s)
+
+      def deep_symbolize_keys
+        ActiveSupport.deep_symbolize_keys(to_hash)
+      end
+
+      def deep_transform_keys(&block)
+        ActiveSupport.deep_transform_keys(to_hash, &block).with_indifferent_access
+      end
+
+      def deep_transform_values(&block)
+        ActiveSupport.deep_transform_values(to_hash, &block).with_indifferent_access
+      end
+
       # Rails' `update`: a key already here takes the block's answer for its old and new values.
       def update(*others, &block)
         others.each do |other|
@@ -1080,14 +1184,15 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       end
 
       # Rails 8.1's: the whole Hash transformed first and then taken in, so keys that trade places keep their values.
-      def transform_keys(mapping = nil, &block)
-        return to_enum(:transform_keys) if mapping.nil? && !block
+      def transform_keys(mapping = (no_mapping = true; nil), &block)
+        return to_enum(:transform_keys) if no_mapping && !block
+        raise TypeError, "no implicit conversion of nil into Hash" if mapping.nil? && !no_mapping
         self.class.new(mapping ? super(mapping, &block) : super(&block))
       end
 
-      def transform_keys!(mapping = nil, &block)
-        return to_enum(:transform_keys!) if mapping.nil? && !block
-        transformed = transform_keys(mapping, &block)
+      def transform_keys!(mapping = (no_mapping = true; nil), &block)
+        return to_enum(:transform_keys!) if no_mapping && !block
+        transformed = no_mapping ? transform_keys(&block) : transform_keys(mapping, &block)
         transformed.default = default
         transformed.default_proc = default_proc if default_proc
         replace(transformed)
@@ -1115,6 +1220,7 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       def except(*keys)
         self.class.new(super(*keys.map { |key| convert_key(key) }))
       end
+      alias without except
 
       def dup
         self.class.new(self)
@@ -1138,7 +1244,8 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       def plain(value)
         case value
         when HashWithIndifferentAccess then value.to_hash
-        when Array then value.map { |item| plain(item) }
+        # Not `map`: an Array subclass stays one.
+        when Array then value.dup.tap { |copy| copy.each_index { |i| copy[i] = plain(copy[i]) } }
         else value
         end
       end
@@ -1151,10 +1258,10 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
       def convert_value(value, assignment = false)
         case value
         when HashWithIndifferentAccess then value
-        when Hash then self.class.new(value)
+        when Hash then value.nested_under_indifferent_access
         when Array
-          return value.map { |item| convert_value(item) } unless assignment && !value.frozen?
-          value.each_index { |i| value[i] = convert_value(value[i], true) }
+          value = value.dup unless assignment && !value.frozen?
+          value.each_index { |i| value[i] = convert_value(value[i], assignment) }
           value
         else value
         end
@@ -1166,7 +1273,9 @@ unless defined?(ActiveSupport::HashWithIndifferentAccess)
     def with_indifferent_access
       ActiveSupport::HashWithIndifferentAccess.new(self)
     end
+    alias nested_under_indifferent_access with_indifferent_access
   end
+  HashWithIndifferentAccess = ActiveSupport::HashWithIndifferentAccess unless defined?(::HashWithIndifferentAccess)
 end
 
 # ActiveSupport's Module#module_parent_name / module_parent / module_parents, as Rails 8.1 defines them (a gem's own
@@ -1776,18 +1885,90 @@ if defined?(Rails::Logger)
         self
       end
 
+      def _rh_local_level_key
+        @__rh_local_level_key ||= :"__rh_rails_logger_local_level_#{object_id}"
+      end
+
+      def _rh_coerce_level(value)
+        return value if value.is_a?(Integer)
+        idx = Rails::Logger::SEVERITIES.index(value.to_s.downcase)
+        raise ArgumentError, "invalid log level: #{value}" if idx.nil?
+        idx
+      end
+
+      def local_level
+        Thread.current[_rh_local_level_key]
+      end
+
+      def local_level=(value)
+        Thread.current[_rh_local_level_key] = value.nil? ? nil : _rh_coerce_level(value)
+      end
+
+      def level
+        local_level || (@level || 0)
+      end
+
+      def _rh_target_accepts?(target, lvl, sev, silenced)
+        return false unless target.respond_to?(lvl)
+        base = target.respond_to?(:level) && target.level.is_a?(Integer) ? target.level : 0
+        threshold = silenced ? (base > silenced ? base : silenced) : base
+        threshold <= sev
+      end
+
+      def _rh_accepts?(lvl, sev)
+        silenced = local_level
+        self_threshold = silenced || (@level || 0)
+        return true if lvl != :debug && self_threshold <= sev
+        broadcasts.any? { |b| _rh_target_accepts?(b, lvl, sev, silenced) }
+      end
+
+      def debug?
+        _rh_accepts?(:debug, 0)
+      end
+
+      def info?
+        _rh_accepts?(:info, 1)
+      end
+
+      def warn?
+        _rh_accepts?(:warn, 2)
+      end
+
+      def error?
+        _rh_accepts?(:error, 3)
+      end
+
+      def fatal?
+        _rh_accepts?(:fatal, 4)
+      end
+
+      def silence(temporary_level = 3)
+        previous = local_level
+        self.local_level = temporary_level
+        yield self
+      ensure
+        Thread.current[_rh_local_level_key] = previous
+      end
+
       { debug: 0, info: 1, warn: 2, error: 3, fatal: 4 }.each do |lvl, sev|
         orig = :"_rh_orig_#{lvl}"
         next if method_defined?(orig)
         alias_method orig, lvl
+        tag = lvl.to_s.upcase.freeze
         define_method(lvl) do |message = nil, &block|
-          self_accepts = lvl != :debug && (@level || 0) <= sev
-          targets = broadcasts.select do |b|
-            b.respond_to?(lvl) && (!b.respond_to?(:level) || !b.level.is_a?(Integer) || b.level <= sev)
-          end
+          silenced = local_level
+          self_threshold = silenced || (@level || 0)
+          self_accepts = lvl != :debug && self_threshold <= sev
+          targets = broadcasts.select { |b| _rh_target_accepts?(b, lvl, sev, silenced) }
           return nil unless self_accepts || !targets.empty?
           msg = message.nil? && block ? block.call : message
-          __send__(orig, msg) if self_accepts
+          if self_accepts
+            if silenced.nil?
+              __send__(orig, msg)
+            else
+              Rails.log_line("[rails] #{tag} #{msg}")
+            end
+          end
           targets.each { |b| b.public_send(lvl, msg) }
           nil
         end
@@ -1870,7 +2051,10 @@ module ActiveSupport
     # short 32-hex-char SHA-256 digest used for cache keys and view digests.
     class Digest
       class << self
-        attr_writer :hash_digest_class
+        def hash_digest_class=(klass)
+          raise ArgumentError, "#{klass} is expected to implement hexdigest class method" unless klass.respond_to?(:hexdigest)
+          @hash_digest_class = klass
+        end
 
         def hash_digest_class
           @hash_digest_class ||= ::Digest::SHA256
@@ -1900,6 +2084,32 @@ end
 if defined?(ActiveSupport::Notifications)
   module ActiveSupport
     module Notifications
+      module InstantiationListeningCache
+        SUBSCRIBER_MUTEX = Mutex.new
+
+        def subscribe(*args, **kwargs, &block)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
+        def unsubscribe(subscriber)
+          SUBSCRIBER_MUTEX.synchronize { super }
+        end
+
+        def refresh_listening
+          super
+          @instantiation_listening = listening?("instantiation.active_record")
+          nil
+        end
+
+        def instantiation_listening?
+          @instantiation_listening == true
+        end
+      end
+      if respond_to?(:listening?) && respond_to?(:refresh_listening)
+        singleton_class.prepend(InstantiationListeningCache) unless singleton_class.ancestors.include?(InstantiationListeningCache)
+        @instantiation_listening = listening?("instantiation.active_record")
+      end
+
       SqlBind = Struct.new(:name, :value) unless const_defined?(:SqlBind, false)
 
       def self.sql_binds_for(sql)
@@ -1934,16 +2144,26 @@ if defined?(ActiveSupport::Notifications)
           out
         end
 
-        def initialize(raw_sql = nil)
+        def initialize(raw_sql = nil, sql_normalized: false)
           super()
           @__rh_raw_sql = raw_sql
           @__rh_binds_pending = true
+          @__rh_sql_normalized = sql_normalized
+        end
+
+        def __rh_sql_normalized?
+          @__rh_sql_normalized == true
+        end
+
+        def __rh_mark_sql_normalized!
+          @__rh_sql_normalized = true
         end
 
         def initialize_copy(orig)
           super
           @__rh_raw_sql = orig.instance_variable_get(:@__rh_raw_sql)
           @__rh_binds_pending = orig.instance_variable_get(:@__rh_binds_pending)
+          @__rh_sql_normalized = orig.instance_variable_get(:@__rh_sql_normalized)
         end
 
         def __rh_compute_binds
@@ -2112,6 +2332,10 @@ if defined?(ActiveSupport::Notifications)
           block ? HASH_TO_H.bind_call(m, &block) : HASH_TO_H.bind_call(m)
         end
 
+        def to_a
+          @__rh_binds_pending ? __rh_materialize_hash.to_a : super
+        end
+
         def to_hash
           @__rh_binds_pending ? to_h : self
         end
@@ -2167,6 +2391,29 @@ if defined?(ActiveSupport::Notifications)
         end
       end
 
+      def self.__rh_build_sql_payload(statement, cached)
+        norm_sql = respond_to?(:_rh_normalize_notification_sql) ? _rh_normalize_notification_sql(statement) : statement
+        qn = Thread.current[:__rh_sql_query_name]
+        qname = (qn && qn != "SQL") ? qn : "SQL"
+        payload = LazySqlPayload.new(statement, sql_normalized: true)
+        payload[:sql] = norm_sql
+        payload[:name] = qname
+        payload[:cached] = true if cached
+        payload
+      end
+
+      def self.sql_publish(statement, spent, cached)
+        Thread.current[:active_support_publishing_sql] = true
+        begin
+          finish = monotonic_now
+          payload = __rh_build_sql_payload(statement, cached)
+          publish("sql.active_record", finish - spent, finish, payload)
+        ensure
+          Thread.current[:active_support_publishing_sql] = false
+        end
+        nil
+      end
+
       def self.sql(statement, spent = 0.0)
         return nil unless @process_listening || @sql_listening || listening?("sql.active_record")
         return nil if Thread.current[:active_support_publishing_sql] == true
@@ -2183,9 +2430,7 @@ if defined?(ActiveSupport::Notifications)
           begin
             finish = monotonic_now
             start = finish - elapsed
-            payload = LazySqlPayload.new(statement)
-            payload[:sql] = statement
-            payload[:name] = "SQL"
+            payload = __rh_build_sql_payload(statement, false)
             publish("sql.active_record", start, finish, payload)
           ensure
             Thread.current[:active_support_publishing_sql] = false
@@ -2439,6 +2684,8 @@ if defined?(Rails::Application)
 end
 
 module ActiveSupport
+  SafeBuffer = ::SafeString unless const_defined?(:SafeBuffer, false)
+
   # Rails' `ActiveSupport::CurrentAttributes.reset_all`: reset every
   # thread-local CurrentAttributes instance (stored by `ingest::current_attributes`
   # under `:__current_attrs_*`) after each request and around each test.
@@ -2454,5 +2701,152 @@ module ActiveSupport
       end
     end
     nil
+  end
+
+  unless const_defined?(:StringInquirer, false)
+    class StringInquirer < String
+      def method_missing(method_name, *args, &block)
+        name = method_name.to_s
+        if name.end_with?("?") && args.empty? && block.nil?
+          self == name.delete_suffix("?")
+        else
+          super
+        end
+      end
+
+      def respond_to_missing?(method_name, include_private = false)
+        method_name.to_s.end_with?("?") || super
+      end
+    end
+  end
+
+  unless const_defined?(:EnvironmentInquirer, false)
+    class EnvironmentInquirer < StringInquirer
+      LOCAL_ENVIRONMENTS = %w[development test].freeze
+
+      def initialize(env)
+        raise ArgumentError, "'local' is a reserved environment name" if env.to_s == "local"
+        super(env.to_s)
+      end
+
+      def local?
+        LOCAL_ENVIRONMENTS.include?(self)
+      end
+    end
+  end
+
+  # Return a real `TZInfo::Timezone` from `ActiveSupport::TimeZone#tzinfo` on
+  # CRuby when the `tzinfo` gem is available (matching Rails and enabling
+  # scheduling gems such as `et-orbi` / `fugit` that check `is_a?(TZInfo::Timezone)`),
+  # falling back to `ActiveSupport::TimeZoneInfo` when `tzinfo` is absent.
+  if const_defined?(:TimeZone)
+    module TimeZoneTzinfoReal
+      def tzinfo
+        info = super
+        return info unless info.is_a?(ActiveSupport::TimeZoneInfo)
+        info._tzinfo_real || info
+      end
+    end
+    TimeZone.prepend(TimeZoneTzinfoReal)
+  end
+
+  # Extend `ActiveSupport::TimeZoneInfo` on CRuby with TZInfo period/offset
+  # conversion methods used by scheduling gems (e.g. `et-orbi` / `fugit`).
+  class TimeZoneInfo
+    def _tzinfo_real
+      return @__tzinfo_real if defined?(@__tzinfo_real)
+      @__tzinfo_real = begin
+        require "tzinfo" unless defined?(::TZInfo::Timezone)
+        ::TZInfo::Timezone.get(@name)
+      rescue LoadError, StandardError
+        nil
+      end
+    end
+
+    def utc_to_local(time)
+      if (real = _tzinfo_real)
+        return real.utc_to_local(time)
+      end
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:at)
+        zoned = zone.at(t.utc)
+        return Time.utc(zoned.year, zoned.month, zoned.day, zoned.hour, zoned.min, zoned.sec, zoned.usec)
+      end
+      offset = zone ? zone.utc_offset : 0
+      Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) + offset
+    end
+
+    def local_to_utc(time, dst = nil)
+      if (real = _tzinfo_real)
+        return dst.nil? ? real.local_to_utc(time) : real.local_to_utc(time, dst)
+      end
+      zone = ActiveSupport::TimeZone.lookup(@name)
+      t = time.respond_to?(:to_time) ? time.to_time : time
+      if zone && zone.respond_to?(:local)
+        zoned = zone.local(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec)
+        return zoned.respond_to?(:getutc) ? zoned.getutc : Time.at(zoned.to_i, zoned.usec).utc
+      end
+      offset = zone ? zone.utc_offset : 0
+      Time.utc(t.year, t.month, t.day, t.hour, t.min, t.sec, t.usec) - offset
+    end
+
+    def period_for_utc(time)
+      if (real = _tzinfo_real)
+        return real.period_for_utc(time)
+      end
+      nil
+    end
+
+    def period_for_local(time, dst = nil)
+      if (real = _tzinfo_real)
+        return dst.nil? ? real.period_for_local(time) : real.period_for_local(time, dst)
+      end
+      nil
+    end
+  end
+end
+
+# ActiveSupport's `DateAndTime::Calculations#next_occurring` / `#prev_occurring`.
+module RoundhouseDayOfWeekCalculations
+  DAYS_INTO_WEEK = {
+    sunday: 0, monday: 1, tuesday: 2, wednesday: 3,
+    thursday: 4, friday: 5, saturday: 6
+  }.freeze
+
+  def next_occurring(day_of_week)
+    target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
+    delta = (target - wday) % 7
+    delta = 7 if delta == 0
+    is_a?(::Date) ? self + delta : ActiveSupport.days_since(self, delta)
+  end
+
+  def prev_occurring(day_of_week)
+    target = DAYS_INTO_WEEK.fetch(day_of_week.to_sym)
+    delta = (wday - target) % 7
+    delta = 7 if delta == 0
+    is_a?(::Date) ? self - delta : ActiveSupport.days_ago(self, delta)
+  end
+end
+
+::Date.include(RoundhouseDayOfWeekCalculations) unless ::Date.method_defined?(:next_occurring)
+::Time.include(RoundhouseDayOfWeekCalculations) unless ::Time.method_defined?(:next_occurring)
+if defined?(ActiveSupport::TimeWithZone) && !ActiveSupport::TimeWithZone.method_defined?(:next_occurring)
+  ActiveSupport::TimeWithZone.include(RoundhouseDayOfWeekCalculations)
+end
+
+module ActiveSupport
+  # Prepended, not reopened: the shared `filter_hash` may load after this file.
+  module IndifferentParameterFilter
+    private
+
+    def filter_hash(params, full_parent_key, original_params)
+      filtered = super
+      params.is_a?(HashWithIndifferentAccess) ? HashWithIndifferentAccess.new(filtered) : filtered
+    end
+  end
+
+  class ParameterFilter
+    prepend IndifferentParameterFilter
   end
 end

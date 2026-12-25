@@ -1812,7 +1812,6 @@ build	f:f+f(f,f)#cond
 build	f:f+f(f,f)#if-cond
 wrong	f:f+f(f,f)#interp	(0.0, 0.0) | (0.0, 1.0e20) | (1.5, -2.5) | (-2.5, 1.5) | (2.5, 2.5) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
 build	f:f+f(f,f)#memo
-wrong	f:f+f(f,f)#or	(0.0, 0.0)
 build	f:f+f(f,f)#unless-cond
 build	f:f+f(f,f)#||=
 build	f:f-f(f,f)#and
@@ -1820,7 +1819,6 @@ build	f:f-f(f,f)#cond
 build	f:f-f(f,f)#if-cond
 wrong	f:f-f(f,f)#interp	(0.0, 0.0) | (0.0, 1.0e20) | (1.5, -2.5) | (-2.5, 1.5) | (2.5, 2.5) | (2.5, 1.0e20) | (1.0e20, 0.0) | (1.0e20, 2.5) | (1.0e20, 1.0e20)
 build	f:f-f(f,f)#memo
-wrong	f:f-f(f,f)#or	(0.0, 0.0) | (2.5, 2.5) | (1.0e20, 1.0e20)
 build	f:f-f(f,f)#unless-cond
 build	f:f-f(f,f)#||=
 build	f:f.abs(f)#and
@@ -1854,7 +1852,6 @@ build	f:f/2.0(f)#cond
 build	f:f/2.0(f)#if-cond
 wrong	f:f/2.0(f)#interp	(0.0) | (1.0e20)
 build	f:f/2.0(f)#memo
-wrong	f:f/2.0(f)#or	(0.0)
 build	f:f/2.0(f)#unless-cond
 build	f:f/2.0(f)#||=
 build	f:f_mul_f(f,f)#and
@@ -1862,7 +1859,6 @@ build	f:f_mul_f(f,f)#cond
 build	f:f_mul_f(f,f)#if-cond
 wrong	f:f_mul_f(f,f)#interp	(0.0, 0.0) | (0.0, 2.5) | (0.0, 1.0e20) | (2.5, 0.0) | (1.0e20, 0.0) | (1.0e20, 1.0e20)
 build	f:f_mul_f(f,f)#memo
-wrong	f:f_mul_f(f,f)#or	(0.0, 0.0) | (0.0, 2.5) | (0.0, 1.0e20) | (2.5, 0.0) | (1.0e20, 0.0)
 build	f:f_mul_f(f,f)#unless-cond
 build	f:f_mul_f(f,f)#||=
 build	f:i+f(i,f)#and
@@ -1883,7 +1879,6 @@ build	f:i.to_f(i)#cond
 build	f:i.to_f(i)#if-cond
 wrong	f:i.to_f(i)#interp	(0) | (1) | (-1) | (7) | (-7) | (2) | (10)
 build	f:i.to_f(i)#memo
-wrong	f:i.to_f(i)#or	(0)
 build	f:i.to_f(i)#unless-cond
 build	f:i.to_f(i)#||=
 build	f:i/2.0(i)#and
@@ -1906,7 +1901,7 @@ wrong	f:s.to_f(s)#if-else	("12abc", true)
 wrong	f:s.to_f(s)#interp	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
 wrong	f:s.to_f(s)#local	("12abc")
 build	f:s.to_f(s)#memo
-wrong	f:s.to_f(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	f:s.to_f(s)#or	("12abc")
 wrong	f:s.to_f(s)#return-if	("12abc", true)
 wrong	f:s.to_f(s)#tail	("12abc")
 wrong	f:s.to_f(s)#to_s+	("12abc")
@@ -2700,7 +2695,6 @@ build	i:ensure(i)#each-acc
 build	i:ensure(i)#if-cond
 build	i:ensure(i)#interp
 build	i:ensure(i)#memo
-wrong	i:ensure(i)#or	(-1)
 build	i:ensure(i)#return-if
 build	i:ensure(i)#unless-cond
 build	i:ensure(i)#||=
@@ -2765,7 +2759,7 @@ wrong	i:f.to_i(f)#if-no-else	(1.5, true) | (-2.5, true) | (2.5, true)
 wrong	i:f.to_i(f)#interp	(1.5) | (-2.5) | (2.5) | (1.0e20)
 wrong	i:f.to_i(f)#local	(1.5) | (-2.5) | (2.5)
 build	i:f.to_i(f)#memo
-wrong	i:f.to_i(f)#or	(0.0) | (1.5) | (-2.5) | (2.5) | (0.1)
+wrong	i:f.to_i(f)#or	(1.5) | (-2.5) | (2.5)
 wrong	i:f.to_i(f)#return-if	(1.5, true) | (-2.5, true) | (2.5, true)
 wrong	i:f.to_i(f)#tail	(1.5) | (-2.5) | (2.5)
 wrong	i:f.to_i(f)#to_s+	(1.5) | (-2.5) | (2.5) | (1.0e20)
@@ -2815,7 +2809,6 @@ wrong	i:i%-2(i)#if-no-else	(1, true) | (7, true)
 wrong	i:i%-2(i)#interp	(1) | (7)
 wrong	i:i%-2(i)#local	(1) | (7)
 build	i:i%-2(i)#memo
-wrong	i:i%-2(i)#or	(0) | (1) | (7) | (2) | (10)
 wrong	i:i%-2(i)#return-if	(1, true) | (7, true)
 wrong	i:i%-2(i)#tail	(1) | (7)
 wrong	i:i%-2(i)#to_s+	(1) | (7)
@@ -2831,7 +2824,6 @@ wrong	i:i%3(i)#if-no-else	(-1, true) | (-7, true)
 wrong	i:i%3(i)#interp	(-1) | (-7)
 wrong	i:i%3(i)#local	(-1) | (-7)
 build	i:i%3(i)#memo
-wrong	i:i%3(i)#or	(0) | (-1) | (-7)
 wrong	i:i%3(i)#return-if	(-1, true) | (-7, true)
 wrong	i:i%3(i)#tail	(-1) | (-7)
 wrong	i:i%3(i)#to_s+	(-1) | (-7)
@@ -2877,7 +2869,6 @@ build	i:i+i(i,i)#cond
 wrong	i:i+i(i,i)#each-acc	(1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
 build	i:i+i(i,i)#if-cond
 build	i:i+i(i,i)#memo
-wrong	i:i+i(i,i)#or	(0, 0) | (1, -1) | (-1, 1)
 build	i:i+i(i,i)#unless-cond
 build	i:i+i(i,i)#||=
 build	i:i-i(i,i)#and
@@ -2886,7 +2877,6 @@ build	i:i-i(i,i)#cond
 wrong	i:i-i(i,i)#each-acc	(1, -1) | (1, 2) | (-1, 1) | (-1, -7) | (7, 0) | (7, 7) | (7, 10) | (-7, -1) | (-7, 2) | (2, 1) | (2, -7) | (10, 0) | (10, 7) | (10, 10)
 build	i:i-i(i,i)#if-cond
 build	i:i-i(i,i)#memo
-wrong	i:i-i(i,i)#or	(0, 0) | (7, 7) | (10, 10)
 build	i:i-i(i,i)#unless-cond
 build	i:i-i(i,i)#||=
 build	i:i.abs(i)#and
@@ -2996,7 +2986,6 @@ build	i:i.kilobytes(i)#block
 build	i:i.kilobytes(i)#cond
 build	i:i.kilobytes(i)#if-cond
 build	i:i.kilobytes(i)#memo
-wrong	i:i.kilobytes(i)#or	(0)
 build	i:i.kilobytes(i)#unless-cond
 build	i:i.kilobytes(i)#||=
 build	i:i.megabyte(i)#and
@@ -3004,7 +2993,6 @@ build	i:i.megabyte(i)#block
 build	i:i.megabyte(i)#cond
 build	i:i.megabyte(i)#if-cond
 build	i:i.megabyte(i)#memo
-wrong	i:i.megabyte(i)#or	(0)
 build	i:i.megabyte(i)#unless-cond
 build	i:i.megabyte(i)#||=
 build	i:i.megabytes(i)#and
@@ -3012,7 +3000,6 @@ build	i:i.megabytes(i)#block
 build	i:i.megabytes(i)#cond
 build	i:i.megabytes(i)#if-cond
 build	i:i.megabytes(i)#memo
-wrong	i:i.megabytes(i)#or	(0)
 build	i:i.megabytes(i)#unless-cond
 build	i:i.megabytes(i)#||=
 refused	i:i.minute(i)#and
@@ -3088,7 +3075,6 @@ build	i:i.to_i(i)#block
 build	i:i.to_i(i)#cond
 build	i:i.to_i(i)#if-cond
 build	i:i.to_i(i)#memo
-wrong	i:i.to_i(i)#or	(0)
 build	i:i.to_i(i)#unless-cond
 build	i:i.to_i(i)#||=
 refused	i:i.week(i)#and
@@ -3135,7 +3121,6 @@ wrong	i:i/-3(i)#if-no-else	(1, true) | (7, true) | (2, true) | (10, true)
 wrong	i:i/-3(i)#interp	(1) | (7) | (2) | (10)
 wrong	i:i/-3(i)#local	(1) | (7) | (2) | (10)
 build	i:i/-3(i)#memo
-wrong	i:i/-3(i)#or	(0) | (1) | (-1) | (7) | (2) | (10)
 wrong	i:i/-3(i)#return-if	(1, true) | (7, true) | (2, true) | (10, true)
 wrong	i:i/-3(i)#tail	(1) | (7) | (2) | (10)
 wrong	i:i/-3(i)#to_s+	(1) | (7) | (2) | (10)
@@ -3151,7 +3136,6 @@ wrong	i:i/2(i)#if-no-else	(-1, true) | (-7, true)
 wrong	i:i/2(i)#interp	(-1) | (-7)
 wrong	i:i/2(i)#local	(-1) | (-7)
 build	i:i/2(i)#memo
-wrong	i:i/2(i)#or	(0) | (1) | (-1) | (-7)
 wrong	i:i/2(i)#return-if	(-1, true) | (-7, true)
 wrong	i:i/2(i)#tail	(-1) | (-7)
 wrong	i:i/2(i)#to_s+	(-1) | (-7)
@@ -3179,7 +3163,6 @@ build	i:i_mul_i(i,i)#block
 build	i:i_mul_i(i,i)#cond
 build	i:i_mul_i(i,i)#if-cond
 build	i:i_mul_i(i,i)#memo
-wrong	i:i_mul_i(i,i)#or	(0, 0) | (0, 7) | (0, 10) | (7, 0) | (10, 0)
 build	i:i_mul_i(i,i)#unless-cond
 build	i:i_mul_i(i,i)#||=
 build	i:i_pow_2(i)#and
@@ -3272,24 +3255,13 @@ build	i:ni.to_i(ni)#block
 build	i:ni.to_i(ni)#cond
 build	i:ni.to_i(ni)#if-cond
 build	i:ni.to_i(ni)#memo
-wrong	i:ni.to_i(ni)#or	(nil) | (0)
 build	i:ni.to_i(ni)#unless-cond
 build	i:ni.to_i(ni)#||=
 build	i:ni||i(ni,i)#and
 build	i:ni||i(ni,i)#block
-build	i:ni||i(ni,i)#case
 build	i:ni||i(ni,i)#cond
-build	i:ni||i(ni,i)#each-acc
 build	i:ni||i(ni,i)#if-cond
-build	i:ni||i(ni,i)#if-else
-build	i:ni||i(ni,i)#if-no-else
-build	i:ni||i(ni,i)#interp
-build	i:ni||i(ni,i)#local
 build	i:ni||i(ni,i)#memo
-build	i:ni||i(ni,i)#or
-build	i:ni||i(ni,i)#return-if
-build	i:ni||i(ni,i)#tail
-build	i:ni||i(ni,i)#to_s+
 build	i:ni||i(ni,i)#unless-cond
 build	i:ni||i(ni,i)#||=
 build	i:param-rebind-loop(i)#and
@@ -3404,7 +3376,7 @@ wrong	i:s.length(s)#if-no-else	(" ", true)
 wrong	i:s.length(s)#interp	(" ")
 wrong	i:s.length(s)#local	(" ")
 build	i:s.length(s)#memo
-wrong	i:s.length(s)#or	("") | (" ")
+wrong	i:s.length(s)#or	(" ")
 wrong	i:s.length(s)#return-if	(" ", true)
 wrong	i:s.length(s)#tail	(" ")
 wrong	i:s.length(s)#to_s+	(" ")
@@ -3420,7 +3392,7 @@ wrong	i:s.size(s)#if-no-else	(" ", true)
 wrong	i:s.size(s)#interp	(" ")
 wrong	i:s.size(s)#local	(" ")
 build	i:s.size(s)#memo
-wrong	i:s.size(s)#or	("") | (" ")
+wrong	i:s.size(s)#or	(" ")
 wrong	i:s.size(s)#return-if	(" ", true)
 wrong	i:s.size(s)#tail	(" ")
 wrong	i:s.size(s)#to_s+	(" ")
@@ -3436,7 +3408,7 @@ wrong	i:s.to_i(s)#if-no-else	("12abc", true)
 wrong	i:s.to_i(s)#interp	("12abc")
 wrong	i:s.to_i(s)#local	("12abc")
 build	i:s.to_i(s)#memo
-wrong	i:s.to_i(s)#or	("") | ("a") | ("0") | (" x ") | ("aB") | ("a,b") | ("12abc") | ("  ") | (" ")
+wrong	i:s.to_i(s)#or	("12abc")
 wrong	i:s.to_i(s)#return-if	("12abc", true)
 wrong	i:s.to_i(s)#tail	("12abc")
 wrong	i:s.to_i(s)#to_s+	("12abc")
@@ -3781,7 +3753,6 @@ build	ni:b?i:nil(b,i)#cond
 build	ni:b?i:nil(b,i)#if-cond
 wrong	ni:b?i:nil(b,i)#interp	(false, 0) | (false, 1) | (false, -1) | (false, 7) | (false, -7) | (false, 2) | (false, 10)
 build	ni:b?i:nil(b,i)#memo
-build	ni:b?i:nil(b,i)#or
 build	ni:b?i:nil(b,i)#to_s+
 build	ni:b?i:nil(b,i)#unless-cond
 build	ni:b?i:nil(b,i)#||=
@@ -3846,7 +3817,6 @@ build	ni:i if any(i,b)#cond
 build	ni:i if any(i,b)#if-cond
 wrong	ni:i if any(i,b)#interp	(0, false) | (1, false) | (-1, false) | (7, false) | (-7, false) | (2, false) | (10, false)
 build	ni:i if any(i,b)#memo
-build	ni:i if any(i,b)#or
 build	ni:i if any(i,b)#to_s+
 build	ni:i if any(i,b)#unless-cond
 build	ni:i if any(i,b)#||=
@@ -3981,7 +3951,6 @@ build	ni:i unless any(i,b)#cond
 build	ni:i unless any(i,b)#if-cond
 wrong	ni:i unless any(i,b)#interp	(0, true) | (1, true) | (-1, true) | (7, true) | (-7, true) | (2, true) | (10, true)
 build	ni:i unless any(i,b)#memo
-build	ni:i unless any(i,b)#or
 build	ni:i unless any(i,b)#to_s+
 build	ni:i unless any(i,b)#unless-cond
 build	ni:i unless any(i,b)#||=
@@ -4142,15 +4111,7 @@ build	ni:ni&.abs(ni)#||=
 build	ni:ni||ni(ni,ni)#and
 build	ni:ni||ni(ni,ni)#cond
 build	ni:ni||ni(ni,ni)#if-cond
-build	ni:ni||ni(ni,ni)#if-else
-build	ni:ni||ni(ni,ni)#if-no-else
-build	ni:ni||ni(ni,ni)#interp
-build	ni:ni||ni(ni,ni)#local
 build	ni:ni||ni(ni,ni)#memo
-build	ni:ni||ni(ni,ni)#or
-build	ni:ni||ni(ni,ni)#return-if
-build	ni:ni||ni(ni,ni)#tail
-build	ni:ni||ni(ni,ni)#to_s+
 build	ni:ni||ni(ni,ni)#unless-cond
 build	ni:ni||ni(ni,ni)#||=
 build	ni:ns&.length(ns)#and
@@ -4619,7 +4580,6 @@ wrong	ns:{sym:s}[](s)#if-else	("", true)
 wrong	ns:{sym:s}[](s)#if-no-else	("", true)
 wrong	ns:{sym:s}[](s)#local	("")
 build	ns:{sym:s}[](s)#memo
-wrong	ns:{sym:s}[](s)#or	("")
 wrong	ns:{sym:s}[](s)#return-if	("", true)
 wrong	ns:{sym:s}[](s)#tail	("")
 build	ns:{sym:s}[](s)#unless-cond
@@ -5058,7 +5018,6 @@ build	s:any.to_s(s)#cond
 build	s:any.to_s(s)#if-cond
 wrong	s:any.to_s(s)#if-no-else	("", true)
 build	s:any.to_s(s)#memo
-wrong	s:any.to_s(s)#or	("")
 build	s:any.to_s(s)#unless-cond
 build	s:any.to_s(s)#||=
 build	s:any.to_s(sy)#and
@@ -5568,22 +5527,22 @@ build	s:h.raw(s)#tail
 build	s:h.raw(s)#to_s+
 build	s:h.raw(s)#unless-cond
 build	s:h.raw(s)#||=
-build	s:h.render(s)#and
-build	s:h.render(s)#block
-build	s:h.render(s)#case
-build	s:h.render(s)#cond
-build	s:h.render(s)#if-cond
-build	s:h.render(s)#if-else
-build	s:h.render(s)#if-no-else
-build	s:h.render(s)#interp
-build	s:h.render(s)#local
-build	s:h.render(s)#memo
-build	s:h.render(s)#or
-build	s:h.render(s)#return-if
-build	s:h.render(s)#tail
-build	s:h.render(s)#to_s+
-build	s:h.render(s)#unless-cond
-build	s:h.render(s)#||=
+refused	s:h.render(s)#and
+refused	s:h.render(s)#block
+refused	s:h.render(s)#case
+refused	s:h.render(s)#cond
+refused	s:h.render(s)#if-cond
+refused	s:h.render(s)#if-else
+refused	s:h.render(s)#if-no-else
+refused	s:h.render(s)#interp
+refused	s:h.render(s)#local
+refused	s:h.render(s)#memo
+refused	s:h.render(s)#or
+refused	s:h.render(s)#return-if
+refused	s:h.render(s)#tail
+refused	s:h.render(s)#to_s+
+refused	s:h.render(s)#unless-cond
+refused	s:h.render(s)#||=
 refused	s:h.render-rescued(s)#and
 refused	s:h.render-rescued(s)#block
 refused	s:h.render-rescued(s)#case
@@ -5600,22 +5559,22 @@ refused	s:h.render-rescued(s)#tail
 refused	s:h.render-rescued(s)#to_s+
 refused	s:h.render-rescued(s)#unless-cond
 refused	s:h.render-rescued(s)#||=
-build	s:h.simple_format(s)#and
-build	s:h.simple_format(s)#block
-build	s:h.simple_format(s)#case
-build	s:h.simple_format(s)#cond
-build	s:h.simple_format(s)#if-cond
-build	s:h.simple_format(s)#if-else
-build	s:h.simple_format(s)#if-no-else
-build	s:h.simple_format(s)#interp
-build	s:h.simple_format(s)#local
-build	s:h.simple_format(s)#memo
-build	s:h.simple_format(s)#or
-build	s:h.simple_format(s)#return-if
-build	s:h.simple_format(s)#tail
-build	s:h.simple_format(s)#to_s+
-build	s:h.simple_format(s)#unless-cond
-build	s:h.simple_format(s)#||=
+refused	s:h.simple_format(s)#and
+refused	s:h.simple_format(s)#block
+refused	s:h.simple_format(s)#case
+refused	s:h.simple_format(s)#cond
+refused	s:h.simple_format(s)#if-cond
+refused	s:h.simple_format(s)#if-else
+refused	s:h.simple_format(s)#if-no-else
+refused	s:h.simple_format(s)#interp
+refused	s:h.simple_format(s)#local
+refused	s:h.simple_format(s)#memo
+refused	s:h.simple_format(s)#or
+refused	s:h.simple_format(s)#return-if
+refused	s:h.simple_format(s)#tail
+refused	s:h.simple_format(s)#to_s+
+refused	s:h.simple_format(s)#unless-cond
+refused	s:h.simple_format(s)#||=
 refused	s:h.simple_format-rescued(s)#and
 refused	s:h.simple_format-rescued(s)#block
 refused	s:h.simple_format-rescued(s)#case
@@ -5664,22 +5623,22 @@ build	s:h.tag(s)#tail
 build	s:h.tag(s)#to_s+
 build	s:h.tag(s)#unless-cond
 build	s:h.tag(s)#||=
-build	s:h.tag.span(s)#and
-build	s:h.tag.span(s)#block
-build	s:h.tag.span(s)#case
-build	s:h.tag.span(s)#cond
-build	s:h.tag.span(s)#if-cond
-build	s:h.tag.span(s)#if-else
-build	s:h.tag.span(s)#if-no-else
-build	s:h.tag.span(s)#interp
-build	s:h.tag.span(s)#local
-build	s:h.tag.span(s)#memo
-build	s:h.tag.span(s)#or
-build	s:h.tag.span(s)#return-if
-build	s:h.tag.span(s)#tail
-build	s:h.tag.span(s)#to_s+
-build	s:h.tag.span(s)#unless-cond
-build	s:h.tag.span(s)#||=
+refused	s:h.tag.span(s)#and
+refused	s:h.tag.span(s)#block
+refused	s:h.tag.span(s)#case
+refused	s:h.tag.span(s)#cond
+refused	s:h.tag.span(s)#if-cond
+refused	s:h.tag.span(s)#if-else
+refused	s:h.tag.span(s)#if-no-else
+refused	s:h.tag.span(s)#interp
+refused	s:h.tag.span(s)#local
+refused	s:h.tag.span(s)#memo
+refused	s:h.tag.span(s)#or
+refused	s:h.tag.span(s)#return-if
+refused	s:h.tag.span(s)#tail
+refused	s:h.tag.span(s)#to_s+
+refused	s:h.tag.span(s)#unless-cond
+refused	s:h.tag.span(s)#||=
 build	s:h.url_for(s)#and
 build	s:h.url_for(s)#block
 build	s:h.url_for(s)#case
@@ -5865,7 +5824,6 @@ build	s:ns.gsub(ns)#if-no-else
 build	s:ns.gsub(ns)#interp
 build	s:ns.gsub(ns)#local
 build	s:ns.gsub(ns)#memo
-build	s:ns.gsub(ns)#or
 build	s:ns.gsub(ns)#return-if
 build	s:ns.gsub(ns)#tail
 build	s:ns.gsub(ns)#to_s+
@@ -5925,7 +5883,6 @@ build	s:s+s(s,s)#cond
 build	s:s+s(s,s)#if-cond
 wrong	s:s+s(s,s)#if-no-else	("", "", true)
 build	s:s+s(s,s)#memo
-wrong	s:s+s(s,s)#or	("", "")
 build	s:s+s(s,s)#unless-cond
 build	s:s+s(s,s)#||=
 build	s:s+s<<s(s,s)#and
@@ -6078,7 +6035,6 @@ build	s:s.downcase(s)#cond
 build	s:s.downcase(s)#if-cond
 wrong	s:s.downcase(s)#if-no-else	("", true)
 build	s:s.downcase(s)#memo
-wrong	s:s.downcase(s)#or	("")
 build	s:s.downcase(s)#unless-cond
 build	s:s.downcase(s)#||=
 build	s:s.foreign_key(s)#and
@@ -6103,7 +6059,6 @@ build	s:s.freeze(s)#cond
 build	s:s.freeze(s)#if-cond
 wrong	s:s.freeze(s)#if-no-else	("", true)
 build	s:s.freeze(s)#memo
-wrong	s:s.freeze(s)#or	("")
 build	s:s.freeze(s)#unless-cond
 build	s:s.freeze(s)#||=
 build	s:s.gsub(s)#and
@@ -6116,7 +6071,6 @@ build	s:s.gsub(s)#if-no-else
 build	s:s.gsub(s)#interp
 build	s:s.gsub(s)#local
 build	s:s.gsub(s)#memo
-build	s:s.gsub(s)#or
 build	s:s.gsub(s)#return-if
 build	s:s.gsub(s)#tail
 build	s:s.gsub(s)#to_s+
@@ -6128,7 +6082,6 @@ build	s:s.html_safe(s)#cond
 build	s:s.html_safe(s)#if-cond
 wrong	s:s.html_safe(s)#if-no-else	("", true)
 build	s:s.html_safe(s)#memo
-wrong	s:s.html_safe(s)#or	("")
 build	s:s.html_safe(s)#unless-cond
 build	s:s.html_safe(s)#||=
 build	s:s.match(s)#and
@@ -6252,7 +6205,7 @@ wrong	s:s.strip(s)#if-no-else	("", true) | ("  ", true) | (" ", true)
 wrong	s:s.strip(s)#interp	(" ")
 wrong	s:s.strip(s)#local	(" ")
 build	s:s.strip(s)#memo
-wrong	s:s.strip(s)#or	("") | ("  ") | (" ")
+wrong	s:s.strip(s)#or	(" ")
 wrong	s:s.strip(s)#return-if	(" ", true)
 wrong	s:s.strip(s)#tail	(" ")
 wrong	s:s.strip(s)#to_s+	(" ")
@@ -6300,7 +6253,7 @@ panic	s:s.titleize(s)#if-no-else
 panic	s:s.titleize(s)#interp
 panic	s:s.titleize(s)#local
 build	s:s.titleize(s)#memo
-panic	s:s.titleize(s)#or
+build	s:s.titleize(s)#or
 panic	s:s.titleize(s)#return-if
 panic	s:s.titleize(s)#tail
 panic	s:s.titleize(s)#to_s+
@@ -6360,7 +6313,6 @@ build	s:s.upcase(s)#cond
 build	s:s.upcase(s)#if-cond
 wrong	s:s.upcase(s)#if-no-else	("", true)
 build	s:s.upcase(s)#memo
-wrong	s:s.upcase(s)#or	("")
 build	s:s.upcase(s)#unless-cond
 build	s:s.upcase(s)#||=
 build	s:s<<s-shared(s,s)#and
@@ -6416,7 +6368,6 @@ build	sy:s.to_sym(s)#and
 build	sy:s.to_sym(s)#cond
 build	sy:s.to_sym(s)#if-cond
 build	sy:s.to_sym(s)#memo
-wrong	sy:s.to_sym(s)#or	("")
 build	sy:s.to_sym(s)#unless-cond
 build	sy:s.to_sym(s)#||=
 build	sy:sy.presence_in(sy)#and

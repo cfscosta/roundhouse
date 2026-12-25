@@ -195,7 +195,8 @@ fn walk_stmt(stmt: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                             // Stamp with the appended chunk's span — one
                             // notch tighter than the enclosing
                             // `_buf = _buf + …` statement walk_body uses.
-                            let mut out = emit_io_append(&args[0], ctx);
+                            let shown = value_block_as_template(&args[0], ctx);
+                            let mut out = emit_io_append(shown.as_ref().unwrap_or(&args[0]), ctx);
                             for e in &mut out {
                                 e.inherit_span(args[0].span);
                             }
@@ -909,6 +910,48 @@ fn substitute_vars(e: &Expr, binding: &crate::det::HashMap<&Symbol, &Expr>) -> E
     out
 }
 
+/// Append the return value of a Ruby capture block (when the block does not
+/// write to `_buf`) into `ctx`'s capture accumulator. Unlike ERB template text
+/// chunks, a plain `Literal::Str` returned by a Ruby block is NOT HTML-safe and
+/// must be escaped, matching Rails' `ActionView::Helpers::CaptureHelper#capture`.
+fn emit_capture_return_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
+    if let ExprNode::Lit { value: Literal::Str { .. } } = &*arg.node {
+        return vec![accumulator_append_call(
+            view_helpers_call("html_escape", vec![arg.clone()]),
+            ctx,
+        )];
+    }
+    if let ExprNode::If { cond, then_branch, else_branch } = &*arg.node {
+        let is_empty = |e: &Expr| {
+            matches!(&*e.node, ExprNode::Lit { value: Literal::Nil })
+                || matches!(&*e.node, ExprNode::Seq { exprs } if exprs.is_empty())
+        };
+        let live = if is_empty(else_branch) {
+            Some(false)
+        } else if is_empty(then_branch) {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(live_is_else) = live {
+            let branch = if live_is_else { else_branch } else { then_branch };
+            let stmts = seq(emit_capture_return_append(branch, ctx));
+            let dead = Expr::new(arg.span, ExprNode::Lit { value: Literal::Nil });
+            let (then_branch, else_branch) =
+                if live_is_else { (dead, stmts) } else { (stmts, dead) };
+            return vec![Expr::new(
+                arg.span,
+                ExprNode::If {
+                    cond: rewrite_predicates_in(&rewrite_helpers_in_expr(cond, ctx), ctx),
+                    then_branch,
+                    else_branch,
+                },
+            )];
+        }
+    }
+    emit_io_append(arg, ctx)
+}
+
 /// Emit the IR for `io << <argument>` given the argument expression
 /// from a `_buf = _buf + ARG` step. Splits into text-chunk vs.
 /// output-interpolation handling — the latter goes through the
@@ -1101,6 +1144,19 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         if method.as_str() == "check_box_tag" {
             return emit_check_box_tag(sa, ctx);
         }
+        if matches!(method.as_str(), "number_field_tag" | "range_field_tag")
+            && let Some((last, before)) = sa.split_last()
+            && let ExprNode::Hash { entries, kwargs } = &*last.node
+        {
+            let bounds = super::form_builder::range_bounds(entries);
+            if bounds != *entries {
+                let mut call = inner.clone();
+                let ExprNode::Send { args, .. } = &mut *call.node else { unreachable!() };
+                *args = before.to_vec();
+                args.push(Expr::new(last.span, ExprNode::Hash { entries: bounds, kwargs: *kwargs }));
+                return emit_io_append(&call, ctx);
+            }
+        }
         if method.as_str() == "radio_button_tag" && !ctx.app_helper_names.contains(method.as_str()) {
             return emit_radio_button_tag(sa, ctx);
         }
@@ -1134,7 +1190,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
         if let Some(name) = super::form_with::form_param_ref_name(r) {
             if let Some(binding) = ctx
                 .form_records
-                .iter()
+                .iter().rev()
                 .find(|b| b.form_param == name)
             {
                 if let Some(fb) = classify_form_builder_method(method.as_str())
@@ -1161,7 +1217,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
     } = &*inner.node
     {
         if let Some(name) = super::form_with::form_param_ref_name(r) {
-            if let Some(binding) = ctx.form_records.iter().find(|b| b.form_param == name) {
+            if let Some(binding) = ctx.form_records.iter().rev().find(|b| b.form_param == name) {
                 if let Some(fb) = classify_form_builder_method(method.as_str())
                     && !binding.overridden.contains(method.as_str())
                 {
@@ -1293,23 +1349,58 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
             // one nested expression: the walker arms already return a
             // statement list, and a `Seq` in argument position renders as
             // newline-joined statements on the ruby family.
-            if let (1, Some(ExprNode::Lambda { params, extra_params, body, .. })) =
-                (sa.len(), block.as_ref().map(|b| &*b.node))
-            {
-                let cap = "_ts_cap";
+            if let (Some(turbo_method), Some(ExprNode::Lambda { params, extra_params, body, .. })) = (
+                super::helpers::turbo_stream_block_method(method.as_str(), sa),
+                block.as_ref().map(|b| &*b.node),
+            ) {
+                let seq_id = ctx.temp_seq.get();
+                ctx.temp_seq.set(seq_id + 1);
+                let target_sym = Symbol::from(if seq_id == 0 {
+                    "_ts_target".to_string()
+                } else {
+                    format!("_ts_target_{seq_id}")
+                });
+                let cap = if seq_id == 0 {
+                    "_ts_cap".to_string()
+                } else {
+                    format!("_ts_cap_{seq_id}")
+                };
                 let cap_ctx = ViewCtx {
-                    accumulator: cap.to_string(),
+                    accumulator: cap.clone(),
                     ..ctx.with_locals(
                         params.iter().chain(extra_params.iter().map(|p| &p.name)).map(|p| p.as_str().to_string()),
                     )
                 };
-                let mut out = vec![assign_accumulator_string_new(cap)];
-                out.extend(walk_body(body, &cap_ctx));
+                let mut out = vec![
+                    Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Assign {
+                            target: LValue::Var { id: VarId(0), name: target_sym.clone() },
+                            value: super::helpers::turbo_stream_target(&sa[0], ctx),
+                        },
+                    ),
+                    assign_accumulator_string_new(&cap),
+                ];
+                if body_writes_erb_buf(body) {
+                    out.extend(walk_body(body, &cap_ctx));
+                } else {
+                    match &*body.node {
+                        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+                            let (last, lead) = exprs.split_last().unwrap();
+                            for s in lead {
+                                out.extend(walk_stmt(s, &cap_ctx));
+                            }
+                            out.extend(emit_capture_return_append(last, &cap_ctx));
+                        }
+                        _ => out.extend(emit_capture_return_append(body, &cap_ctx)),
+                    }
+                }
                 out.push(accumulator_append_call(
-                    super::helpers::turbo_stream_fragment_call(
+                    super::helpers::turbo_stream_fragment_with_method_call(
                         method.as_str(),
-                        super::helpers::turbo_stream_target(&sa[0], ctx),
-                        accumulator_result_ref(cap),
+                        var_ref(target_sym),
+                        accumulator_result_ref(&cap),
+                        turbo_method,
                     ),
                     ctx,
                 ));
@@ -1349,6 +1440,7 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                         rewrite_helpers_in_expr(coll, ctx),
                         ts.as_name,
                         locals.as_deref(),
+                        ts.method,
                         ctx,
                     ) {
                         return out;
@@ -1360,10 +1452,11 @@ fn emit_io_append(arg: &Expr, ctx: &ViewCtx) -> Vec<Expr> {
                     &ctx.in_formats(&["html"]),
                 ) {
                     return vec![accumulator_append_call(
-                        super::helpers::turbo_stream_fragment_call(
+                        super::helpers::turbo_stream_fragment_with_method_call(
                             method.as_str(),
                             super::helpers::turbo_stream_target(ts.target, ctx),
                             html,
+                            ts.method,
                         ),
                         ctx,
                     )];
@@ -1855,6 +1948,7 @@ fn turbo_stream_collection_fragment(
     collection: Expr,
     as_name: Option<&str>,
     locals: Option<&[(Expr, Expr)]>,
+    turbo_method: Option<&str>,
     ctx: &ViewCtx,
 ) -> Option<Vec<Expr>> {
     let base = match partial.rsplit_once('/') {
@@ -1892,9 +1986,20 @@ fn turbo_stream_collection_fragment(
         Some(var_ref(var.clone())),
         &ctx.in_formats(&["html"]),
     )?;
-    let cap = "_ts_cap";
+    let seq_id = ctx.temp_seq.get();
+    ctx.temp_seq.set(seq_id + 1);
+    let target_sym = Symbol::from(if seq_id == 0 {
+        "_ts_target".to_string()
+    } else {
+        format!("_ts_target_{seq_id}")
+    });
+    let cap = if seq_id == 0 {
+        "_ts_cap".to_string()
+    } else {
+        format!("_ts_cap_{seq_id}")
+    };
     let cap_ctx = ViewCtx {
-        accumulator: cap.to_string(),
+        accumulator: cap.clone(),
         ..ctx.clone()
     };
     // Rails treats a nil collection as empty, not as `nil.each`.
@@ -1930,14 +2035,22 @@ fn turbo_stream_collection_fragment(
         )),
         false,
     );
-    let mut out = prelude;
-    out.push(assign_accumulator_string_new(cap));
+    let mut out = vec![Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: target_sym.clone() },
+            value: super::helpers::turbo_stream_target(target, ctx),
+        },
+    )];
+    out.extend(prelude);
+    out.push(assign_accumulator_string_new(&cap));
     out.push(each);
     out.push(accumulator_append_call(
-        super::helpers::turbo_stream_fragment_call(
+        super::helpers::turbo_stream_fragment_with_method_call(
             action,
-            super::helpers::turbo_stream_target(target, ctx),
-            accumulator_result_ref(cap),
+            var_ref(target_sym),
+            accumulator_result_ref(&cap),
+            turbo_method,
         ),
         ctx,
     ));
@@ -2056,6 +2169,9 @@ fn emit_turbo_frame_tag_value(e: &Expr, ctx: &ViewCtx) -> Option<(Vec<Expr>, Exp
 /// safe-string type); a call to a recorded producer yields itself, when
 /// its receiver is one of the classes that have the marked definition.
 pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    if let Some(markup) = rendered_rich_text(e) {
+        return Some(markup);
+    }
     let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else {
         return None;
     };
@@ -2067,9 +2183,59 @@ pub(super) fn html_safe_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         return None;
     }
     let (classes, singleton) = receiver_classes(r)?;
+    let marks = &ctx.html_safe_methods;
+    if classes.iter().all(|c| marks.resolves_marked(c, method.as_str(), singleton)) {
+        return Some(e.clone());
+    }
+    if !classes.iter().all(|c| marks.resolves_to_twin(c, method.as_str(), singleton, !args.is_empty())) {
+        return None;
+    }
+    let mut shown = e.clone();
+    if let ExprNode::Send { method, .. } = &mut *shown.node {
+        *method = Symbol::from(crate::lower::markup_text::twin_name(method.as_str()));
+    }
+    Some(shown)
+}
+
+/// Not `to_plain_text`, `to_html` or a value that may be anything else: only an Action Text value's own `to_s` is sanitized.
+fn rendered_rich_text(e: &Expr) -> Option<Expr> {
+    fn rich(ty: Option<&crate::ty::Ty>) -> bool {
+        match ty {
+            Some(crate::ty::Ty::Class { id, .. }) => matches!(id.0.as_str(), "ActionText::RichText" | "ActionText::Content"),
+            Some(crate::ty::Ty::Union { variants }) => {
+                variants.iter().any(|v| rich(Some(v))) && variants.iter().all(|v| matches!(v, crate::ty::Ty::Nil) || rich(Some(v)))
+            }
+            _ => false,
+        }
+    }
+    if rich(e.ty.as_ref()) {
+        let mut markup = coerce_to_s(e.clone());
+        markup.ty = Some(crate::ty::Ty::Str);
+        return Some(markup);
+    }
+    match &*e.node {
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "to_s" && args.is_empty() && rich(r.ty.as_ref()) =>
+        {
+            Some(e.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Not [`html_safe_value`], which takes a method with one marked branch: another branch's text may be a user's.
+pub(super) fn truncate_safe_text(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv, method, args, block: None, .. } = &*e.node else { return None };
+    let Some(r) = recv else {
+        return (method.as_str() == "raw" && args.len() == 1 && !ctx.is_local("raw") && !ctx.app_helper_names.contains("raw")).then(|| args[0].clone());
+    };
+    if method.as_str() == "html_safe" && args.is_empty() {
+        return Some(r.clone());
+    }
+    let (classes, singleton) = receiver_classes(r)?;
     classes
         .iter()
-        .all(|c| ctx.html_safe_methods.resolves_marked(c, method.as_str(), singleton))
+        .all(|c| ctx.html_safe_methods.resolves_whole(c, method.as_str(), singleton))
         .then(|| e.clone())
 }
 
@@ -2108,6 +2274,14 @@ fn receiver_classes(r: &Expr) -> Option<(Vec<String>, bool)> {
 /// String on the left (`"!" + truncate(x)`) is a plain String in Rails,
 /// so it isn't one.
 pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    // Not the whole `||` escaped: the text of a `time_tag` before its default (`lower::time_tag_text`) may be marked.
+    if let ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface, left, right } = &*e.node
+        && matches!(&*right.node, ExprNode::Send { recv: Some(_), method, .. } if method.as_str() == "localize")
+    {
+        let left = safe_buffer_value(left, ctx)?;
+        let right = view_helpers_call("html_escape", vec![right.clone()]);
+        return Some(Expr::new(e.span, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, surface: *surface, left, right }));
+    }
     let ExprNode::Send { recv: Some(r), method, args, block: None, parenthesized } = &*e.node else {
         return None;
     };
@@ -2115,7 +2289,7 @@ pub(super) fn safe_buffer_value(e: &Expr, ctx: &ViewCtx) -> Option<Expr> {
         return Some(marked);
     }
     match (method.as_str(), args.len()) {
-        ("html_escape", 1) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
+        ("html_escape", 1) | ("truncate_safe", _) if matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) => {
             Some(e.clone())
         }
         // `simple_format`'s `sanitize: false` form, the one it lowers to,
@@ -3121,6 +3295,78 @@ pub(super) fn reads_name(e: &Expr, name: &str) -> bool {
     found
 }
 
+/// `<%= content_tag(:p, class: "x") { title } %>` as `<%= content_tag(:p, class: "x") do %><%= title %><% end %>`: a tag
+/// helper's block that answers its content, not one that writes it, is read as the other form, which the walk expands.
+/// Not a name the app defines.
+fn value_block_as_template(shown: &Expr, ctx: &ViewCtx) -> Option<Expr> {
+    let ExprNode::Send { recv, method, args, block: Some(block), .. } = &*unwrap_to_s(shown).node else { return None };
+    let builder = matches!(recv.as_ref().map(|r| &*r.node),
+        Some(ExprNode::Send { recv: None, method, args, block: None, .. }) if method.as_str() == "tag" && args.is_empty() && !ctx.is_local("tag"));
+    let name = if builder { "tag" } else { method.as_str() };
+    let form = matches!(method.as_str(), "button" | "label")
+        && recv.as_ref().and_then(|r| super::form_with::form_param_ref_name(r))
+            .and_then(|name| ctx.form_records.iter().rev().find(|b| b.form_param == name))
+            .is_some_and(|b| !b.overridden.contains(method.as_str()));
+    let helper = builder || form || recv.is_none() && matches!(name, "content_tag" | "button_tag" | "label_tag" | "link_to" | "button_to");
+    if !helper || !form && ctx.app_helper_names.contains(name) || args.iter().any(|a| matches!(&*a.node, ExprNode::Splat { .. })) {
+        return None;
+    }
+    let ExprNode::Lambda { body, .. } = &*block.node else { return None };
+    if block_body_is_template(body) {
+        return None;
+    }
+    let mut out = shown.clone();
+    let call = match &mut *out.node {
+        ExprNode::Send { recv: Some(inner), method, block: None, .. } if method.as_str() == "to_s" => inner,
+        _ => &mut out,
+    };
+    let ExprNode::Send { block: Some(block), .. } = &mut *call.node else { return None };
+    let ExprNode::Lambda { body, .. } = &mut *block.node else { return None };
+    let last = match &mut *body.node {
+        ExprNode::Seq { exprs } => exprs.last_mut()?,
+        _ => body,
+    };
+    // Not a jump, which has no value to show: `(next "x").to_s` does not parse.
+    if matches!(&*last.node, ExprNode::Next { .. } | ExprNode::Break { .. } | ExprNode::Return { .. }) {
+        return None;
+    }
+    let span = last.span;
+    let content = std::mem::replace(last, Expr::new(span, ExprNode::Seq { exprs: vec![] }));
+    let buf = || Expr::new(span, ExprNode::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") });
+    // `capture` keeps a String only: `tag.p { 5 }` is an empty paragraph.
+    let literal = matches!(&*content.node, ExprNode::Lit { value } if !matches!(value, Literal::Str { .. }));
+    let no_text = literal || matches!(&content.ty, Some(crate::ty::Ty::Int | crate::ty::Ty::Float | crate::ty::Ty::Bool | crate::ty::Ty::Sym | crate::ty::Ty::Nil));
+    if no_text {
+        // Assigned, as a bare `a && b` is no statement of a template; and an empty text after it, so the block still writes one.
+        let empty = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: String::new() } });
+        let append = Expr::new(
+            span,
+            ExprNode::Assign {
+                target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
+                value: Expr::new(span, ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![empty], block: None, parenthesized: false }),
+            },
+        );
+        let dropped = (!literal).then(|| {
+            Expr::new(span, ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("rh_dropped") }, value: content })
+        });
+        *last.node = ExprNode::Seq { exprs: dropped.into_iter().chain([append]).collect() };
+        return Some(out);
+    }
+    let text = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(content), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
+    );
+    let joined = Expr::new(
+        span,
+        ExprNode::Send { recv: Some(buf()), method: Symbol::from("+"), args: vec![text], block: None, parenthesized: false },
+    );
+    *last.node = ExprNode::Assign {
+        target: LValue::Var { id: crate::ident::VarId(0), name: Symbol::from("_buf") },
+        value: joined,
+    };
+    Some(out)
+}
+
 /// Whether a helper's block is template markup: it writes the ERB buffer
 /// (`_buf = …`) somewhere, at its top level or inside the control flow it
 /// starts with (`<% if … %>…<% end %>`, an `each`, a `case`), which
@@ -3664,7 +3910,9 @@ mod tests {
             classes: [("Hat".to_string(), class(&["to_html_label"])), ("Badge".to_string(), class(&["to_html_label"]))]
                 .into_iter()
                 .collect(),
+            whole: Default::default(),
             marked: [("Hat".to_string(), "to_html_label".to_string(), false)].into_iter().collect(),
+            twins: Default::default(),
         });
         ctx
     }

@@ -16,6 +16,10 @@ enum Broadcasts {
         return "<turbo-stream\(attributes) action=\"\(action)\" target=\"\(target)\"><template>\(html)</template></turbo-stream>"
     }
 
+    static func turbo_stream_fragment_with(_ action: String, _ target: String, _ html: String, _ attributes: String) -> String {
+        turbo_stream_fragment(action, target, html, attributes)
+    }
+
     static func append(_ args: [String: Any?]) { record("append", args) }
     static func prepend(_ args: [String: Any?]) { record("prepend", args) }
     static func replace(_ args: [String: Any?]) { record("replace", args) }

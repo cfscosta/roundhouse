@@ -170,6 +170,14 @@ pub(crate) fn push_typed_store_methods(methods: &mut Vec<MethodDef>, model: &Mod
     for (col, attrs) in &stores {
         push_store_hash_methods(methods, model, col, attrs);
         for a in attrs {
+            if a.is_array && a.decl_ty.as_str() == "date" {
+                crate::emit::diagnostics::push(crate::diagnostic::Diagnostic::unsupported(
+                    model.span,
+                    None,
+                    "typed_store date array",
+                    format!("`{}` holds a list of dates, whose elements the gem casts one by one, which is not lowered", a.name.as_str()),
+                ));
+            }
             let elem_ty = typed_store_ty(a.decl_ty.as_str()).unwrap_or(Ty::Untyped);
             // `array: true` stores a list of the scalar type; `any`
             // stays the gradual escape even as an array (mirrors
@@ -247,9 +255,9 @@ pub(crate) fn push_typed_store_methods(methods: &mut Vec<MethodDef>, model: &Mod
             // narrows it immediately, so nothing downstream stays wide.
             let (writer_ty, writer_value) = if a.is_bool {
                 (Ty::Untyped, bool_cast(value_ref()))
-            } else if is_integer(a) {
+            } else if is_integer(a) || is_date(a) {
                 // (ActiveModel's Integer cast: a form's "3" is stored as 3, "" as nil)
-                (Ty::Untyped, integer_cast(value_ref()))
+                (Ty::Untyped, scalar_cast(a, value_ref()))
             } else {
                 (attr_ty, value_ref())
             };
@@ -324,8 +332,8 @@ fn push_store_hash_methods(methods: &mut Vec<MethodDef>, model: &Model, col: &Sy
             let v = sp_expr(ExprNode::Var { id: VarId(0), name: value.clone() });
             if a.is_bool {
                 Some(arm(a.name.as_str(), bool_cast(v)))
-            } else if is_integer(a) {
-                Some(arm(a.name.as_str(), integer_cast(v)))
+            } else if is_integer(a) || is_date(a) {
+                Some(arm(a.name.as_str(), scalar_cast(a, v)))
             } else {
                 None
             }
@@ -402,19 +410,41 @@ fn read_body(col: &Symbol, a: &TypedStoreAttr) -> Expr {
     };
     let read = read_send(col, a, default);
     // (a stored "5" is 5 to the gem's TypedHash, which casts what it loads through the field)
-    if is_integer(a) {
-        return integer_cast(read);
-    }
-    read
+    scalar_cast(a, read)
 }
 
 fn is_integer(a: &TypedStoreAttr) -> bool {
     !a.is_array && matches!(a.decl_ty.as_str(), "integer" | "big_integer")
 }
 
-/// The integer attributes' names: what `TypedStore.normalized` casts as the gem's TypedHash casts what it loads.
-fn integer_keys(attrs: &[TypedStoreAttr]) -> Expr {
-    sp_expr(ExprNode::Array { elements: attrs.iter().filter(|a| is_integer(a)).map(|a| str_lit(a.name.as_str())).collect(), style: Default::default() })
+fn is_date(a: &TypedStoreAttr) -> bool {
+    !a.is_array && a.decl_ty.as_str() == "date"
+}
+
+pub(crate) fn declares_date(model: &Model) -> bool {
+    typed_store_decls(&model.body).iter().any(|(_, attrs)| attrs.iter().any(is_date))
+}
+
+// Not a list of no dates: an app with no `s.date` keeps the call it had.
+fn cast_keys(attrs: &[TypedStoreAttr]) -> Vec<Expr> {
+    let names = |of: fn(&TypedStoreAttr) -> bool| {
+        sp_expr(ExprNode::Array { elements: attrs.iter().filter(|a| of(a)).map(|a| str_lit(a.name.as_str())).collect(), style: Default::default() })
+    };
+    let mut keys = vec![names(is_integer)];
+    if attrs.iter().any(is_date) {
+        keys.push(names(is_date));
+    }
+    keys
+}
+
+fn scalar_cast(a: &TypedStoreAttr, value: Expr) -> Expr {
+    if is_integer(a) {
+        store_call("cast_integer", value)
+    } else if is_date(a) {
+        store_call("cast_date", value)
+    } else {
+        value
+    }
 }
 
 fn read_send(col: &Symbol, a: &TypedStoreAttr, default: Expr) -> Expr {
@@ -494,16 +524,20 @@ fn defaults_hash(attrs: &[TypedStoreAttr]) -> Expr {
 
 /// The gem casts a declared default through the attribute's type: an `s.integer` default of "3" is 3.
 fn default_cast(a: &TypedStoreAttr, default: Expr) -> Expr {
-    if !is_integer(a) || matches!(&*default.node, ExprNode::Lit { value: Literal::Int { .. } }) {
-        return default;
-    }
-    integer_cast(default)
+    let settled = match &*default.node {
+        ExprNode::Lit { value: Literal::Int { .. } } => is_integer(a),
+        ExprNode::Send { recv: Some(r), method, .. } => {
+            is_date(a) && method.as_str() == "new" && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["Date"]))
+        }
+        _ => false,
+    };
+    if settled { default } else { scalar_cast(a, default) }
 }
 
-fn integer_cast(value: Expr) -> Expr {
+fn store_call(method: &str, value: Expr) -> Expr {
     sp_expr(ExprNode::Send {
         recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("TypedStore")] })),
-        method: Symbol::from("cast_integer"),
+        method: Symbol::from(method),
         args: vec![value],
         block: None,
         parenthesized: true,
@@ -516,10 +550,12 @@ pub(crate) fn settle_statements(model: &Model) -> Vec<Expr> {
     typed_store_decls(&model.body)
         .iter()
         .map(|(col, attrs)| {
+            let mut args = vec![ivar_read(col), defaults_hash(attrs)];
+            args.extend(cast_keys(attrs));
             let settle = sp_expr(ExprNode::Send {
                 recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("TypedStore")] })),
                 method: Symbol::from("settle"),
-                args: vec![ivar_read(col), defaults_hash(attrs), integer_keys(attrs)],
+                args,
                 block: None,
                 parenthesized: true,
             });
@@ -530,18 +566,12 @@ pub(crate) fn settle_statements(model: &Model) -> Vec<Expr> {
 
 /// `@<col> = TypedStore.write(@<col>, "<name>", <value>, <defaults>)`.
 fn write_body(col: &Symbol, a: &TypedStoreAttr, value: Expr, attrs: &[TypedStoreAttr]) -> Expr {
+    let mut args = vec![ivar_read(col), str_lit(a.name.as_str()), value, defaults_hash(attrs)];
+    args.extend(cast_keys(attrs));
     let write = sp_expr(ExprNode::Send {
         recv: Some(sp_expr(ExprNode::Const { path: vec![Symbol::from("TypedStore")] })),
         method: Symbol::from("write"),
-        args: vec![
-            ivar_read(col),
-            sp_expr(ExprNode::Lit {
-                value: Literal::Str { value: a.name.as_str().to_string() },
-            }),
-            value,
-            defaults_hash(attrs),
-            integer_keys(attrs),
-        ],
+        args,
         block: None,
         parenthesized: true,
     });

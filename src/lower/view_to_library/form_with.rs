@@ -504,10 +504,23 @@ fn emit_form_inline(
         child_counters: Default::default(),
     });
     let keeps_index = inner_ctx.form_records.last().is_some_and(|b| b.overridden.contains("index"));
-    // `f.object` and `f.object_name` are FormBuilder readers used in EXPRESSION
-    // position (`errors_for f.object`, `param = f.object_name`) — substitute
-    // them before the walk so downstream classifiers see plain values.
+    let keeps_field_id = inner_ctx.form_records.last().is_some_and(|b| b.overridden.contains("field_id"));
+    // `f.object`, `f.object_name`, and `f.field_id(...)` are FormBuilder readers
+    // used in EXPRESSION position (`errors_for f.object`, `param = f.object_name`,
+    // `id="<%= f.field_id(attr) %>_error"`) — substitute them before the walk so
+    // downstream classifiers see plain values.
     let body = rewrite_form_object_reads(body, form_param_str, &record_var, &comps.model_name);
+    let body = if keeps_field_id {
+        body
+    } else {
+        rewrite_form_field_id_reads(
+            &body,
+            form_param_str,
+            &comps.id_prefix,
+            &comps.model_name,
+            ctx.dynamic_form_fields,
+        )
+    };
     let body = if keeps_index {
         body
     } else {
@@ -1650,13 +1663,15 @@ fn classify_form_with_components(
     // serves every render, types campfire's `room` as nothing.
     let known = |n: &str| ctx.route_helper_names.contains(&format!("{n}_path"));
     let directory_known = known(&plural_owned) || known(&singularize(&plural_owned));
-    let by_local = record_local_name(&model).filter(|local| match typed_full.as_deref() {
-        None => true,
-        Some(full) => !directory_known && {
-            let local = singularize(&snake_case(local));
-            ctx.model_lineage.get(full).is_some_and(|lineage| lineage.contains(&local))
-        },
-    });
+    let by_local = record_local_name(&model)
+        .map(|local| strip_yield_local_prefix(&local).to_string())
+        .filter(|local| match typed_full.as_deref() {
+            None => true,
+            Some(full) => !directory_known && {
+                let local = singularize(&snake_case(local));
+                ctx.model_lineage.get(full).is_some_and(|lineage| lineage.contains(&local))
+            },
+        });
     for name in typed_class.clone().into_iter().chain(by_local) {
         let rec_singular = singularize(&snake_case(&name));
         let rec_plural = crate::naming::pluralize_snake(&rec_singular);
@@ -1903,17 +1918,18 @@ fn record_model_name(model: &Expr, ctx: &ViewCtx, fallback: &str) -> String {
             }
         }
     }
+    // A view's own local (`<% comment = article.comments.first %>`) is in no ivar map: its type names the model too.
+    let typed = match model.ty.as_ref().map(|t| t.peel_nilable()) {
+        Some(crate::ty::Ty::Class { id, .. }) => ctx.model_param_keys.get(id.0.as_str()).cloned(),
+        _ => None,
+    };
     let name = match &*model.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
             method.as_str()
         }
-        _ => return fallback.to_string(),
-    };
-    // A view's own local (`<% comment = article.comments.first %>`) is in no ivar map: its type names the model too.
-    let typed = match model.ty.as_ref().map(|t| t.peel_nilable()) {
-        Some(crate::ty::Ty::Class { id, .. }) => ctx.model_param_keys.get(id.0.as_str()).cloned(),
-        _ => None,
+        // `model: @owner.things.first`: a wrong name here posts the fields under another model's.
+        _ => return typed.unwrap_or_else(|| fallback.to_string()),
     };
     ctx.ivar_models
         .get(name)
@@ -1932,6 +1948,21 @@ pub(super) fn str_or_sym_literal(e: &Expr) -> Option<String> {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
         _ => None,
     }
+}
+
+/// Strip synthetic `__yield<digits>_` prefixes added by `yield_partials` when
+/// renaming block-captured locals (`__yield25_squad` → `squad`) so form model
+/// and route inference recovers the original local name.
+pub(super) fn strip_yield_local_prefix(mut name: &str) -> &str {
+    while let Some(rest) = name.strip_prefix("__yield") {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && rest.as_bytes().get(digits) == Some(&b'_') && digits + 1 < rest.len() {
+            name = &rest[digits + 1..];
+        } else {
+            break;
+        }
+    }
+    name
 }
 
 /// Match `model: [:scope, record]` (symbol namespace prefix(es) + an
@@ -1962,7 +1993,7 @@ fn scoped_record_form(model: &Expr) -> Option<(Expr, String, String)> {
         }
         _ => return None,
     };
-    let record_singular = singularize(&snake_case(&record_name));
+    let record_singular = singularize(&snake_case(strip_yield_local_prefix(&record_name)));
     Some((record.clone(), record_singular, prefix_parts.join("_")))
 }
 
@@ -2074,7 +2105,7 @@ fn parent_model_key(element: &Expr, name: &str, ctx: &ViewCtx) -> String {
             .get(id.0.as_str())
             .cloned()
             .unwrap_or_else(|| crate::naming::model_param_key(id.0.as_str())),
-        _ => singularize(&snake_case(name)),
+        _ => singularize(&snake_case(strip_yield_local_prefix(name))),
     }
 }
 
@@ -2229,6 +2260,8 @@ fn calls_unexpanded(body: &Expr, form_param: &str, overridden: &crate::det::Hash
         if let ExprNode::Send { recv, method, args, .. } = &*e.node
             && (recv.as_ref().is_some_and(|r| is_form(r))
                 && method.as_str() != "object"
+                && method.as_str() != "object_name"
+                && (method.as_str() != "field_id" || overridden.contains("field_id"))
                 && (method.as_str() != "index" || overridden.contains("index"))
                 && (crate::lower::classify_form_builder_method(method.as_str()).is_none() || overridden.contains(method.as_str()))
                 || args.iter().any(hands))
@@ -2290,7 +2323,7 @@ fn expr_writes_accumulator(expr: &Expr, acc: &str) -> bool {
 
 /// True when `expr` still reads `form_param` as a `Var` or bare 0-arg `Send`
 /// (not shadowed by a nested lambda parameter of the same name).
-fn expr_references_form_param(expr: &Expr, form_param: &str) -> bool {
+pub(super) fn expr_references_form_param(expr: &Expr, form_param: &str) -> bool {
     if form_param_ref_name(expr) == Some(form_param) {
         return true;
     }
@@ -2335,11 +2368,23 @@ pub(super) fn rewrite_form_object_reads(
                 );
             }
             if method.as_str() == "object_name" && !model_name.is_empty() {
-                return Expr::new(
-                    e.span,
-                    ExprNode::Lit { value: Literal::Str { value: model_name.to_string() } },
-                );
+                let name = Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: model_name.to_string() } });
+                if !super::form_builder::named_when_run(model_name) {
+                    return name;
+                }
+                // Not the literal: written into the page as one, it would go unescaped with what is put in it.
+                return Expr {
+                    ty: Some(crate::ty::Ty::Str),
+                    ..Expr::new(e.span, ExprNode::Send { recv: Some(name), method: Symbol::from("to_s"), args: Vec::new(), block: None, parenthesized: false })
+                };
             }
+        }
+        // Not past a block that names its own builder the same: `f.fields_for … do |f|` reads the nested one.
+        if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node
+            && (params.iter().chain(rest_param).chain(block_param).chain(block_locals).any(|p| p.as_str() == form_param)
+                || extra_params.iter().any(|p| p.name.as_str() == form_param))
+        {
+            return e.clone();
         }
         let mut out = e.clone();
         out.node.for_each_child_mut(&mut |c| {
@@ -2348,6 +2393,93 @@ pub(super) fn rewrite_form_object_reads(
         out
     }
     walk(body, form_param, record_var, model_name)
+}
+
+/// Replace `<form_param>.field_id(method, *suffixes)` reads with either a
+/// compile-time String literal (when every argument is a String/Symbol literal)
+/// or `ActionView::ViewHelpers.form_field_id(...)` on dynamic-field targets.
+pub(super) fn rewrite_form_field_id_reads(
+    body: &Expr,
+    form_param: &str,
+    id_prefix: &str,
+    model_name: &str,
+    dynamic_form_fields: bool,
+) -> Expr {
+    fn walk(
+        e: &Expr,
+        form_param: &str,
+        id_prefix: &str,
+        model_name: &str,
+        dynamic_form_fields: bool,
+    ) -> Expr {
+        if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node
+            && (params.iter().chain(rest_param).chain(block_param).chain(block_locals).any(|p| p.as_str() == form_param)
+                || extra_params.iter().any(|p| p.name.as_str() == form_param))
+        {
+            return e.clone();
+        }
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*e.node
+            && method.as_str() == "field_id"
+            && !args.is_empty()
+            && form_param_ref_name(r).is_some_and(|n| n == form_param)
+        {
+            let (pos_args, kw_namespace): (&[Expr], Option<String>) = match args.last().map(|a| &*a.node) {
+                Some(ExprNode::Hash { entries, kwargs: true }) => {
+                    let only_ns = entries.iter().all(|(k, _)| {
+                        matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "namespace")
+                    });
+                    if only_ns {
+                        let ns = entries.iter().find_map(|(_, v)| str_or_sym_literal(v));
+                        (&args[..args.len() - 1], ns)
+                    } else {
+                        (args, None)
+                    }
+                }
+                _ => (args, None),
+            };
+            if !pos_args.is_empty()
+                && !pos_args.iter().any(|a| {
+                    matches!(
+                        &*a.node,
+                        ExprNode::Hash { kwargs: true, .. }
+                            | ExprNode::Splat { .. }
+                            | ExprNode::KeywordSplat { .. }
+                    )
+                })
+            {
+                let effective_prefix = kw_namespace.as_deref().unwrap_or(id_prefix);
+                let all_literals: Option<Vec<String>> = pos_args.iter().map(str_or_sym_literal).collect();
+                if let Some(parts) = all_literals {
+                    let mut id = super::field_id(effective_prefix, model_name, &parts[0]);
+                    for suffix in &parts[1..] {
+                        if !suffix.is_empty() {
+                            if !id.is_empty() {
+                                id.push('_');
+                            }
+                            id.push_str(suffix);
+                        }
+                    }
+                    return Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: id } });
+                }
+                if dynamic_form_fields {
+                    let mut call_args = vec![
+                        lit_str(effective_prefix.to_string()),
+                        lit_str(model_name.to_string()),
+                    ];
+                    for a in pos_args {
+                        call_args.push(walk(a, form_param, id_prefix, model_name, dynamic_form_fields));
+                    }
+                    return view_helpers_call("form_field_id", call_args);
+                }
+            }
+        }
+        let mut out = e.clone();
+        out.node.for_each_child_mut(&mut |c| {
+            *c = walk(c, form_param, id_prefix, model_name, dynamic_form_fields);
+        });
+        out
+    }
+    walk(body, form_param, id_prefix, model_name, dynamic_form_fields)
 }
 
 /// Replace `<form_param>.index` reads with what Rails' builder holds as its `index`: a nested collection child's

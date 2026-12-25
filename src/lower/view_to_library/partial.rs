@@ -472,6 +472,11 @@ fn bind_effectful_locals(
         .collect()
 }
 
+/// A form's builder: its partial is bound without it, so nothing here holds one to read into a temp.
+fn is_form_builder(e: &Expr, ctx: &ViewCtx) -> bool {
+    super::form_with::form_param_ref_name(e).is_some_and(|n| ctx.form_records.iter().any(|f| f.form_param == n))
+}
+
 /// Every `locals:` value but a literal, bound to a temp in order (see
 /// `bind_effectful_locals`, which binds only the ones that run code).
 fn bind_local_values(entries: &[(Expr, Expr)], site: Span, ctx: &ViewCtx, binds: &mut Vec<Expr>) -> Vec<(Expr, Expr)> {
@@ -479,7 +484,7 @@ fn bind_local_values(entries: &[(Expr, Expr)], site: Span, ctx: &ViewCtx, binds:
         .iter()
         .enumerate()
         .map(|(i, (k, v))| {
-            if matches!(&*v.node, ExprNode::Lit { .. }) {
+            if is_form_builder(v, ctx) || matches!(&*v.node, ExprNode::Lit { .. }) {
                 return (k.clone(), v.clone());
             }
             let key = local_key_name(k)
@@ -555,6 +560,9 @@ fn call_position<'a>(
 /// local: here one is a read only when the view knows the name as a
 /// local, so `advance!` is not.
 fn reads_without_effect(v: &Expr, ctx: &ViewCtx) -> bool {
+    if is_form_builder(v, ctx) {
+        return true;
+    }
     match &*v.node {
         ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } => true,
         ExprNode::Send { recv: None, method, args, block: None, .. } => {
@@ -1304,9 +1312,23 @@ pub(super) fn emit_yield(args: &[Expr], ctx: &ViewCtx) -> Expr {
             return view_helpers_call("get_slot", vec![lit_sym(value.clone())]);
         }
     }
-    // A partial whose record slot is its record, not the yielded markup:
-    // only rendered without a block (`check` refuses a block render to
-    // it), where Rails' `yield` is nil and renders nothing.
+    // A partial a block render hands its body by name (`super::YIELD_BODY`):
+    // nil when rendered without a block, where Rails' `yield` renders
+    // nothing.
+    if !ctx.record_carries_yield && ctx.locals.iter().any(|l| l == super::YIELD_BODY) {
+        let body = var_ref(Symbol::from(super::YIELD_BODY));
+        return if super::lazy_layout_body() {
+            view_helpers_call("render_yield", vec![body])
+        } else {
+            Expr::new(
+                Span::synthetic(),
+                ExprNode::Send { recv: Some(body), method: Symbol::from("to_s"), args: vec![], block: None, parenthesized: false },
+            )
+        };
+    }
+    // A partial whose record slot is its record, not the yielded markup,
+    // and that no block render reaches: Rails' `yield` is nil and renders
+    // nothing.
     if !ctx.arg_name.is_empty() && !ctx.record_carries_yield {
         return Expr::new(Span::synthetic(), ExprNode::Lit { value: Literal::Str { value: String::new() } });
     }
@@ -1626,9 +1648,8 @@ fn emit_named_partial_splat(partial: &str, hash: &Expr, ctx: &ViewCtx) -> Option
 /// generic block-form helper arm uses: a `render layout:` block whose
 /// own body contains a block-form helper would otherwise have the inner
 /// capture clobber the outer one (Ruby block bodies share the enclosing
-/// scope for names already bound). Nesting two LAYOUT renders would
-/// still collide; no corpus view does, and the fix then is a counter,
-/// not a rename.
+/// scope for names already bound). A layout render nested in another's
+/// block captures into `_layout_body_` (one more `_` per level).
 pub(super) fn emit_layout_block(
     layout: &str,
     locals: Option<&[(Expr, Expr)]>,
@@ -1641,7 +1662,26 @@ pub(super) fn emit_layout_block(
     if !extra_params.is_empty() {
         return None;
     }
-    let cap = "_layout_body";
+    // A partial that reads its record local, or declares strict locals,
+    // has no record slot to spare: the captured body goes by name, as
+    // its `yield_body` local (`super::YIELD_BODY`), and the record is
+    // bound from `locals:` as a block-less render binds it.
+    let (module_dir, base) = match layout.rsplit_once('/') {
+        Some((dir, name)) => (dir.to_string(), name.to_string()),
+        None => (ctx.resource_dir.clone(), layout.to_string()),
+    };
+    let module_camel = camelize_path(&snake_case(&module_dir));
+    let stem = ctx.partial_stems.stem(&module_camel, &base);
+    let carries_yield = module_dir.is_empty() || ctx.yielding_partials.contains(&(module_camel, stem));
+    let make_call = |body_expr: Expr| -> Option<Expr> {
+        if carries_yield {
+            named_partial_call_with_record(layout, None, locals, Some(body_expr), ctx)
+        } else {
+            let mut entries: Vec<(Expr, Expr)> = locals.map(<[_]>::to_vec).unwrap_or_default();
+            entries.push((lit_sym(Symbol::from(super::YIELD_BODY)), body_expr));
+            named_partial_call_with_record(layout, None, Some(&entries), None, ctx)
+        }
+    };
     if super::lazy_layout_body() {
         let seq_id = ctx.temp_seq.get();
         ctx.temp_seq.set(seq_id + 1);
@@ -1676,28 +1716,20 @@ pub(super) fn emit_layout_block(
                 value: lambda,
             },
         );
-        let call = named_partial_call_with_record(
-            layout,
-            None,
-            locals,
-            Some(var_ref(Symbol::from(cap_var))),
-            ctx,
-        )?;
+        let call = make_call(var_ref(Symbol::from(cap_var)))?;
         return Some(vec![bind_lazy, accumulator_append_call(call, ctx)]);
     }
+    // One name per nesting level: an inner block render's capture inside
+    // an outer one's body would otherwise reset the outer's.
+    let cap = if ctx.accumulator.starts_with("_layout_body") { format!("{}_", ctx.accumulator) } else { "_layout_body".to_string() };
+    let cap = cap.as_str();
     let cap_ctx = ViewCtx {
         accumulator: cap.to_string(),
         ..ctx.with_locals(params.iter().map(|p| p.as_str().to_string()))
     };
     let mut out = vec![super::assign_accumulator_string_new(cap)];
     out.extend(super::walker::walk_body(body, &cap_ctx));
-    let call = named_partial_call_with_record(
-        layout,
-        None,
-        locals,
-        Some(var_ref(Symbol::from(cap))),
-        ctx,
-    )?;
+    let call = make_call(var_ref(Symbol::from(cap)))?;
     out.push(accumulator_append_call(call, ctx));
     Some(out)
 }

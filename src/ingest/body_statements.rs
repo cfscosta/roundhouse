@@ -47,7 +47,7 @@ use crate::expr::{Expr, ExprNode, LValue, Literal};
 /// `Module` / `Class` methods every Ruby class answers, plus `delegate`,
 /// which the Ruby family's runtime defines on `Module`
 /// (`runtime/spinel/module_delegate.rb`).
-const MODULE_METHODS: &[&str] = &[
+pub(super) const MODULE_METHODS: &[&str] = &[
     "class_eval",
     "module_eval",
     "class_exec",
@@ -156,7 +156,9 @@ pub(super) fn mark(app: &mut App) {
             .map(|m| (m.name.as_str().to_string(), m.receiver == MethodReceiver::Class))
             .collect();
         for expr in &mut lc.unknown_calls {
-            if expr.decisions & crate::expr::REPLAYED_CLASS_BODY != 0 || expr.span.is_synthetic() {
+            if expr.decisions & (crate::expr::REPLAYED_CLASS_BODY | crate::expr::INHERITED_VISIBILITY) != 0
+                || expr.span.is_synthetic()
+            {
                 continue;
             }
             if expr.decisions & crate::expr::SINGLETON_BODY != 0 && !singleton_ok {

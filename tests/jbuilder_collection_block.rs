@@ -231,7 +231,7 @@ fn a_key_with_a_collection_and_a_partial_block_is_an_array_of_partials() {
     );
     assert!(
         src.contains("__col0 = widgets")
-            && src.contains("__col0.map { |widget| Views::Widgets.widget_json(widget) }.join(\",\")"),
+            && src.contains("__col0.map { |widget| Views::Widgets.widget_json(widget) }.join(\",\".freeze)"),
         "one partial call per element:\n{src}"
     );
 }

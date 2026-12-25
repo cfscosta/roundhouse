@@ -32,7 +32,10 @@ module ActiveSupport
   # `String#remove(*patterns)` — literal substring delete, not a Regexp
   # rewrite. Patterns that are not strings are stringified once.
   def self.remove(text, pattern)
-    text.to_s.split(pattern.to_s).join("")
+    s = text.to_s
+    # Not split by " ", which splits at tabs and newlines too.
+    return s.gsub(" ", "") if pattern.to_s == " "
+    s.split(pattern.to_s).join("")
   end
 
   # `String#strip_heredoc`: Rails removes `scan(/^[ \t]*(?=\S)/).min` from each line's start,
@@ -73,18 +76,14 @@ module ActiveSupport
   # into an ivar name only when this answer matches `naming::singularize`
   # (irregular / uncountable tables); otherwise the ivar stays unresolved.
   def self.singularize(text)
-    s = text.to_s
-    return s if s.empty?
-    return s[0, s.length - 3].to_s + "y" if s.end_with?("ies") && s.length > 3
-    return s[0, s.length - 2].to_s if s.end_with?("ses") || s.end_with?("xes") || s.end_with?("zes") || s.end_with?("ches") || s.end_with?("shes")
-    return s[0, s.length - 1].to_s if s.end_with?("s") && !s.end_with?("ss")
-    s
+    ActiveSupport::Inflector.singularize(text.to_s)
   end
 
   def self.humanize(text)
     raise NoMethodError, "undefined method 'humanize' for nil" if text.nil?
     s = text.to_s.tr("_", " ").lstrip
-    s = s[0, s.length - 3].to_s if s.end_with?(" id")
+    # Not " id" alone: Rails keeps the one in "employee id".
+    s = s[0, s.length - 3].to_s if s.end_with?(" id") && text.to_s.end_with?("_id")
     s = s.downcase
     return s if s.empty?
     s[0].to_s.upcase + s[1, s.length - 1].to_s
@@ -159,8 +158,7 @@ end
 # transliteration, constant lookup, or locale-specific rule catalogs. String
 # methods match default ASCII identifier behavior; configured acronym tables
 # are intentionally not modeled. `classify` is the one exception: it takes
-# its singular from the regular-suffix `ActiveSupport.singularize` above, the
-# rules `String#singularize` already grounds to. `tableize`, locale mutation,
+# its singular from `ActiveSupport.singularize`. `tableize`, locale mutation,
 # constantization, transliteration, and parameterization remain unexposed.
 module ActiveSupport
   module Inflector
@@ -170,8 +168,7 @@ module ActiveSupport
       ::Inflector.pluralize_word(word.to_s, 2)
     end
 
-    # Rails 8.1's default singular rules, latest defined first, after its uncountables and irregulars (the
-    # regular-suffix `ActiveSupport.singularize` the String form uses would give "movy" and "mice").
+    # Rails 8.1's default singular rules, latest defined first, after its uncountables and irregulars.
     def self.singularize(word)
       s = word.to_s
       d = s.downcase
@@ -280,8 +277,7 @@ module ActiveSupport
     end
 
     # Rails' classify: drop a leading schema name ("shop.gear_boxes"),
-    # singularize, camelize. An irregular plural ("people") keeps the
-    # answer `ActiveSupport.singularize` gives it.
+    # singularize, camelize.
     def self.classify(table_name)
       s = table_name.to_s
       idx = s.rindex(".")

@@ -40,12 +40,25 @@ mod json_flash_contract;
 mod response_content_type_contract;
 #[path = "spinel_toolchain/response_content_type.rs"]
 mod response_content_type;
+#[path = "support/rack_escape_html.rs"]
+mod rack_escape_html;
+
+#[test]
+#[ignore = "requires the Spinel toolchain, run in its CI lane"]
+fn rack_escape_html_runs_with_the_shared_port() {
+    rack_escape_html::app().run_spinel_slim(&[], rack_escape_html::ASSERTIONS).assert_passes();
+}
+
 #[path = "spinel_toolchain/rack_mounts.rs"]
 mod rack_mounts;
 #[path = "support/time_change_usec.rs"]
 mod time_change_usec_contract;
 #[path = "spinel_toolchain/time_change_usec.rs"]
 mod time_change_usec;
+#[path = "support/comparable_view.rs"]
+mod comparable_view_contract;
+#[path = "spinel_toolchain/comparable_view.rs"]
+mod comparable_view;
 #[path = "support/option_dsl.rs"]
 mod option_dsl;
 #[path = "spinel_toolchain/option_dsl.rs"]
@@ -62,6 +75,10 @@ mod array_excluding_native;
 mod haml_class_shortcut_merge;
 #[path = "spinel_toolchain/haml_class_shortcut_merge.rs"]
 mod haml_class_shortcut_merge_native;
+#[path = "support/included_block_app.rs"]
+mod included_block_app;
+#[path = "spinel_toolchain/included_block_statements.rs"]
+mod included_block_statements;
 #[path = "spinel_toolchain/lobsters_zero.rs"]
 mod lobsters_zero;
 #[path = "support/loaded_framework_branch_app.rs"]
@@ -82,12 +99,28 @@ mod module_conditional_constant_app;
 mod module_conditional_constant;
 #[path = "support/addressable_gem.rs"]
 mod addressable_gem;
+#[path = "support/params_inherited_json_app.rs"]
+mod params_inherited_json_app;
+#[path = "spinel_toolchain/params_inherited_json.rs"]
+mod params_inherited_json;
+#[path = "support/params_splat_lists_app.rs"]
+mod params_splat_lists_app;
+#[path = "spinel_toolchain/params_splat_lists.rs"]
+mod params_splat_lists;
+#[path = "support/controller_build_hash_var_app.rs"]
+mod controller_build_hash_var_app;
+#[path = "spinel_toolchain/controller_build_hash_var.rs"]
+mod controller_build_hash_var;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "spinel_toolchain/class_param_or_assign.rs"]
 mod class_param_or_assign;
 #[path = "spinel_toolchain/addressable.rs"]
 mod addressable;
+#[path = "support/surfguard_app.rs"]
+mod surfguard_app;
+#[path = "spinel_toolchain/surfguard_policy.rs"]
+mod surfguard_policy;
 #[path = "spinel_toolchain/conditional_definitions.rs"]
 mod conditional_definitions;
 #[path = "support/column_attribute_default_app.rs"]
@@ -198,10 +231,26 @@ mod core_ext_calendar;
 mod core_ext_calls_app;
 #[path = "spinel_toolchain/core_ext_calls.rs"]
 mod core_ext_calls;
+#[path = "support/form_choice_fields_app.rs"]
+mod form_choice_fields_app;
+#[path = "spinel_toolchain/form_choice_fields.rs"]
+mod form_choice_fields;
+#[path = "support/temporal_fields_app.rs"]
+mod temporal_fields_app;
+#[path = "spinel_toolchain/temporal_fields.rs"]
+mod temporal_fields;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "spinel_toolchain/to_json_escapes.rs"]
 mod to_json_escapes;
+#[path = "support/model_markup_app.rs"]
+mod model_markup_app;
+#[path = "spinel_toolchain/model_markup.rs"]
+mod model_markup;
+#[path = "support/data_attribute_app.rs"]
+mod data_attribute_app;
+#[path = "spinel_toolchain/data_attribute_values.rs"]
+mod data_attribute_values;
 #[path = "support/helper_escaping_app.rs"]
 mod helper_escaping_app;
 #[path = "spinel_toolchain/helper_escaping.rs"]
@@ -232,6 +281,10 @@ fn ordinary_class_body_calls_run_natively() {
 }
 #[path = "support/select_pairs_required_app.rs"]
 mod select_pairs_required_app;
+#[path = "support/time_zone_readers_app.rs"]
+mod time_zone_readers_app;
+#[path = "spinel_toolchain/time_zone_readers.rs"]
+mod time_zone_readers;
 #[path = "support/time_current_zone_app.rs"]
 mod time_current_zone_app;
 #[path = "spinel_toolchain/time_current_zone.rs"]
@@ -318,6 +371,10 @@ mod built_predicate_send;
 mod built_accessor_send_app;
 #[path = "spinel_toolchain/built_accessor_send.rs"]
 mod built_accessor_send;
+#[path = "support/built_send_subclass_app.rs"]
+mod built_send_subclass_app;
+#[path = "spinel_toolchain/built_send_subclass.rs"]
+mod built_send_subclass;
 #[path = "spinel_toolchain/index_with.rs"]
 mod index_with;
 #[path = "support/redirect_back_host_app.rs"]
@@ -550,6 +607,42 @@ mod gem_reopen_source;
 mod gem_nested_once_contract;
 #[path = "spinel_toolchain/gem_nested_once.rs"]
 mod gem_nested_once;
+#[path = "support/relation_extremes_app.rs"]
+mod relation_extremes_app;
+#[path = "spinel_toolchain/relation_extremes.rs"]
+mod relation_extremes;
+#[path = "support/fields_for_partial_app.rs"]
+mod fields_for_partial_app;
+#[path = "spinel_toolchain/fields_for_partial.rs"]
+mod fields_for_partial;
+#[path = "support/param_collections_app.rs"]
+mod param_collections_app;
+#[path = "spinel_toolchain/param_collections.rs"]
+mod param_collections;
+#[path = "support/rails_nilable_receivers_app.rs"]
+mod rails_nilable_receivers_app;
+#[path = "spinel_toolchain/rails_nilable_receivers.rs"]
+mod rails_nilable_receivers;
+#[path = "support/zoned_datetime_input_app.rs"]
+mod zoned_datetime_input_app;
+#[path = "spinel_toolchain/zoned_datetime_input.rs"]
+mod zoned_datetime_input;
+#[path = "support/bigint_string_app.rs"]
+mod bigint_string_app;
+#[path = "spinel_toolchain/bigint_string.rs"]
+mod bigint_string;
+#[path = "support/inline_batch_walks_app.rs"]
+mod inline_batch_walks_app;
+#[path = "spinel_toolchain/inline_batch_walks.rs"]
+mod inline_batch_walks;
+#[path = "support/has_many_find_or_create_bang_app.rs"]
+mod has_many_find_or_create_bang_app;
+#[path = "spinel_toolchain/has_many_find_or_create_bang.rs"]
+mod has_many_find_or_create_bang;
+#[path = "support/rich_text_markup_app.rs"]
+mod rich_text_markup_app;
+#[path = "spinel_toolchain/rich_text_markup.rs"]
+mod rich_text_markup;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "spinel_toolchain/string_in_time_zone.rs"]
@@ -622,6 +715,14 @@ mod constant_only_files;
 mod concern_class_side_contract;
 #[path = "spinel_toolchain/concern_class_side.rs"]
 mod concern_class_side;
+#[path = "support/inclusion_live_list.rs"]
+mod inclusion_live_list_contract;
+#[path = "spinel_toolchain/inclusion_live_list.rs"]
+mod inclusion_live_list;
+#[path = "support/template_locals_values.rs"]
+mod template_locals_values_contract;
+#[path = "spinel_toolchain/template_locals_values.rs"]
+mod template_locals_values;
 #[path = "support/library_concern_included_include.rs"]
 mod library_concern_included_include_contract;
 #[path = "spinel_toolchain/library_concern_included_include.rs"]
@@ -1335,6 +1436,10 @@ mod paperclip;
 mod aws_s3_app;
 #[path = "spinel_toolchain/aws_s3.rs"]
 mod aws_s3;
+#[path = "support/paperclip_s3_app.rs"]
+mod paperclip_s3_app;
+#[path = "spinel_toolchain/paperclip_s3.rs"]
+mod paperclip_s3;
 #[path = "support/paperclip_store_app.rs"]
 mod paperclip_store_app;
 #[path = "spinel_toolchain/paperclip_store.rs"]
@@ -1375,3 +1480,50 @@ mod json_render_writer_escape;
 mod filter_ivar_type_app;
 #[path = "spinel_toolchain/filter_ivar_type.rs"]
 mod filter_ivar_type;
+#[path = "support/jbuilder_cases.rs"]
+#[allow(dead_code)]
+mod jbuilder_cases;
+#[path = "spinel_toolchain/jbuilder_blocks_and_values.rs"]
+mod jbuilder_blocks_and_values;
+#[path = "support/time_tag_text_app.rs"]
+mod time_tag_text_app;
+#[path = "support/truncate_html_safe_app.rs"]
+mod truncate_html_safe_app;
+#[path = "spinel_toolchain/view_text_values.rs"]
+mod view_text_values;
+#[path = "support/params_named_multiparameter_app.rs"]
+mod params_named_multiparameter_app;
+#[path = "spinel_toolchain/params_named_multiparameter.rs"]
+mod params_named_multiparameter;
+#[path = "support/typed_store_dates_app.rs"]
+mod typed_store_dates_app;
+#[path = "spinel_toolchain/typed_store_dates.rs"]
+mod typed_store_dates;
+#[path = "support/tableless_named_for_table_app.rs"]
+mod tableless_named_for_table_app;
+#[path = "spinel_toolchain/tableless_named_for_table.rs"]
+mod tableless_named_for_table;
+#[path = "support/temporal_bounds_app.rs"]
+mod temporal_bounds_app;
+#[path = "spinel_toolchain/temporal_bounds.rs"]
+mod temporal_bounds;
+#[path = "support/base_helpers_app.rs"]
+mod base_helpers_app;
+#[path = "spinel_toolchain/base_helpers.rs"]
+mod base_helpers;
+#[path = "support/literal_hash_labels_app.rs"]
+mod literal_hash_labels_app;
+#[path = "spinel_toolchain/literal_hash_labels.rs"]
+mod literal_hash_labels;
+#[path = "support/repeated_model_macro_app.rs"]
+mod repeated_model_macro_app;
+#[path = "spinel_toolchain/repeated_model_macro.rs"]
+mod repeated_model_macro;
+#[path = "support/splat_constants_app.rs"]
+mod splat_constants_app;
+#[path = "spinel_toolchain/splat_constants.rs"]
+mod splat_constants;
+#[path = "support/singleton_mixins_app.rs"]
+mod singleton_mixins_app;
+#[path = "spinel_toolchain/singleton_mixins.rs"]
+mod singleton_mixins;

@@ -136,6 +136,7 @@ module ActiveRecord
     # Rails NullRelation — `none` / empty IN. Kept across spawn/chain.
     @null: bool
     @none: bool
+    @unsaved_owner: bool
     def unload_records: () -> void
     def null_relation?: () -> bool
     def explicit_none?: () -> bool
@@ -202,6 +203,8 @@ module ActiveRecord
     def order_descending?: (String term) -> bool
     def reverse_order_term: (String term) -> String
     def reverse_one_order_term: (String term) -> String
+    def loaded_head: (Array[Base] loaded, Integer n) -> Array[Base]
+    def capped_limit: (Integer? limit, Integer n) -> Integer
     def loaded_tail: (Array[Base] loaded, Integer n) -> Array[Base]
     def loaded_sole_rows: (Array[Base] loaded) -> Array[Base]
     def sole_probe_limit: (Integer? limit) -> Integer
@@ -326,6 +329,11 @@ module ActiveRecord
     # seeded `[]` in the constructor and therefore inferred as an int
     # array. Same over-claim as `map`/`collect` below.
     def preloaded: (untyped records, bool loaded) -> Relation
+    def _null_without: (Symbol key) -> Relation
+    def refuse_unsaved_owner: () -> void
+    def list_owner: () -> Base?
+    def list_name: () -> Symbol?
+    def save_in_list: (Base record, bool bang) -> bool
     def _inversed_from: (Base owner, Symbol name) -> Relation
     def klass: () -> Class
     def model: () -> Class
@@ -382,7 +390,8 @@ module ActiveRecord
     def ensure_batch_order!: (Symbol) -> void
     def batch_records: (Symbol) -> Array[Base]
     def batch_query: (String) -> Array[Base]
-    def in_batches: (?of: Integer, ?order: Symbol?) ?{ (Relation) -> void } -> Relation
+    def in_batches: (?of: Integer, ?order: Symbol) ?{ (Relation) -> void } -> Relation
+    def batch_keys: (Symbol) -> Array[untyped]
     # `map`/`collect` return `untyped`, NOT `Array[untyped]`: the result's
     # element type is whatever the BLOCK returns, which this RBS has no
     # type variable to say. `Array[untyped]` is a seed spinel TRUSTS, so
@@ -424,6 +433,7 @@ module ActiveRecord
     def ordered_spawn: () -> Relation
     def row_at: (Array[Base] rows, Integer index) -> Base?
     def row_from_end: (Array[Base] rows, Integer index) -> Base?
+    def one_row: () -> Base?
     def first_n: (Integer | Float | String n) -> Array[Base]
     def last_n: (Integer | Float | String n) -> Array[Base]
     def count: () ?{ (Base) -> bool } -> Integer
@@ -550,7 +560,7 @@ module ActiveRecord
     def integer_list_predicate: (String qcol, Array[untyped] vals, Integer limit) -> String
     def uuid_query_column?: (String col) -> bool
     def uuid_value_predicate: (String qcol, String | Integer | Float | bool val) -> String
-    def uuid_record_key: (Base record) -> Integer?
+    def record_key: (Base record) -> Integer?
     def uuid_list_predicate: (String qcol, Array[untyped] vals) -> String
     def substitute_binds: (String sql, Array[untyped] args) -> String
     def bound_list: (Array[untyped] vals) -> String

@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+require "securerandom"
 # CRuby-only runtime support for Rails migrations (`ActiveRecord::Migration[version]`),
 # SQLite DDL helpers on `ActiveRecord::Connection`, `ActiveRecord::Base#values_at`,
 # and ad-hoc migration model subclasses (`class MigrationX < ActiveRecord::Base;
@@ -8,6 +9,12 @@ module ActiveRecord
 
   class Connection
     NO_DEFAULT = Object.new.freeze
+    IndexDefinition = Struct.new(:table, :name, :unique, :columns, :where, :orders, :using) unless const_defined?(:IndexDefinition)
+    CheckConstraintDefinition = Struct.new(:table_name, :expression, :options) do
+      def name
+        options && options[:name]
+      end
+    end unless const_defined?(:CheckConstraintDefinition)
 
     def self.quote_identifier(name)
       "\"#{name.to_s.gsub('"', '""')}\""
@@ -40,8 +47,62 @@ module ActiveRecord
     end
 
     def columns(table)
-      select_rows("PRAGMA table_info(#{quote(table.to_s)})").map do |row|
-        ActiveRecord::Column.new(row[1].to_s, row[2].to_s, row[3].to_i == 0)
+      table_str = table.to_s
+      schema_types = schema_column_types_for_table(table_str)
+      select_rows("PRAGMA table_info(#{quote(table_str)})").map do |row|
+        col_name = row[1].to_s
+        sql_type = row[2].to_s
+        if sql_type.empty? || sql_type.casecmp?("TEXT")
+          sym_type = schema_types[col_name.to_sym]
+          sql_type = Connection.sqlite_type_sql(sym_type) if sym_type && sym_type != :text
+        end
+        ActiveRecord::Column.new(col_name, sql_type, row[3].to_i == 0)
+      end
+    end
+
+    def indexes(table)
+      table_str = table.to_s
+      ddl_by_name = {}
+      select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").each do |row|
+        ddl_by_name[row[0].to_s] = row[1].to_s
+      end
+      select_rows("PRAGMA index_list(#{quote(table_str)})").filter_map do |row|
+        idx_name = row[1].to_s
+        next if idx_name.start_with?("sqlite_autoindex_")
+        unique = row[2].to_i != 0
+        cols = select_rows("PRAGMA index_info(#{quote(idx_name)})")
+                 .sort_by { |info| info[0].to_i }
+                 .filter_map { |info| info[2]&.to_s }
+        ddl = ddl_by_name[idx_name].to_s
+        where_clause = nil
+        if (m = ddl.match(/\bWHERE\s+(.+)\z/im))
+          where_clause = m[1].strip
+        end
+        IndexDefinition.new(table_str, idx_name, unique, cols, where_clause, {}, nil)
+      end
+    end
+
+    def check_constraints(table)
+      table_str = table.to_s
+      ddl = select_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = #{quote(table_str)}").to_s
+      return [] if ddl.empty?
+      extract_check_constraints_from_ddl(table_str, ddl)
+    end
+
+    def add_check_constraint(table, expression, name: nil, **_options)
+      table_str = table.to_s
+      clause = name ? "CONSTRAINT #{Connection.quote_identifier(name)} CHECK (#{expression})" : "CHECK (#{expression})"
+      rebuild_sqlite_table_for_constraint(table_str) do |ddl|
+        close_idx = ddl.rindex(")")
+        raise ArgumentError, "Cannot parse CREATE TABLE SQL for #{table_str}" if close_idx.nil?
+        "#{ddl[0...close_idx]}, #{clause}#{ddl[close_idx..]}"
+      end
+    end
+
+    def remove_check_constraint(table, expression = nil, name: nil, **_options)
+      table_str = table.to_s
+      rebuild_sqlite_table_for_constraint(table_str) do |ddl|
+        remove_check_constraint_from_ddl(ddl, expression: expression, name: name)
       end
     end
 
@@ -122,6 +183,236 @@ module ActiveRecord
 
     private
 
+    def schema_column_types_for_table(table_str)
+      if defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:descendants)
+        ActiveRecord::Base.descendants.each do |klass|
+          next if klass.respond_to?(:abstract_class?) && klass.abstract_class?
+          next unless klass.respond_to?(:table_name) && klass.respond_to?(:schema_column_types)
+          tname = begin
+            klass.table_name.to_s
+          rescue NotImplementedError
+            next
+          end
+          next unless tname == table_str
+          types = klass.schema_column_types
+          return types if types.is_a?(Hash) && !types.empty?
+        end
+      end
+      {}
+    end
+
+    def extract_check_constraints_from_ddl(table_str, ddl)
+      out = []
+      pos = 0
+      while pos < ddl.length
+        m = ddl.match(/(?:CONSTRAINT\s+(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|(\w+))\s+)?CHECK\s*\(/i, pos)
+        break unless m
+        cname = unescape_ddl_identifier(m[1], m[2], m[3], m[4])
+        open_paren = m.end(0) - 1
+        close_paren = matching_paren_index(ddl, open_paren)
+        break if close_paren.nil?
+        expr = ddl[(open_paren + 1)...close_paren].strip
+        out << CheckConstraintDefinition.new(table_str, expr, cname ? { name: cname } : {})
+        pos = close_paren + 1
+      end
+      out
+    end
+
+    def remove_check_constraint_from_ddl(ddl, expression: nil, name: nil)
+      pos = 0
+      while pos < ddl.length
+        m = ddl.match(/(,\s*|\s+)(?:CONSTRAINT\s+(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|\[([^\]]+)\]|(\w+))\s+)?CHECK\s*\(/i, pos)
+        break unless m
+        cname = unescape_ddl_identifier(m[2], m[3], m[4], m[5])
+        open_paren = m.end(0) - 1
+        close_paren = matching_paren_index(ddl, open_paren)
+        break if close_paren.nil?
+        expr = ddl[(open_paren + 1)...close_paren].strip
+        matched = if name
+          cname.to_s == name.to_s
+        elsif expression
+          expr == expression.to_s.strip
+        else
+          false
+        end
+        if matched
+          return "#{ddl[0...m.begin(0)]}#{ddl[(close_paren + 1)..]}"
+        end
+        pos = close_paren + 1
+      end
+      raise ArgumentError, "Table does not have a check constraint matching #{(name || expression).inspect}"
+    end
+
+    def unescape_ddl_identifier(dq, bt, br, bare)
+      return dq.gsub('""', '"') if dq
+      return bt.gsub("``", "`") if bt
+      return br if br
+      bare
+    end
+
+    def matching_paren_index(text, open_idx)
+      depth = 0
+      i = open_idx
+      in_quote = nil
+      while i < text.length
+        ch = text[i]
+        if in_quote
+          if ch == in_quote
+            if text[i + 1] == in_quote
+              i += 1
+            else
+              in_quote = nil
+            end
+          end
+        elsif ch == "'" || ch == '"'
+          in_quote = ch
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1
+          return i if depth == 0
+        end
+        i += 1
+      end
+      nil
+    end
+
+    def tables_referencing_table(table_str)
+      target = table_str.downcase(:ascii)
+      refs = []
+      select_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").each do |row|
+        other = row[0].to_s
+        fks = select_rows("PRAGMA foreign_key_list(#{quote(other)})")
+        refs << other if fks.any? { |fk| fk[2].to_s.downcase(:ascii) == target }
+      end
+      refs
+    end
+
+    def with_ddl_slot
+      Db.enter_slot(@slot, @base) if @slot != -1
+      begin
+        yield
+      ensure
+        Db.leave_slot if @slot != -1
+      end
+    end
+
+    def run_atomic_ddl
+      if Db.transaction_open?
+        sp = "rh_ddl_#{SecureRandom.hex(4)}"
+        ActiveRecord.adapter.execute_ddl("SAVEPOINT #{sp}")
+        begin
+          yield
+          ActiveRecord.adapter.execute_ddl("RELEASE SAVEPOINT #{sp}")
+        rescue Exception
+          begin
+            ActiveRecord.adapter.execute_ddl("ROLLBACK TO SAVEPOINT #{sp}")
+            ActiveRecord.adapter.execute_ddl("RELEASE SAVEPOINT #{sp}")
+          rescue Exception
+            nil
+          end
+          raise
+        end
+      else
+        ActiveRecord.adapter.execute_ddl("BEGIN IMMEDIATE")
+        begin
+          yield
+          ActiveRecord.adapter.execute_ddl("COMMIT")
+        rescue Exception
+          begin
+            ActiveRecord.adapter.execute_ddl("ROLLBACK")
+          rescue Exception
+            nil
+          end
+          raise
+        end
+      end
+    end
+
+    def rebuild_sqlite_table_for_constraint(table_str, preserve_views: false)
+      with_ddl_slot do
+        resolved = select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+          .find { |r| r[0].to_s.downcase(:ascii) == table_str.to_s.downcase(:ascii) }
+        raise ArgumentError, "Table #{table_str} does not exist" if resolved.nil? || resolved[1].to_s.empty?
+        table_str = resolved[0].to_s
+        ddl = resolved[1].to_s
+        tmp_table = nil
+        loop do
+          candidate = "__rh_rebuild_#{table_str}_#{SecureRandom.hex(4)}"
+          unless table_exists?(candidate)
+            tmp_table = candidate
+            break
+          end
+        end
+
+        new_ddl = yield ddl, tmp_table, table_str
+        index_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        trigger_sqls = select_rows("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = #{quote(table_str)} AND sql IS NOT NULL").map { |r| r[0].to_s }
+        view_defs = if preserve_views
+          select_rows("SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL ORDER BY rowid").map { |r| [r[0].to_s, r[1].to_s] }
+        else
+          []
+        end
+        prev_seq = if table_exists?("sqlite_sequence")
+          select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
+        end
+        cols = column_names(table_str)
+        col_list = cols.map { |c| Connection.quote_identifier(c) }.join(", ")
+
+        tmp_ddl = new_ddl.sub(
+          /\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)/i,
+          "CREATE TABLE #{Connection.quote_identifier(tmp_table)}"
+        )
+        raise ArgumentError, "Cannot rewrite CREATE TABLE SQL for #{table_str}" if tmp_ddl == new_ddl
+
+        in_txn = Db.transaction_open?
+        fk_was = select_value("PRAGMA foreign_keys").to_i
+        disabled_fk = false
+        if fk_was == 1 && !in_txn
+          ActiveRecord.adapter.execute_ddl("PRAGMA foreign_keys = OFF")
+          disabled_fk = (select_value("PRAGMA foreign_keys").to_i == 0)
+        end
+
+        if select_value("PRAGMA foreign_keys").to_i == 1
+          referencing = tables_referencing_table(table_str)
+          unless referencing.empty?
+            raise ActiveRecord::StatementInvalid,
+              "Cannot rebuild table #{table_str} while foreign_keys are enforced inside an active transaction " \
+              "(referenced by: #{referencing.join(", ")}); use disable_ddl_transaction! or run outside a transaction"
+          end
+        end
+
+        deferred_fk = in_txn && fk_was == 1 && select_value("PRAGMA defer_foreign_keys").to_i == 0
+        begin
+          # Not `foreign_keys = OFF`: SQLite ignores that inside a transaction.
+          ActiveRecord.adapter.execute_ddl("PRAGMA defer_foreign_keys = ON") if deferred_fk
+          # Not a `foreign_key_check` at the end: Rails runs none, and a row that points nowhere since long ago would stop every rebuild.
+          run_atomic_ddl do
+            ActiveRecord.adapter.execute_ddl(tmp_ddl)
+            ActiveRecord.adapter.execute_ddl("INSERT INTO #{Connection.quote_identifier(tmp_table)} (#{col_list}) SELECT #{col_list} FROM #{Connection.quote_identifier(table_str)}") unless cols.empty?
+            view_defs.reverse_each { |vname, _| ActiveRecord.adapter.execute_ddl("DROP VIEW IF EXISTS #{Connection.quote_identifier(vname)}") }
+            ActiveRecord.adapter.execute_ddl("DROP TABLE #{Connection.quote_identifier(table_str)}")
+            ActiveRecord.adapter.execute_ddl("ALTER TABLE #{Connection.quote_identifier(tmp_table)} RENAME TO #{Connection.quote_identifier(table_str)}")
+            index_sqls.each { |idx_sql| ActiveRecord.adapter.execute_ddl(idx_sql) }
+            trigger_sqls.each { |trig_sql| ActiveRecord.adapter.execute_ddl(trig_sql) }
+            view_defs.each { |_, vsql| ActiveRecord.adapter.execute_ddl(vsql) }
+            if !prev_seq.nil? && table_exists?("sqlite_sequence")
+              cur_seq = select_value("SELECT seq FROM sqlite_sequence WHERE name = #{quote(table_str)}")
+              if cur_seq.nil?
+                ActiveRecord.adapter.execute_ddl("INSERT INTO sqlite_sequence (name, seq) VALUES (#{quote(table_str)}, #{prev_seq.to_i})")
+              elsif cur_seq.to_i < prev_seq.to_i
+                ActiveRecord.adapter.execute_ddl("UPDATE sqlite_sequence SET seq = #{prev_seq.to_i} WHERE name = #{quote(table_str)}")
+              end
+            end
+          end
+        ensure
+          ActiveRecord.adapter.execute_ddl("PRAGMA foreign_keys = ON") if disabled_fk
+          ActiveRecord.adapter.execute_ddl("PRAGMA defer_foreign_keys = OFF") if deferred_fk
+        end
+        nil
+      end
+    end
+
     def execute_ddl_in_slot(sql)
       Db.enter_slot(@slot, @base) if @slot != -1
       begin
@@ -196,6 +487,14 @@ module ActiveRecord
         self
       end
 
+      def suppress_messages
+        save = verbose
+        self.verbose = false
+        yield
+      ensure
+        self.verbose = save
+      end
+
       def disable_ddl_transaction!
         @disable_ddl_transaction = true
       end
@@ -206,23 +505,121 @@ module ActiveRecord
     end
     self.verbose = true
 
+    attr_accessor :name, :version
+
+    def initialize(name = self.class.name, version = nil)
+      @name = name
+      @version = version
+      @reverting = false
+    end
+
+    def disable_ddl_transaction
+      self.class.disable_ddl_transaction
+    end
+
     def connection
       ActiveRecord::Base.connection
     end
 
+    def reverting?
+      !!@reverting
+    end
+
+    def reversible(&block)
+      if @__command_recorder
+        @__command_recorder.record(:reversible, [], {}, block)
+        return nil
+      end
+      dir = ReversibleDirection.new(@reverting ? :down : :up)
+      yield dir
+    end
+
+    class ReversibleDirection
+      def initialize(direction)
+        @direction = direction
+      end
+
+      def up
+        yield if @direction == :up
+      end
+
+      def down
+        yield if @direction == :down
+      end
+    end
+
+    class CommandRecorder
+      attr_reader :commands
+
+      def initialize(migration)
+        @migration = migration
+        @commands = []
+      end
+
+      def record(method, args, kwargs, block)
+        @commands << [method, args, kwargs, block]
+      end
+
+      def inverse_commands
+        @commands.reverse.map do |method, args, kwargs, block|
+          case method
+          when :add_column
+            [:remove_column, [args[0], args[1]], {}, nil]
+          when :add_index
+            opts = kwargs.key?(:name) ? { name: kwargs[:name] } : {}
+            [:remove_index, [args[0], args[1]], opts, nil]
+          when :create_table
+            [:drop_table, [args[0]], {}, nil]
+          when :rename_column
+            [:rename_column, [args[0], args[2], args[1]], {}, nil]
+          when :add_check_constraint
+            opts = kwargs.key?(:name) ? { name: kwargs[:name] } : {}
+            [:remove_check_constraint, [args[0], args[1]], opts, nil]
+          when :reversible
+            [:reversible, args, kwargs, block]
+          else
+            raise IrreversibleMigration, "Cannot reverse migration command: #{method}"
+          end
+        end
+      end
+    end
+
     def migrate(direction)
-      case direction.to_sym
+      dir = direction.to_sym
+      case dir
       when :up
+        @reverting = false
         respond_to?(:up) ? up : change
       when :down
+        @reverting = true
         if respond_to?(:down)
           down
+        elsif respond_to?(:change)
+          recorder = CommandRecorder.new(self)
+          prev = @__command_recorder
+          @__command_recorder = recorder
+          begin
+            change
+          ensure
+            @__command_recorder = prev
+          end
+          recorder.inverse_commands.each do |cmd, args, kwargs, blk|
+            if cmd == :reversible
+              reversible(&blk)
+            elsif kwargs.empty?
+              connection.public_send(cmd, *args, &blk)
+            else
+              connection.public_send(cmd, *args, **kwargs, &blk)
+            end
+          end
         else
           raise IrreversibleMigration, "down is not defined for #{self.class}"
         end
       else
         raise ArgumentError, "Unknown migration direction: #{direction.inspect}"
       end
+    ensure
+      @reverting = false
     end
 
     def say(message, subitem = false)
@@ -240,7 +637,23 @@ module ActiveRecord
       result
     end
 
+    RECORDABLE_COMMANDS = %i[
+      add_column remove_column rename_column change_column change_column_default change_column_null
+      add_index remove_index rename_index
+      create_table drop_table rename_table change_table create_join_table drop_join_table
+      add_reference remove_reference add_belongs_to remove_belongs_to
+      add_foreign_key remove_foreign_key
+      add_check_constraint remove_check_constraint
+      add_timestamps remove_timestamps
+      enable_extension disable_extension
+      execute exec_query update insert delete exec_update exec_delete exec_insert
+    ].freeze
+
     def method_missing(name, *args, **kwargs, &block)
+      if @__command_recorder && RECORDABLE_COMMANDS.include?(name.to_sym)
+        @__command_recorder.record(name.to_sym, args, kwargs, block)
+        return nil
+      end
       if connection.respond_to?(name)
         connection.public_send(name, *args, **kwargs, &block)
       else
@@ -603,6 +1016,7 @@ module ActiveRecord
         end
         __cruby_clear_local_column_metadata
       end
+      ActiveRecord::Base._cruby_invalidate_table_cache! if ActiveRecord::Base.respond_to?(:_cruby_invalidate_table_cache!)
       @__dynamic_table_name
     end
 
@@ -610,6 +1024,187 @@ module ActiveRecord
     # named attribute/method and returns their values in order.
     def values_at(*methods)
       methods.flatten.map { |method| public_send(method) }
+    end
+  end
+
+  class SchemaMigration
+    TABLE_NAME = "schema_migrations"
+
+    def initialize(pool = nil)
+      @pool = pool
+    end
+
+    def table_name
+      TABLE_NAME
+    end
+
+    def table_exists?
+      ActiveRecord::Base.connection.table_exists?(TABLE_NAME)
+    end
+
+    def create_table
+      return if table_exists?
+      ActiveRecord::Base.connection.execute(
+        "CREATE TABLE IF NOT EXISTS \"#{TABLE_NAME}\" (\"version\" varchar NOT NULL PRIMARY KEY)"
+      )
+    end
+
+    def versions
+      return [] unless table_exists?
+      ActiveRecord::Base.connection
+        .select_rows("SELECT version FROM \"#{TABLE_NAME}\" ORDER BY version")
+        .map { |row| row[0].to_s }
+    end
+
+    def integer_versions
+      versions.map(&:to_i)
+    end
+
+    def create_version(version)
+      create_table
+      v = version.to_s
+      conn = ActiveRecord::Base.connection
+      conn.execute("INSERT OR IGNORE INTO \"#{TABLE_NAME}\" (\"version\") VALUES (#{conn.quote(v)})")
+      v
+    end
+
+    def delete_version(version)
+      return unless table_exists?
+      conn = ActiveRecord::Base.connection
+      conn.execute("DELETE FROM \"#{TABLE_NAME}\" WHERE \"version\" = #{conn.quote(version.to_s)}")
+    end
+  end
+
+  class MigrationProxy
+    attr_reader :name, :version, :filename
+
+    def initialize(name, version, filename)
+      @name = name
+      @version = version.to_i
+      @filename = filename
+    end
+
+    def migration
+      @migration ||= begin
+        require @filename
+        klass = Object.const_get(@name)
+        klass.new(@name, @version)
+      end
+    end
+
+    def disable_ddl_transaction
+      migration.disable_ddl_transaction
+    end
+
+    def migrate(direction)
+      migration.migrate(direction)
+    end
+  end
+
+  class MigrationContext
+    FILENAME_PATTERN = /\A(\d+)_([_a-z0-9]+)\.rb\z/i
+
+    attr_reader :migrations_paths, :schema_migration
+
+    def initialize(migrations_paths = nil, schema_migration = nil)
+      default_paths = if defined?(Rails) && Rails.respond_to?(:root)
+        [Rails.root.join("db/migrate").to_s]
+      else
+        ["db/migrate"]
+      end
+      @migrations_paths = Array(migrations_paths || default_paths).map { |p| File.expand_path(p.to_s) }
+      @schema_migration = schema_migration || SchemaMigration.new
+    end
+
+    def migrations
+      entries = []
+      @migrations_paths.each do |dir|
+        next unless File.directory?(dir)
+        Dir.children(dir).sort.each do |file|
+          m = FILENAME_PATTERN.match(file)
+          next unless m
+          version = m[1].to_i
+          class_name = m[2].split("_").map(&:capitalize).join
+          entries << MigrationProxy.new(class_name, version, File.join(dir, file))
+        end
+      end
+      entries.sort_by(&:version)
+    end
+
+    def get_all_versions
+      @schema_migration.integer_versions
+    end
+
+    def run(direction, version)
+      target = version.to_i
+      proxy = migrations.find { |m| m.version == target }
+      raise ArgumentError, "No migration with version number #{target}" if proxy.nil?
+      dir = direction.to_sym
+      @schema_migration.create_table
+      done = get_all_versions
+      return proxy if dir == :up && done.include?(target)
+      return proxy if dir == :down && !done.include?(target)
+      run_one(proxy, dir)
+    end
+
+    def up(target_version = nil)
+      @schema_migration.create_table
+      done = get_all_versions
+      migrations.each do |proxy|
+        break if target_version && proxy.version > target_version.to_i
+        next if done.include?(proxy.version)
+        run_one(proxy, :up)
+      end
+    end
+
+    def down(target_version = nil)
+      @schema_migration.create_table
+      done = get_all_versions
+      migrations.reverse_each do |proxy|
+        break if target_version && proxy.version <= target_version.to_i
+        next unless done.include?(proxy.version)
+        run_one(proxy, :down)
+      end
+    end
+
+    def migrate(target_version = nil)
+      return up(target_version) if target_version.nil?
+      current = get_all_versions.max || 0
+      target_version.to_i < current ? down(target_version) : up(target_version)
+    end
+
+    private
+
+    def run_one(proxy, direction)
+      mig = proxy.migration
+      execute_step = -> {
+        mig.migrate(direction)
+        if direction == :up
+          @schema_migration.create_version(proxy.version)
+        else
+          @schema_migration.delete_version(proxy.version)
+        end
+      }
+      if mig.disable_ddl_transaction || ActiveRecord::Base.connection.transaction_open?
+        execute_step.call
+      else
+        ActiveRecord::Base.transaction do
+          execute_step.call
+        end
+      end
+      proxy
+    end
+  end
+
+  module ConnectionAdapters
+    class DbPool
+      def schema_migration
+        @schema_migration ||= ActiveRecord::SchemaMigration.new(self)
+      end
+
+      def migration_context
+        ActiveRecord::MigrationContext.new(nil, schema_migration)
+      end
     end
   end
 end

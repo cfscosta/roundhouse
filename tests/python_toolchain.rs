@@ -573,3 +573,278 @@ fn join_nil_renders() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success() && stderr.contains("Ran 1 test"), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
 }
+
+/// An app of one page, with no model.
+fn page_app() -> emit_and_run::Overlay {
+    emit_and_run::empty_app()
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\nend\n")
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  get \"page\", to: \"pages#show\"\n  resources :widgets, only: [:index]\n  resources :gadgets, only: [:index]\nend\n")
+        .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n  end\nend\n")
+        .write("app/views/pages/show.html.erb", "<p>hi</p>\n")
+}
+
+fn with_widget_model(app: emit_and_run::Overlay) -> emit_and_run::Overlay {
+    app.write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"widgets\", force: :cascade do |t|\n    t.string \"name\"\n  end\nend\n")
+        .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n")
+        .write("app/models/widget.rb", "class Widget < ApplicationRecord\nend\n")
+}
+
+fn assert_probe_passes(app: emit_and_run::Overlay, probe: &str) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    run_probe(&emitted, probe);
+}
+
+fn run_probe(emitted: &Path, probe: &str) {
+    std::fs::write(emitted.join("probe.py"), format!("{probe}\nprint(\"probe passed\")\n")).expect("write probe");
+    let output = Command::new("python3").arg("probe.py").current_dir(emitted).output().expect("run python3");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("probe passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1636: an Array query option renders as Rails 8.1.4 does, one
+/// `key[]=value` pair per element and no query for an empty Array.
+#[test]
+#[ignore]
+fn route_helper_array_query_option_renders() {
+    let app = with_widget_model(page_app())
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n    @link = widgets_path(ids: [params[:a], params[:b]])\n    @paged = gadgets_path(ids: [params[:a]], page: params[:page])\n  end\nend\n")
+        .write("app/views/pages/show.html.erb", "<p><%= @link %></p>\n");
+    assert_probe_passes(app, r#"from app.v2.route_helpers import RouteHelpers
+from app.v2 import dispatch
+
+got = [
+    RouteHelpers.widgets_path(["1", "2"]),
+    RouteHelpers.widgets_path([1, 2]),
+    RouteHelpers.widgets_path(["a b&"]),
+    RouteHelpers.widgets_path([]),
+    RouteHelpers.widgets_path(None),
+    RouteHelpers.gadgets_path(["1"], "2"),
+    RouteHelpers.gadgets_path([], "2"),
+    dispatch.handle("GET", "/page", params={"a": "1", "b": "2"}).body.strip(),
+]
+want = [
+    "/widgets?ids%5B%5D=1&ids%5B%5D=2",
+    "/widgets?ids%5B%5D=1&ids%5B%5D=2",
+    "/widgets?ids%5B%5D=a+b%26",
+    "/widgets",
+    "/widgets",
+    "/gadgets?ids%5B%5D=1&page=2",
+    "/gadgets?page=2",
+    "<p>/widgets?ids%5B%5D=1&amp;ids%5B%5D=2</p>",
+]
+if got != want:
+    raise AssertionError(f"{got!r}")
+"#);
+}
+
+/// #1637: an app with no model ships every runtime module its files import.
+#[test]
+#[ignore]
+fn app_without_models_serves_a_page() {
+    assert_probe_passes(page_app(), r#"import app.schema_sql
+from app import db
+from app.test_support import TestClient
+
+db.setup_test_db(app.schema_sql.CREATE_TABLES)
+response = TestClient().get("/page")
+if (response.status, response.body.strip()) != (200, "<p>hi</p>"):
+    raise AssertionError(f"{response.status} {response.body!r}")
+"#);
+}
+
+/// #1637: an app with no view imports, and its action answers.
+#[test]
+#[ignore]
+fn app_without_views_serves_a_page() {
+    let app = with_widget_model(page_app())
+        .remove("app/views/pages/show.html.erb")
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n    render plain: \"hi\"\n  end\nend\n");
+    assert_probe_passes(app, r#"from app.v2 import dispatch
+
+response = dispatch.handle("GET", "/page")
+if (response.status, response.body) != (200, "hi"):
+    raise AssertionError(f"{response.status} {response.body!r}")
+"#);
+}
+
+/// #1643: a Bool or nil turned into text is spelled as Ruby spells it.
+#[test]
+#[ignore]
+fn bool_and_nil_to_s_are_spelled_as_ruby() {
+    let app = with_widget_model(page_app())
+        .write("app/controllers/pages_controller.rb", "class PagesController < ApplicationController\n  def show\n    @links = [widgets_path(active: true), widgets_path(active: false), widgets_path(active: nil)]\n  end\nend\n")
+        .write("app/views/pages/show.html.erb", "<p><%= @links.join(\" \") %> <%= true %> <%= nil %>.</p>\n")
+        .write("app/models/widget.rb", r##"class Widget < ApplicationRecord
+  def self.label(flag)
+    "on: #{flag}"
+  end
+
+  def self.labels
+    [label(true), label(false), label(nil), label(1), label("a"), nil.to_s, true.to_s, false.to_s]
+  end
+
+  def self.text(ruby_to_s)
+    ruby_to_s.to_s
+  end
+
+  def self.joined
+    [true, nil, 1, "a", false].join(",")
+  end
+
+  def self.starred
+    [true, false] * "-"
+  end
+
+  def shown
+    "name: #{name}."
+  end
+
+  def settled
+    "#{id}/#{id.to_s}/#{"a".upcase}"
+  end
+end
+"##);
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Python);
+    assert!(errors.is_empty(), "{errors:?}");
+    let models = std::fs::read_to_string(emitted.join("app/v2/models.py")).expect("models.py");
+    let settled = models.split("def settled").nth(1).expect("settled").split("def ").next().unwrap();
+    assert!(!settled.contains("ruby_to_s"), "{settled}");
+    run_probe(&emitted, r#"from app.v2.models import Widget
+from app.v2.route_helpers import RouteHelpers
+from app.v2 import dispatch
+
+got = [
+    Widget.labels(),
+    [Widget.text(True), Widget.text(False), Widget.text(None), Widget.text(7)],
+    Widget.joined(),
+    Widget.starred(),
+    [Widget().shown(), Widget({"name": "w"}).shown()],
+    Widget({"id": 7}).settled(),
+    [RouteHelpers.widgets_path(active=v) for v in (True, False, None, "x", 1)],
+    dispatch.handle("GET", "/page").body.strip(),
+]
+want = [
+    ["on: true", "on: false", "on: ", "on: 1", "on: a", "", "true", "false"],
+    ["true", "false", "", "7"],
+    "true,,1,a,false",
+    "true-false",
+    ["name: .", "name: w."],
+    "7/7/A",
+    ["/widgets?active=true", "/widgets?active=false", "/widgets", "/widgets?active=x", "/widgets?active=1"],
+    "<p>/widgets?active=true /widgets?active=false /widgets true .</p>",
+]
+if got != want:
+    raise AssertionError(f"{got!r}")
+"#);
+}
+
+/// #1644: a model's route helper calls answer as Rails 8.1.4's do.
+#[test]
+#[ignore]
+fn model_calls_route_helpers() {
+    let app = with_widget_model(page_app())
+        .write("config/routes.rb", "Rails.application.routes.draw do\n  resources :widgets, only: [:index, :show] do\n    resources :parts, only: [:show]\n  end\n  resources :gadgets, only: [:index, :show]\n  get \"docs\", to: \"pages#show\"\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"widgets\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"gadgets\", force: :cascade do |t|\n    t.string \"name\"\n  end\n  create_table \"parts\", force: :cascade do |t|\n    t.integer \"widget_id\"\n  end\nend\n")
+        .write("app/models/widget.rb", r##"class Widget < ApplicationRecord
+  include Rails.application.routes.url_helpers
+
+  def link
+    widgets_path(page: "2")
+  end
+
+  def me
+    widget_path(self)
+  end
+
+  def tagged
+    "go: #{widgets_path}"
+  end
+
+  def filtered(query)
+    widgets_path(**query)
+  end
+
+  def docs_path
+    "own"
+  end
+
+  def docs
+    docs_path
+  end
+end
+"##)
+        .write("app/models/gadget.rb", "class Gadget < ApplicationRecord\n  include Rails.application.routes.url_helpers\n\n  def to_param\n    \"g-#{id}\"\n  end\n\n  def me\n    gadget_path(self)\n  end\nend\n")
+        .write("app/models/part.rb", "class Part < ApplicationRecord\n  include Rails.application.routes.url_helpers\n  belongs_to :widget\n\n  def nested\n    widget_part_path(widget, self)\n  end\nend\n");
+    assert_probe_passes(app, r#"import app.schema_sql
+from app import db
+from app.v2.models import Gadget, Part, Widget
+
+db.setup_test_db(app.schema_sql.CREATE_TABLES)
+widget = Widget.create_bang({"name": "w"})
+part = Part.create_bang({"widget_id": widget.id})
+got = [
+    Widget().link(),
+    widget.me(),
+    widget.tagged(),
+    widget.filtered({"page": "3"}),
+    widget.docs(),
+    Gadget({"id": 7}).me(),
+    part.nested(),
+]
+want = ["/widgets?page=2", "/widgets/1", "go: /widgets", "/widgets?page=3", "own", "/gadgets/g-7", "/widgets/1/parts/1"]
+if got != want:
+    raise AssertionError(f"{got!r}")
+"#);
+}
+
+/// #2074: a namespaced model does not replace the top-level one of its last segment.
+#[test]
+#[ignore]
+fn namespaced_model_keeps_the_top_level_class() {
+    let app = emit_and_run::real_blog()
+        .edit("app/models/article.rb", "  validates :title, presence: true\n", "  validates :title, presence: true\n\n  def self.label\n    \"top\"\n  end\n")
+        .edit("db/schema.rb", "  create_table \"comments\"", "  create_table \"admin_notes\", force: :cascade do |t|\n    t.integer \"article_id\", null: false\n    t.text \"body\"\n  end\n\n  create_table \"comments\"")
+        .write("app/models/admin/base.rb", "module Admin\n  class Base < ApplicationRecord\n    self.abstract_class = true\n\n    def shared\n      \"shared\"\n    end\n  end\nend\n")
+        .write("app/models/admin/note.rb", "module Admin\n  class Note < Base\n    self.table_name = \"admin_notes\"\n    belongs_to :article, class_name: \"Admin::Article\"\n  end\nend\n")
+        .write("app/models/admin/article.rb", r#"module Admin
+  class Article < ApplicationRecord
+    self.table_name = "articles"
+    has_many :notes, class_name: "Admin::Note", foreign_key: "article_id"
+
+    def self.label
+      "admin"
+    end
+
+    def self.labels
+      [Article.label, ::Article.label, name]
+    end
+  end
+end
+"#)
+        .write("app/views/articles/index.html.erb", "<p><%= Article.label %> <%= Admin::Article.label %> <%= Admin::Article.count %></p>\n");
+    assert_probe_passes(app, r#"import app.schema_sql
+from app import db
+from app.v2 import dispatch, models
+from app.v2.models import Admin_Article, Admin_Note, Article
+
+db.setup_test_db(app.schema_sql.CREATE_TABLES)
+made = Admin_Article.create_bang({"title": "t", "body": "a body long enough"})
+note = Admin_Note.create_bang({"article_id": made.id, "body": "n"})
+got = [
+    Article.label(),
+    Admin_Article.labels(),
+    [type(made) is Admin_Article, type(Admin_Article.find(made.id)) is Admin_Article, type(Article.find(made.id)) is Article],
+    [n.body for n in made.notes()],
+    type(note.article()) is Admin_Article,
+    note.shared(),
+]
+want = ["top", ["admin", "top", "Admin::Article"], [True, True, True], ["n"], True, "shared"]
+if got != want:
+    raise AssertionError(f"{got!r}")
+body = dispatch.handle("GET", "/articles").body
+if "<p>top admin 1</p>" not in body:
+    raise AssertionError(body)
+"#);
+}

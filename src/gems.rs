@@ -95,6 +95,7 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "nokogiri",
     "parslet",
     "typeid",
+    "surfguard",
     "rqrcode",
     "rqrcode_core",
     "SVG/Graph/TimeSeries",
@@ -118,6 +119,8 @@ pub(crate) const GEM_REQUIRES: &[&str] = &[
     "elastic_apm",
     "onelogin/ruby-saml",
     "marcel",
+    "net/ssh",
+    "ed25519",
 ];
 
 /// Requires in `GEM_REQUIRES` a tree loads only when the app has the gem,
@@ -136,6 +139,7 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     ("commonmarker", "Commonmarker", "commonmarker"),
     ("parslet", "Parslet", "parslet"),
     ("typeid", "TypeID", "typeid"),
+    ("surfguard", "Surfguard", "surfguard"),
     ("rqrcode", "RQRCode", "rqrcode"),
     ("rqrcode_core", "RQRCodeCore", "rqrcode_core"),
     ("SVG/Graph/TimeSeries", "SVG", "svg-graph"),
@@ -158,9 +162,18 @@ pub(crate) const DEMAND_REQUIRES: &[(&str, &str, &str)] = &[
     // http-cookie, which it loads, has a circular require that warns under `-w`.
     ("rest-client", "RestClient", "rest-client"),
     ("elastic_apm", "ElasticAPM", "elastic-apm"),
+    ("net/ssh", "Net::SSH", "net-ssh"),
+    ("ed25519", "Ed25519", "ed25519"),
     // The gem loads builder, whose `Builder` module clashes with an app's own `Builder` class.
     ("sitemap_generator", "SitemapGenerator", "sitemap_generator"),
 ];
+
+/// Optional gems a runtime gem loads by itself when they are installed:
+/// (gem, companions). net-ssh reads an ed25519 key only with ed25519 and
+/// bcrypt_pbkdf present and raises `NotImplementedError` otherwise, and no
+/// app body names either. A companion is declared beside its gem only when
+/// the app's lockfile carries it: the author chose that support.
+pub(crate) const LOCKED_COMPANIONS: &[(&str, &[&str])] = &[("net-ssh", &["ed25519", "bcrypt_pbkdf"])];
 
 /// Whether the compiler's own tables have a Ruby-family tree declare or
 /// require `gem`: the runtime gems the emitted Gemfile declares on demand
@@ -177,7 +190,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
     // (constant an emitted body names, gem that defines it). Only gems
     // whose absence is a RUNTIME error belong here — the list is the
     // façade's, not a survey of what an app might like.
-    const RUNTIME_GEMS: [(Marker, &str); 33] = [
+    const RUNTIME_GEMS: [(Marker, &str); 36] = [
         (Marker::Constant("Faye"), "faye-websocket"),
         (Marker::Constant("EventMachine"), "eventmachine"),
         (Marker::Constant("BCrypt"), "bcrypt"),
@@ -188,6 +201,7 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         (Marker::Constant("Nokogiri"), "nokogiri"),
         (Marker::Constant("Parslet"), "parslet"),
         (Marker::Constant("TypeID"), "typeid"),
+        (Marker::Constant("Surfguard"), "surfguard"),
         (Marker::Constant("RQRCode"), "rqrcode"),
         (Marker::Constant("RQRCodeCore"), "rqrcode_core"),
         // campfire's web push builds one `Net::HTTP::Persistent` pool
@@ -326,6 +340,10 @@ pub(crate) fn compiler_runtime_gems() -> &'static [(Marker, &'static str)] {
         // SAML 2.0 SP (`OneLogin::RubySaml::*`): real `ruby-saml` gem on the
         // Ruby family, pure-Ruby port over OpenSSL + Zlib on Spinel.
         (Marker::Constant("OneLogin"), "ruby-saml"),
+        // The SSH client and the ed25519 signer, the same way. net-ssh's
+        // own optional gems ride along through `LOCKED_COMPANIONS`.
+        (Marker::Constant("Net::SSH"), "net-ssh"),
+        (Marker::Constant("Ed25519"), "ed25519"),
     ];
     &RUNTIME_GEMS
 }
@@ -887,6 +905,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("bcrypt", GemFate::Modeled),      // catalog/gems: BCrypt::*; has_secure_password
     ("commonmarker", GemFate::Modeled), // catalog/gems: Commonmarker, Commonmarker::Node
     ("discard", GemFate::Modeled),
+    ("ed25519", GemFate::Modeled),     // catalog/gems: Ed25519; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("elastic-apm", GemFate::Modeled), // catalog/gems: ElasticAPM, SpanHelpers; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target     // ingest/discard: include Discard::Model -> scopes + predicates + discard/undiscard (not discard_all/undiscard_all); Relation#unscope(where:)
     ("faye-websocket", GemFate::Modeled), // Spinel faye_websocket: text/open/message/close; no protocols/error events
     ("eventmachine", GemFate::Modeled), // Spinel faye_websocket: schedule runs on the caller, no reactor
@@ -905,11 +924,12 @@ const FATES: &[(&str, GemFate)] = &[
     ("marcel", GemFate::Modeled),      // catalog/gems: Marcel::MimeType (ActiveStorage MIME detector)
     ("mocha", GemFate::Modeled),       // lower/mocha bridge
     ("multi_json", GemFate::Modeled), // ingest/multi_json + lower/oj: on the oj adapter, dump on ruby, jruby and spinel; load, other adapters and every other target refused
+    ("net-ssh", GemFate::Modeled),     // catalog/gems: Net::SSH; the real gem on ruby and jruby, lower/ruby_family_gems refuses every other target
     ("nokogiri", GemFate::Modeled),    // catalog/gems: Nokogiri
     ("oj", GemFate::Modeled),          // ingest/oj + lower/oj: under Oj.mimic_JSON, load/generate on ruby, jruby and spinel; dump and every other target refused
     ("aws-sdk-s3", GemFate::Modeled), // lower/aws_s3 + runtime/gems/aws_sdk_s3: Client, Resource, Bucket, Object and Presigner for put/get/head/delete/copy/list and URLs, with their common options; every other operation and option reported
-    ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
-    ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine with ImageMagick styles; not S3 storage, processors or command options of the app's own, or expiring S3 URLs, each reported
+    ("kt-paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
+    ("paperclip", GemFate::Modeled), // ingest/paperclip + runtime/gems/paperclip: has_attached_file's reader (url, path, styles, the stored columns; filesystem and S3 URLs), validators, config.paperclip_defaults, and files kept on this machine or in an S3 bucket, with ImageMagick styles; not processors or command options of the app's own, each reported
     ("pagy", GemFate::Modeled),        // registry/controllers + analyze/body/pagy + runtime action_controller/pagy.rb: pagy(scope[, limit: n]) offset paginator, Pagy#series_nav/info_tag/readers (English); before 43, pagy9.rb: pagy/pagy_array(limit:, page:, items:), readers, series, vars[k], pagy_url_for, the overflow/array extras; other paginators/options/helpers refused
     ("paper_trail", GemFate::Modeled), // runtime/gems/paper_trail: pure-Ruby config/request/has_paper_trail/VersionConcern package on Ruby, JRuby and Spinel
     ("pdf-reader", GemFate::Modeled),  // catalog/gems: PDF::Reader
@@ -941,6 +961,7 @@ const FATES: &[(&str, GemFate)] = &[
     ("active_record_doctor", GemFate::Infrastructure),
     ("annotaterb", GemFate::Infrastructure),
     ("autotuner", GemFate::Infrastructure),
+    ("bcrypt_pbkdf", GemFate::Infrastructure), // net-ssh's own ed25519 key KDF; no app body calls it, the ruby family declares it with net-ssh (`LOCKED_COMPANIONS`)
     ("better_errors", GemFate::Infrastructure),
     ("benchmark-perf", GemFate::Infrastructure),
     ("binding_of_caller", GemFate::Infrastructure),
@@ -1175,7 +1196,8 @@ pub const BOOT_CONFIGURED: &[(&str, &str)] = &[
 /// A class of a gem whose whole surface is the runtime under `runtime/gems/`: a method it lacks is an error, not a call
 /// the gem might answer.
 pub fn is_runtime_class(name: &str) -> bool {
-    name == "Paperclip::Attachment" || name.strip_prefix("Aws::S3::").is_some_and(|class| crate::lower::aws_s3::CLASSES.contains(&class))
+    matches!(name, "Paperclip::Attachment" | "Paperclip::IoAdapters" | "Paperclip::Source")
+        || name.strip_prefix("Aws::S3::").is_some_and(|class| crate::lower::aws_s3::CLASSES.contains(&class))
 }
 
 pub fn fate_of(name: &str) -> GemFate {

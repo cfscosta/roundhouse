@@ -97,7 +97,8 @@ use super::app::{
     extract_time_formats, extract_variable_content_type_exclusions,
     extract_video_preview_arguments, extract_video_previewer_replacement,
     extract_vips_loader_policy, forgery_strategy_line, kaminari_default_per_page,
-    load_defaults_version, queue_adapter_line, raise_on_missing_line, read_rb_files, wrap_parameters_line, escape_js_separators_line,
+    load_defaults_version, queue_adapter_line, raise_on_missing_line, read_rb_files, wrap_parameters_line,
+    escape_js_separators_line, i18n_customize_full_message_line,
     FilterParametersLine, InflectEffect, VideoPreviewArgsExtract, FRAMEWORK_CONFIG_KEYS,
 };
 use super::after_initialize::{carried_block, server_guarded_hooks, Site};
@@ -441,6 +442,12 @@ const RECOGNIZERS: &[Recognizer] = &[
         origins: APP,
         levels: ANY,
         reads: |p| code_lines(p.text).any(|l| raise_on_missing_line(l).is_some()),
+    },
+    Recognizer {
+        name: "active_model i18n_customize_full_message",
+        origins: INIT_APP,
+        levels: ANY,
+        reads: |p| code_lines(p.text).any(|l| i18n_customize_full_message_line(l).is_some()),
     },
     Recognizer {
         name: "oj (Oj.mimic_JSON / Oj.optimize_rails: ingest/oj reads the mode)",

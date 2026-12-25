@@ -97,10 +97,100 @@ module Db
   # cap covers the lobsters sequence's per-iteration distinct-SQL
   # working set with room; a prepared stmt is ~KBs, so worst case is a
   # few MB per connection.
-  STMT_CACHE_CAP = 4096
-  # Skip caching very large transient SQL strings (e.g., wide `IN (...)` lists)
-  # so one-off multi-kilobyte statements do not bloat per-connection C memory.
+  STMT_CACHE_CAP = 512
+  # Skip caching SQL strings with very large post-FROM tails (e.g., wide transient
+  # `IN (...)` lists) or non-SELECT statements past this byte threshold so one-off
+  # multi-kilobyte statements do not bloat per-connection C memory. Wide-table
+  # `SELECT` projections remain cacheable up to `STMT_CACHE_MAX_TOTAL_SQL_BYTES`
+  # while the post-`FROM` tail stays within `STMT_CACHE_MAX_SQL_BYTES`, and total
+  # retained SQLite C statement memory (`stmt.memused`) per connection is bounded
+  # by `STMT_CACHE_MAX_TOTAL_BYTES` via LRU eviction.
   STMT_CACHE_MAX_SQL_BYTES = 2048
+  STMT_CACHE_MAX_TOTAL_SQL_BYTES = 24_576
+  STMT_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+  STMT_CACHE_SELECT_RE = /\A\s*SELECT\b/i.freeze
+
+  class StmtHandle
+    attr_accessor :stmt, :row, :cached, :capture, :open, :sql, :sql_spent,
+                  :replay, :pos, :stepped, :stale, :live, :promoted,
+                  :read_ahead, :done, :closed, :step_t0
+
+    def initialize(stmt, cached, open, sql, replay = nil, pos = 0)
+      @stmt = stmt
+      @row = nil
+      @cached = cached
+      @capture = nil
+      @open = open
+      @sql = sql
+      @sql_spent = nil
+      @replay = replay
+      @pos = pos
+      @stepped = false
+      @stale = false
+      @live = nil
+      @promoted = false
+      @read_ahead = false
+      @done = false
+      @closed = false
+      @step_t0 = nil
+    end
+
+    def [](key)
+      case key
+      when :stmt then @stmt
+      when :row then @row
+      when :cached then @cached
+      when :capture then @capture
+      when :open then @open
+      when :sql then @sql
+      when :sql_spent then @sql_spent
+      when :replay then @replay
+      when :pos then @pos
+      when :stepped then @stepped
+      when :stale then @stale
+      when :live then @live
+      when :promoted then @promoted
+      when :read_ahead then @read_ahead
+      when :done then @done
+      when :closed then @closed
+      else nil
+      end
+    end
+  end
+
+  def self.stmt_cacheable_sql?(sql)
+    sz = sql.bytesize
+    return true if sz <= STMT_CACHE_MAX_SQL_BYTES
+    return false if sz > STMT_CACHE_MAX_TOTAL_SQL_BYTES
+    return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(sql.b)
+    from_idx = sql.byteindex(" FROM ")
+    return false if from_idx.nil?
+    (sz - from_idx) <= STMT_CACHE_MAX_SQL_BYTES
+  end
+
+  def self.row_approx_bytes(row)
+    n = row.length
+    bytes = 64 + n * 8
+    i = 0
+    while i < n
+      v = row[i]
+      bytes += 40 + v.bytesize if v.is_a?(String)
+      i += 1
+    end
+    bytes
+  end
+
+  def self.dup_row_strings(row)
+    out = row.dup
+    i = 0
+    n = out.length
+    while i < n
+      v = out[i]
+      out[i] = v.dup if v.is_a?(String) && !v.frozen?
+      i += 1
+    end
+    out
+  end
   # Query-log capture (issue #27). `nil` ⇒ not capturing; an Array ⇒
   # accumulate the SQL each prepare/exec issues. The funnel hook
   # `record_query` is near-free (one nil check) when not capturing, so
@@ -183,7 +273,7 @@ module Db
     # the read() copy. Harmless on :memory: (pages are already heap).
     cache_kb = ENV["ROUNDHOUSE_SQLITE_CACHE_SIZE"]
     mmap_bytes = ENV["ROUNDHOUSE_SQLITE_MMAP_SIZE"]
-    db.execute("PRAGMA cache_size=#{cache_kb && !cache_kb.empty? ? cache_kb.to_i : -65536}")
+    db.execute("PRAGMA cache_size=#{cache_kb && !cache_kb.empty? ? cache_kb.to_i : -16384}")
     db.execute("PRAGMA mmap_size=#{mmap_bytes && !mmap_bytes.empty? ? mmap_bytes.to_i : 268435456}")
     # Not SQLite's default (off): Rails' DEFAULT_PRAGMAS turn it on, as db.rb's PRAGMAS do.
     db.execute("PRAGMA foreign_keys=ON")
@@ -199,7 +289,10 @@ module Db
     # one process queue on the write permit (`exec`) and never reach
     # this; it is for a writer in ANOTHER process (a clustered Puma
     # sibling, a console, a migration).
-    db.busy_handler_timeout = 5000
+    busy_timeout = 5000
+    # >>> generated: database-timeout
+    # <<< generated: database-timeout
+    db.busy_handler_timeout = busy_timeout
     # The app's SQL functions (`create_function` / `create_aggregate`
     # in an initializer), per connection as Rails' adapter registers
     # them. Defined only when the app has some (runtime/sql_functions.rb
@@ -376,22 +469,51 @@ module Db
     tables
   end
 
+  # Track live `scoping { }` / `unscoped { }` frames across all threads so
+  # `Db._current_scopes` avoids a `Thread.current` hash lookup when no scope
+  # block is active (the common case on every Relation initialization).
+  class ScopeStack < Array
+    def pop(*args)
+      before = length
+      val = super
+      dropped = before - length
+      Db._dec_scope_depth!(dropped) if dropped > 0
+      val
+    end
+
+    def clear
+      before = length
+      super
+      Db._dec_scope_depth!(before) if before > 0
+      self
+    end
+  end
+
+  @active_scope_depth = 0
+
+  def self._dec_scope_depth!(n = 1)
+    d = @active_scope_depth - n
+    @active_scope_depth = d > 0 ? d : 0
+    nil
+  end
+
   # The relations whose `scoping { }` block runs on this thread,
   # innermost last (relation.rb's `Relation.current_scope_for`), in
   # `Thread.current` for the reason the unscoped tables are. Nil until
   # the first push, which seeds the list with its element.
   def self._current_scopes
+    return nil if @active_scope_depth == 0
     Thread.current[:ar_current_scopes]
   end
 
   def self._push_current_scope(scope)
     scopes = Thread.current[:ar_current_scopes]
     if scopes.nil?
-      scopes = [scope]
+      scopes = ScopeStack.new
       Thread.current[:ar_current_scopes] = scopes
-    else
-      scopes << scope
     end
+    @active_scope_depth += 1
+    scopes << scope
     scopes
   end
 
@@ -470,13 +592,7 @@ module Db
 
   def self.note_data_write(sql)
     return nil if sql.nil?
-    # A bound blob may carry a NUL. Splitting that as UTF-8 raises
-    # ArgumentError and aborts the write. The first word is ASCII
-    # either way; anything else is a real write.
-    bytes = sql.to_s.b
-    bytes = bytes.sub(/\A[ \t\r\n]+/, "")
-    word = bytes.split(" ".b, 2).first.to_s.upcase
-    return nil if word == "BEGIN" || word == "COMMIT" || word == "ROLLBACK" || word == "SAVEPOINT" || word == "RELEASE" || word == "END"
+    return nil unless txn_word(sql).nil?
     @write_generation = write_generation + 1
     nil
   end
@@ -835,8 +951,8 @@ module Db
         end
       end
     end
-    hit = { rows: rows, names: names, types: types, eof: true, sql: sql }
-    { stmt: nil, row: nil, cached: false, replay: hit, pos: 0, sql: sql }
+    hit = { rows: rows, names: names, types: types, eof: true, sql: sql, bytes: 0 }
+    StmtHandle.new(nil, false, nil, sql, hit, 0)
   end
 
   # Test-only hook, matching the Spinel SQLite shim's (db.rb) accessor of
@@ -916,11 +1032,7 @@ module Db
     # Any exec is (per the Db contract) DDL or a write — Rails
     # invalidates the whole query cache on write; so do we.
     complete_before_write(sql)
-    Fiber[:rh_qc_gen] = qc_generation + 1
-    # The slot, not `own_qcache`: a write made by a fiber or a thread the
-    # request started still empties the cache the request reads through.
-    qcache = Fiber[:rh_qcache]
-    qcache.clear unless qcache.nil?
+    empty_query_cache
     conn = sql == "BEGIN" && !in_lease? ? reserve_txn_connection : current_dbh
     # A write can't run inside the request's read snapshot: if another
     # connection committed since the snapshot began, SQLite refuses the
@@ -934,7 +1046,8 @@ module Db
         begin
           yield(conn, sql)
         ensure
-          release_permit if sql == "ROLLBACK" || (sql == "COMMIT" && !conn.transaction_active?)
+          word = txn_word(sql)
+          release_permit if word == "ROLLBACK" || ((word == "COMMIT" || word == "END") && !conn.transaction_active?)
         end
       elsif conn.transaction_active?
         # Inside a transaction that began WITHOUT the permit (its wait
@@ -961,6 +1074,8 @@ module Db
         end
       end
     ensure
+      # Again: another thread sharing the cache can read the old rows while the write runs.
+      empty_query_cache
       release_txn_pin_if_idle(conn)
     end
   end
@@ -1444,7 +1559,11 @@ module Db
   # consumer wanting more rows promotes to a real re-executed
   # statement (rare). Enabled per-request by the dispatch; nil ⇒ off
   # (tests, scripts) with a single fiber-storage read of overhead.
-  QC_CAPTURE_ROWS = 16
+  QC_CAPTURE_ROWS = 1_024
+  QC_MAX_ENTRIES = 128
+  QC_MAX_CACHED_ROWS = 8_192
+  QC_MAX_ENTRY_BYTES = 262_144
+  QC_MAX_TOTAL_BYTES = 2 * 1024 * 1024
 
   def self.query_cache_begin
     # The partial replays stay registered: `uncached` and `exec_params`
@@ -1453,6 +1572,10 @@ module Db
     # (`release_open_statements`).
     Fiber[:rh_qcache_owner] = Fiber.current
     Fiber[:rh_qcache] = {}
+    # Shared, not an integer in the slot: a child thread copies the slot, and its write must reach this fiber's captures.
+    Fiber[:rh_qc_gen] = [Object.new]
+    Fiber[:rh_qc_rows] = [0]
+    Fiber[:rh_qc_bytes] = [0]
   end
 
   # This fiber's query cache, or nil. Fiber storage is copied into a
@@ -1473,11 +1596,26 @@ module Db
   # these bindings do not expose it, so the leading verb decides (past any
   # leading comments), and for a CTE the verb after its definitions.
   QC_LEADING_TRIVIA = %r{\A(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*}m
+  # Atomic, unlike QC_LEADING_TRIVIA: more follows it here, and backtracking over a long run of spaces is exponential.
+  SQL_TRIVIA = %r{(?>(?:\s+|/\*.*?\*/|--[^\n]*(?:\n|\z))*)}m
+  TXN_WORD = /\A#{SQL_TRIVIA}(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b/i
+  ROLLBACK_TO = /\A#{SQL_TRIVIA}ROLLBACK\b#{SQL_TRIVIA}(?:TRANSACTION\b#{SQL_TRIVIA})?TO\b/i
+
+  def self.txn_word(sql)
+    # Bytes: a bound value may hold invalid UTF-8, which a regexp refuses.
+    raw = sql.to_s.b
+    word = raw[TXN_WORD, 1]
+    return nil if word.nil?
+    word = word.upcase
+    word == "ROLLBACK" && raw.match?(ROLLBACK_TO) ? "ROLLBACK TO" : word
+  end
+
   QC_WRITE_VERB = /\A(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ROLLBACK)\b/i
   # Quoted literals, quoted identifiers and comments, whose words are not verbs.
   QC_NOT_SQL_WORDS = %r{'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|/\*.*?\*/|--[^\n]*}m
 
   def self.write_sql?(sql)
+    return false if sql.is_a?(String) && sql.start_with?("SELECT ")
     raw = sql.to_s
     raw = raw.b unless raw.valid_encoding?
     s = raw.sub(QC_LEADING_TRIVIA, "")
@@ -1500,20 +1638,24 @@ module Db
   end
 
   # A prepared write (a ROLLBACK too) first completes this fiber's partial
-  # replays and marks the ones reading on from an open statement stale, as
-  # `Db.write` does.
+  # replays and marks the ones reading on from an open statement stale, and
+  # empties the query cache, as `Db.write` does.
   def self.note_prepared_write(sql)
     is_write = write_sql?(sql)
     if is_write
       Fiber[:rh_exec_rowid] = nil
       Fiber[:rh_exec_changes] = nil
     end
+    return nil if !is_write
     partials = own_partials(false)
-    return nil if partials.nil? || partials.empty? || !is_write
-    # A ROLLBACK runs even when a completion fails, as through `Db.write`.
-    raw = sql.to_s
-    raw = raw.b unless raw.valid_encoding?
-    complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    if !partials.nil? && !partials.empty?
+      # A ROLLBACK runs even when a completion fails, as through `Db.write`.
+      raw = sql.to_s
+      raw = raw.b unless raw.valid_encoding?
+      complete_before_write(raw.sub(QC_LEADING_TRIVIA, ""))
+    end
+    empty_query_cache
+    nil
   end
 
 
@@ -1522,12 +1664,27 @@ module Db
   ensure
     # Off even when a completion raised, as the Spinel shim's `qc_end`.
     Fiber[:rh_qcache] = nil
+    Fiber[:rh_qc_gen] = nil
+    Fiber[:rh_qc_rows] = nil
+    Fiber[:rh_qc_bytes] = nil
   end
 
-  # Writes this fiber has made, for `finalize` to tell a capture a write
-  # crossed.
   def self.qc_generation
-    Fiber[:rh_qc_gen] || 0
+    gen = Fiber[:rh_qc_gen]
+    gen.nil? ? nil : gen[0]
+  end
+
+  # The slots, not `own_qcache`: a write by a fiber or thread the request started must reach the request's cache too.
+  def self.empty_query_cache
+    gen = Fiber[:rh_qc_gen]
+    # A new object, not a count: two threads adding to one count can lose a write.
+    gen[0] = Object.new unless gen.nil?
+    qcache = Fiber[:rh_qcache]
+    qcache.clear unless qcache.nil?
+    qc_rows = Fiber[:rh_qc_rows]
+    qc_rows[0] = 0 unless qc_rows.nil?
+    qc_bytes = Fiber[:rh_qc_bytes]
+    qc_bytes[0] = 0 unless qc_bytes.nil?
   end
 
   # A replay handle over a cached result. One whose result is partial (the
@@ -1535,7 +1692,7 @@ module Db
   # passes the captured rows; it is kept so `complete_partial_replays` can
   # read the rest first.
   def self.replay_handle(hit, sql)
-    handle = { stmt: nil, row: nil, cached: false, replay: hit, pos: 0, sql: sql }
+    handle = StmtHandle.new(nil, false, nil, sql, hit, 0)
     own_partials(true) << handle if !hit[:eof]
     handle
   end
@@ -1562,7 +1719,7 @@ module Db
   rescue StandardError
     raise if !sql.to_s.sub(QC_LEADING_TRIVIA, "").upcase.start_with?("ROLLBACK")
     partials = own_partials(false)
-    partials.each { |h| h[:stale] = true } if !partials.nil?
+    partials.each { |h| h.stale = true } if !partials.nil?
     Fiber[:rh_qc_partials] = nil
     nil
   end
@@ -1587,22 +1744,22 @@ module Db
     i = 0
     while i < partials.length
       handle = partials[i]
-      if handle[:read_ahead]
+      if handle.read_ahead
         # It took over a completion's open stmt: it stays on the list while
         # that stmt is open, so a later write still marks it stale.
-        if handle[:stmt].nil?
+        if handle.stmt.nil?
           partials.delete_at(i)
         else
           i += 1
         end
         next
       end
-      hit = handle[:replay]
-      if hit.nil? || hit[:eof] || handle[:done] || handle[:closed]
+      hit = handle.replay
+      if hit.nil? || hit[:eof] || handle.done || handle.closed
         partials.delete_at(i)
         next
       end
-      if handle[:live]
+      if handle.live
         i += 1
         next
       end
@@ -1612,7 +1769,7 @@ module Db
       keep = false
       rows = hit[:rows].dup
       begin
-        stmt = conn.prepare(handle[:sql])
+        stmt = conn.prepare(handle.sql)
         row = stmt.step
         skipped = 0
         while !row.nil? && skipped < hit[:rows].length
@@ -1620,7 +1777,7 @@ module Db
           row = stmt.step
         end
         while !row.nil? && rows.length < QC_COMPLETE_ROWS
-          rows << row
+          rows << dup_row_strings(row)
           row = stmt.step
         end
         keep = !row.nil?
@@ -1629,14 +1786,15 @@ module Db
       ensure
         stmt.close if !stmt.nil? && !keep
       end
-      handle[:replay] = { rows: rows, names: hit[:names], types: hit[:types], eof: !keep, sql: hit[:sql] }
+      handle.replay = { rows: rows, names: hit[:names], types: hit[:types], eof: !keep, sql: hit[:sql], bytes: hit[:bytes].to_i }
       if keep
         # The stmt is left on the row after them; the connection's open set
         # owns it until the replay takes it over or is finalized.
         open = open_statements(conn)
-        live = { stmt: stmt, row: row, cached: false, capture: nil, open: open }
+        live = StmtHandle.new(stmt, false, open, handle.sql)
+        live.row = row
         open[stmt] = live
-        handle[:live] = live
+        handle.live = live
         i += 1
       else
         partials.delete_at(i)
@@ -1650,7 +1808,7 @@ module Db
   # next needs the stmt, as on the Spinel shim.
   def self.mark_live_replays_stale
     partials = own_partials(false)
-    partials.each { |h| h[:stale] = true if h[:live] || h[:read_ahead] } if !partials.nil?
+    partials.each { |h| h.stale = true if h.live || h.read_ahead } if !partials.nil?
     nil
   end
 
@@ -1719,7 +1877,7 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn  = current_dbh
     begin_snapshot(conn)
     cache = conn.instance_variable_get(:@rh_stmt_cache)
@@ -1730,15 +1888,22 @@ module Db
       # least recently used first. A hit moves one pointer-keyed entry
       # instead of deleting and re-inserting the SQL text in `cache`.
       conn.instance_variable_set(:@rh_stmt_recent, {}.compare_by_identity)
+      conn.instance_variable_set(:@rh_stmt_sizes, {}.compare_by_identity)
+      conn.instance_variable_set(:@rh_stmt_bytes, 0)
     end
     recent = conn.instance_variable_get(:@rh_stmt_recent)
+    sizes = conn.instance_variable_get(:@rh_stmt_sizes)
+    if sizes.nil?
+      sizes = {}.compare_by_identity
+      conn.instance_variable_set(:@rh_stmt_sizes, sizes)
+    end
     open = conn.instance_variable_get(:@rh_open) || open_statements(conn)
-    if sql.bytesize > STMT_CACHE_MAX_SQL_BYTES
+    if !stmt_cacheable_sql?(sql)
       begin
         stmt = conn.prepare(sql)
       rescue StandardError
         if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+          ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
         end
         raise
       end
@@ -1752,7 +1917,7 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
@@ -1762,11 +1927,16 @@ module Db
           stmt = conn.prepare(sql)
         rescue StandardError
           if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+            ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
           end
           raise
         end
-        if cache.size >= STMT_CACHE_CAP
+        stmt_bytes = stmt.respond_to?(:memused) ? stmt.memused.to_i : (sql.bytesize * 16)
+        stmt_bytes = sql.bytesize if stmt_bytes < sql.bytesize
+        total_bytes = conn.instance_variable_get(:@rh_stmt_bytes).to_i
+        evict_for_cap = cache.size >= STMT_CACHE_CAP
+        while evict_for_cap || (!cache.empty? && total_bytes + stmt_bytes > STMT_CACHE_MAX_TOTAL_BYTES)
+          evict_for_cap = false
           # Evict least-recently-used (`recent` is insertion-ordered and
           # hits below re-insert there, so its earliest key is the LRU). Skip
           # any statement still held by an open handle — closing it
@@ -1779,23 +1949,29 @@ module Db
             live = candidate
             break
           end
-          unless live.nil?
-            evicted = live
-            cache.delete(recent.delete(live))
-            begin
-              evicted.close
-            rescue StandardError
-              # The fresh prepare already succeeded. Own both resources
-              # before propagating the eviction error so lease cleanup can
-              # close the fresh statement and quarantine a failed evictee.
-              open[evicted] = { stmt: evicted, row: nil, cached: false, capture: nil, open: open } unless evicted.closed?
-              open[stmt] = { stmt: stmt, row: nil, cached: false, capture: nil, open: open } unless stmt.closed?
-              raise
-            end
+          break if live.nil?
+          evicted = live
+          evicted_sql = recent.delete(live)
+          evicted_bytes = sizes.delete(live)
+          cache.delete(evicted_sql)
+          total_bytes -= (evicted_bytes || (evicted_sql ? evicted_sql.bytesize : 0))
+          total_bytes = 0 if total_bytes < 0
+          conn.instance_variable_set(:@rh_stmt_bytes, total_bytes)
+          begin
+            evicted.close
+          rescue StandardError
+            # The fresh prepare already succeeded. Own both resources
+            # before propagating the eviction error so lease cleanup can
+            # close the fresh statement and quarantine a failed evictee.
+            open[evicted] = StmtHandle.new(evicted, false, open, evicted_sql) unless evicted.closed?
+            open[stmt] = StmtHandle.new(stmt, false, open, sql) unless stmt.closed?
+            raise
           end
         end
         cache[sql] = stmt
         recent[stmt] = -sql
+        sizes[stmt] = stmt_bytes
+        conn.instance_variable_set(:@rh_stmt_bytes, total_bytes + stmt_bytes)
       else
         # Only a successful release makes a statement idle: it is already
         # reset and unbound. Re-insert to record recency (LRU discipline).
@@ -1803,10 +1979,10 @@ module Db
         recent[stmt] = kept.nil? ? -sql : kept
       end
     end
-    handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle = StmtHandle.new(stmt, cached, open, sql)
+    handle.sql_spent = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     open[stmt] = handle
-    handle[:capture] = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation } if !qcache.nil? && !parameterized
+    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, bytes: 0 } if !qcache.nil? && !parameterized
     handle
   end
 
@@ -1841,7 +2017,7 @@ module Db
       end
       i += 2
     end
-    handle[:capture] = { rows: [], names: handle[:stmt].columns, types: (handle[:stmt].respond_to?(:types) ? handle[:stmt].types : nil), eof: false, sql: key, gen: qc_generation } if cacheable
+    handle.capture = { rows: [], names: handle.stmt.columns, types: (handle.stmt.respond_to?(:types) ? handle.stmt.types : nil), eof: false, sql: key, gen: qc_generation, bytes: 0 } if cacheable
     handle
   end
 
@@ -1858,88 +2034,181 @@ module Db
       return replay_handle(hit, sql)
     end
     @query_log.push(LOGGED_TRANSACTION_SQL.fetch(sql, sql)) unless @query_log.nil?
-    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC) : nil
+    t0 = sql_instrumenting? ? Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) : nil
     conn = current_dbh
     begin_snapshot(conn)
     begin
       stmt = conn.prepare(sql)
     rescue StandardError
       if t0 && defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.respond_to?(:sql)
-        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0)
+        ActiveSupport::Notifications.sql(LOGGED_TRANSACTION_SQL.fetch(sql, sql), (Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0) / 1_000_000_000.0)
       end
       raise
     end
     handle = statement_handle(open_statements(conn), stmt, sql, false, !qcache.nil? && !parameterized)
-    handle[:sql_spent] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 if t0
+    handle.sql_spent = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - t0 if t0
     handle
   end
 
   # Transient handles use the same ownership and bounded capture contract.
   # The cached path constructs its handle inline on the query hot path.
   def self.statement_handle(open, stmt, sql, cached, capture_rows)
-    handle = { stmt: stmt, row: nil, cached: cached, capture: nil, open: open, sql: sql }
+    handle = StmtHandle.new(stmt, cached, open, sql)
     open[stmt] = handle
-    handle[:capture] = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation } if capture_rows
+    handle.capture = { rows: [], names: stmt.columns, types: (stmt.respond_to?(:types) ? stmt.types : nil), eof: false, sql: sql, gen: qc_generation, bytes: 0 } if capture_rows
     handle
+  end
+
+  def self._dml_query?(sql)
+    return false if sql.is_a?(String) && sql.start_with?("SELECT ")
+    return false unless defined?(::SqliteAdapter::DML_QUERY)
+    raw = sql.to_s
+    raw = raw.b unless raw.valid_encoding?
+    raw.match?(::SqliteAdapter::DML_QUERY)
+  end
+
+  def self._fetch_rows(sql)
+    handle = _dml_query?(sql) ? exec_returning(ActiveRecord::Relation.inline_sql(sql)) : prepare(sql)
+    begin
+      _fetch_rows_from_handle(handle)
+    ensure
+      finalize(handle)
+    end
+  end
+
+  def self._fetch_rows_with_meta(sql)
+    handle = _dml_query?(sql) ? exec_returning(ActiveRecord::Relation.inline_sql(sql)) : prepare(sql)
+    begin
+      cols = _stmt_columns(handle)
+      types = _stmt_types(handle)
+      rows = _fetch_rows_from_handle(handle)
+      [rows, cols, types]
+    ensure
+      finalize(handle)
+    end
+  end
+
+  def self._fetch_rows_from_handle(entry)
+    if (hit = entry.replay)
+      if hit[:eof] && entry.pos == 0
+        src = hit[:rows]
+        n = src.length
+        entry.pos = n
+        return [] if n == 0
+        out = Array.new(n)
+        i = 0
+        while i < n
+          out[i] = dup_row_strings(src[i])
+          i += 1
+        end
+        return out
+      end
+      out = []
+      out << entry.row while step?(entry)
+      return out
+    end
+    raise ActiveRecord::StatementInvalid, "a cached read crossed a write before it could read its remaining rows; they are no longer defined (see roundhouse #2475)" if entry.stale
+    if !entry.stepped
+      entry.stepped = true
+      note_prepared_write(entry.sql)
+    end
+    if entry.sql_spent
+      entry.step_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+      rows = entry.stmt.to_a
+      entry.sql_spent += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - entry.step_t0
+      entry.step_t0 = nil
+      flush_statement_timing(entry)
+    else
+      rows = entry.stmt.to_a
+    end
+    if (c = entry.capture)
+      n = rows.length
+      if n > QC_CAPTURE_ROWS
+        entry.capture = nil
+      else
+        total_bytes = 0
+        captured = Array.new(n)
+        i = 0
+        exceeded = false
+        while i < n
+          r = rows[i]
+          total_bytes += row_approx_bytes(r)
+          if total_bytes > QC_MAX_ENTRY_BYTES
+            exceeded = true
+            break
+          end
+          captured[i] = dup_row_strings(r)
+          i += 1
+        end
+        if exceeded
+          entry.capture = nil
+        else
+          c[:rows] = captured
+          c[:bytes] = total_bytes
+          c[:eof] = true
+        end
+      end
+    end
+    rows
+  rescue StandardError => e
+    statement_failed(entry, "step", e)
   end
 
   def self.step?(handle)
     entry = handle
-    if (hit = entry[:replay])
-      if entry[:pos] < hit[:rows].length
-        entry[:row] = hit[:rows][entry[:pos]]
-        entry[:pos] += 1
+    if (hit = entry.replay)
+      if entry.pos < hit[:rows].length
+        entry.row = dup_row_strings(hit[:rows][entry.pos])
+        entry.pos += 1
         return true
       end
       return false if hit[:eof]
-      if entry[:stale]
+      if entry.stale
         raise ActiveRecord::StatementInvalid, "a cached read crossed a write before it could read its remaining rows; they are no longer defined (see roundhouse #2475)"
       end
-      if (live = entry[:live])
+      if (live = entry.live)
         # A completion read ahead and left the stmt on the next row.
-        entry[:live] = nil
-        entry[:stmt] = live[:stmt]
-        entry[:open] = live[:open]
-        entry[:open][live[:stmt]] = entry
-        entry[:replay] = nil
-        entry[:promoted] = true
-        entry[:read_ahead] = true
-        entry[:row] = live[:row]
+        entry.live = nil
+        entry.stmt = live.stmt
+        entry.open = live.open
+        entry.open[live.stmt] = entry
+        entry.replay = nil
+        entry.promoted = true
+        entry.read_ahead = true
+        entry.row = live.row
         return true
       end
       # Cached prefix exhausted without eof (original consumer stopped
       # early) — promote to a real transient statement, fast-forwarded
       # past the rows already replayed.
       conn = current_dbh
-      stmt = conn.prepare(entry[:sql])
-      entry[:stmt] = stmt
-      entry[:replay] = nil
-      entry[:promoted] = true
-      entry[:open] = open_statements(conn)
-      entry[:open][stmt] = entry
-      entry[:pos].times { stmt.step }
+      stmt = conn.prepare(entry.sql)
+      entry.stmt = stmt
+      entry.replay = nil
+      entry.promoted = true
+      entry.open = open_statements(conn)
+      entry.open[stmt] = entry
+      entry.pos.times { stmt.step }
       row = stmt.step
-      entry[:row] = row
+      entry.row = row
       return !row.nil?
     end
-    raise ActiveRecord::StatementInvalid, "a cached read crossed a write before it could read its remaining rows; they are no longer defined (see roundhouse #2475)" if entry[:stale]
-    if !entry[:stepped]
-      entry[:stepped] = true
-      note_prepared_write(entry[:sql])
+    raise ActiveRecord::StatementInvalid, "a cached read crossed a write before it could read its remaining rows; they are no longer defined (see roundhouse #2475)" if entry.stale
+    if !entry.stepped
+      entry.stepped = true
+      note_prepared_write(entry.sql)
     end
-    if entry[:sql_spent]
-      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      begin
-        row = entry[:stmt].step
-      ensure
-        entry[:sql_spent] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
-      end
+    if entry.sql_spent
+      entry.step_t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+      row = entry.stmt.step
+      entry.sql_spent += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - entry.step_t0
+      entry.step_t0 = nil
       flush_statement_timing(entry) if row.nil?
     else
-      row = entry[:stmt].step
+      row = entry.stmt.step
     end
-    entry[:row] = row
-    if (c = entry[:capture])
+    entry.row = row
+    if (c = entry.capture)
       if row.nil?
         c[:eof] = true
       elsif c[:rows].length >= QC_CAPTURE_ROWS
@@ -1947,9 +2216,15 @@ module Db
         # cache is for the point lookups a page repeats, and a result
         # past the bound is not kept — the same rows come back from a
         # re-execution rather than a replay.
-        entry[:capture] = nil
+        entry.capture = nil
       else
-        c[:rows] << row
+        next_bytes = c[:bytes].to_i + row_approx_bytes(row)
+        if next_bytes > QC_MAX_ENTRY_BYTES
+          entry.capture = nil
+        else
+          c[:bytes] = next_bytes
+          c[:rows] << dup_row_strings(row)
+        end
       end
     end
     !row.nil?
@@ -1958,8 +2233,12 @@ module Db
   end
 
   def self.statement_failed(entry, _operation, error)
-    entry[:closed] = true
-    entry[:replay] = nil
+    if entry.step_t0 && entry.sql_spent
+      entry.sql_spent += Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) - entry.step_t0
+      entry.step_t0 = nil
+    end
+    entry.closed = true
+    entry.replay = nil
     begin
       flush_statement_timing(entry)
     ensure
@@ -1973,16 +2252,99 @@ module Db
     raise error
   end
 
+  def self._current_row(handle)
+    handle.row
+  end
+
+  def self._stmt_columns(handle)
+    if (r = handle.replay)
+      r[:names]
+    else
+      handle.stmt.columns
+    end
+  end
+
+  def self._stmt_types(handle)
+    if (r = handle.replay)
+      r[:types]
+    else
+      stmt = handle.stmt
+      stmt && stmt.respond_to?(:types) ? stmt.types : nil
+    end
+  end
+
+  def self._row_int(v)
+    v.to_i
+  end
+
+  def self._row_int_opt(v)
+    v.nil? ? nil : v.to_i
+  end
+
+  def self._row_float(v)
+    v.to_f
+  end
+
+  def self._row_float_opt(v)
+    v.nil? ? nil : v.to_f
+  end
+
+  def self._row_bool(v)
+    v.to_i != 0
+  end
+
+  def self._row_bool_opt(v)
+    v.nil? ? nil : v.to_i != 0
+  end
+
+  def self._row_text(v)
+    return "" if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_text_opt(v)
+    return nil if v.nil?
+    s = v.is_a?(String) ? v : v.to_s
+    if s.encoding == Encoding::BINARY
+      utf8 = s.dup.force_encoding(Encoding::UTF_8)
+      return utf8 if utf8.valid_encoding?
+    end
+    s
+  end
+
+  def self._row_binary(v)
+    v.nil? ? "" : v.to_s
+  end
+
+  def self._row_binary_opt(v)
+    v.nil? ? nil : v.to_s
+  end
+
+  def self._row_value(v, col_type)
+    if v.is_a?(String) && v.encoding == Encoding::BINARY
+      unless col_type && col_type.to_s.casecmp?("blob")
+        utf8 = v.dup.force_encoding(Encoding::UTF_8)
+        return utf8 if utf8.valid_encoding?
+      end
+    end
+    v
+  end
+
   def self.column_int(handle, i)
-    handle[:row][i].to_i
+    handle.row[i].to_i
   end
 
   def self.column_float(handle, i)
-    handle[:row][i].to_f
+    handle.row[i].to_f
   end
 
   def self.column_text(handle, i)
-    v = handle[:row][i]
+    v = handle.row[i]
     return "" if v.nil?
     s = v.to_s
     if s.encoding == Encoding::BINARY
@@ -2000,17 +2362,17 @@ module Db
   # columns; the non-`_opt` readers stay exactly as they were for
   # NOT NULL columns, which is most of them.
   def self.column_int_opt(handle, i)
-    v = handle[:row][i]
+    v = handle.row[i]
     v.nil? ? nil : v.to_i
   end
 
   def self.column_float_opt(handle, i)
-    v = handle[:row][i]
+    v = handle.row[i]
     v.nil? ? nil : v.to_f
   end
 
   def self.column_text_opt(handle, i)
-    v = handle[:row][i]
+    v = handle.row[i]
     return nil if v.nil?
     s = v.to_s
     if s.encoding == Encoding::BINARY
@@ -2021,7 +2383,7 @@ module Db
   end
 
   def self.column_bool_opt(handle, i)
-    v = handle[:row][i]
+    v = handle.row[i]
     v.nil? ? nil : v.to_i != 0
   end
 
@@ -2033,13 +2395,13 @@ module Db
   # (SqliteAdapter.select_rows) reads through this so model attributes
   # carry real types, matching what ActiveRecord hands the app.
   def self.column_value(handle, i)
-    v = handle[:row][i]
+    v = handle.row[i]
     if v.is_a?(String) && v.encoding == Encoding::BINARY
-      col_type = if handle[:replay]
-        rtypes = handle[:replay][:types]
+      col_type = if handle.replay
+        rtypes = handle.replay[:types]
         rtypes ? rtypes[i] : nil
       else
-        stmt = handle[:stmt]
+        stmt = handle.stmt
         stmt && stmt.respond_to?(:types) ? stmt.types[i] : nil
       end
       unless col_type && col_type.to_s.casecmp?("blob")
@@ -2052,14 +2414,14 @@ module Db
 
   def self.column_count(handle)
     e = handle
-    return e[:replay][:names].length if e[:replay]
-    e[:stmt].columns.length
+    return e.replay[:names].length if e.replay
+    e.stmt.columns.length
   end
 
   def self.column_name(handle, i)
     e = handle
-    return e[:replay][:names][i] if e[:replay]
-    e[:stmt].columns[i]
+    return e.replay[:names][i] if e.replay
+    e.stmt.columns[i]
   end
 
   # Release the per-call handle. A cached stmt is reset! (rewound + read
@@ -2071,12 +2433,12 @@ module Db
   # only if it wants more.
   def self.finalize(entry)
     return if entry.nil?
-    if entry[:stmt].nil?
+    if entry.stmt.nil?
       # A replay handle: nothing left to complete, and only the stmt a
       # completion left open to close.
-      entry[:done] = true
-      live = entry[:live]
-      entry[:live] = nil
+      entry.done = true
+      live = entry.live
+      entry.live = nil
       begin
         flush_statement_timing(entry)
       ensure
@@ -2086,13 +2448,30 @@ module Db
     end
     begin
       flush_statement_timing(entry)
-      if (c = entry[:capture])
+      if (c = entry.capture)
         qcache = own_qcache
         # A capture a write crossed holds rows from both sides of it;
         # Rails' cache never sees those (the write empties it after the
         # read), so it is not published.
-        if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen] == qc_generation
+        if !qcache.nil? && !qcache.key?(c[:sql]) && c[:gen].equal?(qc_generation)
+          c_rows = c[:rows].length
+          c_bytes = c[:bytes].to_i
+          qc_rows = Fiber[:rh_qc_rows]
+          qc_bytes = Fiber[:rh_qc_bytes]
+          total_rows = qc_rows ? qc_rows[0] : 0
+          total_bytes = qc_bytes ? qc_bytes[0] : 0
+          while !qcache.empty? && (qcache.size >= QC_MAX_ENTRIES || total_rows + c_rows > QC_MAX_CACHED_ROWS || total_bytes + c_bytes > QC_MAX_TOTAL_BYTES)
+            _, evicted = qcache.shift
+            if evicted
+              total_rows -= evicted[:rows].length if evicted[:rows]
+              total_bytes -= evicted[:bytes].to_i
+            end
+            total_rows = 0 if total_rows < 0
+            total_bytes = 0 if total_bytes < 0
+          end
           qcache[c[:sql]] = c
+          qc_rows[0] = total_rows + c_rows if qc_rows
+          qc_bytes[0] = total_bytes + c_bytes if qc_bytes
         end
       end
     ensure
@@ -2101,10 +2480,10 @@ module Db
   end
 
   def self.release_statement(entry, conn = nil)
-    stmt = entry[:stmt]
+    stmt = entry.stmt
     return if stmt.nil?
     error = nil
-    if entry[:cached]
+    if entry.cached
       begin
         stmt.reset!
       rescue StandardError => e
@@ -2118,13 +2497,23 @@ module Db
       if error
         conn ||= current_dbh
         cache = conn.instance_variable_get(:@rh_stmt_cache)
-        cache.delete_if { |_sql, cached| cached.equal?(stmt) } if cache
         recent = conn.instance_variable_get(:@rh_stmt_recent)
-        recent.delete(stmt) if recent
-        entry[:cached] = false
+        sizes = conn.instance_variable_get(:@rh_stmt_sizes)
+        removed_sql = recent ? recent.delete(stmt) : nil
+        removed_bytes = sizes ? sizes.delete(stmt) : nil
+        if cache
+          if removed_sql
+            cache.delete(removed_sql)
+            cur_bytes = conn.instance_variable_get(:@rh_stmt_bytes).to_i - (removed_bytes || removed_sql.bytesize)
+            conn.instance_variable_set(:@rh_stmt_bytes, cur_bytes < 0 ? 0 : cur_bytes)
+          else
+            cache.delete_if { |_sql, cached| cached.equal?(stmt) }
+          end
+        end
+        entry.cached = false
       end
     end
-    unless entry[:cached]
+    unless entry.cached
       begin
         stmt.close
       rescue StandardError => e
@@ -2134,18 +2523,18 @@ module Db
     # A failed close still owns its native cursor. Keep the handle in the
     # connection's open set so lease cleanup can quarantine it.
     if error.nil? || stmt.closed?
-      entry[:open].delete(stmt)
-      entry[:stmt] = nil
+      entry.open.delete(stmt)
+      entry.stmt = nil
     end
-    entry[:capture] = nil
+    entry.capture = nil
     raise error if error
   end
 
   # The gem checks SQLite return codes. Failed binds must also abandon
   # captures and release checkouts when rescued within a lease.
   def self.bind_value(handle, idx, value)
-    raise "statement is not bindable" if handle[:stmt].nil?
-    handle[:stmt].bind_param(idx, value)
+    raise "statement is not bindable" if handle.stmt.nil?
+    handle.stmt.bind_param(idx, value)
     nil
   rescue StandardError => e
     statement_failed(handle, "bind", e)
@@ -2241,10 +2630,11 @@ module Db
   end
 
   def self.flush_statement_timing(entry)
-    spent = entry[:sql_spent]
-    return if spent.nil?
-    entry[:sql_spent] = nil
-    sql = entry[:sql]
+    spent_ns = entry.sql_spent
+    return if spent_ns.nil?
+    entry.sql_spent = nil
+    spent = spent_ns / 1_000_000_000.0
+    sql = entry.sql
     if write_sql?(sql)
       conn = current_dbh
       rowid = conn.last_insert_row_id
@@ -2285,12 +2675,17 @@ module Db
   # wrong. Bytes = BINARY-encoded and not plain ASCII (lobsters'
   # `[a, b, c].pack("CCC")` confidence_order), or any string holding a
   # NUL. An ASCII-only BINARY string stays text, as it always was.
+  # One new String for a value without a quote: `gsub` copied every value
+  # whether or not it held one, and each `+` built another (three per value;
+  # a Campfire page quotes ~35). The closing quote is appended in place, which
+  # gives the answer the second `+` gave, its encoding included.
   def self.escape_string(s)
     str = s.to_s
     if str.include?("\0") || (str.encoding == Encoding::BINARY && !str.ascii_only?)
       return "X'" + str.unpack1("H*") + "'"
     end
-    "'" + str.gsub("'", "''") + "'"
+    quoted = str.include?("'") ? str.gsub("'", "''") : str
+    ("'" + quoted) << "'"
   end
 
   def self.escape_int(n)
@@ -2316,12 +2711,12 @@ module Db
   end
 
   def self.column_binary(stmt, i)
-    v = stmt[:row][i]
+    v = stmt.row[i]
     v.nil? ? "" : v.to_s
   end
 
   def self.column_binary_opt(stmt, i)
-    v = stmt[:row][i]
+    v = stmt.row[i]
     v.nil? ? nil : v.to_s
   end
 
@@ -2455,3 +2850,22 @@ module SQLite3
 end
 SQLite3::Database.prepend(SQLite3::FixedStatements)
 SQLite3::Database.prepend(SQLite3::DataVersionGeneration)
+
+# `SqliteAdapter.quote_column_name` in one String on CRuby. The shared body
+# (sqlite_adapter.rb, which Spinel compiles too) takes `to_s` (a new String
+# for a Symbol), `gsub` (a copy even with no quote to double) and the quoted
+# String: three per identifier, and a relation quotes its table and columns
+# on every statement it writes (a Campfire page ~30-60, a message POST 68).
+# Interpolation reads a Symbol's name without copying it, so an identifier
+# with no `"` inside is the quoted String alone; one with a `"` takes the
+# shared body, and so does anything but a plain String or Symbol: interpolation
+# skips the `to_s` a String subclass defines. The same text and encoding either way.
+module SqliteAdapterQuoteOnce
+  def quote_column_name(name)
+    return super unless name.instance_of?(Symbol) || name.instance_of?(String)
+    quoted = "\"#{name}\""
+    return quoted if quoted.index("\"", 1) == quoted.length - 1
+    super
+  end
+end
+SqliteAdapter.singleton_class.prepend(SqliteAdapterQuoteOnce) if defined?(SqliteAdapter)
