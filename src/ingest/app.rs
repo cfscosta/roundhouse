@@ -7672,6 +7672,52 @@ fn spanned_include_statements(lc: &LibraryClass) -> Vec<(crate::span::Span, Vec<
     out
 }
 
+fn bind_super(winner: &mut crate::dialect::Action, name: &Symbol, defined: &mut crate::det::HashSet<Symbol>) -> Option<Symbol> {
+    // Not a winner that forwards anonymously (`def f(...)`, `def f(**)`): its `super` passes what no name holds.
+    if winner.anonymous_formal.is_some() {
+        return None;
+    }
+    // A distinct name per level, so each shadowed definition keeps its own `super`.
+    let target = (1..64)
+        .map(|depth| Symbol::from(format!("__super{}_{}", if depth == 1 { String::new() } else { depth.to_string() }, name.as_str())))
+        .find(|t| !defined.contains(t))?;
+    defined.insert(target.clone());
+    let span = winner.body.span;
+    let var = |n: &Symbol| crate::expr::Expr::new(span, crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() });
+    // Every channel a bare `super` passes on, as Ruby's does: positional, rest, keywords and keyword rest.
+    let mut forwarded: Vec<crate::expr::Expr> = winner.params.fields.keys().chain(winner.opt_params.iter().map(|(n, _)| n)).map(var).collect();
+    if let Some(rest) = &winner.rest_param {
+        forwarded.push(crate::expr::Expr::new(span, crate::expr::ExprNode::Splat { value: var(rest) }));
+    }
+    let keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = winner
+        .kw_params
+        .iter()
+        .map(|(n, _)| (crate::expr::Expr::new(span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: n.clone() } }), var(n)))
+        .collect();
+    let rest = winner.kwrest_param.as_ref().map(var);
+    let named = (!keywords.is_empty()).then(|| crate::expr::Expr::new(span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: rest.is_none() }));
+    // Not a `**o` entry in the Hash, which the emit writes `**o => nil`.
+    let splat = |mut e: crate::expr::Expr| {
+        e.decisions |= crate::expr::ERASED_KEYWORD_SPLAT;
+        e
+    };
+    forwarded.extend(match (named, rest) {
+        (Some(named), Some(rest)) => Some(splat(crate::expr::Expr::new(
+            span,
+            crate::expr::ExprNode::Send { recv: Some(named), method: Symbol::from("merge"), args: vec![rest], block: None, parenthesized: true },
+        ))),
+        (None, Some(rest)) => Some(splat(rest)),
+        (named, None) => named,
+    });
+    let block = winner.block_param.as_ref().map(var);
+    redirect_super(&mut winner.body, &target, &forwarded, block.as_ref());
+    Some(target)
+}
+
+fn names_level_of(candidate: &Symbol, name: &Symbol) -> bool {
+    candidate == name || candidate.as_str().strip_prefix("__super").is_some_and(|rest| rest.ends_with(&format!("_{}", name.as_str())))
+}
+
 /// Whether a controller's body item is a `prepend` statement.
 fn is_prepend(item: &crate::dialect::ControllerBodyItem) -> bool {
     matches!(item, crate::dialect::ControllerBodyItem::Unknown { expr, .. }
@@ -8280,7 +8326,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             }
         }
 
-        let mut defined: crate::det::HashSet<crate::ident::Symbol> = controller
+        let own_defs: crate::det::HashSet<crate::ident::Symbol> = controller
             .body
             .iter()
             .filter_map(|item| match item {
@@ -8288,6 +8334,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                 _ => None,
             })
             .collect();
+
+        let mut defined = own_defs.clone();
+        let mut hook_copies: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
 
         // Each spliced filter with the body index of its `include`.
         let mut filters: Vec<(usize, crate::ident::ClassId, ControllerBodyItem)> = Vec::new();
@@ -8620,6 +8669,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     }
                 };
                 defined.insert(to.clone());
+                hook_copies.insert(to.clone());
                 if let Some(at) = include_at(module) {
                     for (index, item) in controller.body[..at].iter().enumerate() {
                         let replaced = match item {
@@ -8738,7 +8788,84 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             in_place(&queue[..ahead], &carried).into_iter().map(|(m, p)| (m, p, false)).collect();
         passes.extend(hook_order.iter().rev().map(|module| (*module, Pick::Hooked, true)));
         passes.extend(in_place(&queue[ahead..], &carried).into_iter().map(|(m, p)| (m, p, true)));
-        for (module, pick, after_controller) in passes {
+        // Not counted as defined up front: the controller's own definition stands below what it prepends (#2249).
+        let mut passes: Vec<Option<(&crate::ident::ClassId, Pick, bool)>> = passes.into_iter().map(Some).collect();
+        let first_prepend = statements.iter().map(|(at, _)| *at).find(|at| is_prepend(&controller.body[*at]));
+        if let Some(at) = passes.iter().position(|pass| pass.is_some_and(|(_, _, after_controller)| after_controller)).or(Some(passes.len()))
+            && at > 0
+        {
+            passes.insert(at, None);
+            defined.retain(|name| !own_defs.contains(name) || hook_copies.contains(name));
+        }
+        let mut own_below: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
+        for pass in passes {
+            let Some((module, pick, after_controller)) = pass else {
+                let from = first_prepend.unwrap_or(0);
+                let prepended: crate::det::HashSet<Symbol> = methods
+                    .iter()
+                    .chain(&actions)
+                    .filter_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } if !hook_copies.contains(&action.name) => Some(action.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut below: Vec<(Symbol, Option<Action>)> = Vec::new();
+                for (index, item) in controller.body.iter().enumerate() {
+                    match item {
+                        ControllerBodyItem::Action { action, .. } if prepended.contains(&action.name) => {
+                            superseded.entry(index).or_insert(from);
+                            below.retain(|(name, _)| *name != action.name);
+                            below.push((action.name.clone(), Some(action.clone())));
+                        }
+                        ControllerBodyItem::Unknown { expr, .. } => {
+                            let read = attr_names(expr);
+                            for name in prepended.iter().filter(|name| read.contains(name) || call_defines(expr, name)) {
+                                below.retain(|(n, _)| n != name);
+                                below.push((name.clone(), None));
+                                if read.contains(name) {
+                                    replaced_readers.entry(index).or_default().push(name.clone());
+                                } else if alias_symbols(expr).is_some() {
+                                    superseded.entry(index).or_insert(from);
+                                } else {
+                                    super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                                        expr.span,
+                                        None,
+                                        "prepend",
+                                        format!("`{}` prepends a module that defines `{}`, which this statement defines too: Ruby calls the module's, and the emitted controller this one", controller.name.0.as_str(), name.as_str()),
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (name, own) in below {
+                    let winner = methods.iter_mut().chain(actions.iter_mut()).find_map(|item| match item {
+                        ControllerBodyItem::Action { action, .. } if names_level_of(&action.name, &name) && calls_super(&action.body) => Some(action),
+                        _ => None,
+                    });
+                    let Some(winner) = winner else { continue };
+                    let at = winner.name_span;
+                    match own.and_then(|own| Some((bind_super(winner, &name, &mut defined)?, own))) {
+                        Some((target, own)) => {
+                            own_below.insert(target.clone());
+                            methods.push(ControllerBodyItem::Action {
+                                action: Action { name: target, ..own },
+                                leading_comments: Vec::new(),
+                                leading_blank_line: false,
+                            });
+                        }
+                        None => super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                            at,
+                            None,
+                            "prepend",
+                            format!("the `super` of `{}`, prepended to `{}`, can't be pointed at the controller's own: it forwards anonymous arguments, or the controller's isn't a `def`", name.as_str(), controller.name.0.as_str()),
+                        )),
+                    }
+                }
+                defined.extend(own_defs.iter().cloned());
+                continue;
+            };
             let own = module_methods.get(module).into_iter().flatten();
             let by_hook = hook_methods.get(module).into_iter().flatten();
             let picked: Vec<&&crate::dialect::MethodDef> = match pick {
@@ -8769,9 +8896,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     // over `SignInOut`'s, or a controller overriding its own included concern's method with `super`):
                     // Ruby runs this one there, which the flattened controller keeps under its own name.
                     // The chain's end: the definition of the name, or a shadowed one kept under its own, that still calls `super`.
-                    let chained = |name: &crate::ident::Symbol| {
-                        *name == method.name || name.as_str().strip_prefix("__super").is_some_and(|rest| rest.ends_with(&format!("_{}", method.name.as_str())))
-                    };
+                    let chained = |name: &crate::ident::Symbol| names_level_of(name, &method.name);
                     let body_candidates = if after_controller {
                         controller.body.as_mut_slice()
                     } else {
@@ -8788,37 +8913,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     else {
                         continue;
                     };
-                    // Not a winner that forwards anonymously (`def f(...)`, `def f(**)`): its `super` passes what no name holds.
-                    if winner.anonymous_formal.is_some() {
-                        continue;
-                    }
-                    // A distinct name per level, so each shadowed definition keeps its own `super`.
-                    let Some(target) = (1..64)
-                        .map(|depth| crate::ident::Symbol::from(format!("__super{}_{}", if depth == 1 { String::new() } else { depth.to_string() }, method.name.as_str())))
-                        .find(|t| !defined.contains(t))
-                    else {
-                        continue;
-                    };
-                    defined.insert(target.clone());
-                    let var = |n: &crate::ident::Symbol| crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Var { id: crate::ident::VarId(0), name: n.clone() });
-                    // Every channel a bare `super` passes on, as Ruby's does: positional, rest, keywords and keyword rest.
-                    let mut forwarded: Vec<crate::expr::Expr> = winner.params.fields.keys().chain(winner.opt_params.iter().map(|(n, _)| n)).map(var).collect();
-                    if let Some(rest) = &winner.rest_param {
-                        forwarded.push(crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Splat { value: var(rest) }));
-                    }
-                    let mut keywords: Vec<(crate::expr::Expr, crate::expr::Expr)> = winner
-                        .kw_params
-                        .iter()
-                        .map(|(n, _)| (crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Sym { value: n.clone() } }), var(n)))
-                        .collect();
-                    if let Some(kwrest) = &winner.kwrest_param {
-                        keywords.push((crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::KeywordSplat { value: var(kwrest) }), crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Lit { value: crate::expr::Literal::Nil })));
-                    }
-                    if !keywords.is_empty() {
-                        forwarded.push(crate::expr::Expr::new(winner.body.span, crate::expr::ExprNode::Hash { entries: keywords, kwargs: true }));
-                    }
-                    let block = winner.block_param.as_ref().map(var);
-                    redirect_super(&mut winner.body, &target, &forwarded, block.as_ref());
+                    let Some(target) = bind_super(winner, &method.name, &mut defined) else { continue };
                     renamed = crate::dialect::MethodDef { name: target, ..(*method).clone() };
                     &renamed
                 };
@@ -8855,6 +8950,19 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     leading_comments: Vec::new(),
                     leading_blank_line: false,
                 });
+            }
+        }
+        for item in &methods {
+            if let ControllerBodyItem::Action { action, .. } = item
+                && own_below.contains(&action.name)
+                && calls_super(&action.body)
+            {
+                super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                    action.name_span,
+                    None,
+                    "prepend",
+                    format!("a module prepended to `{}` calls this method with `super`, and its own `super` leaves the controller: the name it is kept under has no superclass method", controller.name.0.as_str()),
+                ));
             }
         }
         if filters.is_empty() && methods.is_empty() && actions.is_empty() {

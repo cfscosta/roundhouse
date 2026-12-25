@@ -1534,3 +1534,8 @@ mod helper_method_scope;
 mod alias_after_private_app;
 #[path = "spinel_toolchain/alias_after_private.rs"]
 mod alias_after_private;
+
+#[path = "support/prepended_own_def_app.rs"]
+mod prepended_own_def_app;
+#[path = "spinel_toolchain/prepended_own_def.rs"]
+mod prepended_own_def;
