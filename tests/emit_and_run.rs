@@ -24794,6 +24794,8 @@ mod handed_values;
 mod written_forms;
 #[path = "emit_and_run/view_constant_duration.rs"]
 mod view_constant_duration;
+#[path = "emit_and_run/bang_statement.rs"]
+mod bang_statement;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 

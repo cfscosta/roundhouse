@@ -9370,9 +9370,15 @@ fn helper_content_for(
 /// spinel (frozen literals). For the in-place string mutators whose bang
 /// form modifies self and returns self-or-nil, `<lvalue> = <lvalue>.<m>(args)`
 /// is equivalent when the bang's value is unused, and frozen-safe.
+/// Not where `<lvalue>` never holds a String: a record's `delete!` is a method
+/// of its own, and an Array is reversed in place.
 fn bang_to_reassign(expr: &mut Expr) {
     let bang_rewrite: Option<Symbol> =
-        if let ExprNode::Send { recv: Some(r), method, block: None, .. } = &*expr.node {
+        if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+            && !r.ty.as_ref().is_some_and(never_a_string)
+            // `String#delete!` takes the characters to delete.
+            && !(method.as_str() == "delete!" && args.is_empty())
+        {
             // A reserved-word local (`class:`) or a numbered parameter
             // (`_1`) is not assignable, so it keeps the bang call.
             let is_lv = match &*r.node {
@@ -9415,6 +9421,18 @@ fn bang_to_reassign(expr: &mut Expr) {
             ExprNode::Send { recv: Some(r), method: base, args, block: None, parenthesized },
         );
         *expr.node = ExprNode::Assign { target, value: call };
+    }
+}
+
+fn never_a_string(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    match ty {
+        Ty::Array { .. } | Ty::Hash { .. } | Ty::Nil => true,
+        Ty::Class { id, .. } => {
+            !matches!(id.0.as_str(), crate::analyze::PARAM_VALUE | "ActiveSupport::StringInquirer" | "Object" | "BasicObject")
+        }
+        Ty::Union { variants } => variants.iter().all(never_a_string),
+        _ => false,
     }
 }
 
