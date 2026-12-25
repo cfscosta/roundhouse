@@ -24823,3 +24823,7 @@ mod literal_hash_labels;
 mod repeated_model_macro_app;
 #[path = "emit_and_run/repeated_model_macro.rs"]
 mod repeated_model_macro;
+#[path = "support/splat_constants_app.rs"]
+mod splat_constants_app;
+#[path = "emit_and_run/splat_constants.rs"]
+mod splat_constants;

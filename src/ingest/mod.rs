@@ -155,7 +155,7 @@ mod acts_as_votable;
 mod discard;
 mod to_param_macro;
 mod model_callbacks;
-mod multi_constants;
+pub(crate) mod multi_constants;
 mod model_delegate;
 pub mod thread_mattr;
 pub mod model;

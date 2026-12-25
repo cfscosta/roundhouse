@@ -4772,6 +4772,10 @@ fn walk_decl_body_hosted<'pr>(
             out.constants.extend(writes);
             continue;
         }
+        if let Some(writes) = class_side.destructured_constants(&statement, file)? {
+            out.constants.extend(writes);
+            continue;
+        }
         // An `if` / `unless` around a `def`, a visibility marker, or an
         // accessor this walk would otherwise lower is not a statement it
         // can keep. Check the source statement, before a visibility

@@ -763,6 +763,7 @@ fn body_has_constant_decl(body: Option<Node<'_>>) -> bool {
     let Some(body) = body else { return false };
     flatten_statements(body).iter().any(|stmt| {
         stmt.as_constant_write_node().is_some()
+            || stmt.as_multi_write_node().is_some_and(|write| super::multi_constants::names_constant(&write))
             || stmt.as_constant_path_write_node().is_some()
             // `EMPTY = "" unless defined?(EMPTY)` (phony's `Phony`): the write, when the body runs first.
             || super::library_class::constant_write_unless_defined(stmt).is_some()
