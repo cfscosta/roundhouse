@@ -764,7 +764,7 @@ module ActiveSupport
   # separators U+2028/U+2029 as `\u2028`/`\u2029`, which Rails escapes
   # here even where `ActiveSupport::JSON.encode` leaves them.
   def self.json_escape(s)
-    JsonBuilder.escape_html_entities(s).gsub("\u2028", "\\u2028").gsub("\u2029", "\\u2029")
+    JsonBuilder.escape_angles(s).gsub("\u2028", "\\u2028").gsub("\u2029", "\\u2029")
   end
 
   # Rails' `Array#excluding` (`Array#without` is its alias): Array#-

@@ -17466,6 +17466,10 @@ mod helper_escaping_app;
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
+#[path = "support/json_separators_app.rs"]
+mod json_separators_app;
+#[path = "emit_and_run/json_separators.rs"]
+mod json_separators;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "emit_and_run/to_json_escapes.rs"]
@@ -20923,6 +20927,12 @@ fn render_inertia_answers_html_and_json_visits() {
             "config/initializers/inertia_rails.rb",
             "InertiaRails.configure do |config|\n  config.use_script_element_for_initial_page = true\nend\n",
         )
+        // The page inside `<script>` is escaped all the same.
+        .edit(
+            "config/application.rb",
+            "config.load_defaults 8.1\n",
+            "config.load_defaults 8.1\n    config.active_support.escape_html_entities_in_json = false\n",
+        )
         .write(
             "app/controllers/pages_controller.rb",
             r#"class PagesController < ApplicationController
@@ -20942,6 +20952,7 @@ end
 
 class PagesControllerTest < ActionDispatch::IntegrationTest
   test "a first visit renders the page object inside the layout" do
+    assert_equal "\"<\"", "<".to_json
     get "/pages/show"
     assert_response :success
     page = %({"component":"pages/show","props":{"title":"Hello \\u003c/script\\u003e","count":#{Article.count},"label":"eager-lambda"},) +
@@ -24156,6 +24167,8 @@ mod validation_reads_singleton_reader;
 mod has_one_autosave_validates;
 #[path = "emit_and_run/nested_built_child_errors.rs"]
 mod nested_built_child_errors;
+#[path = "emit_and_run/nested_save_leaves_list.rs"]
+mod nested_save_leaves_list;
 #[path = "emit_and_run/nested_validate_new_children.rs"]
 mod nested_validate_new_children;
 

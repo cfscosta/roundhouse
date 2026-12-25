@@ -103,10 +103,54 @@ pub(super) fn emit_library_class_rbs_with_factories(
     EmittedFile { path, content }
 }
 
-/// `lc` as its sidecar declares it. A parameter that takes a class (`singleton(Article)`) is left untyped where a
+/// `lc` as its sidecar declares it.
+pub(super) fn as_declared<'a>(lc: &'a LibraryClass, app: &crate::App) -> std::borrow::Cow<'a, LibraryClass> {
+    let lc = with_module_self_params_untyped(lc, app);
+    let held = crate::ingest::aasm_held_types(app, lc.name.0.as_str());
+    if held.is_empty() {
+        return lc;
+    }
+    let holds = |method: &str, param: Option<&str>| {
+        held.iter().find(|(m, p, _)| *m == method && *p == param).map(|(_, _, ty)| ty.clone())
+    };
+    let mut out = lc.into_owned();
+    for method in out.methods.iter_mut().filter(|m| m.receiver == MethodReceiver::Instance) {
+        // A method nothing was inferred of (`initialize(subject, record, args)`) has no signature to fill in.
+        let mut f = match &method.signature {
+            Some(Ty::Fn(f)) => (**f).clone(),
+            Some(_) => continue,
+            None => {
+                let untyped = |p: &crate::dialect::Param| Param { name: p.name.clone(), ty: Ty::Untyped.into(), kind: p.ty_kind() };
+                FnTy { params: method.params.iter().map(untyped).collect::<Vec<_>>().into(), block: None, ret: Ty::Untyped.into(), effects: Default::default() }
+            }
+        };
+        // Not where inference found a type: Spinel trusts a declared one without a check.
+        // Not by variant alone: an ivar assigned an untyped parameter is `untyped | nil`, written `untyped` too.
+        let unknown = |ty: &Ty| ty_to_rbs(ty) == "untyped";
+        let mut params = f.params.to_vec();
+        let mut filled = false;
+        for param in params.iter_mut().filter(|p| unknown(&p.ty)) {
+            if let Some(ty) = holds(method.name.as_str(), Some(param.name.as_str())) {
+                param.ty = ty.into();
+                filled = true;
+            }
+        }
+        if params.is_empty() && unknown(&f.ret) && let Some(ty) = holds(method.name.as_str(), None) {
+            f.ret = ty.into();
+            filled = true;
+        }
+        if filled {
+            f.params = params.into();
+            method.signature = Some(Ty::Fn(f.into()));
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// A parameter that takes a class (`singleton(Article)`) is left untyped where a
 /// module's own method passes its `self`: Spinel compiles that method for the module too, whose `self` it types as an
 /// instance, and refuses the call against the class the including class's copy passes.
-pub(super) fn with_module_self_params_untyped<'a>(
+fn with_module_self_params_untyped<'a>(
     lc: &'a LibraryClass,
     app: &crate::App,
 ) -> std::borrow::Cow<'a, LibraryClass> {

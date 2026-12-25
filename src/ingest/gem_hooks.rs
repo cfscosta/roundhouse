@@ -2212,3 +2212,99 @@ fn respan(e: &mut Expr, span: crate::span::Span) {
     }
     e.node.for_each_child_mut(&mut |c| respan(c, span));
 }
+
+/// Whether each `AASM` the app's Ruby names is one of `includers`' own `include AASM`. A name anywhere else may be an
+/// include this does not read (a controller's, `included do … end`'s, `Order.include(AASM)`), which hands aasm other records.
+fn aasm_named_only_by(app: &App, includers: &[&str]) -> bool {
+    let mut seen = 0;
+    for file in &app.sources {
+        if file.path.contains(super::source_gems::MOUNT) && file.path.contains("/aasm-") {
+            continue;
+        }
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        let named = file.text.lines().filter(|line| !line.trim_start().starts_with('#')).flat_map(|line| line.match_indices("AASM").map(move |(at, _)| (line, at)));
+        let count = named
+            .filter(|(line, at)| {
+                let (before, after) = (&line[..*at], &line[at + "AASM".len()..]);
+                // Not `AASM::InvalidTransition`, but a class the record is handed to may be handed another value by the app.
+                let another = after.starts_with("::") && !after.starts_with("::Core") && !after.starts_with("::InstanceBase");
+                !before.ends_with(ident) && !after.starts_with(ident) && !another && before.trim() != "module"
+            })
+            .count();
+        if count == 0 {
+            continue;
+        }
+        let defines = |class: &&&str| {
+            let leaf = class.rsplit("::").next().unwrap_or(class);
+            file.text.lines().any(|line| {
+                line.trim_start().strip_prefix("class ").is_some_and(|rest| rest.split([' ', '<', ';']).next().is_some_and(|name| name.rsplit("::").next() == Some(leaf)))
+            })
+        };
+        if includers.iter().filter(defines).count() != count {
+            return false;
+        }
+        seen += count;
+    }
+    seen == includers.len()
+}
+
+/// The class every record aasm is handed is an instance of: the one class that includes `AASM`, or the nearest class
+/// all of them descend from. None where a module includes it, whose own includers are not all read here, or where
+/// they share no class of the program.
+fn aasm_record_class(app: &App) -> Option<String> {
+    let named = |id: &crate::ident::ClassId| id.0.as_str().trim_start_matches("::") == "AASM";
+    let models = app.models.iter().filter(|m| crate::analyze::model_includes(m).iter().any(named)).map(|m| m.name.0.as_str());
+    let mut includers: Vec<&str> = models.collect();
+    for lc in app.library_classes.iter().filter(|lc| lc.includes.iter().any(named)) {
+        if lc.is_module {
+            return None;
+        }
+        includers.push(lc.name.0.as_str());
+    }
+    if !aasm_named_only_by(app, &includers) {
+        return None;
+    }
+    let parents = app.class_parents();
+    let lineage = |class: &str| {
+        let mut out = vec![class.to_string()];
+        while let Some(Some(parent)) = parents.get(out[out.len() - 1].as_str()) {
+            if out.iter().any(|seen| seen == parent) {
+                break;
+            }
+            out.push(parent.to_string());
+        }
+        out
+    };
+    let (first, rest) = includers.split_first()?;
+    let rest: Vec<Vec<String>> = rest.iter().map(|class| lineage(class)).collect();
+    lineage(first).into_iter().find(|class| parents.contains_key(class.as_str()) && rest.iter().all(|line| line.contains(class)))
+}
+
+/// What aasm's `owner` holds that no call site types, as (method, parameter, type), the parameter `None` for what a
+/// reader answers. aasm hands the record its machine belongs to from method to method (`event.fire(self)`, `Invoker.new(code, record, args)`) and sends it,
+/// and its configuration, names only the run knows: with the receiver unknown too, each such send may reach any class.
+pub(crate) fn aasm_held_types(app: &App, owner: &str) -> Vec<(&'static str, Option<&'static str>, crate::ty::Ty)> {
+    let Some(aasm) = owner.strip_prefix("AASM::") else { return Vec::new() };
+    let class = |name: &str| crate::ty::Ty::Class { id: crate::ident::ClassId(crate::ident::Symbol::from(name)), args: vec![].into() };
+    let record: &[(&str, Option<&str>)] = match aasm {
+        "InstanceBase" => &[("initialize", Some("instance"))],
+        "Core::Event" => &[
+            ("may_fire?", Some("obj")), ("fire", Some("obj")), ("_fire", Some("obj")), ("fire_transition_callbacks", Some("obj")),
+            ("fire_global_callbacks", Some("record")), ("fire_callbacks", Some("record")), ("invoke_callbacks", Some("record")),
+        ],
+        "Core::Transition" => &[
+            ("allowed?", Some("obj")), ("execute", Some("obj")), ("invoke_success_callbacks", Some("obj")),
+            ("invoke_callbacks_compatible_with_guard", Some("record")), ("_fire_callbacks", Some("record")),
+        ],
+        "Core::State" => &[("fire_callbacks", Some("record")), ("_fire_callbacks", Some("record"))],
+        "Core::Invoker" | "Core::Invokers::BaseInvoker" => &[("initialize", Some("record")), ("record", None)],
+        "Base" => {
+            let machine = class("AASM::StateMachine");
+            return vec![("initialize", Some("state_machine"), machine.clone()), ("state_machine", None, machine)];
+        }
+        "StateMachine" => return vec![("config=", Some("value"), class("AASM::Configuration"))],
+        _ => return Vec::new(),
+    };
+    let Some(shared) = aasm_record_class(app) else { return Vec::new() };
+    record.iter().map(|(method, param)| (*method, *param, class(&shared))).collect()
+}

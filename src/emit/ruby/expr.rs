@@ -701,11 +701,26 @@ fn emit_node(n: &ExprNode) -> String {
             } else if else_empty {
                 format!("if {cond_s}\n{}\nend", indent_lines(&then_s, 1))
             } else {
-                format!(
-                    "if {cond_s}\n{}\nelse\n{}\nend",
-                    indent_lines(&then_s, 1),
-                    indent_lines(&emit_expr(else_branch), 1),
-                )
+                let mut out = format!("if {cond_s}\n{}\n", indent_lines(&then_s, 1));
+                let mut cur: &Expr = else_branch;
+                loop {
+                    if let ExprNode::If { cond: ec, then_branch: et, else_branch: ee } = &*cur.node
+                        && super::source_markers::marker_for(&cur.span).is_none()
+                    {
+                        let ec_s = emit_arg(ec);
+                        let et_s = emit_expr(et);
+                        out.push_str(&format!("elsif {ec_s}\n{}\n", indent_lines(&et_s, 1)));
+                        if is_empty_branch(ee) {
+                            break;
+                        }
+                        cur = ee;
+                    } else {
+                        out.push_str(&format!("else\n{}\n", indent_lines(&emit_expr(cur), 1)));
+                        break;
+                    }
+                }
+                out.push_str("end");
+                out
             }
         }
         ExprNode::Case { scrutinee, arms } => {
