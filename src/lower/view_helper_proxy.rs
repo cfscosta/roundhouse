@@ -39,7 +39,9 @@ fn rewrite(expr: &mut Expr, refused: Option<&Symbol>, diags: &mut Vec<Diagnostic
     if refused.is_some() {
         return refuse(refused, "the view context is the ruby family's `ActionView::ViewHelpers`; this target has none outside a view");
     }
-    let lowered = if builder {
+    let lowered = if builder && args.iter().any(has_computed_key) {
+        Err("a tag attribute whose name is computed is not lowered")
+    } else if builder {
         tag_builder::expand_builder_call(expr, diags).ok_or("only an HTML or custom element of the tag builder is lowered")
     } else if block.is_some() {
         Err("a block is not lowered")
@@ -69,6 +71,14 @@ fn render_html(args: &[Expr]) -> Option<Expr> {
     let ExprNode::Hash { entries, .. } = &*only.node else { return None };
     let [(key, value)] = entries.as_slice() else { return None };
     matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "html").then(|| value.clone())
+}
+
+// Not only the outer names: `data: { name => 1 }` writes one too.
+fn has_computed_key(arg: &Expr) -> bool {
+    let ExprNode::Hash { entries, .. } = &*arg.node else { return false };
+    entries.iter().any(|(k, v)| {
+        !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } } | ExprNode::KeywordSplat { .. }) || has_computed_key(v)
+    })
 }
 
 fn is_tag_builder(e: &Expr) -> bool {

@@ -17,6 +17,9 @@ const VIEW: &str = r##"<%= form_with(model: @entry, url: "/x") do |f| %>
 [8]<%= f.time_field :at_time, min: "10:00".to_s, max: "2026-12-25 10:20:30.123456 UTC".to_s %>
 [9]<%= f.color_field :title %>
 [10]<%= f.color_field :title, value: "#FF0000", class: "c" %>
+[11]<%= f.time_field :at_time, min: "10:00:00.123".to_s, max: "23:59:59".to_s %>
+[12]<%= f.week_field :at_time, min: "2026-W01".to_s %>
+[13]<%= f.month_field :at_time, min: "2026-01".to_s %>
 <% end %>
 "##;
 
@@ -30,6 +33,9 @@ const WANT: &str = r##"[1]<input min="2026-11-01T09:30:15" max="2026-12-25T00:00
 [8]<input min="10:00:00.000" max="10:20:30.123" value="09:30:15.000" type="time" name="entry[at_time]" id="entry_at_time" />
 [9]<input value="#000000" type="color" name="entry[title]" id="entry_title" />
 [10]<input value="#FF0000" class="c" type="color" name="entry[title]" id="entry_title" />
+[11]<input min="10:00:00.123" max="23:59:59.000" value="09:30:15.000" type="time" name="entry[at_time]" id="entry_at_time" />
+[12]<input min="2026-W01" value="2026-W44" type="week" name="entry[at_time]" id="entry_at_time" />
+[13]<input min="2026-01" value="2026-11" type="month" name="entry[at_time]" id="entry_at_time" />
 "##;
 
 pub fn app() -> emit_and_run::Overlay {

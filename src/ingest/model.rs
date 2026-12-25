@@ -171,9 +171,10 @@ fn ingest_registered_model(
 
     let tableless = match class.superclass() {
         None => super::library_class::includes_active_model(&class),
-        Some(parent) => super::util::constant_path_of(&parent).is_some_and(|parent| {
-            model_bases.resolve_tableless(&super::library_class::superclass_enclosing(&nesting, &class), &parent).is_some()
-        }),
+        // Not the nearest tableless class of the name: an Active Record base nearer than it is the one Ruby finds.
+        Some(_) => model_bases
+            .resolve_class_superclass(&scope, &nesting, &class)
+            .is_some_and(|parent| model_bases.is_tableless(&parent) && !model_bases.contains(&parent)),
     };
     // Not the name the class would map to: every pass looks a model's table up by it.
     let table_name = if tableless && schema.tables.contains_key(&Symbol::from(table_name.as_str())) { String::new() } else { table_name };

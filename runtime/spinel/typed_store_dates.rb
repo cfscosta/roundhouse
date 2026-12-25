@@ -20,7 +20,7 @@ module TypedStore
     out = YAML.dump(plain)
     dates.each do |key, day|
       line = YAML.dump({ key => day }).delete_prefix("---\n")
-      out = out.sub("\n" + line, "\n" + line.sub("'" + day + "'", day))
+      out = out.sub("\n" + line, "\n" + line.sub(": '" + day + "'", ": " + day))
     end
     out
   end

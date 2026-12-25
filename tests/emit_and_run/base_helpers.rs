@@ -32,6 +32,8 @@ fn a_form_with_no_lowering_is_refused() {
         "render(plain: text)",
         "render(html: text, layout: \"x\")",
         "tag.blorp(text)",
+        "tag.span(text, { text => \"x\" })",
+        "tag.span(text, data: { text => \"x\" })",
         "simple_format(text, {}, sanitize_options: { tags: %w[b] })",
         "simple_format(text, {}, sanitize: text.empty?)",
     ] {

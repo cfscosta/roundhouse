@@ -685,8 +685,8 @@ fn bool_and_nil_to_s_are_spelled_as_ruby() {
     [label(true), label(false), label(nil), label(1), label("a"), nil.to_s, true.to_s, false.to_s]
   end
 
-  def self.text(flag)
-    flag.to_s
+  def self.text(ruby_to_s)
+    ruby_to_s.to_s
   end
 
   def self.joined
