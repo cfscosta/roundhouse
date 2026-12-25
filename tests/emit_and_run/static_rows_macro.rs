@@ -16,7 +16,7 @@ const PLAN: &str = include_str!("../support/static_rows/plan.rb");
 #[test]
 fn a_macro_given_rows_and_lambdas_defines_what_ruby_does() {
     let script = format!(
-        "{}\nwant = {:?}.lines(chomp: true)\napart = want.zip(LINES).reject {{ |a, b| a == b }}\nraise apart.map {{ |a, b| \"want #{{a}}\\n got #{{b}}\" }}.join(\"\\n\") unless apart.empty?\n",
+        "{}\nwant = {:?}.lines(chomp: true)\nraise \"#{{LINES.size}} lines, want #{{want.size}}\" unless LINES.size == want.size\napart = want.zip(LINES).reject {{ |a, b| a == b }}\nraise apart.map {{ |a, b| \"want #{{a}}\\n got #{{b}}\" }}.join(\"\\n\") unless apart.empty?\n",
         include_str!("../support/static_rows/probe.rb"),
         include_str!("../support/static_rows/ruby.txt"),
     );
@@ -37,6 +37,12 @@ fn the_calls_are_written_out_for_spinel() {
 fn what_is_known_only_when_it_runs_is_still_reported() {
     for (name, body) in [
         ("scope", "  least = 2\n  scope :over, -> { all.select { |plan| plan.id > least } }\n"),
+        // Its own `least` in the block is not the one it reads after it, nor is a write a local of its own.
+        ("scope", "  least = 2\n  scope :over, -> { [1, 2, 3].select { |least| least > 1 }.size + least }\n"),
+        ("scope", "  least = 2\n  scope :over, -> { least = 3 }\n"),
+        // `instance_exec` hands it no block, where a method takes its caller's.
+        ("scope", "  scope :blockless, ->(&passed) { passed.nil? }\n"),
+        ("scope", "  def self.instance_exec(*) = :own\n\n  scope :one, -> { 1 }\n"),
         ("data=", "  self.data = [{ id: 1, name: \"a\" }, *(2..3).map { |i| { id: i, name: \"x\" } }]\n"),
     ] {
         let (_tree, errors) = app(&format!("class Plan < StaticBase\n{body}end\n")).emit(roundhouse::project::BuildTarget::Ruby);

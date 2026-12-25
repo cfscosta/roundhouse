@@ -580,7 +580,7 @@ pub(crate) fn expand_class_macros(app: &mut App, sources: &[SourceFile], mention
                 continue;
             }
             let empty_ambiguous = HashSet::default();
-            let mut run = Run { table: &table, ambiguous_methods: &empty_ambiguous, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), lambdas: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), instance_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Instance).map(|(n, _)| n.clone()).collect(), class_side_known, framework_side: framework_side.as_ref(), block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new(), deferred_captures: Vec::new() };
+            let mut run = Run { table: &table, ambiguous_methods: &empty_ambiguous, constants: &constants, constant_owners: &constant_owners, frozen: &frozen, cvar_readers: &cvar_readers, included: included.clone(), module_methods: &module_methods, extended: HashMap::default(), evaluated: Vec::new(), known: &known, scope: None, prefix: &prefix, counter, out: Vec::new(), replayed: HashSet::default(), class_attrs: HashMap::default(), unset_cattrs: HashMap::default(), methods: Vec::new(), defined_after: HashMap::default(), aliases: Vec::new(), strings: HashMap::default(), lambdas: HashMap::default(), owner: lc.name.0.clone(), sources, instance_methods: instance_methods.as_ref(), cvars: cvars.clone(), class_instance_methods: &class_instance_methods, target: None, foreign: Vec::new(), class_defined: defined.iter().filter(|(_, r)| *r == MethodReceiver::Class).map(|(n, _)| n.clone()).collect(), instance_defined: added.iter().filter(|m| m.receiver == MethodReceiver::Instance && m.visibility != MethodVisibility::Private).map(|m| m.name.clone()).collect(), class_side_known, framework_side: framework_side.as_ref(), block_given: false, on_singleton: false, pending_classes: HashMap::default(), made_classes: Vec::new(), deferred_captures: Vec::new() };
             let result = if block.as_ref().is_some_and(|b| !matches!(&*b.node, ExprNode::Lambda { .. })) {
                 Err("it is passed a block other than a literal one".to_string())
             } else if redefined {
@@ -2070,7 +2070,11 @@ impl Run<'_> {
                         let Some(block) = block else { return Err("a definition has no block".into()) };
                         // `define_method(name) { |*args| instance_exec(*args, &body) }` of a lambda the macro was given: a
                         // method takes what the lambda takes, checks their number as it does, and runs it on the same object.
-                        if let Some(lambda) = runs_with_its_arguments(block).and_then(|body| self.held_lambda(body, env)) {
+                        if self.method_def(&Symbol::from("instance_exec")).is_none()
+                            && let Some(lambda) = runs_with_its_arguments(block).and_then(|body| self.held_lambda(body, env))
+                            // Not one that takes a block: the method would be handed its caller's, which `instance_exec` is not.
+                            && matches!(&*lambda.node, ExprNode::Lambda { block_param: None, .. })
+                        {
                             let name = lit(name.span, Literal::Sym { value: self.literal_name(name, env)? });
                             return self.define(receiver, &name, &lambda, &Env::default()).map(|()| false);
                         }
@@ -2738,7 +2742,7 @@ impl Run<'_> {
         }
         // `option :x, default: lambda { … }`, and rows of them (active_hash's `data=`): the keys stay readable, a value no
         // fold reaches is the constant it is assigned to.
-        if self.keys_fold(e, env) {
+        if self.keys_fold(e, env) && !block_writes_local(e, env, false) {
             return Ok(Val::Lit(self.eval_keyed(e, env)?));
         }
         // Not run apart from the locals it captures: the slot reads a copy of them, and the run would not see the write.
@@ -2747,7 +2751,7 @@ impl Run<'_> {
         }
         let value = self.substitute(e, env, &HashSet::default())?;
         let truthy = matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. } | ExprNode::StringInterp { .. } | ExprNode::Lambda { .. }).then_some(true);
-        let lambda = (matches!(&*value.node, ExprNode::Lambda { .. }) && closed(&value)).then(|| value.clone());
+        let lambda = (matches!(&*value.node, ExprNode::Lambda { .. }) && reads_its_own_locals(&value, self.sources)).then(|| value.clone());
         let name = self.slot(value);
         if let Some(lambda) = lambda {
             self.lambdas.insert(name.clone(), lambda);
@@ -3823,18 +3827,64 @@ fn runs_with_its_arguments(block: &Expr) -> Option<&Symbol> {
     }
 }
 
-/// Whether `lambda` reads no local but its own.
-fn closed(lambda: &Expr) -> bool {
-    let mut own = block_params(lambda);
-    collect_locals(lambda, &mut own);
-    visit(lambda, &mut |x| {
-        if matches!(&*x.node, ExprNode::Lambda { .. }) {
-            own.extend(block_params(x));
+/// Whether `lambda` as written reads and writes no local of the scopes around it. Asked of the whole file: on its own, or in
+/// the IR, a write to an outer local looks like one of its own.
+fn reads_its_own_locals(lambda: &Expr, sources: &[SourceFile]) -> bool {
+    let Some(source) = lambda.span.file.0.checked_sub(1).and_then(|i| sources.get(i as usize)) else { return false };
+    let parsed = super::prism::parse_silent(source.text.as_bytes());
+    struct Captures {
+        at: (usize, usize),
+        // How many scopes deep in the lambda, once inside it.
+        depth: Option<u32>,
+        seen: bool,
+        captured: bool,
+    }
+    impl Captures {
+        fn local(&mut self, depth: u32) {
+            self.captured |= self.depth.is_some_and(|own| depth >= own);
         }
-    });
-    let mut closed = true;
-    visit(lambda, &mut |x| closed &= !matches!(&*x.node, ExprNode::Var { name, .. } if !own.contains(name)));
-    closed
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Captures {
+        fn visit_lambda_node(&mut self, node: &ruby_prism::LambdaNode<'pr>) {
+            let outer = self.depth;
+            let here = (node.location().start_offset(), node.location().end_offset()) == self.at;
+            self.seen |= here;
+            self.depth = if here { Some(1) } else { outer.map(|d| d + 1) };
+            ruby_prism::visit_lambda_node(self, node);
+            self.depth = outer;
+        }
+        fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
+            let outer = self.depth;
+            self.depth = outer.map(|d| d + 1);
+            ruby_prism::visit_block_node(self, node);
+            self.depth = outer;
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            self.local(node.depth());
+        }
+        fn visit_local_variable_target_node(&mut self, node: &ruby_prism::LocalVariableTargetNode<'pr>) {
+            self.local(node.depth());
+        }
+        fn visit_local_variable_write_node(&mut self, node: &ruby_prism::LocalVariableWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_write_node(self, node);
+        }
+        fn visit_local_variable_and_write_node(&mut self, node: &ruby_prism::LocalVariableAndWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_and_write_node(self, node);
+        }
+        fn visit_local_variable_or_write_node(&mut self, node: &ruby_prism::LocalVariableOrWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_or_write_node(self, node);
+        }
+        fn visit_local_variable_operator_write_node(&mut self, node: &ruby_prism::LocalVariableOperatorWriteNode<'pr>) {
+            self.local(node.depth());
+            ruby_prism::visit_local_variable_operator_write_node(self, node);
+        }
+    }
+    let mut found = Captures { at: (lambda.span.start as usize, lambda.span.end as usize), depth: None, seen: false, captured: false };
+    ruby_prism::Visit::visit(&mut found, &parsed.node());
+    found.seen && !found.captured
 }
 
 fn block_params(block: &Expr) -> HashSet<Symbol> {
