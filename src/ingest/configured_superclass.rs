@@ -2579,6 +2579,7 @@ impl<'a> Eval<'a> {
             ExprNode::Send { recv, method, args, .. } if own(recv) => {
                 let method = match (method.as_str(), args.first().map(|a| &*a.node)) {
                     ("send" | "public_send" | "__send__", Some(ExprNode::Lit { value: Literal::Sym { value } })) => value.as_str(),
+                    ("send" | "public_send" | "__send__", Some(ExprNode::Lit { value: Literal::Str { value } })) => value.as_str(),
                     (name, _) => name,
                 };
                 match method.strip_suffix('=') {

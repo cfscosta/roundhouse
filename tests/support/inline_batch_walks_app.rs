@@ -8,10 +8,13 @@ pub fn app() -> emit_and_run::Overlay {
         .write("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n")
         .write("app/controllers/application_controller.rb", "class ApplicationController < ActionController::Base\nend\n")
         .write("config/routes.rb", "Rails.application.routes.draw do\nend\n")
-        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table :entries do |t|\n    t.string :name\n    t.integer :rank\n  end\nend\n")
+        .write("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table :entries do |t|\n    t.string :name\n    t.integer :rank\n  end\n  create_table :notes do |t|\n    t.integer :entry_id\n  end\nend\n")
+        .write("app/models/note.rb", "class Note < ApplicationRecord\n  belongs_to :entry\nend\n")
         .write(
             "app/models/entry.rb",
             r#"class Entry < ApplicationRecord
+  has_many :notes
+
   def self.batches
     out = []
     Entry.where(name: "a").find_in_batches(batch_size: 2) { |batch| out << batch.map(&:id) }
@@ -44,6 +47,20 @@ pub fn app() -> emit_and_run::Overlay {
   def self.batch_sizes(size)
     out = []
     Entry.where(name: "a").order(rank: :desc).in_batches(of: size) { |entries| out << entries.map { |entry| entry.id } }
+    out
+  end
+
+  def self.joined_sizes
+    out = []
+    Entry.joins(:notes).in_batches(of: 1) { |entries| out << entries.map { |entry| entry.id }.uniq }
+    out
+  end
+
+  def self.unsaved_ranks
+    entries = Entry.where(name: "a").load
+    entries.each { |entry| entry.rank = 70 }
+    out = []
+    entries.in_batches(of: 2) { |batch| batch.each { |entry| out << entry.rank } }
     out
   end
 
@@ -98,6 +115,10 @@ same!("in_batches", Entry.rerank, [9, 9, 9])
 same!("in_batches keeps the condition", Entry.find(d).rank, 0)
 same!("in_batches of two, by id", Entry.batch_sizes(2), [[a, b], [c]])
 same!("in_batches of one", Entry.batch_sizes(1), [[a], [b], [c]])
+2.times { Note.create!(entry_id: a) }
+Note.create!(entry_id: c)
+same!("in_batches of a join", Entry.joined_sizes, [[a], [c]])
+same!("in_batches of loaded records", Entry.unsaved_ranks, [70, 70, 70])
 same!("in_batches of no row", Entry.no_relations.length, 0)
 Entry.clear("a")
 same!("in_batches.delete_all", Entry.all.map { |entry| entry.id }, [d])

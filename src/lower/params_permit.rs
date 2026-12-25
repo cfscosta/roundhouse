@@ -1047,7 +1047,8 @@ fn key_args(args: &[Expr]) -> KeyArgs {
         return KeyArgs::Written(flat);
     };
     if is_list_of(value, &Ty::Sym) {
-        return KeyArgs::Symbols;
+        let symbols = flat.iter().all(|a| !matches!(&*a.node, ExprNode::Splat { value } if !is_list_of(value, &Ty::Sym)));
+        return if symbols { KeyArgs::Symbols } else { KeyArgs::Unknown };
     }
     let mut parts: Vec<Expr> = Vec::new();
     for arg in flat {

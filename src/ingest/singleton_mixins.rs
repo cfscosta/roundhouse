@@ -60,6 +60,25 @@ impl Modules {
                 out.hooked.insert(lc.name.0.as_str().to_string());
             }
         }
+        let hooks: HashSet<String> = modules()
+            .filter(|lc| lc.methods.iter().any(|m| m.receiver == MethodReceiver::Instance && hook(m.name.as_str())))
+            .map(|lc| lc.name.0.as_str().to_string())
+            .collect();
+        for lc in modules() {
+            let owner = lc.name.0.as_str();
+            // `extend Hooks`: its instance methods answer on the module itself.
+            let extended = lc.unknown_calls.iter().filter_map(|e| match &*e.node {
+                ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "extend" => Some(args),
+                _ => None,
+            });
+            let given = extended.flatten().any(|m| match &*m.node {
+                ExprNode::Const { path } => out.resolve(&path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::"), owner).is_some_and(|m| hooks.contains(&m)),
+                _ => false,
+            });
+            if given {
+                out.hooked.insert(owner.to_string());
+            }
+        }
         loop {
             let before = out.hooked.len();
             for lc in modules() {
