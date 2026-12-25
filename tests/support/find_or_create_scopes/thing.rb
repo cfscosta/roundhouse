@@ -46,7 +46,8 @@ class Thing < ApplicationRecord
 
   def self.batch_sizes(o)
     sizes = []
-    Thing.where(owner_id: o.id).in_batches(of: 100, load: true) do |batch|
+    rows = Thing.where(owner_id: o.id).load
+    rows.in_batches(of: 100) do |batch|
       sizes << batch.to_a.size
       batch.find_or_create_by!(name: "batched", owner_id: o.id)
       sizes << batch.to_a.size

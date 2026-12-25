@@ -332,6 +332,7 @@ module ActiveRecord
     # seeded `[]` in the constructor and therefore inferred as an int
     # array. Same over-claim as `map`/`collect` below.
     def preloaded: (untyped records, bool loaded) -> Relation
+    def take_rows: (Array[Base] rows) -> Relation
     def _null_without: (Symbol key) -> Relation
     def refuse_unsaved_owner: () -> void
     def list_owner: () -> Base?

@@ -1082,6 +1082,18 @@ module ActiveRecord
     end
     private :grouped_extreme
 
+    # Rails' `ActiveRecord::Relation#first_or_create(attributes = nil, &block)`:
+    # a record that is not valid is answered unsaved.
+    def first_or_create(attributes = nil, &block)
+      record = first
+      return record unless record.nil?
+      refuse_unsaved_owner
+      created = @model.new(scope_attributes.merge(attributes || {}))
+      yield created if block_given?
+      save_in_list(created, false)
+      created
+    end
+
     # Rails' `ActiveRecord::Relation#first_or_create!(attributes = nil, &block)`.
     def first_or_create!(attributes = nil, &block)
       record = first

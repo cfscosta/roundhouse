@@ -11727,7 +11727,7 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     ("ActiveSupport", "truncate_bytes"),
     // `lower::string_core_ext`'s grounded `String#parameterize`: `runtime/ruby/inflector_ext.rb`, which no strict
     // target loads (its body is Regexp `gsub`s).
-    ("Inflector", "parameterize"),
+    ("Inflector", "parameterize"), ("Inflector", "parameterize_with"), ("Inflector", "humanize_with"), ("Inflector", "titleize_with"),
     ("ActiveSupport", "pick"),
     ("ActiveSupport", "indent"),
     ("ActiveSupport", "ordinal"),

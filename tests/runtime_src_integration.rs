@@ -1624,9 +1624,12 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1386 with `nested_attr_text`, its caller and `escaped_or_nil` (+6, view_helpers.rb): what a template shows is of any class.
     // MEASURED 1402 merging that with `compact_blank` and `pluck_param` on a request parameter (active_support_ext.rb): it
     // is an Array or a Hash of whatever the request held, as `pluck`'s list beside them is.
-    // MEASURED 1411 with `lookup_conditions`, `common_seeds` and the one-element condition (+9, relation.rb): a condition's
+    // MEASURED 1403 with a record answering the predicates itself (+1 in active_support_ext.rb): `blank?` asks a
+    // value with no type whether it is a record before it asks it for an `empty?`, as `ActiveRecord::Core`'s own
+    // `blank?` saves Rails from asking. The ceiling is the measure.
+    // MEASURED 1412 with `lookup_conditions`, `common_seeds` and the one-element condition (+9, relation.rb): a condition's
     // value is of any class, as `merge_seedable_scope` beside them reads it.
-    const CEILING: usize = 1411;
+    const CEILING: usize = 1412;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

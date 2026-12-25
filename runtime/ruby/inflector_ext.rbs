@@ -4,6 +4,9 @@ module Inflector
   PARAMETERIZE_EDGES: Regexp
 
   def self.parameterize: (String) -> String
+  def self.parameterize_with: (String str, String separator, bool preserve_case) -> String
+  def self.humanize_with: (String str, bool capitalize, bool keep_id_suffix) -> String
+  def self.titleize_with: (String str, bool keep_id_suffix) -> String
   def self.remove_matches: (String text, Regexp pattern) -> String
   def self.inflection_receiver: (String? word, String name) -> String
   def self.pluralize_formatted: (String count, String word) -> String

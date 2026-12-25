@@ -93,6 +93,16 @@ const MODEL: &str = r##"
     ]
   end
 
+  def self.core_ext_keyword_options
+    given = { a: 1 }
+    [
+      "a b".parameterize(separator: "_"), "^très_Jolie-- ".parameterize(separator: "."), "Foo Bar".parameterize(separator: ""),
+      "Donald E. Knuth!".parameterize(preserve_case: true), "employee_id".humanize(keep_id_suffix: true),
+      "employee_salary".humanize(capitalize: false), "author_id".titleize(keep_id_suffix: true),
+      given.with_defaults(a: 2, b: 3), given,
+    ]
+  end
+
   def self.core_ext_range_in_range
     range = 3..5
     [(1..10).include?(range), (1..10) === range, (1..4).include?(range), (1..10).include?(4), (1..10) === 11]
@@ -134,6 +144,11 @@ got = Article.core_ext_filtered
 raise got.inspect unless got == ["[FILTERED]", 2, 2, "n", "[FILTERED]", "t"]
 got = Article.core_ext_string_options
 raise got.inspect unless got == ["capital", "hTMLTidy", "admin::PostItem", "AB", "Employee id", "Employee", "Author Id", "capitalid", "post_id", "foo ba", "ab\tc\nd"]
+got = Article.core_ext_keyword_options
+want = ["a_b", "tres_jolie--", "foobar", "Donald-E-Knuth", "Employee id", "employee salary", "Author Id", { a: 1, b: 3 }, { a: 1 }]
+raise got.inspect unless got == want
+page = Views::Articles.show(Article.new(title: "A B", body: ""))
+raise page unless page.include?("[a-b|a_b]")
 got = Article.core_ext_range_in_range
 raise got.inspect unless got == [true, true, false, true, false]
 raise "from" unless Article.core_ext_from("articles") == 3
@@ -141,5 +156,6 @@ puts "core ext calls passed"
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
-    emit_and_run::real_blog().edit("app/models/article.rb", "class Article < ApplicationRecord\n", &format!("class Article < ApplicationRecord\n{MODEL}"))
+    emit_and_run::real_blog().write("app/views/articles/show.html.erb", "[<%= @article.title.to_s.parameterize %>|<%= @article.title.to_s.parameterize(separator: \"_\") %>]\n")
+        .edit("app/models/article.rb", "class Article < ApplicationRecord\n", &format!("class Article < ApplicationRecord\n{MODEL}"))
 }

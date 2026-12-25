@@ -2308,6 +2308,13 @@ module ActiveRecord
     # answering the bare Array.
     def preloaded(records, loaded)
       @records = records if loaded
+      @list_target = records if loaded
+      self
+    end
+
+    # Not `preloaded`: a batch's rows are no list of an owner's, to which a record made through the batch would go.
+    def take_rows(rows)
+      @records = rows
       self
     end
 
@@ -2374,8 +2381,6 @@ module ActiveRecord
       @inverse_owner = owner
       @inverse_name = name
       @list_seeds = @scope_attributes
-      # Not in `preloaded`: the rows a batch is handed are no list of an owner's.
-      @list_target = @records
       self
     end
 
@@ -2946,7 +2951,7 @@ module ActiveRecord
         end
         batch = where({ column => slice })
         # Not read again from the database: a loaded relation's records may hold changes not saved yet.
-        batch.preloaded(rows, true) if loaded
+        batch.take_rows(rows) if loaded
         yield batch
         i = j
       end
