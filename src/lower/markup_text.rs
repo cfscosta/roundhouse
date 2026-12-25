@@ -548,6 +548,7 @@ impl<'a> Body<'a> {
         writes.collect(&method.body);
         writes.text.extend(method.params.iter().map(|p| p.name.clone()));
         writes.text.extend(method.block_param.iter().map(|p| p.name.clone()));
+        writes.share();
         let mut held: HashMap<Symbol, Kind> = HashMap::default();
         // A kind only ever moves away from `Empty`, so this ends.
         loop {
@@ -1350,12 +1351,93 @@ struct Writes {
     added: Vec<Symbol>,
     /// Given a value not read here (a block's parameter), or changed in place by a method that drops the mark.
     text: HashSet<Symbol>,
+    aliases: Vec<(Symbol, Symbol)>,
 }
 
+/// What may be called on a local without its losing the mark, or taking text unescaped.
+const KEEPS_LOCAL: &[&str] = &[
+    "<<", "concat", "safe_concat", "+", "%", "*", "[]", "to_s", "to_str", "html_safe", "html_safe?", "dup", "freeze", "itself", "presence", "blank?",
+    "present?", "empty?", "nil?", "length", "size", "bytesize", "==", "!=", "include?", "start_with?", "end_with?", "to_json", "is_a?",
+];
+
+/// What a local may be given to as an argument, and is only read there.
+const READS_ARGUMENT: &[&str] = &[
+    "<<", "concat", "safe_concat", "+", "%", "==", "!=", "safe_join", "raw", "html_escape", "h", "content_tag", "link_to", "button_to", "puts", "p",
+];
+
 impl Writes {
+    /// The locals whose own object `e` may answer: `out`, `out << "x"`, `a || b`.
+    fn same_object<'e>(e: &'e Expr, out: &mut Vec<&'e Symbol>) {
+        match &*e.node {
+            ExprNode::Var { name, .. } => out.push(name),
+            ExprNode::Send { recv: Some(recv), method, block: None, .. }
+                if matches!(method.as_str(), "<<" | "concat" | "safe_concat" | "itself" | "freeze" | "presence" | "html_safe" | "to_s" | "to_str") =>
+            {
+                Self::same_object(recv, out);
+            }
+            ExprNode::Seq { exprs } => exprs.last().into_iter().for_each(|e| Self::same_object(e, out)),
+            ExprNode::Assign { target, value } => {
+                if let LValue::Var { name, .. } = target {
+                    out.push(name);
+                }
+                Self::same_object(value, out);
+            }
+            ExprNode::Let { body, .. } => Self::same_object(body, out),
+            ExprNode::Cast { value, .. } => Self::same_object(value, out),
+            ExprNode::If { then_branch, else_branch, .. } => {
+                Self::same_object(then_branch, out);
+                Self::same_object(else_branch, out);
+            }
+            ExprNode::Case { arms, .. } => arms.iter().for_each(|arm| Self::same_object(&arm.body, out)),
+            ExprNode::BoolOp { left, right, .. } => {
+                Self::same_object(left, out);
+                Self::same_object(right, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Two names for one object: what is written through either is written to both.
+    fn share(&mut self) {
+        loop {
+            let before = self.text.len();
+            for (a, b) in &self.aliases {
+                if self.text.contains(a) || self.text.contains(b) {
+                    self.text.insert(a.clone());
+                    self.text.insert(b.clone());
+                }
+            }
+            if self.text.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// A local given away: whoever holds it can write to it.
+    fn handed_over(&mut self, e: &Expr) {
+        let mut held = Vec::new();
+        Self::same_object(e, &mut held);
+        self.text.extend(held.into_iter().cloned());
+        match &*e.node {
+            ExprNode::Array { elements, .. } => elements.iter().for_each(|e| self.handed_over(e)),
+            ExprNode::Hash { entries, .. } => entries.iter().for_each(|(_, v)| self.handed_over(v)),
+            ExprNode::Splat { value } | ExprNode::KeywordSplat { value } => self.handed_over(value),
+            _ => {}
+        }
+    }
+
     fn collect(&mut self, e: &Expr) {
         match &*e.node {
-            ExprNode::Assign { target: LValue::Var { name, .. }, value } => self.values.push((name.clone(), value.clone())),
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                self.values.push((name.clone(), value.clone()));
+                let mut held = Vec::new();
+                Self::same_object(value, &mut held);
+                self.aliases.extend(held.into_iter().map(|other| (name.clone(), other.clone())));
+                // `list = [out]` holds it too.
+                if matches!(&*value.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) {
+                    self.handed_over(value);
+                }
+            }
             ExprNode::Let { name, value, .. } => self.values.push((name.clone(), value.clone())),
             ExprNode::OpAssign { target: LValue::Var { name, .. }, op, value } => match op {
                 OpAssignOp::Add => self.added.push(name.clone()),
@@ -1372,13 +1454,22 @@ impl Writes {
                 self.text.extend(params.iter().chain(rest_param).chain(block_param).chain(block_locals).cloned());
                 self.text.extend(extra_params.iter().map(|p| p.name.clone()));
             }
-            ExprNode::Send { recv: Some(recv), method, .. }
-                if method.as_str().ends_with('!') || matches!(method.as_str(), "[]=" | "setbyte" | "bytesplice" | "force_encoding") =>
-            {
-                if let ExprNode::Var { name, .. } = &*recv.node {
-                    self.text.insert(name.clone());
+            ExprNode::Send { recv, method, args, block, .. } => {
+                let name = method.as_str();
+                // Its own object, changed only by what escapes: any other method, or a block, may put text into it.
+                if let Some(recv) = recv
+                    && (block.is_some() || !KEEPS_LOCAL.contains(&name))
+                {
+                    let mut held = Vec::new();
+                    Self::same_object(recv, &mut held);
+                    self.text.extend(held.into_iter().cloned());
+                }
+                if !READS_ARGUMENT.contains(&name) {
+                    args.iter().for_each(|a| self.handed_over(a));
                 }
             }
+            ExprNode::Yield { args } => args.iter().for_each(|a| self.handed_over(a)),
+            ExprNode::Assign { target: LValue::Ivar { .. } | LValue::Attr { .. } | LValue::Index { .. } | LValue::Const { .. }, value } => self.handed_over(value),
             _ => {}
         }
         e.node.for_each_child(&mut |c| self.collect(c));
