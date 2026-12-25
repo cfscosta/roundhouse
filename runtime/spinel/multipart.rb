@@ -44,6 +44,7 @@ module ActionDispatch
         @data = data.dup
         @pos = 0
         @closed = false
+        @unlinked = false
         raw_ext = File.extname(original_filename.to_s)
         prefix = "rh_upload_#{Process.pid}_#{SecureRandom.hex(12)}"
         max_ext = 255 - prefix.bytesize
@@ -92,6 +93,11 @@ module ActionDispatch
         @data.bytesize
       end
 
+      def pos
+        raise IOError, "closed stream" if @closed
+        @pos
+      end
+
       def rewind
         raise IOError, "closed stream" if @closed
         @pos = 0
@@ -103,14 +109,25 @@ module ActionDispatch
         nil
       end
 
+      def close!
+        close
+        unlink
+      end
+
       def closed?
         @closed
       end
 
       def unlink
-        File.delete(@path) if File.exist?(@path)
-        nil
-      rescue StandardError
+        # The path remains readable for callers, but after removal it
+        # can belong to another file. Never delete that replacement.
+        return nil if @unlinked
+        begin
+          File.delete(@path)
+        rescue Errno::ENOENT
+          # Already gone. Other failures must reach the caller for retry.
+        end
+        @unlinked = true
         nil
       end
     end
