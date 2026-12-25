@@ -60,6 +60,8 @@ jobs:
   spinel-pinned:
     needs: [preflight, validation]
     if: ${{ !cancelled() && github.repository == 'roundhouse-rb/roundhouse' }}
+    # Not the run's to fail on: an issue that could not be listed or written says nothing about what was validated.
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

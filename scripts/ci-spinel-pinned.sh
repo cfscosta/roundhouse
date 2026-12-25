@@ -26,8 +26,12 @@ gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts
       "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" -o "$out/logs/$shard.log" || rm -f "$out/logs/$shard.log"
   done || echo "::warning::the failed shards' logs were not read: the tests are named without what the compiler said"
 
+# Not left out: with no issue open nothing else says which Spinel the run before compiled with, and a failure that came with a new pin may be Spinel's.
+before_pin=
+[ -z "$before" ] || before_pin=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/spinel-revision?ref=$before" --jq '.content | @base64d' | tr -d '[:space:]' || true)
+
 python3 "$here/ci-spinel-pinned.py" --records spinel-timings --logs "$out/logs" --previous "$out/previous.md" \
-  --head "$HEAD" --pin "$pin" --before "$before" --run "$RUN_URL" --out "$out"
+  --head "$HEAD" --pin "$pin" --before "$before" --before-pin "$before_pin" --run "$RUN_URL" --out "$out"
 status=$(cat "$out/status")
 cat "$out/report.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
@@ -53,6 +57,9 @@ case "$status" in
     for open in $issues; do
       gh issue close "$open" --comment "Every Spinel test that ran passed at \`$HEAD\` ($RUN_URL)."
     done
+    ;;
+  stale)
+    echo "this run's commit is older than the one the issue was last written for: the issue is left as it is"
     ;;
   *)
     # Not closed: a run whose Spinel lanes left no record has not shown that anything passes.

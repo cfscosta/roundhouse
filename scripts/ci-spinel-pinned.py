@@ -16,7 +16,7 @@ roll = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(roll)
 
 TITLE = "Spinel lanes fail on the pinned revision"
-STATE = re.compile(r"<!-- spinel-pinned: (.*?) -->", re.S)
+STATE = "<!-- spinel-pinned: "
 ARTIFACT = re.compile(r"spinel-timings-(toolchain|framework)-(\d+)$")
 SHOWN_MERGES = 60
 LISTED_RANGES = 3
@@ -27,9 +27,11 @@ ISSUE_CHARACTERS = 60000
 
 
 def read_state(body):
-    found = STATE.search(body or "")
+    # Not the first such comment: what the compiler said and a pull request's title are written above the state, and either may hold the marker.
+    body = (body or "").rstrip()
+    at = body.rfind(STATE)
     try:
-        state = json.loads(found[1]) if found else {}
+        state = json.loads(body[at + len(STATE) : -len(" -->")]) if at >= 0 and body.endswith(" -->") else {}
     except ValueError:
         state = {}
     if not isinstance(state, dict):
@@ -67,7 +69,7 @@ def kept(state):
             return said[roll.plain(line)]
 
         entries = {key: [at(e.get("good")), at(e["bad"]), at_line(e.get("line")), *map(at, e.get("pin_moved") or ("", ""))] for key, e in since.items()}
-        return json.dumps({"head": state["head"], "pin": state["pin"], "words": words, "since": entries}, separators=(",", ":")).replace("-->", "--\\u003e")
+        return json.dumps({"head": state["head"], "pin": state["pin"], "words": words, "since": entries}, separators=(",", ":")).replace("-->", "--\\u003e").replace("<!--", "\\u003c!--")
 
     text = written(state["since"])
     # Not past the room left for it: the failures then start again from this run, which is a wider range and still true.
@@ -89,7 +91,24 @@ def read_run(directory):
     return ran
 
 
-def next_state(state, ran, head, pin, before="", logs=None):
+def order(reference, head):
+    repository = os.environ.get("GITHUB_REPOSITORY") or "roundhouse-rb/roundhouse"
+    try:
+        done = subprocess.run(
+            ["gh", "api", f"repos/{repository}/compare/{reference}...{head}", "--jq", ".status"], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def stale(state, head, before="", order=order):
+    # Not every run in the order it ends: one run again by hand carries an older commit, and would close the issue over a newer failure or set its ranges backwards.
+    reference = state["head"] or before
+    return bool(reference) and reference != head and order(reference, head) in ("behind", "diverged")
+
+
+def next_state(state, ran, head, pin, before="", logs=None, before_pin=""):
     # Not read as a run where everything passed: with no record no Spinel lane ran, and what failed before still does for all this run knows.
     if not ran:
         return state
@@ -99,8 +118,10 @@ def next_state(state, ran, head, pin, before="", logs=None):
             continue
         # Not from this run's commit alone: the run before it, the issue's or the workflow's, is the last one where the test did not fail.
         entry = dict(state["since"].get(key) or {"good": state["head"] or before, "bad": head, "line": ""})
-        if key not in state["since"] and state["pin"] and state["pin"] != pin:
-            entry["pin_moved"] = [state["pin"], pin]
+        # Not the issue's pin alone: with no issue open the run before left none, and its pin is read from its commit.
+        earlier = state["pin"] or before_pin
+        if key not in state["since"] and earlier and earlier != pin:
+            entry["pin_moved"] = [earlier, pin]
         log = Path(logs) / f"{test['kind']}-{test['shard']}.log" if logs else None
         entry["line"] = (roll.said_by(log, test["kind"], test["name"]) if log else "") or entry["line"]
         since[key] = entry
@@ -139,7 +160,8 @@ def report(state, run, listed=merges):
         f"## {TITLE}",
         "",
         f"Main `{state['head']}`, Spinel `{state['pin']}`. The compiler does not move between two runs on one pin, "
-        "so a test that starts to fail here was changed by a merge to this repository. "
+        "so the merges between the two are where to look first. They are not the only thing that moves: "
+        "each run also takes the packages and the runner image of its day. "
         "The Spinel lanes are advisory on main, and the run stays green.",
     ]
     for nth, ((good, bad, moved), said) in enumerate(groups.items()):
@@ -178,14 +200,17 @@ def main():
     parser.add_argument("--head", required=True)
     parser.add_argument("--pin", required=True)
     parser.add_argument("--before", default="")
+    parser.add_argument("--before-pin", default="")
     parser.add_argument("--run", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     previous = Path(args.previous)
     state = read_state(previous.read_text() if previous.is_file() else "")
     ran = read_run(args.records)
-    state = next_state(state, ran, args.head, args.pin, args.before, args.logs)
-    status = "none" if not ran else "fails" if state["since"] else "passes"
+    old = bool(ran) and stale(state, args.head, args.before)
+    if not old:
+        state = next_state(state, ran, args.head, args.pin, args.before, args.logs, args.before_pin)
+    status = "none" if not ran else "stale" if old else "fails" if state["since"] else "passes"
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "status").write_text(status + "\n")

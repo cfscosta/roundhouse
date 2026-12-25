@@ -73,6 +73,10 @@ class State(unittest.TestCase):
         state = pinned.next_state(self.fresh(), self.ran(("other", True)), A, "8" * 40)
         state = pinned.next_state(state, self.ran((AASM, False)), B, PIN)
         self.assertEqual(state["since"][f"toolchain:{AASM}"]["pin_moved"], ["8" * 40, PIN])
+        # With no issue open, the pin of the run before comes from its commit.
+        first = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=A, before_pin="8" * 40)
+        self.assertEqual(first["since"][f"toolchain:{AASM}"]["pin_moved"], ["8" * 40, PIN])
+        self.assertNotIn("pin_moved", pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN, before=A, before_pin=PIN)["since"][f"toolchain:{AASM}"])
         text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: None)
         self.assertIn(f"The pin moved in this range, from `{'8' * 12}` to `{PIN[:12]}`", text)
         # A failure that came with the pin unmoved says nothing of it, also after the pin moves later.
@@ -115,6 +119,25 @@ class State(unittest.TestCase):
         self.assertEqual(pinned.read_state(text), {"head": B, "pin": PIN, "since": {}})
         self.assertTrue(text.rstrip().endswith("-->"))
 
+    def test_the_state_is_the_last_comment_and_an_older_commit_is_stale(self):
+        line = "spinel: a.rb:1: `<!-- spinel-pinned: {} -->` is not a method"
+        state = {"head": B, "pin": PIN, "since": {f"toolchain:{AASM}": {"good": A, "bad": B, "line": line}}}
+        text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: ["a7c855e0a7 Merge pull request #1 from x/y: <!-- spinel-pinned: {} -->"])
+        self.assertEqual(pinned.read_state(text), state)
+        self.assertEqual(pinned.read_state(text + "trailing words"), self.fresh())
+        asked = []
+        order = lambda reference, head: asked.append((reference, head)) or "behind"
+        self.assertTrue(pinned.stale(state, A, order=order))
+        self.assertTrue(pinned.stale(self.fresh(), A, before=B, order=order))
+        self.assertEqual(asked, [(B, A), (B, A)])
+        self.assertFalse(pinned.stale(state, C, order=lambda reference, head: "ahead"))
+        self.assertTrue(pinned.stale(state, C, order=lambda reference, head: "diverged"))
+        # The same commit again, no run before, or an order GitHub did not give: the run is taken as it is.
+        self.assertFalse(pinned.stale(state, B, order=lambda reference, head: self.fail("same commit")))
+        self.assertFalse(pinned.stale(self.fresh(), B, order=lambda reference, head: self.fail("nothing to compare")))
+        self.assertFalse(pinned.stale(state, C, order=lambda reference, head: ""))
+        self.assertIn("where to look first", text)
+
     def test_a_failure_with_no_run_before_it_names_the_run_that_saw_it(self):
         state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN)
         text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: self.fail("no range to list"))
@@ -148,7 +171,8 @@ class Issue(unittest.TestCase):
                 directory / "bin/gh",
                 f'#!/bin/sh\nif [ "$1 $2" = "issue list" ]; then cat "{directory}/issues"\n'
                 f'elif [ "$1 $2" = "issue view" ]; then cat "{directory}/body"\n'
-                f'elif [ "$1" = api ]; then case "$*" in *workflows/full-ci.yml*) echo "{A}" ;; */jobs*) echo "101 toolchain-0" ;; *) cat "{directory}/merges" ;; esac\n'
+                f'elif [ "$1" = api ]; then case "$*" in *workflows/full-ci.yml*) echo "{A}" ;; */jobs*) echo "101 toolchain-0" ;;\n'
+                f'  *spinel-revision*) echo "${{GH_BEFORE_PIN:-{PIN}}}" ;; *.status*) echo "${{GH_ORDER:-ahead}}" ;; *) cat "{directory}/merges" ;; esac\n'
                 f'else echo "$@" >> "{directory}/gh.log"; fi\n',
             )
             executable(directory / "bin/curl", f'#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\ncp "{directory}/shard.log" "$2"\n')
@@ -192,11 +216,29 @@ class Issue(unittest.TestCase):
             self.assertIn(f"### Since `{A[:10]}...{B[:10]}`", report)
             self.assertIn("decode_opaque_map", report)
             self.assertIn("- `a7c855e0a7` Merge pull request #3169", report)
+            self.assertNotIn("The pin moved", report)
             # The next run rewrites the one issue, closes a second one, and keeps the range the first run found.
             done, calls, again = self.run_job(directory, [(AASM, False)], issues=[3200, 3201], body=report, HEAD=C)
             self.assertEqual([call.split()[:3] for call in calls], [["issue", "edit", "3200"], ["issue", "close", "3201"]])
             self.assertIn(f"### Since `{A[:10]}...{B[:10]}`", again)
             self.assertEqual(pinned.read_state(again)["head"], C)
+
+    def test_a_run_of_an_older_commit_leaves_the_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, report = self.run_job(directory, [(AASM, False)])
+            # Run again by hand, an older run would close the issue over the newer failure, or set its range backwards.
+            for records in ([(AASM, True)], [(AASM, False), ("other", False)]):
+                done, calls, _ = self.run_job(directory, records, issues=[3200], body=report, HEAD=A, GH_ORDER="behind")
+                self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+                self.assertIn("older than the one the issue was last written for", done.stdout)
+            done, calls, _ = self.run_job(directory, [(AASM, True)], issues=[3200], body=report, HEAD=C, GH_ORDER="ahead")
+            self.assertEqual([call.split()[:3] for call in calls], [["issue", "close", "3200"]])
+
+    def test_a_first_failure_after_the_pin_moved_says_so(self):
+        with tempfile.TemporaryDirectory() as directory:
+            done, _, report = self.run_job(directory, [(AASM, False)], GH_BEFORE_PIN="8" * 40)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"The pin moved in this range, from `{'8' * 12}` to `{PIN[:12]}`", report)
 
     def test_a_run_where_everything_passes_closes_the_issue(self):
         with tempfile.TemporaryDirectory() as directory:
