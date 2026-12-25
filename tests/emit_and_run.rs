@@ -22036,6 +22036,11 @@ mod module_protocol_receivers;
 mod module_protocol_block_self;
 #[path = "emit_and_run/ipaddr_include.rs"]
 mod ipaddr_include;
+
+#[path = "support/surfguard_app.rs"]
+mod surfguard_app;
+#[path = "emit_and_run/surfguard_policy.rs"]
+mod surfguard_policy;
 #[path = "emit_and_run/pp_require.rs"]
 mod pp_require;
 #[path = "emit_and_run/weakref_observable.rs"]

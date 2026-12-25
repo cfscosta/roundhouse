@@ -5,20 +5,58 @@ module Surfguard
   class Unresolvable < StandardError
   end
 
+  class InvalidInput < ArgumentError
+  end
+
+  UNRESOLVABLE_MESSAGE: String
+  BLOCKED_MESSAGE: String
+  MALFORMED_MESSAGE: String
+  MAX_HOST_BYTES: Integer
+  MAX_ADDRESSES: Integer
+
+  class Policy
+    @iana_special_use: bool
+    @denied_networks: Array[IPAddr]
+
+    def self.default: () -> Surfguard::Policy
+    def self.iana_special_use: () -> Surfguard::Policy
+    def initialize: (bool iana_special_use, Array[IPAddr] denied_networks) -> void
+    def iana_special_use: () -> Surfguard::Policy
+    def deny: (*(String | IPAddr) networks) -> Surfguard::Policy
+    def iana_special_use?: () -> bool
+    def denied?: (IPAddr ip) -> bool
+  end
+
+  IANA_ALLOCATED_IPV6_UNICAST: Array[IPAddr]
   DISALLOWED_IPV4: Array[IPAddr]
   DISALLOWED_IPV6: Array[IPAddr]
+  IANA_SPECIAL_USE_IPV4: Array[IPAddr]
+  IANA_SPECIAL_USE_IPV6: Array[IPAddr]
+  IETF_PROTOCOL_ASSIGNMENTS: IPAddr
+  GLOBALLY_REACHABLE_IETF_ASSIGNMENTS: Array[IPAddr]
   NAT64_WELL_KNOWN: IPAddr
-  NAT64_LOCAL_USE: IPAddr
   IPV4_TRANSLATABLE: IPAddr
+  NAT64_LOCAL_USE: IPAddr
+  IPV4_COMPATIBLE: IPAddr
 
-  def self.resolve_public_ips: (String host) -> Array[String]
-  # `String`, not the gem's "IPAddr or anything IPAddr.new understands":
-  # the IPAddr arm is `blocked_ipaddr?` below, so neither is polymorphic.
-  def self.blocked_address?: (String ip) -> bool
-  def self.blocked_ipaddr?: (IPAddr ipaddr) -> bool
-  def self.resolve: (String host) -> Array[IPAddr]
-  def self.ip_literal: (String host) -> IPAddr?
-  def self.disallowed_ipv4?: (IPAddr ipaddr) -> bool
-  def self.disallowed_ipv6?: (IPAddr ipaddr) -> bool
-  def self.embedded_ipv4: (IPAddr ipaddr) -> IPAddr
+  def self.resolve_public_ips: ((String | IPAddr)? host, ?policy: Symbol | Surfguard::Policy) -> Array[String]
+  def self.resolvable_public_ip?: (String? url, ?policy: Symbol | Surfguard::Policy) -> bool
+  def self.enforce_public_ip: (String? url, ?policy: Symbol | Surfguard::Policy) -> nil
+  def self.resolve_public_ip: (String? url, ?policy: Symbol | Surfguard::Policy) -> String?
+  def self.blocked_address?: ((String | IPAddr)? ip, ?policy: Symbol | Surfguard::Policy) -> bool
+
+  def self.policy_for: (Symbol | Surfguard::Policy policy) -> Surfguard::Policy
+  def self.network: (String | IPAddr value) -> IPAddr
+  def self.blocked_ipaddr?: (IPAddr ip, Surfguard::Policy rules) -> bool
+  def self.iana_special_use?: (IPAddr ip) -> bool
+  def self.disallowed_ipv4?: (IPAddr ip, Surfguard::Policy rules) -> bool
+  def self.disallowed_ipv6?: (IPAddr ip) -> bool
+  def self.host_address?: (IPAddr ip) -> bool
+  def self.embedded_ipv4: (IPAddr ip) -> IPAddr
+  def self.address_of: ((String | IPAddr)? value) -> IPAddr?
+  def self.resolve: ((String | IPAddr)? host) -> Array[IPAddr]
+  def self.host_of: (String? url) -> String
+  def self.check_host: (String host) -> nil
+  def self.numeric_address: (String host) -> IPAddr?
+  def self.numeric_part: (String part) -> Integer
 end
