@@ -2293,10 +2293,60 @@ if defined?(ActiveSupport)
     RH_TIME_ZONES = ObjectSpace::WeakMap.new
     RH_TIME_ZONE_NAMES = {}
     RH_TIME_ZONE_NAMES_MUTEX = Mutex.new
+    RH_NO_CANON_UTC = Object.new.freeze
+    RH_THREAD_TZ_MUTEX = Mutex.new
+    @__rh_thread_tz_depth = 0
+    @__rh_utc_alias_zoned = false
+    @__rh_canon_utc_zone = (
+      (dz = DEFAULT_ZONE[0]) && dz.respond_to?(:name) && dz.name == "UTC"
+    ) ? dz : RH_NO_CANON_UTC
 
     def self.retain_time_zone_name(name)
       s = name.to_s
       RH_TIME_ZONE_NAMES[s] || RH_TIME_ZONE_NAMES_MUTEX.synchronize { RH_TIME_ZONE_NAMES[s] ||= -s }
+    end
+
+    def self.store_time_zone(t, zname)
+      RH_TIME_ZONES[t] = zname
+      @__rh_utc_alias_zoned = true if t.utc?
+      zname
+    end
+
+    def self._rh_note_thread_tz_change(old_zone, new_zone)
+      if old_zone.nil? && !new_zone.nil?
+        RH_THREAD_TZ_MUTEX.synchronize { @__rh_thread_tz_depth += 1 }
+      elsif !old_zone.nil? && new_zone.nil?
+        RH_THREAD_TZ_MUTEX.synchronize { @__rh_thread_tz_depth -= 1 if @__rh_thread_tz_depth > 0 }
+      end
+      nil
+    end
+
+    class << self
+      alias_method :_rh_shared_set_default_zone, :set_default_zone unless method_defined?(:_rh_shared_set_default_zone)
+      alias_method :_rh_shared_use_zone, :use_zone unless method_defined?(:_rh_shared_use_zone)
+    end
+
+    def self.set_default_zone(name)
+      _rh_shared_set_default_zone(name)
+      @__rh_canon_utc_zone = DEFAULT_ZONE[0] if name.to_s == "UTC" && !DEFAULT_ZONE[0].nil?
+      nil
+    end
+
+    def self.use_zone(zone)
+      previous = Thread.current[:rh_time_zone]
+      previous_label = Thread.current[:rh_time_zone_label]
+      new_zone = zone.nil? ? nil : find_zone!(zone)
+      _rh_note_thread_tz_change(previous, new_zone)
+      Thread.current[:rh_time_zone] = new_zone
+      Thread.current[:rh_time_zone_label] = zone.nil? ? nil : zone.to_s
+      begin
+        yield
+      ensure
+        cur = Thread.current[:rh_time_zone]
+        _rh_note_thread_tz_change(cur, previous)
+        Thread.current[:rh_time_zone] = previous
+        Thread.current[:rh_time_zone_label] = previous_label
+      end
     end
 
     def self.local_time_in_zone(zone, y, mo, d, h, mi, s, nsec)
@@ -2368,7 +2418,7 @@ if defined?(ActiveSupport)
           existing = RH_TIME_ZONES[t]
           return t if t.utc? && !t.frozen? && time_zone_name_match?(existing, zname)
           res = t.getutc
-          RH_TIME_ZONES[res] = zname
+          store_time_zone(res, zname)
           return res
         end
       end
@@ -2377,31 +2427,41 @@ if defined?(ActiveSupport)
       if time_zone_name_match?(existing, zname) && t.utc_offset == off
         return t unless t.frozen?
         res = t.dup
-        RH_TIME_ZONES[res] = zname
+        store_time_zone(res, zname)
         return res
       end
       res = t.getlocal(off)
-      RH_TIME_ZONES[res] = zname
+      store_time_zone(res, zname)
       res
     end
 
     def self.present_db(t)
       return nil if t.nil?
+      if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
+        return t.getutc if t.frozen?
+        return t unless @__rh_utc_alias_zoned
+        return t if RH_TIME_ZONES[t].nil?
+      end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES[t].nil?
+        return t if !@__rh_utc_alias_zoned || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
 
     def self.present(t)
+      if @__rh_thread_tz_depth == 0 && DEFAULT_ZONE[0].equal?(@__rh_canon_utc_zone) && t.utc?
+        return t.getutc if t.frozen?
+        return t unless @__rh_utc_alias_zoned
+        return t if RH_TIME_ZONES[t].nil?
+      end
       zone = Thread.current[:rh_time_zone] || DEFAULT_ZONE[0]
       return t.getlocal if zone.nil?
       if zone.respond_to?(:_rh_canonical_utc?) && zone._rh_canonical_utc? && t.utc?
         return t.getutc if t.frozen?
-        return t if RH_TIME_ZONES[t].nil?
+        return t if !@__rh_utc_alias_zoned || RH_TIME_ZONES[t].nil?
       end
       present_in_zone(t, zone)
     end
@@ -2597,7 +2657,7 @@ if defined?(ActiveSupport)
         res = super
         zname = instance_variable_defined?(:@name) ? instance_variable_get(:@name) : nil
         if res.is_a?(Time) && zname && zname != "UTC"
-          ActiveSupport::RH_TIME_ZONES[res] = ActiveSupport.retain_time_zone_name(zname)
+          ActiveSupport.store_time_zone(res, ActiveSupport.retain_time_zone_name(zname))
         end
         res
       end

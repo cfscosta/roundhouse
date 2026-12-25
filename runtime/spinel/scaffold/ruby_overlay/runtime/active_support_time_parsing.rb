@@ -425,12 +425,15 @@ class Time
     end
 
     def self.zone=(value)
+      prev = Thread.current[:rh_time_zone]
       if value.nil?
+        ActiveSupport._rh_note_thread_tz_change(prev, nil) if ActiveSupport.respond_to?(:_rh_note_thread_tz_change)
         Thread.current[:rh_time_zone] = nil
         Thread.current[:rh_time_zone_name] = nil
       else
         display = value.is_a?(ActiveSupport::TimeZone) ? value.name : value.to_s
         data = ActiveSupport.find_zone!(display)
+        ActiveSupport._rh_note_thread_tz_change(prev, data) if ActiveSupport.respond_to?(:_rh_note_thread_tz_change)
         Thread.current[:rh_time_zone] = data
         Thread.current[:rh_time_zone_name] = [data, display]
       end
@@ -489,7 +492,11 @@ module RoundhouseTimeZoneLifecycle
   def initialize_copy(orig)
     super
     if ActiveSupport.const_defined?(:RH_TIME_ZONES) && !(zone = ActiveSupport::RH_TIME_ZONES[orig]).nil?
-      ActiveSupport::RH_TIME_ZONES[self] = zone
+      if ActiveSupport.respond_to?(:store_time_zone)
+        ActiveSupport.store_time_zone(self, zone)
+      else
+        ActiveSupport::RH_TIME_ZONES[self] = zone
+      end
     end
   end
 
@@ -514,7 +521,12 @@ module RoundhouseTimeZoneLoad
       base.remove_instance_variable(:@__rh_z)
       t = super(base)
       if ActiveSupport.const_defined?(:RH_TIME_ZONES)
-        ActiveSupport::RH_TIME_ZONES[t] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
+        retained = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(zname) : zname
+        if ActiveSupport.respond_to?(:store_time_zone)
+          ActiveSupport.store_time_zone(t, retained)
+        else
+          ActiveSupport::RH_TIME_ZONES[t] = retained
+        end
       end
       t
     else
