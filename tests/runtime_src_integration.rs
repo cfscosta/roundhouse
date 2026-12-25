@@ -1627,7 +1627,9 @@ fn every_runtime_method_body_concretely_typed() {
     // MEASURED 1403 with a record answering the predicates itself (+1 in active_support_ext.rb): `blank?` asks a
     // value with no type whether it is a record before it asks it for an `empty?`, as `ActiveRecord::Core`'s own
     // `blank?` saves Rails from asking. The ceiling is the measure.
-    const CEILING: usize = 1403;
+    // MEASURED 1405 with the rows of an eager load asked of the relation that joins them (`Relation#eager_rows_loaded?`, +2 in
+    // active_record/relation.rb): the mark a row carries is connection.rb's, whose signatures relation.rb is typed without here.
+    const CEILING: usize = 1405;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

@@ -4183,7 +4183,7 @@ fn sym_arg(arg: &Expr) -> Option<String> {
 }
 
 /// The literal key of a `require(:sym)` / `require("str")` argument.
-fn sym_or_str_arg(arg: &Expr) -> Option<String> {
+pub(super) fn sym_or_str_arg(arg: &Expr) -> Option<String> {
     match &*arg.node {
         ExprNode::Lit { value: Literal::Sym { value } } => Some(value.as_str().to_string()),
         ExprNode::Lit { value: Literal::Str { value } } => Some(value.clone()),

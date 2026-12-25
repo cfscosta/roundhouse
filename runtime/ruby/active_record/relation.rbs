@@ -11,11 +11,8 @@ module ActiveRecord
   # integer-seed arrays.
   class EagerFilter
     type nested_spec = Symbol | Hash[Symbol, Symbol] | Array[Symbol | Hash[Symbol, Symbol]] | nil
-    def initialize: (Array[Hash[Symbol, untyped]] conditions, Array[Hash[Symbol, untyped]] negations, Array[Hash[Symbol, untyped]] orders, nested_spec nested) -> void
+    def initialize: (nested_spec nested) -> void
     def nested: () -> nested_spec
-    def conditions: () -> Array[Hash[Symbol, untyped]]
-    def negations: () -> Array[Hash[Symbol, untyped]]
-    def orders: () -> Array[Hash[Symbol, untyped]]
   end
 
   # The value is a count, a grouped count's Hash or a `then` block's
@@ -354,6 +351,8 @@ module ActiveRecord
 
     def to_a: () -> Array[Base]
     def load_records: () -> Array[Base]
+    def eager_rows: (Relation query, Array[untyped] ids) -> Array[Base]
+    def eager_rows_loaded?: () -> bool
     def loaded_records: () -> Array[Base]
     def to_set: () -> Set[Base]
     def to_ary: () -> Array[Base]
