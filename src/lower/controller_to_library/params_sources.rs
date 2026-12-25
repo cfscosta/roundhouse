@@ -88,7 +88,10 @@ impl ParamsSources {
     // Not any Hash-typed call: the owner is read after this argument, which must run no code.
     pub(super) fn is_plain_hash(&self, expr: &Expr) -> bool {
         match &*expr.node {
-            ExprNode::Var { .. } | ExprNode::Const { .. } => self.is_hash(expr),
+            // Not a Hash with a String key: the build it goes to reads Symbols.
+            ExprNode::Var { .. } | ExprNode::Const { .. } => {
+                self.is_hash(expr) && matches!(expr.ty.as_ref(), Some(crate::ty::Ty::Hash { key, .. }) if **key == crate::ty::Ty::Sym)
+            }
             ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "merge" => {
                 self.is_plain_hash(recv) && matches!(args.as_slice(), [other] if self.is_plain_hash(other))
             }

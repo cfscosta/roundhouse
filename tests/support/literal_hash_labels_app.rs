@@ -17,6 +17,16 @@ const SHELF: &str = r##"class Shelf
     bag = { 'meta' => { '#{name}': name, title: "t" }.with_indifferent_access }
     [bag.dig('meta', :'#{name}'), bag['meta'][:'#{name}'], bag.dig('meta', '#{name}'), bag.dig('meta', :title)]
   end
+
+  def self.outer_or_inner(outer)
+    bag = outer ? { meta: { leaf: 1 } }.with_indifferent_access : { meta: { leaf: 2 }.with_indifferent_access }
+    bag.dig(:meta, :leaf)
+  end
+
+  def self.hash_or_list(hash)
+    bag = { 'meta' => hash ? { leaf: 1 }.with_indifferent_access : [{ leaf: 2 }] }
+    hash ? bag.dig('meta', :leaf) : bag.dig('meta', 0, :leaf)
+  end
 end
 "##;
 
@@ -27,6 +37,8 @@ raise marks.inspect unless marks[:'#{outer}'][:'#{inner}'].first[:'#{leaf}'] == 
 raise Shelf.keywords.inspect unless Shelf.keywords[:'#{2+2}'] == 1
 raise Shelf.plain("n").inspect unless Shelf.plain("n") == [1, 2, 1, [true, false]]
 raise Shelf.indifferent("Ada").inspect unless Shelf.indifferent("Ada") == ["Ada", "Ada", "Ada", "t"]
+raise "outer or inner" unless [Shelf.outer_or_inner(true), Shelf.outer_or_inner(false)] == [1, 2]
+raise "hash or list" unless [Shelf.hash_or_list(true), Shelf.hash_or_list(false)] == [1, 2]
 puts "literal hash labels passed"
 "##;
 

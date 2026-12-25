@@ -21,6 +21,12 @@ const COMPUTED: &str = r#"class Computed
   NUMBER, (NESTED, MISSING) = 1, 2
   OUTER, (MIDDLE, (DEEP, *DEEPER)), *TAIL = [1, [2, [3, 4, 5]], 6, 7]
 
+  SOURCE = [1, 2]
+  SOURCE_KEPT, *SOURCE_REST = SOURCE
+  RANGE_ONE, (RANGE, STEP), *RANGE_REST = 1, [(2..3), 4]
+
+  def self.ranges = [SOURCE_KEPT, SOURCE_REST, RANGE.to_a, STEP].inspect
+
   def self.report
     [SEVEN, NONE, EMPTY, NOTHING, PAIRS, NO_PAIRS, LOUD, LOUDER, LONG, LONGEST, ONE, TWO, THREE,
      NUMBER, NESTED, MISSING, OUTER, MIDDLE, DEEP, DEEPER, TAIL].inspect
@@ -32,14 +38,15 @@ end
 fn a_value_that_is_no_array_literal_is_taken_apart_as_it_runs() {
     let run = emit_and_run::real_blog()
         .write("app/models/computed.rb", COMPUTED)
-        .run_ruby("puts Computed.report, Computed.constants.length\n");
+        .run_ruby("puts Computed.report, Computed.constants.length, Computed.ranges\n");
     run.assert_passes();
     assert_eq!(
-        run.stdout.lines().take(2).collect::<Vec<_>>(),
+        run.stdout.lines().take(3).collect::<Vec<_>>(),
         [
             "[7, [], [], nil, {a: 1}, [], \"ROUND\", [\"SQUARE\", \"FLAT\"], [5], 6, 1, \"round\", [\"square\", \"flat\"], \
              1, 2, nil, 1, 2, 3, [4, 5], [6, 7]]",
-            "22"
+            "29",
+            "[1, [2], [2, 3], 4]"
         ]
     );
 }
@@ -63,7 +70,7 @@ fn a_model_a_nested_class_and_a_namespace_alone_write_them_too() {
 
 #[test]
 fn a_statement_whose_constants_cannot_be_written_is_reported() {
-    for statement in ["KEPT, *local = [1, 2]", "KEPT, *REST = build_kinds", "KEPT, *REST = [1, KEPT]"] {
+    for statement in ["KEPT, *local = [1, 2]", "KEPT, *REST = build_kinds", "KEPT, *REST = [1, KEPT]", "KEPT, (*) = 1, Article.all.to_a"] {
         let errors = emit_and_run::real_blog().write("app/models/odd.rb", &format!("class Odd\n  {statement}\n  def self.name_of = \"odd\"\nend\n")).check_errors();
         assert!(errors.iter().any(|e| e.contains("multiple assignment")), "{statement}: {errors:?}");
     }

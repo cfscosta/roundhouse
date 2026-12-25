@@ -2888,10 +2888,35 @@ module ActiveRecord
       rel.order_sql!(term).loaded_records
     end
 
-    # Not split into `of:`-row relations: one batch is the same answer at corpus sizes (as `find_in_batches`), so the block and the enumerator are this relation.
-    def in_batches(of: 1000, order: nil)
-      yield self if block_given?
+    # Without a block this relation stands for Rails' BatchEnumerator, whose bulk writes (`in_batches.delete_all`) answer alike.
+    def in_batches(of: 1000, order: :asc)
+      return self unless block_given?
+      ensure_batch_order!(order)
+      return self if of == 0
+      keys = batch_keys(order)
+      size = of < 0 ? keys.length : of
+      column = @model.primary_key.to_s.to_sym
+      i = 0
+      while i < keys.length
+        slice = []
+        j = i
+        while j < keys.length && j < i + size
+          slice << keys[j]
+          j += 1
+        end
+        yield where({ column => slice })
+        i = j
+      end
       self
+    end
+
+    # Not `ids` on the batch relation: this one keeps its order, which Rails' batches ignore.
+    def batch_keys(order)
+      return ids_of(batch_records(order)) unless @records.nil?
+      rel = spawn
+      rel.clear_ordering
+      rel.reordered!
+      rel.order_sql!(format_order_hash({ @model.primary_key.to_s.to_sym => (order == :desc ? :desc : :asc) })).ids
     end
 
     # Via loaded_records (not to_a): no shallow Array copy of the

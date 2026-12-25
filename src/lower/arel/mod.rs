@@ -725,9 +725,19 @@ fn is_column_calculation(method: &str, args: &[Expr]) -> bool {
     matches!(method, "maximum" | "minimum" | "count" | "count_of" | "sum" | "group_sum" | "group_sum_integer" | "group_count_of") && args.len() == 1
 }
 
-/// Not left to hydrated rows, block or no block: an Array answers none of them, nor walks by primary key as Rails does.
-fn is_batch_walk(method: &str) -> bool {
-    matches!(method, "find_each" | "find_in_batches" | "in_batches")
+/// The query a batch walk reads, which is not left to hydrated rows: an Array answers none of these, nor walks by
+/// primary key as Rails does.
+/// Not without a block, but for a bulk write on `in_batches`: the runtime makes no Enumerator of the batches.
+fn batch_walked(expr: &Expr) -> Option<&Expr> {
+    let ExprNode::Send { recv: Some(recv), method, block, .. } = &*expr.node else { return None };
+    match method.as_str() {
+        "find_each" | "find_in_batches" | "in_batches" => block.as_ref().map(|_| recv),
+        "update_all" | "delete_all" | "destroy_all" | "touch_all" => match &*recv.node {
+            ExprNode::Send { recv: Some(query), method, block: None, .. } if method.as_str() == "in_batches" => Some(query),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `find(id)` / `find(ids)`, the primary-key finder, is a finder in the
@@ -1214,7 +1224,7 @@ fn collect_batch_walked_names(expr: &Expr, out: &mut crate::det::HashSet<crate::
     }
     fn walk<'e>(e: &'e Expr, walked: &mut Vec<crate::ident::Symbol>, copies: &mut Vec<(&'e crate::ident::Symbol, &'e crate::ident::Symbol)>) {
         match &*e.node {
-            ExprNode::Send { recv: Some(r), method, .. } if is_batch_walk(method.as_str()) => walked.extend(name_of(r).cloned()),
+            ExprNode::Send { .. } => walked.extend(batch_walked(e).and_then(name_of).cloned()),
             ExprNode::Assign { target: crate::expr::LValue::Var { name, .. } | crate::expr::LValue::Ivar { name }, value } => {
                 copies.extend(name_of(value).map(|from| (name, from)));
             }
@@ -1399,8 +1409,7 @@ fn rewrite_arel_inner(
                 || is_id_finder(method.as_str(), args)
                 || is_column_calculation(method.as_str(), args)
     );
-    let walks_batches = ruby_read_values.is_some()
-        && matches!(expr.node.as_ref(), ExprNode::Send { recv: Some(_), method, .. } if is_batch_walk(method.as_str()));
+    let walks_batches = ruby_read_values.is_some() && batch_walked(expr).is_some();
     if unlifted_relation_consumer || walks_batches || typed_from_source(expr, registry).is_some() {
         return normalized | rewrite_arel_spine_args(expr, schema, registry, assocs, refined, ruby_read_values, scopes, relation_arg_slots, caller_ctx, visitor);
     }

@@ -41,6 +41,22 @@ pub fn app() -> emit_and_run::Overlay {
     Entry.where(name: "a").pluck(:rank)
   end
 
+  def self.batch_sizes(size)
+    out = []
+    Entry.where(name: "a").order(rank: :desc).in_batches(of: size) { |entries| out << entries.map { |entry| entry.id } }
+    out
+  end
+
+  def self.no_relations
+    out = []
+    Entry.where(name: "z").in_batches { |entries| out << entries.count }
+    out
+  end
+
+  def self.clear(name)
+    Entry.where(name: name).in_batches.delete_all
+  end
+
   def self.held
     entries = Entry.where(name: "a")
     kept = entries
@@ -80,5 +96,10 @@ same!("find_each through a second local", Entry.held, [a, b, c])
 same!("nested", Entry.nested, [[a, 2], [a, 1], [b, 2], [b, 1], [c, 2], [c, 1]])
 same!("in_batches", Entry.rerank, [9, 9, 9])
 same!("in_batches keeps the condition", Entry.find(d).rank, 0)
+same!("in_batches of two, by id", Entry.batch_sizes(2), [[a, b], [c]])
+same!("in_batches of one", Entry.batch_sizes(1), [[a], [b], [c]])
+same!("in_batches of no row", Entry.no_relations.length, 0)
+Entry.clear("a")
+same!("in_batches.delete_all", Entry.all.map { |entry| entry.id }, [d])
 puts "inline batch walks passed"
 "##;

@@ -6722,6 +6722,8 @@ impl Analyzer {
                     (_, Some((true, modules))) if expr.decisions & crate::expr::BODY_STATEMENT != 0 => (true, modules),
                     _ => continue,
                 };
+                // Not in the written order: `prepend A, B` puts A ahead, and the fold's last module wins.
+                let args: Vec<&Expr> = if prepended { args.iter().rev().collect() } else { args.iter().collect() };
                 for arg in args {
                     let ExprNode::Const { path } = &*arg.node else { continue };
                     // Rubydex resolved the written name in its real
@@ -6735,6 +6737,8 @@ impl Analyzer {
                     }
                 }
             }
+            // Not an `extend` written after a `prepend`: the prepended module still comes ahead.
+            out.sort_by_key(|(_, prepended)| *prepended);
             out
         };
         for model in &app.models {

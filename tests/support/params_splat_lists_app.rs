@@ -51,7 +51,8 @@ const CONTROLLER: &str = r#"class SplatListsController < ApplicationController
       params.permit(:title).merge(title: "m") { |_key, old, new| old + new }.to_h.values.join("+"),
       params.permit(:title).merge(title: "m") { |_key, _old, _new| break({ title: "broke" }) }.except(key).to_h.size,
       params.permit(:body).reverse_merge(body: "m", title: "d") { |_key, old, new| old + new }.to_h.values.join("+"),
-      permitted_body.merge(body: "m") { |_key, old, new| old + new }.to_h.values.join("+")
+      permitted_body.merge(body: "m") { |_key, old, new| old + new }.to_h.values.join("+"),
+      params.fetch(:entry).permit(:title).to_h { |name, value| [name, value] }.merge("title" => "m") { |_key, old, new| old + new }.values.join("+")
     ].join(",")
   end
 
@@ -71,7 +72,7 @@ end
 pub const SCRIPT: &str = r##"
 def probe(action)
   c = SplatListsController.new
-  c.params = { "title" => "t", "body" => "b" }
+  c.params = { "title" => "t", "body" => "b", "entry" => { "title" => "t" } }
   c.process_action(action)
   c.response_body
 end
@@ -84,7 +85,7 @@ check("fetch", probe(:fetches), "fallback,fallback,fallback,last,last,last,t")
 check("an empty list", probe(:no_keys), "b,ArgumentError")
 check("one key", probe(:one_key), "true,t,false,b,b,t")
 check("except and slice", probe(:lists), "body,,title")
-check("merge runs no block", probe(:blocks), "m,0,b+d,m")
+check("merge runs no block", probe(:blocks), "m,0,b+d,m,tm")
 puts "params splat lists passed"
 "##;
 

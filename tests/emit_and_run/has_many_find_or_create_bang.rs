@@ -14,6 +14,8 @@ fn unmapped_find_or_create_bang_shapes_stay_errors() {
         ("a value that runs code", "scores.find_or_create_by!(act: Act.first)"),
         ("one column named twice", "scores.find_or_create_by!(act: act, act_id: 1)"),
         ("an owner that runs code", "Room.first.scores.find_or_create_by!(act: act)"),
+        ("the owner's own key", "scores.find_or_create_by!(room_id: 1, points: 7)"),
+        ("the owner under its name", "scores.find_or_create_by!(room: act)"),
         ("a through association", "acts.find_or_create_by!(name: \"x\")"),
         ("a block", "scores.find_or_create_by!(act: act) { |score| score.points = 1 }"),
     ] {

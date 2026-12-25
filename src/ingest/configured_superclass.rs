@@ -406,6 +406,8 @@ struct Eval<'a> {
     depth: usize,
     /// A class outside the library classes (a model) whose class side the evaluation reads: its methods, and the framework settings it answers.
     subject: Option<(String, Vec<MethodDef>, HashMap<String, Val>)>,
+    /// The class methods the subject's superclasses define, which its own modules come ahead of.
+    inherited_side: Vec<MethodDef>,
     /// The methods running, innermost last: where each was found, its name and side, and what it was given, for `super`.
     calls: Vec<(String, String, MethodReceiver, Vec<Val>, Option<Val>)>,
     /// The routes drawn on a `Router`, one list per open block.
@@ -473,7 +475,7 @@ const SCOPE_KEYS: &[&str] = &["path", "as", "module", "constraints", "defaults",
 impl<'a> Eval<'a> {
     fn new(app: &'a App) -> Self {
         let known = app.library_classes.iter().map(|c| c.name.0.as_str().to_string()).collect();
-        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names: app.load_hook_extended_macros.iter().flat_map(|m| app.library_classes.iter().filter(move |c| c.name == *m)).flat_map(|c| c.methods.iter().map(|d| d.name.as_str().to_string())).collect(), known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), by_name: std::cell::OnceCell::new() }
+        Eval { classes: &app.library_classes, concern_items: &app.concern_model_items, class_side_spans: &app.concern_class_side_spans, models: &app.models, macro_names: app.load_hook_extended_macros.iter().flat_map(|m| app.library_classes.iter().filter(move |c| c.name == *m)).flat_map(|c| c.methods.iter().map(|d| d.name.as_str().to_string())).collect(), known, heap: Vec::new(), class_ivars: HashMap::default(), unsure: HashMap::default(), written: HashMap::default(), tick: 0, depth: 0, subject: None, inherited_side: Vec::new(), calls: Vec::new(), drawn: Vec::new(), cvars: HashMap::default(), router: RouterState::default(), facts: super::gem_hooks::Facts::of(app), consts: HashMap::default(), evaled: HashMap::default(), singleton_attrs: Vec::new(), passed_over: false, mixed_in: Vec::new(), ancestors: HashMap::default(), hooked: HashSet::default(), side_calls: Vec::new(), helper_methods: Vec::new(), evaled_by: HashSet::default(), omitted: Vec::new(), class_body: Vec::new(), by_name: std::cell::OnceCell::new() }
     }
 
     /// The constant `expr` names once the initializers that call on its root have run.
@@ -1310,7 +1312,12 @@ impl<'a> Eval<'a> {
                                 ExprNode::Send { recv: None, method, args, .. } if method.as_str() == "class_attribute" => {
                                     for arg in args {
                                         if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node {
-                                            self.singleton_attrs.push((c.clone(), value.as_str().to_string(), "class_attribute"));
+                                            let name = value.as_str().to_string();
+                                            // Not the superclass's value: declaring the attribute again starts it at nil.
+                                            if matches!(self.attribute_holder(c, &name), Val::Class(holder) if holder != *c) {
+                                                self.class_ivars.insert((c.clone(), name.clone()), Val::Nil);
+                                            }
+                                            self.singleton_attrs.push((c.clone(), name, "class_attribute"));
                                         }
                                     }
                                 }
@@ -2299,15 +2306,23 @@ impl<'a> Eval<'a> {
         if let (Val::Class(c), Some((subject, ..))) = (this, &self.subject)
             && c == subject
         {
-            for (_, _, module) in self.mixed_in.iter().rev().filter(|(owner, kind, _)| self.descends(c, owner) && *kind == "include") {
-                for decl in self.classes.iter().rev().filter(|lc| lc.name.0.as_str() == module) {
-                    if let Some(m) = decl.methods.iter().rev().find(|m| {
-                        m.receiver == MethodReceiver::Class && m.name.as_str() == name && self.class_side_spans.contains(&m.name_span)
-                    }) {
+            let mixed = |own: bool| {
+                self.mixed_in.iter().rev().filter(move |(owner, kind, _)| (owner == c) == own && self.descends(c, owner) && *kind == "include").find_map(|(_, _, module)| {
+                    self.classes.iter().rev().filter(|lc| lc.name.0.as_str() == module).find_map(|decl| {
+                        let m = decl.methods.iter().rev().find(|m| {
+                            m.receiver == MethodReceiver::Class && m.name.as_str() == name && self.class_side_spans.contains(&m.name_span)
+                        })?;
                         let scope = m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| module.clone());
-                        return Some((m.clone(), scope));
-                    }
-                }
+                        Some((m.clone(), scope))
+                    })
+                })
+            };
+            let inherited = || {
+                let m = self.inherited_side.iter().rev().find(|m| m.name.as_str() == name)?;
+                Some((m.clone(), m.enclosing_class.as_ref().map(|s| s.as_str().to_string()).unwrap_or_else(|| c.clone())))
+            };
+            if let Some(found) = mixed(true).or_else(inherited).or_else(|| mixed(false)) {
+                return Some(found);
             }
         }
         if matches!(this, Val::Router) {
@@ -3700,10 +3715,11 @@ pub(super) fn expand_model_mixin_macros<V: Vfs + ?Sized>(vfs: &V, dir: &Path, ge
             d.receiver = MethodReceiver::Class;
             d
         }).collect();
-        for above in ancestors.get(&name).into_iter().flatten().rev().chain([&name]) {
-            class_side.extend(app.models.iter().filter(|m| m.name.0.as_str() == above).flat_map(|m| m.methods()).filter(|m| m.receiver == MethodReceiver::Class).cloned());
-        }
+        let class_methods = |of: &str| app.models.iter().filter(|m| m.name.0.as_str() == of).flat_map(|m| m.methods()).filter(|m| m.receiver == MethodReceiver::Class).cloned().collect::<Vec<_>>();
+        class_side.extend(class_methods(&name));
+        let inherited_side: Vec<MethodDef> = ancestors.get(&name).into_iter().flatten().rev().flat_map(|above| class_methods(above)).collect();
         for eval in evals.values_mut().flatten() {
+            eval.inherited_side = inherited_side.clone();
             eval.subject = Some((name.clone(), class_side.clone(), HashMap::default()));
         }
         for (bi, item) in model.body.iter().enumerate() {

@@ -314,6 +314,27 @@ pub(super) fn names_constant(write: &ruby_prism::MultiWriteNode<'_>) -> bool {
     any(Targets::of_write(write))
 }
 
+fn forget_arrays(targets: Targets<'_>, arrays: &mut HashSet<String>) {
+    let rest = targets.rest.and_then(|rest| rest.as_splat_node()).and_then(|splat| splat.expression());
+    for target in targets.lefts.into_iter().chain(rest).chain(targets.rights) {
+        if let Some(constant) = target.as_constant_target_node() {
+            arrays.remove(constant_id_str(&constant.name()));
+        } else if let Some(group) = target.as_multi_target_node() {
+            forget_arrays(Targets::of_group(&group), arrays);
+        }
+    }
+}
+
+// Not the parenthesis: the ingested value's span starts inside `(2..3)`.
+fn value_starts(node: &ruby_prism::Node<'_>, out: &mut Vec<u32>) {
+    out.push(node.location().start_offset() as u32);
+    if let Some(body) = node.as_parentheses_node().and_then(|parens| parens.body()).and_then(|body| body.as_statements_node())
+        && let [inner] = body.body().iter().collect::<Vec<_>>().as_slice()
+    {
+        value_starts(inner, out);
+    }
+}
+
 fn takes_apart(write: &ruby_prism::MultiWriteNode<'_>) -> bool {
     write.rest().is_some() || write.lefts().iter().any(|left| left.as_multi_target_node().is_some())
 }
@@ -325,9 +346,13 @@ pub(crate) fn element_targets(write: &ruby_prism::MultiWriteNode<'_>) -> Vec<(u3
     }
     bound
         .iter()
-        .filter_map(|(target, held)| match held {
-            Held::Element(node) => Some((node.location().start_offset() as u32, target.location().end_offset() as u32)),
-            _ => None,
+        .flat_map(|(target, held)| {
+            let mut starts = Vec::new();
+            if let Held::Element(node) = held {
+                value_starts(node, &mut starts);
+            }
+            let end = target.location().end_offset() as u32;
+            starts.into_iter().map(move |start| (start, end))
         })
         .collect()
 }
@@ -432,6 +457,9 @@ impl ClassSide {
             }
             for (name, value) in pairs(statement).unwrap_or_default() {
                 define(&mut side.constants, &name, &value);
+            }
+            if let Some(write) = statement.as_multi_write_node() {
+                forget_arrays(Targets::of_write(&write), &mut side.arrays);
             }
             // A class of its own can read a target by its bare name.
             let nested = statement.as_class_node().map(|class| class.name()).or_else(|| statement.as_module_node().map(|module| module.name()));
@@ -574,7 +602,7 @@ impl ClassSide {
         }
         let names: Vec<String> =
             bound.iter().filter_map(|(target, _)| target.as_constant_target_node()).map(|target| constant_id_str(&target.name()).to_string()).collect();
-        if !bound.iter().all(|(_, held)| self.settled(held, &names)) || !dropped.iter().all(|held| self.inert(held, &names)) {
+        if !bound.iter().all(|(_, held)| self.settled(held, &names)) || !dropped.iter().all(|held| self.inert(held, &names, &bound)) {
             return refuse("its value may read the constants it writes, or runs code no constant holds the answer of, so none of them is written");
         }
         let mut out = Vec::with_capacity(bound.len());
@@ -597,11 +625,19 @@ impl ClassSide {
     }
 
     // Not `settled`: Ruby evaluates an element no target takes all the same.
-    fn inert(&self, held: &Held<'_>, names: &[String]) -> bool {
+    fn inert(&self, held: &Held<'_>, names: &[String], bound: &[(ruby_prism::Node<'_>, Held<'_>)]) -> bool {
+        fn reads(held: &Held<'_>, value: &Rc<ruby_prism::Node<'_>>) -> bool {
+            match held {
+                Held::Part(node, _) => std::ptr::eq(Rc::as_ptr(node).cast::<u8>(), Rc::as_ptr(value).cast::<u8>()),
+                Held::List(items) => items.iter().any(|item| reads(item, value)),
+                Held::Element(_) | Held::Nil => false,
+            }
+        }
         match held {
             Held::Element(node) => self.inert_value(node, names),
-            Held::List(items) => items.iter().all(|item| self.inert(item, names)),
-            Held::Nil | Held::Part(..) => true,
+            Held::List(items) => items.iter().all(|item| self.inert(item, names, bound)),
+            Held::Part(node, _) => self.inert_value(node, names) || bound.iter().any(|(_, held)| reads(held, node)),
+            Held::Nil => true,
         }
     }
 

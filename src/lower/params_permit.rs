@@ -997,6 +997,10 @@ fn drop_merge_block(expr: &mut Expr) {
     if !matches!(method.as_str(), "merge" | "reverse_merge" | "with_defaults") {
         return;
     }
+    // Not dropped where making the block runs code, which Rails runs too.
+    if !block.as_ref().is_some_and(|b| matches!(&*b.node, ExprNode::Lambda { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::Lit { .. })) {
+        return;
+    }
     *block = None;
     if method.as_str() == "reverse_merge"
         && let [defaults] = args.as_mut_slice()
@@ -1011,6 +1015,9 @@ fn drop_merge_block(expr: &mut Expr) {
 
 // Not by type alone: `to_h` has the same type here, and the Hash it answers in Rails does run a `merge` block.
 fn is_parameters_chain(e: &Expr) -> bool {
+    if matches!(&*e.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "to_h" | "to_hash" | "to_unsafe_h" | "to_unsafe_hash")) {
+        return false;
+    }
     is_request_params(e)
         || is_non_nil_parameters(e.ty.as_ref())
         || matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. }

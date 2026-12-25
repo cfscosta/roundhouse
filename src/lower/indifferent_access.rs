@@ -298,6 +298,9 @@ fn is_indifferent_receiver(ty: &Ty) -> bool {
 
 // Not where a plain Hash may stand there too: its Symbol key is not the String.
 fn first_key_into_indifferent(ty: &Ty, keys: &[Expr]) -> Option<usize> {
+    if may_be_indifferent(ty) {
+        return None;
+    }
     let mut at = vec![ty];
     for (i, key) in keys.iter().enumerate() {
         if matches!(&*key.node, ExprNode::Splat { .. }) {
@@ -315,8 +318,15 @@ fn first_key_into_indifferent(ty: &Ty, keys: &[Expr]) -> Option<usize> {
             .flat_map(leaves)
             .collect();
         if at.iter().any(|ty| indifferent::value_of(ty).is_some()) {
-            let plain = at.iter().any(|ty| matches!(ty, Ty::Hash { .. } | Ty::Record { .. } | Ty::Untyped | Ty::Var { .. }));
-            return (!plain && i + 1 < keys.len()).then_some(i + 1);
+            let next = keys.get(i + 1)?;
+            // Not an Array where the next key is a name: its `dig` raises on one.
+            let named = matches!(&*next.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
+            let plain = at.iter().any(|ty| match ty {
+                Ty::Hash { .. } | Ty::Record { .. } | Ty::Untyped | Ty::Var { .. } => true,
+                Ty::Array { .. } => !named,
+                _ => false,
+            });
+            return (!plain).then_some(i + 1);
         }
     }
     None

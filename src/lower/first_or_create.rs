@@ -41,7 +41,7 @@ type ModelColumns = crate::det::HashMap<ClassId, CreationModel>;
 
 struct CreationModel {
     /// `None` where a foreign key alone does not make the row: creating through a `through:` has_many writes the join row too.
-    collections: crate::det::HashMap<Symbol, Option<ClassId>>,
+    collections: crate::det::HashMap<Symbol, Option<(ClassId, Symbol)>>,
     fields: Option<crate::det::HashMap<Symbol, Ty>>,
     foreign_keys: crate::det::HashMap<Symbol, Symbol>,
     initialization_hook: bool,
@@ -93,8 +93,8 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
                 || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
         let collections = model.associations().filter_map(|assoc| match assoc {
-            crate::dialect::Association::HasMany { name, target, through, scope, as_interface, .. } =>
-                Some((name.clone(), (through.is_none() && scope.is_none() && as_interface.is_none()).then(|| target.clone()))),
+            crate::dialect::Association::HasMany { name, target, foreign_key, through, scope, as_interface, .. } =>
+                Some((name.clone(), (through.is_none() && scope.is_none() && as_interface.is_none()).then(|| (target.clone(), foreign_key.clone())))),
             _ => None,
         }).collect();
         (model.name.clone(), CreationModel {
@@ -657,7 +657,7 @@ fn keyed_collection_creation(e: &Expr, models: &ModelColumns) -> bool {
         None => models.values().filter_map(|m| m.collections.get(name)).collect(),
     };
     let own = owner.as_ref().is_none_or(|o| matches!(&*o.node, ExprNode::SelfRef));
-    let Some(Some(target)) = declaring.first().filter(|first| (own || declaring.len() == 1) && declaring.iter().all(|d| d == *first)) else {
+    let Some(Some((target, owner_key))) = declaring.first().filter(|first| (own || declaring.len() == 1) && declaring.iter().all(|d| d == *first)) else {
         return false;
     };
     let Some(target) = models.get(target) else { return false };
@@ -667,6 +667,10 @@ fn keyed_collection_creation(e: &Expr, models: &ModelColumns) -> bool {
         _ => None,
     }).collect::<Option<Vec<_>>>();
     let Some(keys) = keys else { return false };
+    // Not a condition on the owner's own key: the new record would take it over the owner's.
+    if keys.iter().any(|key| *key == owner_key || target.foreign_keys.get(*key) == Some(owner_key)) {
+        return false;
+    }
     // Not a polymorphic key, which is two columns in the lookup.
     if !target.fields.as_ref().is_some_and(|fields| keys.iter().all(|key| fields.contains_key(*key))) {
         return false;

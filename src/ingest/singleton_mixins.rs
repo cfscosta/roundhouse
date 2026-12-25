@@ -89,13 +89,24 @@ impl Modules {
         self.known.contains(written).then(|| written.to_string())
     }
 
+    // Not only the nearest: `class N::C` does not look in `N`, and its name here does not say how it was written.
+    fn any_hooked(&self, written: &str, scope: &str) -> Option<String> {
+        if let Some(rooted) = written.strip_prefix("::") {
+            return self.hooked.contains(rooted).then(|| rooted.to_string());
+        }
+        std::iter::successors(Some(scope), |outer| outer.rsplit_once("::").map(|(outer, _)| outer))
+            .map(|outer| format!("{outer}::{written}"))
+            .chain([written.to_string()])
+            .find(|name| self.hooked.contains(name))
+    }
+
     fn settle(&self, expr: &mut Expr, owner: &str, carries_prepend: bool) -> Result<(), String> {
         let Some((prepends, modules)) = mixed_in(expr) else { return Ok(()) };
         for module in modules {
             let ExprNode::Const { path } = &*module.node else { continue };
             let written = path.iter().map(Symbol::as_str).collect::<Vec<_>>().join("::");
             match self.resolve(&written, owner) {
-                Some(found) if self.hooked.contains(&found) => return Err(format!("`{found}` has a hook that runs as it is mixed in")),
+                Some(_) if let Some(found) = self.any_hooked(&written, owner) => return Err(format!("`{found}` has a hook that runs as it is mixed in")),
                 None if prepends => return Err(format!("`{written}` is not a module of the app")),
                 _ => {}
             }
