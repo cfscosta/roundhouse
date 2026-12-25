@@ -24796,6 +24796,8 @@ mod written_forms;
 mod view_constant_duration;
 #[path = "emit_and_run/bang_statement.rs"]
 mod bang_statement;
+#[path = "emit_and_run/redirect_to_options_hash.rs"]
+mod redirect_to_options_hash;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 
