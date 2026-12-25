@@ -20,6 +20,10 @@ STATE = re.compile(r"<!-- spinel-pinned: (.*?) -->", re.S)
 ARTIFACT = re.compile(r"spinel-timings-(toolchain|framework)-(\d+)$")
 SHOWN_MERGES = 60
 LISTED_RANGES = 3
+NAMED_TESTS = 12
+SHOWN_SENTENCES = 40
+KEPT_CHARACTERS = 20000
+ISSUE_CHARACTERS = 60000
 
 
 def read_state(body):
@@ -30,7 +34,44 @@ def read_state(body):
         state = {}
     if not isinstance(state, dict):
         state = {}
-    return {"head": state.get("head") or "", "pin": state.get("pin") or "", "since": state.get("since") or {}}
+    since = {}
+    try:
+        words = state.get("words") or []
+        for key, (good, bad, line, old, new) in (state.get("since") or {}).items():
+            since[key] = {"good": words[good] if good >= 0 else "", "bad": words[bad], "line": words[line] if line >= 0 else ""}
+            if old >= 0:
+                since[key]["pin_moved"] = [words[old], words[new]]
+    except (IndexError, TypeError, ValueError):
+        since = {}
+    return {"head": state.get("head") or "", "pin": state.get("pin") or "", "since": since}
+
+
+def kept(state):
+    # Not each test's commits and sentence spelled out: a merge that breaks every test gives hundreds of entries with the same three, and an issue's body ends at 65,536 characters.
+    def written(since):
+        words, said = [], {}
+
+        def at(word):
+            if not word:
+                return -1
+            if word not in words:
+                words.append(word)
+            return words.index(word)
+
+        def at_line(line):
+            if not line:
+                return -1
+            # Not a word for each directory: fifty tests stopped by one sentence built it under fifty directories.
+            if roll.plain(line) not in said:
+                said[roll.plain(line)] = at(line)
+            return said[roll.plain(line)]
+
+        entries = {key: [at(e.get("good")), at(e["bad"]), at_line(e.get("line")), *map(at, e.get("pin_moved") or ("", ""))] for key, e in since.items()}
+        return json.dumps({"head": state["head"], "pin": state["pin"], "words": words, "since": entries}, separators=(",", ":")).replace("-->", "--\\u003e")
+
+    text = written(state["since"])
+    # Not past the room left for it: the failures then start again from this run, which is a wider range and still true.
+    return text if len(text) <= KEPT_CHARACTERS else written({})
 
 
 def read_run(directory):
@@ -93,7 +134,7 @@ def report(state, run, listed=merges):
     for key, entry in state["since"].items():
         kind, _, name = key.partition(":")
         group = (entry.get("good") or "", entry["bad"], tuple(entry.get("pin_moved") or ()))
-        groups.setdefault(group, []).append(f"`{name}` ({kind})" + (f": {entry['line']}" if entry.get("line") else ""))
+        groups.setdefault(group, {}).setdefault(roll.plain(entry.get("line") or ""), []).append((f"`{name}` ({kind})", entry.get("line") or ""))
     lines = [
         f"## {TITLE}",
         "",
@@ -101,12 +142,22 @@ def report(state, run, listed=merges):
         "so a test that starts to fail here was changed by a merge to this repository. "
         "The Spinel lanes are advisory on main, and the run stays green.",
     ]
-    for nth, ((good, bad, moved), labels) in enumerate(groups.items()):
+    for nth, ((good, bad, moved), said) in enumerate(groups.items()):
         if good:
             lines += ["", f"### Since `{good[:10]}...{bad[:10]}` ([compare](https://github.com/{repository}/compare/{good}...{bad}))", ""]
         else:
             lines += ["", f"### First seen at `{bad[:10]}`", ""]
-        lines += [f"- {label}" for label in labels]
+        for labelled in list(said.values())[:SHOWN_SENTENCES]:
+            line, labels = labelled[0][1], [label for label, _ in labelled]
+            if len(labels) == 1:
+                lines.append(f"- {labels[0]}" + (f": {line}" if line else ""))
+                continue
+            # Not a line each: one sentence that stops fifty tests is one finding, and fifty copies of it bury the others.
+            more = f", and {len(labels) - NAMED_TESTS} more" if len(labels) > NAMED_TESTS else ""
+            lines.append(f"- {len(labels)} tests" + (f": {line}" if line else ", with no sentence quoted"))
+            lines.append(f"  - {', '.join(labels[:NAMED_TESTS])}{more}")
+        if len(said) > SHOWN_SENTENCES:
+            lines.append(f"- and {len(said) - SHOWN_SENTENCES} more sentences: the shards' logs have them")
         if moved:
             lines += ["", f"The pin moved in this range, from `{moved[0][:12]}` to `{moved[1][:12]}` ([Spinel's changes](https://github.com/matz/spinel/compare/{moved[0]}...{moved[1]})), so the change may be Spinel's."]
         found = listed(good, bad) if good and nth < LISTED_RANGES else None
@@ -114,8 +165,9 @@ def report(state, run, listed=merges):
             more = [f"- and {len(found) - SHOWN_MERGES} more"] if len(found) > SHOWN_MERGES else []
             shown = [f"- `{sha}` {subject}" for sha, _, subject in (line.partition(" ") for line in found[:SHOWN_MERGES])]
             lines += ["", f"<details><summary>{len(found)} merged pull requests</summary>", "", *shown, *more, "", "</details>"]
-    kept = json.dumps(state, separators=(",", ":")).replace("-->", "--\\u003e")
-    return "\n".join([*lines, "", f"[The run]({run})", "", f"<!-- spinel-pinned: {kept} -->", ""])
+    tail = "\n".join(["", f"[The run]({run})", "", f"<!-- spinel-pinned: {kept(state)} -->", ""])
+    # Not the list of merges before the state: GitHub refuses a body past 65,536 characters, and the next run reads the last line.
+    return "\n".join(lines)[: ISSUE_CHARACTERS - len(tail)] + "\n" + tail
 
 
 def main():

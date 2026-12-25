@@ -96,6 +96,25 @@ class State(unittest.TestCase):
             later = pinned.next_state(pinned.read_state(text), self.ran((AASM, False)), C, PIN)
             self.assertEqual(later["since"][f"toolchain:{AASM}"]["line"], line)
 
+    def test_one_sentence_that_stops_many_tests_is_said_once_and_the_body_fits_an_issue(self):
+        since = {f"toolchain:t{i:03d}": {"good": A, "bad": B, "line": f"spinel: /tmp/{i}/headers.rb:32: --rbs seed contradicted"} for i in range(pinned.NAMED_TESTS + 3)}
+        since["framework:alone"] = {"good": A, "bad": B, "line": "LLVM ERROR: out of memory"}
+        state = {"head": B, "pin": PIN, "since": since}
+        text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: None)
+        self.assertIn(f"- {pinned.NAMED_TESTS + 3} tests: spinel: /tmp/0/headers.rb:32: --rbs seed contradicted\n  - `t000` (toolchain), `t001` (toolchain)", text)
+        self.assertIn("`t011` (toolchain), and 3 more\n", text)
+        self.assertIn("- `alone` (framework): LLVM ERROR: out of memory", text)
+        self.assertEqual(text.count("headers.rb:32"), 2)
+        read = pinned.read_state(text)
+        self.assertEqual({key: (e["good"], e["bad"]) for key, e in read["since"].items()}, {key: (A, B) for key in since})
+        # A merge that breaks every test in a way of its own: the body still fits, and the state is let go rather than cut.
+        every = {f"toolchain:{'t' * 60}{i:04d}": {"good": A, "bad": B, "line": f"spinel: a.rb:{i}: {'x' * 250}"} for i in range(400)}
+        text = pinned.report({"head": B, "pin": PIN, "since": every}, "https://example.com/run", listed=lambda good, bad: ["a7c855e0a7 Merge pull request #1 from x/y: t"] * 500)
+        self.assertLessEqual(len(text), pinned.ISSUE_CHARACTERS + 1)
+        self.assertIn(f"- and {400 - pinned.SHOWN_SENTENCES} more sentences: the shards' logs have them", text)
+        self.assertEqual(pinned.read_state(text), {"head": B, "pin": PIN, "since": {}})
+        self.assertTrue(text.rstrip().endswith("-->"))
+
     def test_a_failure_with_no_run_before_it_names_the_run_that_saw_it(self):
         state = pinned.next_state(self.fresh(), self.ran((AASM, False)), B, PIN)
         text = pinned.report(state, "https://example.com/run", listed=lambda good, bad: self.fail("no range to list"))
