@@ -231,14 +231,28 @@ both hold:
   two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is
-Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run
+Roundhouse's, or one Spinel already had. The report quotes what each
+revision said where the shard's log has it: the compiler's refusal, or the
+first `FAIL` line of a program that was built and failed its tests. Where
+the two sentences differ, the candidate may stop somewhere new before the
+failure both share. That does not hold the pin either, but a roll that
+moves it then writes the pair to the issue "A failure the Spinel pin shares
+changed what it says", which stays open until someone closes it.
+
+Otherwise the pin stays, the run
 is red, and the issue "Spinel roll is blocked" is rewritten with the tests
 and a link to the Spinel commits in between. The roll that moves the pin
 closes it, and its commit message records the compile work on both revisions.
 
 The roll does not judge the Campfire Spinel lanes, `spinel-smoke` or
 `sidekiq-live`, so a roll can turn those red. It does not search the range
-for the commit either: the issue names the range and the tests.
+for the commit either, but it keeps the range short. From the pin to the
+candidate grows with every roll that holds, so under "Where each failure
+starts" the issue names, for each failure, the candidate of the roll that
+first saw it and of the roll before, with the Spinel commits between the
+two. A sentence that changes later gets a range of its own. The issue's
+body carries this from one roll to the next (its last line, a comment), so
+closing the issue by hand starts the ranges again from the pin.
 
 A PR that needs a newer Spinel edits `.github/spinel-revision` itself and
 takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that

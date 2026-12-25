@@ -1417,11 +1417,21 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     }
     lc.methods.extend(inst_methods);
 
-    // 3. Class methods: `from_stmt(stmt)`, owner/runtime-guard metadata, + optional `_rh_hydrate_specs` / flags
+    // 3. Class methods: `from_stmt(stmt)`, owner/runtime-guard metadata, bulk `_hydrate_all(sql)`, + optional `_rh_hydrate_specs` / flags
     let owner_path = lc.name.0.as_str();
     let mut cls_src = format!(
         "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\ndef self._rh_direct_hydration_owner\n  {owner_path}\nend\n",
     );
+    if let Some(orig_hydrate_all) = lc.methods.iter_mut().find(|m| {
+        m.receiver == MethodReceiver::Class
+            && m.name.as_str() == "_hydrate_all"
+            && m.name_span.is_synthetic()
+    }) {
+        orig_hydrate_all.name = Symbol::from("_hydrate_all_fallback");
+        cls_src.push_str(
+            "def self._hydrate_all(sql)\n  return _hydrate_all_fallback(sql) if _rh_direct_hydration_blocked? || !(defined?(::SqliteAdapter) && ::ActiveRecord.adapter == ::SqliteAdapter && ::Db.respond_to?(:_fetch_rows))\n  rows = ::Db._fetch_rows(sql)\n  n = rows.length\n  return [] if n == 0\n  out = ::Array.new(n)\n  i = 0\n  while i < n\n    out[i] = allocate._hydrate_from_row(rows[i])\n    i += 1\n  end\n  out\nend\n",
+        );
+    }
     if let Some(specs) = plan.specs {
         cls_src.push_str("def self._rh_hydrate_specs\n  @_rh_hydrate_specs ||= {\n");
         for (col_name, kind_sym, target_sym) in specs {

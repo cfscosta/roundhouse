@@ -414,7 +414,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     _ => false,
                 }
             }
-            if args.iter().any(|a| hands(a, params)) {
+            if args.iter().any(|a| hands(a, params)) && !crate::lower::hands_builder_names(expr) {
                 // The Ruby family builds Rails' FormBuilder for it, which no other tree carries.
                 out.push(Diagnostic::unsupported(
                     expr.span,
