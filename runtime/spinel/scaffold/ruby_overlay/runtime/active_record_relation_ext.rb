@@ -730,8 +730,8 @@ module ActiveRecord
       return {} if rows.empty?
       group_casts = _cruby_group_casts
       gcount = @groups.length
-      g_indices = Array.new(gcount) { |idx| stmt_cols.index("__rh_group_#{idx}") }
-      v_idx = stmt_cols.index(val_col_name)
+      g_indices = Array.new(gcount) { |idx| stmt_cols.rindex("__rh_group_#{idx}") }
+      v_idx = stmt_cols.rindex(val_col_name)
       return nil if v_idx.nil? || g_indices.any?(&:nil?)
       is_blob = Array.new(stmt_cols.length) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
       out = {}

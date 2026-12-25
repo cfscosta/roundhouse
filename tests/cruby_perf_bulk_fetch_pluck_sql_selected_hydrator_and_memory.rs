@@ -148,10 +148,17 @@ class PerfBulkFetchTest < ActiveSupport::TestCase
     i1 = Item.create!(group: g, title: "A", body: "x" * 100, points: 1)
     i2 = Item.create!(group: g, title: "B", body: "y" * 100, points: 2)
 
-    # Multi-element inlined integer IN (...) lists bypass statement cache; parameterized IN (?, ?) caches.
+    # Multi-element inlined integer IN (...) lists (any casing) bypass statement cache; parameterized IN (?, ?) caches.
     refute Db.stmt_cacheable_sql?("SELECT id FROM items WHERE id IN (1, 2, 3)")
+    refute Db.stmt_cacheable_sql?("SELECT id FROM items WHERE id In (1, 2, 3)")
     assert Db.stmt_cacheable_sql?("SELECT id FROM items WHERE id IN (?, ?, ?)")
     assert Db.stmt_cacheable_sql?("SELECT id FROM items WHERE id IN (1)")
+
+    # Wide integer rows account for per-column array slot storage
+    assert_operator Db.row_approx_bytes(Array.new(120, 1)), :>=, 960
+
+    # Duplicate aggregate alias preserves last-column-wins Hash precedence
+    assert_equal({ g.id => 2 }, Item.select("SUM(points) AS count_all").group(:group_id).group_count)
 
     Db.with_connection do
       # Default cache_size right-sized to -16384 (16 MiB) unless overridden via env

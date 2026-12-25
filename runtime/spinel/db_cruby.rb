@@ -164,7 +164,7 @@ module Db
     sz = sql.bytesize
     return false if sz > STMT_CACHE_MAX_TOTAL_SQL_BYTES
     bytes = sql.b
-    return false if (bytes.include?("IN") || bytes.include?("in")) && MULTI_IN_LITERAL_RE.match?(bytes)
+    return false if bytes.include?("(") && bytes.include?(",") && MULTI_IN_LITERAL_RE.match?(bytes)
     return true if sz <= STMT_CACHE_MAX_SQL_BYTES
     return false unless sql.start_with?("SELECT ") || STMT_CACHE_SELECT_RE.match?(bytes)
     from_idx = sql.byteindex(" FROM ")
@@ -173,12 +173,12 @@ module Db
   end
 
   def self.row_approx_bytes(row)
-    bytes = 64
-    i = 0
     n = row.length
+    bytes = 64 + n * 8
+    i = 0
     while i < n
       v = row[i]
-      bytes += v.bytesize if v.is_a?(String)
+      bytes += 40 + v.bytesize if v.is_a?(String)
       i += 1
     end
     bytes
