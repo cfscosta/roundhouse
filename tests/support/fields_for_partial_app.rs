@@ -24,6 +24,8 @@ Views::Articles.form_into(io, Article.find(a.id), nil, nil)
 got = io.split("</form>").first(3).map {{ |form| form[form.index("<label")..-1] }}.join("=====\n")
 # The options' own lines are written without a break here, in every select.
 got = got.gsub("</option><option", "</option>\n<option")
+# `multiple` stands last in a select here, and first in Rails'.
+got = got.gsub(/<select ([^>]*) multiple="multiple">/, "<select multiple=\"multiple\" \\1>")
 got.lines.zip(EXPECTED.lines).each_with_index do |(line, want), i|
   raise "line #{{i + 1}}:\n#{{line}}want:\n#{{want}}" unless line == want
 end
