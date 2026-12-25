@@ -20,6 +20,10 @@ const MODEL: &str = r##"
       [c.write("w1", 1), c.write("w2", "2"), c.delete_matched(/\Aw/) && nil, c.read("w1"), c.read("w2")],
       [c.fetch("force", force: true) { "1" }, c.fetch("force", force: true) { "2" }],
       [c.fetch("in", namespace: "a") { "1" }, c.fetch("in", namespace: "b") { "2" }],
+      [c.write("both", 1), c.write("both", "2", expires_in: 0.02), c.read("both"), sleep(0.03) && nil, c.read("both")],
+      [c.write("pre1", 1, namespace: "a"), c.write("pre1", 1, namespace: -> { "b" }), c.delete_matched(/^pre/, namespace: "a") && nil,
+       c.read("pre1", namespace: "a"), c.read("pre1", namespace: "b")],
+      [c.write("due", 1, expires_at: Time.now + 0.02), c.read("due"), sleep(0.03) && nil, c.read("due")],
       [c.write("late", 1, expires_in: 0.001), sleep(0.02) && nil, c.read("late")],
     ]
   end
@@ -39,7 +43,8 @@ const MODEL: &str = r##"
 pub const SCRIPT: &str = r##"want = [
   [true, 2, 7, 6, 6], [true, 7, 7], [true, true, false], [true, "joined", true, "pairs"], [true, nil, "v"],
   [true, { a: [1, 2] }, true, false], [true, false, 1], [true, true, 2, true, "text"],
-  [true, true, { "m1" => 1, "m2" => "2" }, 1], [true, true, nil, nil, nil], ["1", "2"], ["1", "2"], [true, nil, nil],
+  [true, true, { "m1" => 1, "m2" => "2" }, 1], [true, true, nil, nil, nil], ["1", "2"], ["1", "2"],
+  [true, true, "2", nil, nil], [true, true, nil, nil, 1], [true, 1, nil, nil], [true, nil, nil],
 ]
 got = Article.cache_got
 want.each_with_index { |value, i| raise "#{i}: want #{value.inspect}, got #{got[i].inspect}" unless got[i] == value }

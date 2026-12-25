@@ -222,8 +222,12 @@ module ActiveSupport
 
       def delete_matched(matcher, options = nil)
         MemoryStore.reject_options(options)
+        delete_names("", matcher)
+      end
+
+      def delete_names(prefix, matcher)
         @lock.synchronize do
-          @data.keys.each { |key| delete_locked(key) if key.match?(matcher) }
+          @data.keys.each { |key| delete_locked(key) if key.start_with?(prefix) && key.delete_prefix(prefix).match?(matcher) }
         end
         nil
       end
@@ -377,6 +381,10 @@ module ActiveSupport
     # the block, and they do not write it. A subclass of `Rails::Cache`,
     # so it can stand in for `Rails.cache`.
     class NullStore < Rails::Cache
+      def delete_matched(matcher, options = nil)
+        nil
+      end
+
       def increment(key, amount = 1, expires_in: 0)
         nil
       end

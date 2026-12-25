@@ -354,7 +354,7 @@ module Rails
       entry = @shards[s][k]
       return nil if entry.nil?
       return nil if version && entry[2] && version != entry[2]
-      expired?(entry) ? live_encoded_after_expiry_recheck(s, k) : entry[0]
+      expired?(entry) ? live_encoded_after_expiry_recheck(s, k, version) : entry[0]
     end
 
     def delete_entry(k)
@@ -373,13 +373,13 @@ module Rails
 
     # Unlocked path already saw expiry. Re-check under the shard lock so
     # a write that landed in between is returned, not discarded as a miss.
-    def live_encoded_after_expiry_recheck(s, k)
+    def live_encoded_after_expiry_recheck(s, k, version = nil)
       encoded = nil
       @mutexes[s].synchronize do
         entry = @shards[s][k]
         if entry && expired?(entry)
           @shards[s].delete(k)
-        elsif entry
+        elsif entry && !(version && entry[2] && version != entry[2])
           encoded = entry[0]
         end
       end
