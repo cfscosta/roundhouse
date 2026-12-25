@@ -3369,10 +3369,17 @@ pub(crate) fn hands_names(render: &Expr) -> bool {
 fn hands_to_render(body: &Expr, param: &str) -> bool {
     let mut found = false;
     fn walk(e: &Expr, param: &str, found: &mut bool) {
-        let is_param = |v: &Expr| matches!(&*v.node, ExprNode::Var { name, .. } if name.as_str() == param);
+        // `locals: { cf: cf }` as well as `cf: cf`.
+        fn holds(e: &Expr, param: &str) -> bool {
+            match &*e.node {
+                ExprNode::Var { name, .. } => name.as_str() == param,
+                ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds(v, param)),
+                _ => false,
+            }
+        }
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
             && method.as_str() == "render"
-            && args.iter().any(|a| is_param(a) || matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(_, v)| is_param(v))))
+            && args.iter().any(|a| holds(a, param))
             // One that hands the names is bound without the object.
             && !hands_names(e)
         {

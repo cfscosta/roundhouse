@@ -19,13 +19,13 @@ use crate::ident::Symbol;
 use crate::span::Span;
 
 pub(super) fn add(app: &mut App) {
-    let named = named_partials(app);
+    let (named, object_only) = named_partials(app);
     let indexed = indexed_partials(app, &named);
     let mut added: Vec<(String, Symbol)> = Vec::new();
     for view in &mut app.views {
         let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
         let mut found = Vec::new();
-        let scope = Scope { own_dir: &own_dir, named: &named, indexed: &indexed };
+        let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed };
         scopes(&mut view.body, &scope, &mut found);
         // A partial's own builder is a local: what it forwards is bound from the partial's caller.
         if let Some((_, base)) = view.name.as_str().rsplit_once('/').filter(|(_, b)| b.starts_with('_')) {
@@ -61,6 +61,8 @@ struct Scope<'a> {
     own_dir: &'a str,
     /// The partials handed a builder's names, with the local the builder comes in.
     named: &'a [(String, Symbol)],
+    /// Those a `fields_for` or a form with a builder of its own hands the object, which every other render then hands too.
+    object_only: &'a [String],
     /// Those of them that read its `index`, or hand it on to one that does.
     indexed: &'a [String],
 }
@@ -173,8 +175,9 @@ fn indexed_partials(app: &App, named: &[(String, Symbol)]) -> Vec<String> {
     }
 }
 
-/// The partials some `fields_for` hands its builder, and those they hand it on to, where the lowering answers all they ask.
-fn named_partials(app: &App) -> Vec<(String, Symbol)> {
+/// The partials some `fields_for` hands its builder, and those they hand it on to, where the lowering answers all they ask;
+/// and the names of the others.
+fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
     fn nested(e: &Expr, own_dir: &str, chosen: bool, accepted: &dyn Fn(&str) -> bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<(String, Symbol)>) {
         let mut chosen = chosen;
         if let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node
@@ -307,7 +310,7 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
         top(&view.body, &dir_of(view.name.as_str()), &mut tops);
     }
     if found.is_empty() {
-        return found;
+        return (found, refused.into_iter().map(|(name, _)| name).collect());
     }
     let hands_on = |(name, local): &(String, Symbol)| {
         let mut on = Vec::new();
@@ -335,6 +338,7 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
     }
     found.sort();
     found.dedup();
+    let every: Vec<String> = found.iter().chain(&refused).map(|(name, _)| name.clone()).collect();
     // Not one handed under two names: it is bound under one.
     let several: Vec<String> = found.windows(2).filter(|w| w[0].0 == w[1].0).map(|w| w[0].0.clone()).collect();
     found.retain(|(name, _)| !several.contains(name) && !refused.iter().any(|(refused, _)| refused == name) && app.views.iter().any(|v| v.name.as_str() == *name));
@@ -358,7 +362,8 @@ fn named_partials(app: &App) -> Vec<(String, Symbol)> {
             .cloned()
             .collect();
         if kept.len() == found.len() {
-            return kept;
+            let object_only = every.into_iter().filter(|name| !kept.iter().any(|(kept, _)| kept == name)).collect();
+            return (kept, object_only);
         }
         found = kept;
     }
@@ -450,7 +455,7 @@ fn renders(e: &mut Expr, param: &Symbol, model: Option<&str>, scope: &Scope<'_>,
     };
     let has_record = locals.iter().any(|(_, v)| is_record(v));
     let with_names = path.as_ref().is_some_and(|p| scope.named.contains(&(partial_name(p, scope.own_dir), form_local.clone())));
-    if nested && !with_names {
+    if nested && !with_names || path.as_ref().is_some_and(|p| scope.object_only.contains(&partial_name(p, scope.own_dir))) {
         return;
     }
     let span = Span::synthetic();

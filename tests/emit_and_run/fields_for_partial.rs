@@ -12,7 +12,7 @@ fn a_nested_builder_handed_to_a_partial_renders_as_rails() {
 /// What only Rails' object answers keeps the object on Ruby, and the report elsewhere.
 #[test]
 fn a_partial_that_asks_the_builder_more_is_still_handed_the_object() {
-    for asked in ["fields.public_send(:text_field, :commenter, class: \"asked\")", "local_assigns[:fields].public_send(:text_field, :commenter, class: \"asked\")"] {
+    for asked in ["held = fields; held.text_field(:commenter, class: \"asked\")", "local_assigns[:fields].text_field(:commenter, class: \"asked\")"] {
         keeps_the_object(asked);
     }
 }
@@ -77,7 +77,7 @@ Views::Articles.form_into(io, Article.new(title: "T", body: "B"), nil, nil)
 fn a_partial_a_form_reaches_through_another_is_handed_what_a_nested_one_is() {
     for (outer, reported) in [
         ("<%= render \"articles/one\", cf: g %>\n", false),
-        ("<%= g.public_send(:object_name) %><%= render \"articles/one\", cf: g %>\n", true),
+        ("<% held = g %><i><%= held.object_name %></i><%= render \"articles/one\", cf: g %>\n", true),
     ] {
         let app = || {
             super::emit_and_run::real_blog()
