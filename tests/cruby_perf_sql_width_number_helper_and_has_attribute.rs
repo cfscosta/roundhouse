@@ -54,10 +54,19 @@ class EntryPerfTest < ActiveSupport::TestCase
     assert_equal false, nh.valid_decimal_string?("abc")
     assert_equal false, nh.valid_decimal_string?("\xff".dup.force_encoding(Encoding::UTF_8))
 
-    sym_opts = { delimiter: ".", separator: "," }
-    assert_same sym_opts, nh.symbolize_options(sym_opts)
+    sym_opts = { delimiter: ".", separator: ",", raise: true }
+    norm = nh.symbolize_options(sym_opts)
+    refute_same sym_opts, norm
+    assert_equal sym_opts, norm
+    norm.delete(:raise)
+    assert_equal true, sym_opts[:raise], "mutating symbolize_options result must not mutate caller Hash"
     assert_equal({ delimiter: ".", separator: "," }, nh.symbolize_options({ "delimiter" => ".", "separator" => "," }))
-    assert_same ActiveSupport::NumberHelper::EMPTY_OPTIONS, nh.symbolize_options({})
+    empty_norm = nh.symbolize_options({}.freeze)
+    refute empty_norm.frozen?, "empty symbolize_options result must be mutable"
+    assert_equal "1,234", ActionView::Helpers::NumberHelper.delegate_number_helper_method(:number_with_delimiter, 1234, {}.freeze)
+    caller_opts = { delimiter: ".", raise: true }
+    assert_equal "1.234", ActionView::Helpers::NumberHelper.delegate_number_helper_method(:number_with_delimiter, 1234, caller_opts)
+    assert_equal true, caller_opts[:raise]
 
     assert_equal "1,234,567", nh.number_to_delimited(1234567)
     assert_equal "1.234.567,89", nh.number_to_delimited("1234567.89", delimiter: ".", separator: ",")
@@ -84,7 +93,8 @@ class EntryPerfTest < ActiveSupport::TestCase
       "entries.id, COALESCE(entries.title, 'ação, teste'), SUM(entries.amount)",
       "entries.*",
       "entries.id, (CASE WHEN entries.amount > 0 THEN 'a,b' ELSE 'c,d' END) AS tag",
-      "entries.id, [amount]"
+      "entries.id, [amount]",
+      "1 AS \u042A, 2 AS second".encode("Shift_JIS")
     ].each do |expr|
       assert_equal rel.send(:rh_shared_sql_projection_width, expr), rel.send(:sql_projection_width, expr), "width for #{expr}"
     end

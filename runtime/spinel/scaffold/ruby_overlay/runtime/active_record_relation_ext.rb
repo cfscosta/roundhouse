@@ -640,8 +640,12 @@ module ActiveRecord
     # Byte-scanning CRuby override of `sql_projection_width`: avoids allocating
     # a 1-character String per byte of multi-KB SQL projection expressions and
     # short-circuits single non-wildcard projections in O(1) C `include?`.
+    # Restricts byte scanning to UTF-8 / US-ASCII / BINARY so encodings whose
+    # multibyte trail bytes overlap ASCII delimiters (e.g. Shift_JIS) use the
+    # shared character-by-character scanner.
     def sql_projection_width(sql)
-      return rh_shared_sql_projection_width(sql) unless sql.encoding.ascii_compatible?
+      enc = sql.encoding
+      return rh_shared_sql_projection_width(sql) unless enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
       return 1 if !sql.include?(",") && !sql.include?("*")
       width = 0
       depth = 0

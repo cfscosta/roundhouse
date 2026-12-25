@@ -62,9 +62,9 @@ module ActiveSupport
       false
     end
 
-    # Avoid allocating a new Hash when options is nil, empty, or already
-    # keyed exclusively by Symbols (none of the internal helpers mutate it).
-    def self.symbolize_options(options)
+    # Internal read-only option normalization that avoids allocating a Hash when
+    # `options` is nil, empty, or already exclusively Symbol-keyed.
+    def self._symbolize_options_ro(options)
       return EMPTY_OPTIONS if options.nil? || (options.is_a?(Hash) && options.empty?)
       if options.is_a?(Hash)
         all_sym = true
@@ -75,6 +75,25 @@ module ActiveSupport
           end
         end
         return options if all_sym
+      end
+      symbolize_options(options)
+    end
+    private_class_method :_symbolize_options_ro
+
+    # Preserve fresh mutable Hash ownership for callers such as
+    # `ActionView::Helpers::NumberHelper.delegate_number_helper_method` that
+    # call `normalized.delete(:raise)` on the returned Hash.
+    def self.symbolize_options(options)
+      return {} if options.nil? || (options.is_a?(Hash) && options.empty?)
+      if options.is_a?(Hash) && options.default.nil? && options.default_proc.nil?
+        all_sym = true
+        options.each_key do |k|
+          unless k.is_a?(Symbol)
+            all_sym = false
+            break
+          end
+        end
+        return options.dup if all_sym
       end
       normalized = {}
       options.each do |key, value|
@@ -289,7 +308,7 @@ module ActiveSupport
         delim = locale_profile(EMPTY_OPTIONS)[:format][:delimiter].to_s
         return _cruby_group_integer_digits(number.to_s, delim)
       end
-      opts = symbolize_options(options.nil? ? EMPTY_OPTIONS : options)
+      opts = _symbolize_options_ro(options.nil? ? EMPTY_OPTIONS : options)
       return _shared_number_to_delimited(number, opts) if opts[:delimiter_pattern]
       return number.to_s if number.is_a?(String) && !valid_decimal_string?(number)
       formats = locale_format(opts)
