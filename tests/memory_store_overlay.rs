@@ -64,12 +64,10 @@ require_relative "runtime/spinel/scaffold/ruby_overlay/runtime/rails_cache"
 
 raise "shard count" unless Rails::MemoryStore::SHARD_COUNT == 32
 
-# Runtime formula parity with Spinel is gated in runtime_files.rs
-# (canonical mix substring). This driver checks the live method.
+# CRuby overlay hashes all key bytes via `String#hash & 31` (gated in
+# runtime_files.rs). This driver checks the live method.
 def expected_shard_of(k)
-  n = k.bytesize
-  return 0 if n == 0
-  ((k.getbyte(n - 1) * 31) + k.getbyte(n / 2)) % 32
+  k.hash & 31
 end
 
 store = Rails::MemoryStore.new

@@ -61,15 +61,14 @@ module Rails
     # Default 32 MiB process-local cache budget (matching ActiveSupport::Cache::MemoryStore),
     # overridable via `MemoryStore.new(size: bytes)` or `ENV["ROUNDHOUSE_CACHE_BYTES"]`.
     DEFAULT_MAX_BYTES = 32 * 1024 * 1024
-    # Cap node traversal when estimating byte size of structured cache graphs.
-    ESTIMATE_MAX_NODES = 256
 
     # Wrapper for deeply-immutable values (primitives, frozen Strings/SafeStrings/
     # Times/Dates, deeply frozen plain Arrays/Hashes/Data/Structs) returned zero-copy on read.
     class ImmutableBox
-      attr_reader :value
-      def initialize(value)
+      attr_reader :value, :bytes
+      def initialize(value, bytes = 64)
         @value = value
+        @bytes = bytes
       end
     end
 
@@ -78,10 +77,11 @@ module Rails
     # `immutable_nodes` records maximal deeply-immutable container subtrees discovered
     # on write so reads return those subtrees zero-copy without re-traversing them.
     class CopyBox
-      attr_reader :value, :immutable_nodes
-      def initialize(value, immutable_nodes = nil)
+      attr_reader :value, :immutable_nodes, :bytes
+      def initialize(value, immutable_nodes = nil, bytes = 64)
         @value = value
         @immutable_nodes = immutable_nodes
+        @bytes = bytes
       end
     end
 
@@ -96,6 +96,7 @@ module Rails
       @shards = []
       @mutexes = []
       @shard_bytes = Array.new(SHARD_COUNT, 0)
+      @oversized_mutex = Mutex.new
       i = 0
       while i < SHARD_COUNT
         @shards.push({})
@@ -169,8 +170,13 @@ module Rails
       expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
       k = key.to_s
       shard = shard_of(k)
-      @mutexes[shard].synchronize do
-        store_in_shard(shard, k, s_val, expires_at)
+      entry_bytes = estimate_entry_bytes(k, s_val)
+      if entry_bytes > @max_bytes_per_shard
+        store_oversized_in_shard(shard, k, s_val, expires_at, entry_bytes, false)
+      else
+        @mutexes[shard].synchronize do
+          store_in_shard(shard, k, s_val, expires_at, entry_bytes)
+        end
       end
       s_val
     end
@@ -184,20 +190,39 @@ module Rails
     def increment_str(key, amount, ttl)
       k = key.to_s
       s = shard_of(k)
-      @mutexes[s].synchronize do
+      oversized = nil
+      result = @mutexes[s].synchronize do
         entry = @shards[s][k]
         if entry && !expired?(entry) && entry[0].is_a?(String)
           n = entry[0].to_i + amount
           new_val = n.to_s.freeze
-          new_bytes = estimate_entry_bytes(k, new_val)
-          @shard_bytes[s] = [@shard_bytes[s] + new_bytes - entry[2].to_i, 0].max
-          @shards[s][k] = [new_val, entry[1], new_bytes]
+          entry_bytes = estimate_entry_bytes(k, new_val)
+          if entry_bytes > @max_bytes_per_shard
+            old = @shards[s].delete(k)
+            @shard_bytes[s] = [@shard_bytes[s] - old[2].to_i, 0].max if old
+            oversized = [new_val, entry[1], entry_bytes] if entry_bytes <= @max_bytes
+          else
+            store_in_shard(s, k, new_val, entry[1], entry_bytes)
+          end
           n
         else
-          store_in_shard(s, k, amount.to_s.freeze, ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil)
+          new_val = amount.to_s.freeze
+          expires_at = ttl.to_i > 0 ? monotonic_now + ttl.to_i : nil
+          entry_bytes = estimate_entry_bytes(k, new_val)
+          if entry_bytes > @max_bytes_per_shard
+            old = @shards[s].delete(k)
+            @shard_bytes[s] = [@shard_bytes[s] - old[2].to_i, 0].max if old
+            oversized = [new_val, expires_at, entry_bytes] if entry_bytes <= @max_bytes
+          else
+            store_in_shard(s, k, new_val, expires_at, entry_bytes)
+          end
           amount
         end
       end
+      if oversized
+        store_oversized_in_shard(s, k, oversized[0], oversized[1], oversized[2], false)
+      end
+      result
     end
 
     # Rails' `increment(name, amount = 1, expires_in:)`, the call
@@ -227,27 +252,33 @@ module Rails
       encoded = encode(value)
       k = key.to_s
       s = shard_of(k)
-      if opts[:unless_exist]
+      entry_bytes = estimate_entry_bytes(k, encoded)
+      unless_exist = !!opts[:unless_exist]
+      if entry_bytes > @max_bytes_per_shard
+        stored = store_oversized_in_shard(s, k, encoded, expires_at, entry_bytes, unless_exist)
+        return unless_exist ? stored : value
+      end
+      if unless_exist
         stored = false
         @mutexes[s].synchronize do
           entry = @shards[s][k]
           if entry.nil? || expired?(entry)
-            stored = store_in_shard(s, k, encoded, expires_at)
+            stored = store_in_shard(s, k, encoded, expires_at, entry_bytes)
           end
         end
         return stored
       end
-      @mutexes[s].synchronize { store_in_shard(s, k, encoded, expires_at) }
+      @mutexes[s].synchronize { store_in_shard(s, k, encoded, expires_at, entry_bytes) }
       value
     end
 
-    def store_in_shard(shard, key, encoded, expires_at)
+    def store_in_shard(shard, key, encoded, expires_at, entry_bytes = nil)
       bucket = @shards[shard]
-      entry_bytes = estimate_entry_bytes(key, encoded)
+      entry_bytes = estimate_entry_bytes(key, encoded) if entry_bytes.nil?
       if (old = bucket.delete(key))
         @shard_bytes[shard] = [@shard_bytes[shard] - old[2].to_i, 0].max
       end
-      return false if entry_bytes > @max_bytes
+      return false if entry_bytes > @max_bytes_per_shard
       if bucket.size >= MAX_ENTRIES_PER_SHARD ||
          (@shard_bytes[shard] + entry_bytes > @max_bytes_per_shard && !bucket.empty?)
         now = monotonic_now
@@ -271,6 +302,89 @@ module Rails
       true
     end
     private :store_in_shard
+
+    # Coordinated global admission for entries larger than a single shard's
+    # share (`@max_bytes_per_shard`) but within the store's total `@max_bytes`
+    # budget. Acquires `@oversized_mutex` outside all shard mutexes and locks
+    # at most one shard at a time so normal writes stay lock-free across shards
+    # while total memory across all 32 shards remains bounded by `@max_bytes`.
+    def store_oversized_in_shard(shard, key, encoded, expires_at, entry_bytes, unless_exist)
+      if entry_bytes > @max_bytes
+        unless unless_exist
+          @mutexes[shard].synchronize do
+            if (old = @shards[shard].delete(key))
+              @shard_bytes[shard] = [@shard_bytes[shard] - old[2].to_i, 0].max
+            end
+          end
+        end
+        return false
+      end
+      @oversized_mutex.synchronize do
+        if unless_exist
+          already_live = @mutexes[shard].synchronize do
+            entry = @shards[shard][key]
+            !entry.nil? && !expired?(entry)
+          end
+          return false if already_live
+        end
+        total = 0
+        s = 0
+        while s < SHARD_COUNT
+          @mutexes[s].synchronize do
+            if s == shard && (old = @shards[s].delete(key))
+              @shard_bytes[s] = [@shard_bytes[s] - old[2].to_i, 0].max
+            end
+            total += @shard_bytes[s]
+          end
+          s += 1
+        end
+        if total + entry_bytes > @max_bytes
+          now = monotonic_now
+          s = 0
+          while s < SHARD_COUNT && total + entry_bytes > @max_bytes
+            @mutexes[s].synchronize do
+              b = @shards[s]
+              b.delete_if do |_k, v|
+                if !v[1].nil? && now >= v[1]
+                  @shard_bytes[s] -= v[2].to_i
+                  total -= v[2].to_i
+                  true
+                else
+                  false
+                end
+              end
+              @shard_bytes[s] = 0 if @shard_bytes[s] < 0
+            end
+            s += 1
+          end
+          s = 0
+          while s < SHARD_COUNT && total + entry_bytes > @max_bytes
+            @mutexes[s].synchronize do
+              b = @shards[s]
+              while !b.empty? && total + entry_bytes > @max_bytes
+                _ek, ev = b.shift
+                @shard_bytes[s] -= ev[2].to_i
+                total -= ev[2].to_i
+              end
+              @shard_bytes[s] = 0 if @shard_bytes[s] < 0
+            end
+            s += 1
+          end
+        end
+        @mutexes[shard].synchronize do
+          b = @shards[shard]
+          while b.size >= MAX_ENTRIES_PER_SHARD
+            _ek, ev = b.shift
+            @shard_bytes[shard] -= ev[2].to_i
+          end
+          @shard_bytes[shard] = 0 if @shard_bytes[shard] < 0
+          b[key] = [encoded, expires_at, entry_bytes]
+          @shard_bytes[shard] += entry_bytes
+        end
+        true
+      end
+    end
+    private :store_oversized_in_shard
 
     def delete(key, opts = {})
       k = key.to_s
@@ -379,7 +493,7 @@ module Rails
     #   objects, cycles, and oversized graphs.
     def encode(value)
       if value.instance_of?(String)
-        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods(false).empty?
+        return value.dup.freeze if value.instance_variables.empty? && value.singleton_methods.empty?
       elsif plain_safe_string?(value)
         copy = ::SafeString.new(::String.new(value))
         copy.instance_variable_set(:@html_safe, false) unless value.html_safe?
@@ -387,12 +501,13 @@ module Rails
       end
       states = {}.compare_by_identity
       cls_cache = {}.compare_by_identity
-      state = classify_plain_graph(value, 0, {}.compare_by_identity, states, [FAST_PATH_MAX_NODES], cls_cache)
-      return ImmutableBox.new(value) if state == 2
+      bytes_acc = [0]
+      state = classify_plain_graph(value, 0, {}.compare_by_identity, states, [FAST_PATH_MAX_NODES], cls_cache, bytes_acc)
+      return ImmutableBox.new(value, bytes_acc[0]) if state == 2
       if state == 1
         used_imm = {}.compare_by_identity
         copied = deep_copy_plain(value, {}.compare_by_identity, states, used_imm)
-        return CopyBox.new(copied, used_imm.empty? ? nil : used_imm)
+        return CopyBox.new(copied, used_imm.empty? ? nil : used_imm, bytes_acc[0])
       end
       [Marshal.dump(value)]
     end
@@ -416,73 +531,14 @@ module Rails
       elsif encoded.is_a?(Array)
         base + 40 + encoded[0].bytesize
       elsif encoded.is_a?(ImmutableBox) || encoded.is_a?(CopyBox)
-        base + estimate_graph_bytes(encoded.value, 0, [ESTIMATE_MAX_NODES])
+        base + encoded.bytes
       else
         base + 64
       end
     end
 
-    def estimate_graph_bytes(val, depth, budget)
-      return 8 if val.nil? || val.equal?(true) || val.equal?(false) ||
-                  val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      if val.is_a?(String)
-        return 40 + val.bytesize
-      end
-      if val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
-        return 64
-      end
-      return 64 if depth >= FAST_PATH_MAX_DEPTH
-      budget[0] -= 1
-      return 64 if budget[0] < 0
-      if val.instance_of?(Array)
-        n = val.length
-        total = 40 + n * 8
-        i = 0
-        while i < n && budget[0] > 0
-          total += estimate_graph_bytes(val[i], depth + 1, budget)
-          i += 1
-        end
-        total += (n - i) * 32 if i < n
-        return total
-      end
-      if val.instance_of?(Hash)
-        n = val.size
-        total = 168 + n * 32
-        counted = 0
-        val.each do |k, v|
-          break if budget[0] <= 0
-          total += estimate_graph_bytes(k, depth + 1, budget) + estimate_graph_bytes(v, depth + 1, budget)
-          counted += 1
-        end
-        total += (n - counted) * 64 if counted < n
-        return total
-      end
-      if defined?(::Data) && val.is_a?(::Data)
-        vals = val.deconstruct
-        n = vals.length
-        total = 40 + n * 8
-        i = 0
-        while i < n && budget[0] > 0
-          total += estimate_graph_bytes(vals[i], depth + 1, budget)
-          i += 1
-        end
-        return total
-      end
-      if val.is_a?(::Struct)
-        n = val.size
-        total = 40 + n * 8
-        i = 0
-        while i < n && budget[0] > 0
-          total += estimate_graph_bytes(val[i], depth + 1, budget)
-          i += 1
-        end
-        return total
-      end
-      64
-    end
-
     def plain_time?(val)
-      return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+      return false unless val.instance_variables.empty? && val.singleton_methods.empty?
       z = val.zone
       z.nil? || (z.instance_of?(String) && z.instance_variables.empty?)
     end
@@ -491,12 +547,12 @@ module Rails
       return false unless defined?(::SafeString) && val.instance_of?(::SafeString)
       ivars = val.instance_variables
       (ivars.empty? || (ivars.length == 1 && ivars[0] == :@html_safe)) &&
-        val.singleton_methods(false).empty?
+        val.singleton_methods.empty?
     end
 
     def plain_data?(val, cls_cache = nil)
       return false unless defined?(::Data) && val.is_a?(::Data)
-      return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+      return false unless val.instance_variables.empty? && val.singleton_methods.empty?
       cls = val.class
       if cls_cache && cls_cache.key?(cls)
         return cls_cache[cls]
@@ -513,7 +569,7 @@ module Rails
 
     def plain_struct?(val, cls_cache = nil)
       return false unless val.is_a?(::Struct)
-      return false unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+      return false unless val.instance_variables.empty? && val.singleton_methods.empty?
       cls = val.class
       if cls_cache && cls_cache.key?(cls)
         return cls_cache[cls]
@@ -525,6 +581,7 @@ module Rails
       else
         init_copy_owner = cls.instance_method(:initialize_copy).owner
         cls.instance_method(:dup).owner == ::Kernel &&
+          cls.instance_method(:initialize_dup).owner == ::Kernel &&
           (init_copy_owner == ::Struct || init_copy_owner == ::Kernel) &&
           cls.instance_method(:[]).owner == ::Struct &&
           cls.instance_method(:[]=).owner == ::Struct &&
@@ -534,44 +591,62 @@ module Rails
       ok
     end
 
-    # Single-pass graph classifier:
+    # Single-pass graph classifier and exact byte estimator:
     # - 2: deeply immutable plain graph (returned zero-copy via ImmutableBox or
     #      skipped inside CopyBox reads)
     # - 1: acyclic plain graph containing at least one mutable node (CopyBox)
     # - 0: cyclic, custom/ivar-bearing, too deep, or over node budget (Marshal)
-    def classify_plain_graph(val, depth, visiting, states, budget, cls_cache = nil)
-      return 2 if val.nil? || val.equal?(true) || val.equal?(false) ||
-                  val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      if val.instance_of?(String) || (defined?(Date) && val.instance_of?(Date))
+    def classify_plain_graph(val, depth, visiting, states, budget, cls_cache = nil, bytes_acc = nil)
+      if val.nil? || val.equal?(true) || val.equal?(false) ||
+         val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+        bytes_acc[0] += 8 if bytes_acc
+        return 2
+      end
+      if val.instance_of?(String)
         budget[0] -= 1
         return 0 if budget[0] < 0
-        return 0 unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+        return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
+        bytes_acc[0] += 40 + val.bytesize if bytes_acc
+        return val.frozen? ? 2 : 1
+      end
+      if defined?(Date) && val.instance_of?(Date)
+        budget[0] -= 1
+        return 0 if budget[0] < 0
+        return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
+        bytes_acc[0] += 64 if bytes_acc
         return val.frozen? ? 2 : 1
       end
       if plain_safe_string?(val)
         budget[0] -= 1
         return 0 if budget[0] < 0
+        bytes_acc[0] += 40 + val.bytesize if bytes_acc
         return val.frozen? ? 2 : 1
       end
       if val.instance_of?(Time)
         budget[0] -= 1
         return 0 if budget[0] < 0
-        return plain_time?(val) ? (val.frozen? ? 2 : 1) : 0
+        return 0 unless plain_time?(val)
+        bytes_acc[0] += 64 if bytes_acc
+        return val.frozen? ? 2 : 1
       end
       return 0 if depth >= FAST_PATH_MAX_DEPTH
       return 0 if visiting.key?(val)
       cached = states[val]
-      return cached unless cached.nil?
+      unless cached.nil?
+        bytes_acc[0] += 8 if bytes_acc
+        return cached
+      end
       budget[0] -= 1
       return 0 if budget[0] < 0
       if val.instance_of?(Array)
-        return 0 unless val.instance_variables.empty? && val.singleton_methods(false).empty?
+        return 0 unless val.instance_variables.empty? && val.singleton_methods.empty?
         visiting[val] = true
         all_imm = val.frozen?
         i = 0
         n = val.length
+        bytes_acc[0] += 40 + n * 8 if bytes_acc
         while i < n
-          st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, cls_cache)
+          st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, cls_cache, bytes_acc)
           if st == 0
             visiting.delete(val)
             return 0
@@ -586,22 +661,23 @@ module Rails
       end
       if val.instance_of?(Hash)
         return 0 if val.compare_by_identity? || !val.default_proc.nil? ||
-                    !val.instance_variables.empty? || !val.singleton_methods(false).empty?
+                    !val.instance_variables.empty? || !val.singleton_methods.empty?
         visiting[val] = true
         all_imm = val.frozen?
-        st_def = classify_plain_graph(val.default, depth + 1, visiting, states, budget, cls_cache)
+        bytes_acc[0] += 168 + val.size * 32 if bytes_acc
+        st_def = classify_plain_graph(val.default, depth + 1, visiting, states, budget, cls_cache, bytes_acc)
         if st_def == 0
           visiting.delete(val)
           return 0
         end
         all_imm = false if st_def != 2
         val.each do |k, v|
-          sk = classify_plain_graph(k, depth + 1, visiting, states, budget, cls_cache)
+          sk = classify_plain_graph(k, depth + 1, visiting, states, budget, cls_cache, bytes_acc)
           if sk == 0
             visiting.delete(val)
             return 0
           end
-          sv = classify_plain_graph(v, depth + 1, visiting, states, budget, cls_cache)
+          sv = classify_plain_graph(v, depth + 1, visiting, states, budget, cls_cache, bytes_acc)
           if sv == 0
             visiting.delete(val)
             return 0
@@ -619,8 +695,9 @@ module Rails
         vals = val.deconstruct
         i = 0
         n = vals.length
+        bytes_acc[0] += 40 + n * 8 if bytes_acc
         while i < n
-          st = classify_plain_graph(vals[i], depth + 1, visiting, states, budget, cls_cache)
+          st = classify_plain_graph(vals[i], depth + 1, visiting, states, budget, cls_cache, bytes_acc)
           if st == 0
             visiting.delete(val)
             return 0
@@ -638,8 +715,9 @@ module Rails
         all_imm = val.frozen?
         i = 0
         n = val.size
+        bytes_acc[0] += 40 + n * 8 if bytes_acc
         while i < n
-          st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, cls_cache)
+          st = classify_plain_graph(val[i], depth + 1, visiting, states, budget, cls_cache, bytes_acc)
           if st == 0
             visiting.delete(val)
             return 0

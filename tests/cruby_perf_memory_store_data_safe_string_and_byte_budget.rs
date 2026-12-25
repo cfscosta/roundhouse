@@ -4,6 +4,9 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
+
 #[test]
 fn cruby_memory_store_safe_string_data_struct_and_byte_budget() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -160,6 +163,37 @@ begin
   end
   raise "expected singleton-method String to bypass fast path" unless marshal_dumps > before_sm
 
+  # 5b. Struct with custom initialize_dup or extended module dup override falls back to Marshal
+  CustomDupStruct = Struct.new(:items) do
+    def initialize_dup(other)
+      super
+      items << :hooked
+    end
+  end
+  before_dup_struct = marshal_dumps
+  cds_items = []
+  cds = CustomDupStruct.new(cds_items)
+  store.write("custom_dup_struct", cds)
+  raise "expected Marshal fallback for Struct with custom initialize_dup" unless marshal_dumps > before_dup_struct
+  raise "initialize_dup hook must not have mutated caller array" unless cds_items.empty?
+
+  module BadDupMod
+    def dup
+      self
+    end
+  end
+  before_ext_mod = marshal_dumps
+  ext_struct = EntryStruct.new("e", [1])
+  ext_struct.extend(BadDupMod)
+  store.write("extended_struct", ext_struct)
+  raise "expected Marshal fallback for extended Struct" unless marshal_dumps > before_ext_mod
+
+  before_ext_ss = marshal_dumps
+  ext_ss = SafeString.new("<b>x</b>")
+  ext_ss.extend(BadDupMod)
+  store.write("extended_ss", [ext_ss])
+  raise "expected Marshal fallback for extended SafeString" unless marshal_dumps > before_ext_ss
+
   # 6. Cyclic Data/Struct graphs safely fall back to Marshal instead of looping
   before_cyc = marshal_dumps
   cyc_arr = []
@@ -197,9 +231,39 @@ begin
   raise "newest key 3 should be stored" unless small.read(shard_keys[3]) == "d" * 500
   raise "total bytes should stay bounded" unless small._rh_total_bytes <= 2048
 
-  # Oversized entry (> total store size) is skipped without corrupting shard byte tracking
+  # Oversized entry (> total store size) is rejected without corrupting shard byte tracking,
+  # and entries exceeding a single shard's share enforce aggregate total budget across shards,
+  # including Hash#default, deep tails past 256 nodes, and large increment counters.
   small.write(shard_keys[3], "z" * (40 * 1024))
   raise "oversized write should clear previous key and not store" if small.exist?(shard_keys[3])
+
+  # Two 20 KiB entries in different shards must not exceed the 32 KiB total store budget
+  other_shard_key = nil
+  j = 0
+  while other_shard_key.nil?
+    cand = "other_#{j}"
+    other_shard_key = cand if small.send(:shard_of, cand) != 0
+    j += 1
+  end
+  small.write(shard_keys[0], "p" * (20 * 1024))
+  small.write(other_shard_key, "q" * (20 * 1024))
+  raise "aggregate bytes across oversized-shard entries exceeded 32 KiB: #{small._rh_total_bytes}" unless small._rh_total_bytes <= 32 * 1024
+  raise "second oversized entry should be stored" unless small.exist?(other_shard_key)
+
+  big_default_hash = Hash.new("d" * (40 * 1024))
+  small.write("big_default", big_default_hash)
+  raise "Hash with oversized default should be rejected" if small.exist?("big_default")
+
+  tail_payload = Array.new(260) { [] }
+  tail_payload << ("t" * (40 * 1024))
+  small.write("big_tail", tail_payload)
+  raise "Array with oversized tail past 256 nodes should be rejected" if small.exist?("big_tail")
+
+  small.increment("ctr", 1, expires_in: 60)
+  small.increment("ctr", 10**40_000)
+  raise "oversized increment counter should not exceed budget" if small.exist?("ctr")
+  raise "total store bytes must stay within budget" unless small._rh_total_bytes <= 32 * 1024
+
   small.clear
   raise "clear must reset byte tracking to 0" unless small._rh_total_bytes == 0
 
@@ -209,12 +273,11 @@ ensure
   Marshal.define_singleton_method(:load, orig_load)
 end
 "#;
-    let out = Command::new("ruby")
-        .arg("-e")
-        .arg(script)
-        .current_dir(root)
-        .output()
-        .expect("ruby is on PATH");
+    let mut cmd = Command::new("ruby");
+    cmd.arg("-e").arg(script).current_dir(root);
+    let Some(out) = prerequisite::output_of(&mut cmd) else {
+        return;
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
