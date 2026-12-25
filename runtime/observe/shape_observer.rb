@@ -45,14 +45,12 @@ module RoundhouseShapeObserver
       nil
     end
 
-    PASSED_ON = %w[include extend prepend].freeze
-
     # The gem statement that made the call itself; not one further out, whose callee (the framework's
     # `after_initialize`) may define on classes of its own.
-    def gem_site
+    def gem_site(mixing = nil)
       l = caller_locations.find do |c|
-        # Not an `include` the app or its runtime defines to pass on with `super`: the statement is its caller's.
-        passes_on = PASSED_ON.include?(c.base_label) && !gem_file?(c.path)
+        # Not an `include` the app defines to pass on with `super`: that one is its caller's. What else its body does is the app's.
+        passes_on = mixing && c.base_label == mixing.to_s && !gem_file?(c.path)
         c.path != __FILE__ && !c.path.start_with?("<internal") && !passes_on
       end
       l && gem_file?(l.path) ? [l.path, l.lineno] : nil
@@ -296,7 +294,7 @@ module RoundhouseShapeObserver
 
     %i[include extend].each do |kind|
       define_method(kind) do |*mods|
-        site = RoundhouseShapeObserver.gem_site
+        site = RoundhouseShapeObserver.gem_site(kind)
         RoundhouseShapeObserver.note_site(site, self)
         # Last first, as Ruby mixes them in: `include A, B` gives A the higher place.
         mods.reverse_each do |m|

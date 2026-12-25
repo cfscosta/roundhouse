@@ -143,12 +143,14 @@ fn a_gems_include_through_the_apps_own_is_the_gems() {
     edit(
         &app.join("app/models/application_record.rb"),
         "class ApplicationRecord < ActiveRecord::Base\n",
-        "class ApplicationRecord < ActiveRecord::Base\n  def self.include(*mods)\n    @mixed_in = (@mixed_in || 0) + mods.size\n    super\n  end\n\n",
+        "class ApplicationRecord < ActiveRecord::Base\n  def self.include(*mods)\n    @mixed_in = (@mixed_in || 0) + mods.size\n    define_method(:mixed_by_the_app) { 1 }\n    super\n  end\n\n",
     );
     let out = root.path().join("spinel");
     let log = spinel(&app, &out);
     let model = std::fs::read_to_string(out.join("app/models/article.rb")).unwrap_or_else(|e| panic!("{e}\n{log}"));
     assert!(model.contains("include AASM::Persistence::ActiveRecordPersistence"), "{log}\n{model}");
+    // What the app's own `include` defines is not the gem's doing.
+    assert!(!model.contains("mixed_by_the_app"), "{log}\n{model}");
 }
 
 #[test]
