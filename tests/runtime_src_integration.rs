@@ -187,6 +187,45 @@ fn runtime_library_checks_required_methods_of_missing_owners() {
 }
 
 #[test]
+fn flat_runtime_factory_results_resolve_the_qualified_owner() {
+    let ruby = r#"module Catalog
+  class Item
+    def marker_count = 45
+    def self.build = new
+    def self.read = build.marker_count
+    def self.copy
+      item = self.build
+      item.marker_count
+    end
+    def self.other(item) = item.marker_count
+  end
+end
+"#;
+    let mut registry = roundhouse::det::HashMap::<ClassId, ClassInfo>::default();
+    registry.entry(ClassId("Other::Item".into())).or_default()
+        .instance_methods.insert("marker_count".into(), Ty::Str);
+    for result in ["Item", "Catalog::Item"] {
+        let rbs = format!("module Catalog
+  class Item
+    def marker_count: () -> Integer
+    def self.build: () -> {result}
+    def self.read: () -> Integer
+    def self.copy: () -> Integer
+    def self.other: (::Other::Item item) -> String
+  end
+end");
+        let methods = parse_methods_with_rbs_in_ctx(ruby, &rbs, &registry).unwrap();
+        let method = |name| methods.iter().find(|m| m.name.as_str() == name).unwrap();
+        assert!(matches!(&method("build").signature, Some(Ty::Fn(sig))
+            if matches!(sig.ret.as_ref(), Ty::Class { id, .. } if id.0.as_str() == "Catalog::Item")));
+        assert_eq!(method("read").enclosing_class.as_ref().unwrap().as_str(), "Item");
+        assert_eq!(method("read").body.ty, Some(Ty::Int), "{result}");
+        assert_eq!(method("copy").body.ty, Some(Ty::Int), "{result}");
+        assert_eq!(method("other").body.ty, Some(Ty::Str), "{result}");
+    }
+}
+
+#[test]
 fn flat_runtime_calls_stay_with_their_qualified_owner() {
     let ruby = r#"module Left
   class Item

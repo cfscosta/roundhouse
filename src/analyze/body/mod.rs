@@ -653,6 +653,7 @@ pub(crate) fn lexical_class<T>(
 /// without cloning.
 pub struct BodyTyper<'a> {
     fixed_runtime_owner: bool,
+    flat_runtime_owners: Option<&'a HashMap<Symbol, Symbol>>,
     classes: &'a HashMap<ClassId, ClassInfo>,
     module_self_types: Option<&'a HashMap<ClassId, (ClassId, Ty)>>,
     materialized_associations: Option<&'a crate::det::HashSet<Symbol>>,
@@ -983,6 +984,7 @@ impl<'a> BodyTyper<'a> {
             app_defines_as_json: false,
             inquirers: None,
             fixed_runtime_owner: false,
+            flat_runtime_owners: None,
             i18n: None,
             helper_modules: None,
             helper_index: None,
@@ -1223,9 +1225,13 @@ impl<'a> BodyTyper<'a> {
 
     /// Standalone runtime bodies are emitted once for their declared owner.
     /// Their RBS signatures supply the result at call sites.
-    pub(crate) fn for_runtime(classes: &'a HashMap<ClassId, ClassInfo>) -> Self {
+    pub(crate) fn for_runtime(
+        classes: &'a HashMap<ClassId, ClassInfo>,
+        flat_owners: Option<&'a HashMap<Symbol, Symbol>>,
+    ) -> Self {
         let mut typer = Self::new(classes);
         typer.fixed_runtime_owner = true;
+        typer.flat_runtime_owners = flat_owners;
         typer
     }
 
@@ -1315,9 +1321,22 @@ impl<'a> BodyTyper<'a> {
             *expr = left;
         }
         // A direct self receiver keeps main's lookup type and identity evidence.
-        let ty = if receiver && matches!(&*expr.node, ExprNode::SelfRef) {
+        let mut ty = if receiver && matches!(&*expr.node, ExprNode::SelfRef) {
             ctx.self_ty.clone().unwrap_or_else(unknown)
         } else { self.compute(expr, ctx) };
+        // In a flat runtime class method, a factory on self returning its
+        // own RBS class has the same local type as a direct `new`. Keep
+        // the qualified result for callers outside the owner.
+        if let Some(owners) = self.flat_runtime_owners
+            && ctx.class_side
+            && let Ty::Class { id, .. } = &mut ty
+            && let Some(Ty::Class { id: owner, .. }) = &ctx.self_ty
+            && owners.get(&owner.0) == Some(&id.0)
+            && let ExprNode::Send { recv, .. } = &*expr.node
+            && recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef))
+        {
+            *id = owner.clone();
+        }
         if root {
             *self.scope_bindings.borrow_mut() = None;
         }
