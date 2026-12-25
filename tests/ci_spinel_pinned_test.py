@@ -116,8 +116,20 @@ class State(unittest.TestCase):
         text = pinned.report({"head": B, "pin": PIN, "since": every}, "https://example.com/run", listed=lambda good, bad: ["a7c855e0a7 Merge pull request #1 from x/y: t"] * 500)
         self.assertLessEqual(len(text), pinned.ISSUE_CHARACTERS + 1)
         self.assertIn(f"- and {400 - pinned.SHOWN_SENTENCES} more sentences: the shards' logs have them", text)
-        self.assertEqual(pinned.read_state(text), {"head": B, "pin": PIN, "since": {}})
+        # The sentences are let go before the names: a later run must still know which tests have not passed.
+        read = pinned.read_state(text)
+        self.assertEqual({key: (e["good"], e["bad"], e["line"]) for key, e in read["since"].items()}, {key: (A, B, "") for key in every})
         self.assertTrue(text.rstrip().endswith("-->"))
+        later = pinned.next_state(read, self.ran(("other", True)), C, PIN)
+        self.assertEqual(sorted(later["since"]), sorted(every))
+        # Past what the names take, the issue says so and is not closed by a run.
+        countless = {f"toolchain:{'t' * 80}{i:05d}": {"good": A, "bad": B, "line": ""} for i in range(900)}
+        text = pinned.report({"head": B, "pin": PIN, "since": countless}, "https://example.com/run", listed=lambda good, bad: None)
+        self.assertLessEqual(len(text), pinned.ISSUE_CHARACTERS + 1)
+        self.assertIn("close it by hand once the lanes pass", text)
+        read = pinned.read_state(text)
+        self.assertEqual(read, {"head": B, "pin": PIN, "since": {}, "more": True})
+        self.assertEqual(pinned.next_state(read, self.ran(("other", True)), C, PIN), {"head": C, "pin": PIN, "since": {}, "more": True})
 
     def test_the_state_is_the_last_comment_and_an_older_commit_is_stale(self):
         line = "spinel: a.rb:1: `<!-- spinel-pinned: {} -->` is not a method"
@@ -132,10 +144,11 @@ class State(unittest.TestCase):
         self.assertEqual(asked, [(B, A), (B, A)])
         self.assertFalse(pinned.stale(state, C, order=lambda reference, head: "ahead"))
         self.assertTrue(pinned.stale(state, C, order=lambda reference, head: "diverged"))
-        # The same commit again, no run before, or an order GitHub did not give: the run is taken as it is.
+        # The same commit again, or no run before: the run is taken as it is. An order GitHub did not give leaves the issue for the next run.
         self.assertFalse(pinned.stale(state, B, order=lambda reference, head: self.fail("same commit")))
         self.assertFalse(pinned.stale(self.fresh(), B, order=lambda reference, head: self.fail("nothing to compare")))
-        self.assertFalse(pinned.stale(state, C, order=lambda reference, head: ""))
+        self.assertFalse(pinned.stale(state, C, order=lambda reference, head: "identical"))
+        self.assertTrue(pinned.stale(state, C, order=lambda reference, head: ""))
         self.assertIn("where to look first", text)
 
     def test_a_failure_with_no_run_before_it_names_the_run_that_saw_it(self):
@@ -247,6 +260,13 @@ class Issue(unittest.TestCase):
             self.assertEqual([call.split()[:3] for call in calls], [["issue", "close", "3200"]])
             done, calls, _ = self.run_job(directory, [(AASM, True)])
             self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+
+    def test_an_issue_that_could_not_name_every_test_is_not_closed_by_a_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            body = pinned.report({"head": A, "pin": PIN, "since": {f"toolchain:{'t' * 80}{i:05d}": {"good": A, "bad": A, "line": ""} for i in range(900)}}, "https://example.com/run", listed=lambda good, bad: None)
+            done, calls, _ = self.run_job(directory, [(AASM, True)], issues=[3200], body=body)
+            self.assertEqual((done.returncode, calls), (0, []), done.stderr)
+            self.assertIn("could not name every failing test", done.stdout)
 
     def test_a_run_without_a_record_leaves_the_issue(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -23,6 +23,7 @@ LISTED_RANGES = 3
 NAMED_TESTS = 12
 SHOWN_SENTENCES = 40
 KEPT_CHARACTERS = 20000
+NAMED_CHARACTERS = 45000
 ISSUE_CHARACTERS = 60000
 
 
@@ -45,12 +46,12 @@ def read_state(body):
                 since[key]["pin_moved"] = [words[old], words[new]]
     except (IndexError, TypeError, ValueError):
         since = {}
-    return {"head": state.get("head") or "", "pin": state.get("pin") or "", "since": since}
+    return {"head": state.get("head") or "", "pin": state.get("pin") or "", "since": since, **({"more": True} if state.get("more") is True else {})}
 
 
 def kept(state):
     # Not each test's commits and sentence spelled out: a merge that breaks every test gives hundreds of entries with the same three, and an issue's body ends at 65,536 characters.
-    def written(since):
+    def written(since, more=False):
         words, said = [], {}
 
         def at(word):
@@ -69,11 +70,17 @@ def kept(state):
             return said[roll.plain(line)]
 
         entries = {key: [at(e.get("good")), at(e["bad"]), at_line(e.get("line")), *map(at, e.get("pin_moved") or ("", ""))] for key, e in since.items()}
-        return json.dumps({"head": state["head"], "pin": state["pin"], "words": words, "since": entries}, separators=(",", ":")).replace("-->", "--\\u003e").replace("<!--", "\\u003c!--")
+        kept = {"head": state["head"], "pin": state["pin"], "words": words, "since": entries, **({"more": True} if more else {})}
+        return json.dumps(kept, separators=(",", ":")).replace("-->", "--\\u003e").replace("<!--", "\\u003c!--")
 
-    text = written(state["since"])
-    # Not past the room left for it: the failures then start again from this run, which is a wider range and still true.
-    return text if len(text) <= KEPT_CHARACTERS else written({})
+    more = state.get("more") is True
+    text = written(state["since"], more)
+    if len(text) <= KEPT_CHARACTERS:
+        return text
+    # Not the tests' names first: without them a later run that passes what it ran would close the issue over tests it never ran. Their sentences go first.
+    text = written({key: dict(entry, line="") for key, entry in state["since"].items()}, more)
+    # Not cut where it ends: half a state reads as none. What cannot be named is marked, and the issue is then not closed by a run.
+    return text if len(text) <= NAMED_CHARACTERS else written({}, True)
 
 
 def read_run(directory):
@@ -105,7 +112,8 @@ def order(reference, head):
 def stale(state, head, before="", order=order):
     # Not every run in the order it ends: one run again by hand carries an older commit, and would close the issue over a newer failure or set its ranges backwards.
     reference = state["head"] or before
-    return bool(reference) and reference != head and order(reference, head) in ("behind", "diverged")
+    # Not fresh when GitHub gave no order: an older run would then write over the issue, and the next run asks again.
+    return bool(reference) and reference != head and order(reference, head) not in ("ahead", "identical")
 
 
 def next_state(state, ran, head, pin, before="", logs=None, before_pin=""):
@@ -129,7 +137,7 @@ def next_state(state, ran, head, pin, before="", logs=None, before_pin=""):
         # Not dropped: a test the limit stopped, or one whose shard left no record, has not passed.
         if ran.get(key, {}).get("outcome") in (None, "timeout"):
             since[key] = entry
-    return {"head": head, "pin": pin, "since": since}
+    return {"head": head, "pin": pin, "since": since, **({"more": True} if state.get("more") is True else {})}
 
 
 def merges(good, bad):
@@ -164,6 +172,8 @@ def report(state, run, listed=merges):
         "each run also takes the packages and the runner image of its day. "
         "The Spinel lanes are advisory on main, and the run stays green.",
     ]
+    if kept(state).endswith('"more":true}'):
+        lines += ["", "More tests fail than this issue can keep the names of, so a later run does not close it: close it by hand once the lanes pass."]
     for nth, ((good, bad, moved), said) in enumerate(groups.items()):
         if good:
             lines += ["", f"### Since `{good[:10]}...{bad[:10]}` ([compare](https://github.com/{repository}/compare/{good}...{bad}))", ""]
@@ -210,7 +220,8 @@ def main():
     old = bool(ran) and stale(state, args.head, args.before)
     if not old:
         state = next_state(state, ran, args.head, args.pin, args.before, args.logs, args.before_pin)
-    status = "none" if not ran else "stale" if old else "fails" if state["since"] else "passes"
+    # Not closed by a run: an issue that could not name every failing test cannot tell whether this run ran them.
+    status = "none" if not ran else "stale" if old else "fails" if state["since"] else "kept" if state.get("more") else "passes"
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "status").write_text(status + "\n")

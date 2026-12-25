@@ -58,6 +58,9 @@ case "$status" in
       gh issue close "$open" --comment "Every Spinel test that ran passed at \`$HEAD\` ($RUN_URL)."
     done
     ;;
+  kept)
+    echo "the issue could not name every failing test, so this run does not close it: it is left as it is"
+    ;;
   stale)
     echo "this run's commit is older than the one the issue was last written for: the issue is left as it is"
     ;;
