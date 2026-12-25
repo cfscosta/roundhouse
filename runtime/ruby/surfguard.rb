@@ -300,7 +300,8 @@ module Surfguard
 
   # A network a policy denies: "address/length", or an IPAddr.
   def self.network(value)
-    return value if value.is_a?(IPAddr)
+    # Not the caller's own object: its octets can be changed later, and the policy with them.
+    return IPAddr.new("#{value}/#{value.prefix}") if value.is_a?(IPAddr)
     text = value.to_s
     raise ArgumentError, "invalid network" if !text.match?(%r{\A[0-9A-Fa-f:.]+/[0-9]{1,3}\z})
     IPAddr.new(text)
@@ -422,6 +423,7 @@ module Surfguard
         raise InvalidInput, MALFORMED_MESSAGE
       end
     end
+    nil
   end
 
   # The address a numeric host names, or nil for a name to look up. The
@@ -451,9 +453,9 @@ module Surfguard
   # -1 for a digit its base does not have (08), or for a number no address
   # part can hold.
   def self.numeric_part(part)
-    return part.length > 12 ? -1 : part.hex if part.start_with?("0x") || part.start_with?("0X")
+    return part.length > 12 ? -1 : part.to_i(16) if part.start_with?("0x") || part.start_with?("0X")
     return -1 if part.length > 14
     return part.to_i if part == "0" || !part.start_with?("0")
-    part.match?(/\A[0-7]+\z/) ? part.oct : -1
+    part.match?(/\A[0-7]+\z/) ? part.to_i(8) : -1
   end
 end

@@ -291,7 +291,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             // an undefined function.
             let mut field_names: Vec<String> = Vec::new();
             for f in &spec.fields {
-                field_names.push(f.as_str().to_string());
+                field_names.push(crate::lower::controller_to_library::params::slot_name(f).as_str().to_string());
                 field_names.push(
                     crate::lower::controller_to_library::params::provided_field(f)
                         .as_str()

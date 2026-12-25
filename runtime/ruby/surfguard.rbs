@@ -16,15 +16,15 @@ module Surfguard
 
   class Policy
     @iana_special_use: bool
-    @denied_networks: Array[IPAddr]
+    @denied_networks: Array[::IPAddr]
 
     def self.default: () -> Surfguard::Policy
     def self.iana_special_use: () -> Surfguard::Policy
-    def initialize: (bool iana_special_use, Array[IPAddr] denied_networks) -> void
+    def initialize: (bool iana_special_use, Array[::IPAddr] denied_networks) -> void
     def iana_special_use: () -> Surfguard::Policy
-    def deny: (*(String | IPAddr) networks) -> Surfguard::Policy
+    def deny: (*(String | ::IPAddr) networks) -> Surfguard::Policy
     def iana_special_use?: () -> bool
-    def denied?: (IPAddr ip) -> bool
+    def denied?: (::IPAddr ip) -> bool
   end
 
   IANA_ALLOCATED_IPV6_UNICAST: Array[IPAddr]

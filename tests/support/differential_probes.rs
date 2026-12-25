@@ -517,8 +517,7 @@ pub const PRODUCTIONS: &[(&str, &str, &str, &str)] = &[
     // View helpers the apps call, called as a model can, through
     // `ActionController::Base.helpers` (roundhouse lowers it to its `ActionView::ViewHelpers`;
     // the oracle then loads ActionView). Spellings that need no controller and no asset
-    // pipeline. Kept where the emitted Ruby raises (`tag.span`, `concat`, `simple_format`,
-    // `render`): the cell is the evidence.
+    // pipeline. Kept where the emitted Ruby raises (`concat`): the cell is the evidence.
     ("h.link_to", "s", r#"ActionController::Base.helpers.link_to("<" + {1}, "/b?q=" + {1})"#, "s"),
     ("h.image_tag", "s", r#"ActionController::Base.helpers.image_tag("https://h/x" + {1} + ".png", alt: {1})"#, "s"),
     ("h.tag", "s", r#"ActionController::Base.helpers.tag(:br, class: {1})"#, "s"),

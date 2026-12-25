@@ -15,6 +15,7 @@ nested:<%= content_tag(:p, time_tag(Article.tick, Article.subtitle_for("none")))
 helper:<%= stamp(@article.created_at, nil) %><%= stamp(@article.created_at, "<") %>
 date:<%= time_tag @article.created_at.to_date, Article.subtitle_for("none") %>
 l:<%= l(@article.created_at, format: :long) %>
+last_format:<%= time_tag @article.created_at, Article.subtitle_for("none"), format: :short, format: nil %>
 nil_format:<%= time_tag @article.created_at, Article.subtitle_for("none"), format: nil %>
 stepping:<%= time_tag @article.next_at, Article.subtitle_for("none") %>
 "#;
@@ -32,6 +33,7 @@ nested:<p><time datetime="2026-11-03T00:00:00Z">November 03, 2026 00:00</time></
 helper:<time datetime="2026-11-01T09:30:15Z">November 01, 2026 09:30</time><time datetime="2026-11-01T09:30:15Z">&lt;</time>
 date:<time datetime="2026-11-01">November 01, 2026</time>
 l:November 01, 2026 09:30
+last_format:<time datetime="2026-11-01T09:30:15Z">November 01, 2026 09:30</time>
 nil_format:<time datetime="2026-11-01T09:30:15Z">November 01, 2026 09:30</time>
 stepping:<time datetime="2026-12-01T00:00:00Z">December 01, 2026 00:00</time>
 "#;

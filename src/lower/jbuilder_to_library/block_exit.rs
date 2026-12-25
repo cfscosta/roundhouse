@@ -7,7 +7,7 @@ use crate::span::Span;
 pub(super) fn resolve_next(body: &Expr) -> Option<Expr> {
     has_next(body).then(|| {
         let mut taken = HashSet::default();
-        super::collect_names(body, false, &mut taken);
+        super::collect_names(body, true, &mut taken);
         resolve(body, &mut Flags { taken })
     })
 }

@@ -8078,7 +8078,7 @@ fn defines_initialize(class: &ruby_prism::ClassNode<'_>) -> bool {
     })
 }
 
-fn includes_active_model(class: &ruby_prism::ClassNode<'_>) -> bool {
+pub(super) fn includes_active_model(class: &ruby_prism::ClassNode<'_>) -> bool {
     let Some(body) = class.body() else { return false };
     let Some(stmts) = body.as_statements_node() else { return false };
     stmts.body().iter().any(|stmt| {

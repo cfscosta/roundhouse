@@ -704,6 +704,10 @@ fn py_const_path(path: &[crate::ident::Symbol]) -> String {
     {
         return builtin.to_string();
     }
+    let ruby = path.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("::");
+    if let Some(model) = super::shared::namespaced_model(&ruby) {
+        return model;
+    }
     match path.first().map(|s| s.as_str()) {
         Some("ActionDispatch" | "ActionController" | "ActionView") if path.len() >= 2 => {
             path.last().unwrap().to_string()
@@ -1067,9 +1071,12 @@ pub(super) fn emit_expr(e: &Expr) -> String {
                         }
                     }
                     InterpPart::Expr { expr } => {
-                        out.push('{');
-                        out.push_str(&emit_expr(expr));
-                        out.push('}');
+                        let value = emit_expr(expr);
+                        if str_differs_from_to_s(expr) {
+                            out.push_str(&format!("{{ruby_to_s({value})}}"));
+                        } else {
+                            out.push_str(&format!("{{{value}}}"));
+                        }
                     }
                 }
             }
@@ -1380,12 +1387,7 @@ pub(super) fn emit_send(recv: Option<&Expr>, method: &str, args: &[Expr], parent
             use crate::emit::shared::mul::{classify_mul, MulCase};
             match classify_mul(r, arg) {
                 MulCase::ArrayJoin { .. } => {
-                    // `sep.join(str(x) for x in arr)` — Python's idiom.
-                    return format!(
-                        "{}.join(str(x) for x in {})",
-                        emit_expr(arg),
-                        emit_expr(r)
-                    );
+                    return format!("{}.join({})", emit_expr(arg), join_items(&emit_expr(r), strip_nullable(r.ty.as_ref()).as_ref()));
                 }
                 MulCase::Incompatible => {
                     return r#"(_ for _ in ()).throw(TypeError("roundhouse: * with incompatible operand types"))"#.to_string();
@@ -1522,6 +1524,13 @@ pub(super) fn emit_send(recv: Option<&Expr>, method: &str, args: &[Expr], parent
             // Ruby stdlib methods → Python builtins, gated on the
             // receiver's inferred type so user methods of the same name
             // (Flash#length/#to_h, a model #to_s) aren't shadowed.
+            if method == "to_s"
+                && args.is_empty()
+                && str_differs_from_to_s(r)
+                && !matches!(strip_nullable(r.ty.as_ref()), Some(Ty::Class { .. }))
+            {
+                return format!("ruby_to_s({})", emit_expr(r));
+            }
             if let Some(mapped) = map_builtin_method(&recv_s, method, r.ty.as_ref(), &args_s) {
                 return mapped;
             }
@@ -1571,6 +1580,32 @@ fn strip_nullable(ty: Option<&Ty>) -> Option<Ty> {
             }
         }
         _ => ty.cloned(),
+    }
+}
+
+/// Not every value: a String or an Integer needs no conversion, and would pay for the call.
+fn str_differs_from_to_s(e: &Expr) -> bool {
+    fn may_differ(ty: &Ty) -> bool {
+        match ty {
+            Ty::Bool | Ty::Nil | Ty::Untyped | Ty::Var { .. } => true,
+            Ty::Union { variants } => variants.iter().any(may_differ),
+            _ => false,
+        }
+    }
+    match &*e.node {
+        ExprNode::Lit { value } => matches!(value, Literal::Nil | Literal::Bool { .. }),
+        ExprNode::StringInterp { .. } => false,
+        // Not left to its type: the shared lowering adds this receiver after typing.
+        ExprNode::Send { recv: Some(r), .. } if matches!(&*r.node, ExprNode::Const { path } if matches!(path.as_slice(), [c] if c.as_str() == "RouteHelpers")) => false,
+        _ => e.ty.as_ref().is_none_or(may_differ),
+    }
+}
+
+fn join_items(recv: &str, ty: Option<&Ty>) -> String {
+    match ty {
+        Some(Ty::Array { elem }) if matches!(**elem, Ty::Str) => recv.to_string(),
+        Some(Ty::Array { elem }) if matches!(**elem, Ty::Int | Ty::Float | Ty::Sym) => format!("map(str, {recv})"),
+        _ => format!("map(ruby_to_s, {recv})"),
     }
 }
 
@@ -1675,18 +1710,7 @@ fn map_builtin_method(recv: &str, method: &str, ty: Option<&Ty>, args_s: &[Strin
         // Ruby `Array#sort` answers a new Array; Python's `list.sort()` sorts in place and answers None.
         "sort" if is_array && args_s.is_empty() => format!("sorted({recv})"),
         "join" if is_array => {
-            let str_elems =
-                matches!(ty, Some(Ty::Array { elem }) if matches!(**elem, Ty::Str));
-            // Ruby's `join` reads a nil element as "", and `str(None)` is
-            // "None". Elements of these types are never nil.
-            let never_nil = matches!(ty, Some(Ty::Array { elem }) if matches!(**elem, Ty::Int | Ty::Float | Ty::Sym));
-            let items = if str_elems {
-                recv.to_string()
-            } else if never_nil {
-                format!("map(str, {recv})")
-            } else {
-                format!("\"\" if _x is None else str(_x) for _x in {recv}")
-            };
+            let items = join_items(recv, ty);
             match args_s.first() {
                 Some(sep) => format!("{sep}.join({items})"),
                 None => format!("\"\".join({items})"),
