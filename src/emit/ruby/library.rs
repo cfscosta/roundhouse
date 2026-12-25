@@ -16605,7 +16605,11 @@ fn emit_library_class_decl_inner(
             writeln!(s, "{body_pad}alias_method :_attributes_as_written, :attributes").unwrap();
         }
         if super::record_reads::marks_direct_hydration_baseline(m) {
-            writeln!(s, "{body_pad}_rh_record_direct_hydration_baseline").unwrap();
+            writeln!(
+                s,
+                "{body_pad}_rh_record_direct_hydration_baseline if respond_to?(:_rh_record_direct_hydration_baseline)"
+            )
+            .unwrap();
         }
     };
     let render_body = |s: &mut String, items: &[(crate::class_body::BodyPlace, BodyItem<'_>)]| {

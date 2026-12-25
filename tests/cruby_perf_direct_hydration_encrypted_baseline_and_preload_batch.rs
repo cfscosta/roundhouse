@@ -55,10 +55,11 @@ const AUDIT_MACRO_CONCERN: &str = r##"module AuditMacro
   class_methods do
     def audited_commits(label: :default)
       @audit_label = label
-      after_commit :record_audit_ping
+      send(:after_commit, :record_audit_ping)
     end
 
     def attach_runtime_after_init(enabled: true)
+      @after_init_enabled = enabled
       after_initialize :mark_runtime_init if enabled
     end
   end

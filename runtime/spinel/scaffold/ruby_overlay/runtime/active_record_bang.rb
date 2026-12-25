@@ -2530,21 +2530,6 @@ module ActiveRecord
         ActiveRecord::Base.instance_variable_set(:@__rh_prepend_epoch, _rh_prepend_epoch + 1)
       end
 
-      def prepend(*mods)
-        _rh_bump_direct_hydration_epoch!
-        super
-      end
-
-      def include(*mods)
-        _rh_bump_direct_hydration_epoch!
-        super
-      end
-
-      def extend(*mods)
-        _rh_bump_direct_hydration_epoch!
-        super
-      end
-
       def method_added(method_name)
         _rh_bump_direct_hydration_epoch!
         super
@@ -2590,6 +2575,9 @@ module ActiveRecord
         end
         new_owner = method(:new).owner
         return true unless new_owner == Class || new_owner == ActiveRecord::Base.singleton_class
+        if respond_to?(:_rh_direct_hydration_writers) && !@__rh_dh_baseline_recorded
+          return true
+        end
         if @__rh_dh_baseline_recorded
           return true unless instance_method(:initialize) == @__rh_dh_synth_init
           return true if @__rh_dh_synth_after_init && (instance_method(:after_initialize) rescue nil) != @__rh_dh_synth_after_init
@@ -2664,6 +2652,28 @@ module ActiveRecord
       end
     end
   end
+
+  # Hook Module#append_features / #prepend_features / #extend_object instead of
+  # overriding ActiveRecord::Base.include / .prepend / .extend directly so
+  # Module-level observers (such as RoundhouseShapeObserver::Recorder) still
+  # observe the real caller frame on `include` and `extend`.
+  module DirectHydrationMixinHook
+    def append_features(base)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def prepend_features(base)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch!
+      super
+    end
+
+    def extend_object(obj)
+      ActiveRecord::Base._rh_bump_direct_hydration_epoch! if obj.is_a?(Module)
+      super
+    end
+  end
+  ::Module.prepend(DirectHydrationMixinHook) unless ::Module.ancestors.include?(DirectHydrationMixinHook)
 
   class Connection
     # Rails' `DatabaseStatements#select_rows(sql, name = nil, binds = [])`:
