@@ -5183,13 +5183,13 @@ pub(crate) const JSON_RESPONSE_TYPE: &str = "application/json; charset=utf-8";
 /// lowering can write down EXACTLY; the caller reports it as an error.
 ///
 /// Supported: `turbo_stream.<append|prepend|replace|update|before|after>
-/// (target, partial: "p"[, locals: {…}])` and `turbo_stream.remove(
-/// target)`, with a String/Symbol target or a `dom_id(…)` /
-/// `helpers.dom_id(…)` call, singly or as an Array literal. Everything
-/// else needs turbo-rails behavior the runtime does not carry: the
-/// `*_all` actions (`targets=`), option attributes (`method: :morph`),
-/// block and positional-content forms, `refresh`/custom actions, and
-/// values built by app code (`responder.render(view_context)`).
+/// (target, partial: "p"[, locals: {…}][, method: :morph | :replace])` and
+/// `turbo_stream.remove(target)`, with a String/Symbol target or a
+/// `dom_id(…)` / `helpers.dom_id(…)` call, singly or as an Array literal.
+/// Everything else needs turbo-rails behavior the runtime does not carry:
+/// the `*_all` actions (`targets=`), arbitrary custom attributes, block and
+/// positional-content forms, `refresh`/custom actions, and values built by
+/// app code (`responder.render(view_context)`).
 fn turbo_stream_render_body(
     value: &Expr,
     module_name: Option<&str>,
@@ -5262,6 +5262,7 @@ fn turbo_stream_render_body(
             return Err("the target is not a String (literal or interpolated), a Symbol, or a `dom_id(…)` call");
         }
     };
+    let mut turbo_method: Option<&str> = None;
     let html = if action == "remove" {
         if args.len() != 1 {
             return Err("`remove` takes only a target");
@@ -5297,9 +5298,20 @@ fn turbo_stream_render_body(
                         locals.push((value.clone(), lv.clone()));
                     }
                 }
+                "method" if matches!(action, "replace" | "update") => {
+                    let val = match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                        _ => return Err("`method:` must be a literal `:morph` or `:replace`"),
+                    };
+                    if matches!(val, "morph" | "replace") {
+                        turbo_method = Some(val);
+                    } else {
+                        return Err("`method:` must be `:morph` or `:replace`");
+                    }
+                }
                 _ => {
-                    return Err("only `partial:` and `locals:` are lowered (`method: :morph` and \
-                                other attributes need a turbo-stream attribute writer)");
+                    return Err("only `partial:`, `locals:`, and `method:` (`:morph` / `:replace` on replace/update) are lowered");
                 }
             }
         }
@@ -5347,16 +5359,33 @@ fn turbo_stream_render_body(
                                 reachable from this controller)"),
         }
     };
-    Ok(Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(const_path(&["Broadcasts"], span)),
-            method: Symbol::from("turbo_stream_fragment"),
-            args: vec![
+    let (fn_name, mut call_args) = if let Some(m) = turbo_method {
+        (
+            "turbo_stream_fragment_with",
+            vec![
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
+                target,
+                html,
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!(" method=\"{m}\"") } }),
+            ],
+        )
+    } else {
+        (
+            "turbo_stream_fragment",
+            vec![
                 Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
                 target,
                 html,
             ],
+        )
+    };
+    let _ = &mut call_args;
+    Ok(Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(const_path(&["Broadcasts"], span)),
+            method: Symbol::from(fn_name),
+            args: call_args,
             block: None,
             parenthesized: true,
         },

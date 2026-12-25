@@ -165,6 +165,10 @@ module Broadcasts
     end
   end
 
+  def self.turbo_stream_fragment_with(action, target, html, attributes)
+    turbo_stream_fragment(action, target, html, attributes)
+  end
+
   # Module-load param-type pin: a direct `broadcast(String, String)`
   # call so spinel types SeedTransport#broadcast's params (it doesn't
   # propagate them back from the `TRANSPORTS[0].broadcast(stream,
