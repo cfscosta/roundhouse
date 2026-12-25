@@ -53,6 +53,9 @@ mod ivar_named_local;
 #[path = "support/record_if_condition.rs"]
 #[allow(dead_code)]
 mod record_if_condition;
+#[path = "support/condition_assign.rs"]
+#[allow(dead_code)]
+mod condition_assign;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -1158,4 +1161,20 @@ fn join_nil_renders() {
         .expect("run tsx --test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("pass 1"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn assert_page_test_passes(name: &str, app: emit_and_run::Overlay) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Typescript);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_tsc_passes(name, &emitted);
+    let output = Command::new("./node_modules/.bin/tsx").args(["--test", "test/probes_controller.test.ts"]).current_dir(&*emitted).output().expect("run tsx --test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("pass 1"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// #1935: a local assigned in a condition is kept, tested as Ruby does and read after the `if` (`condition_assign`).
+#[test]
+#[ignore]
+fn condition_assignments_render() {
+    assert_page_test_passes("condition assignments", condition_assign::dynamic_app());
 }

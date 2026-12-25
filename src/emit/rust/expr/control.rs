@@ -28,33 +28,69 @@ fn wrap_as_block_if_multi(branch: &Expr, emitted: String) -> String {
     }
 }
 
-/// An `if` condition. A record answers Ruby's truthiness, which for an
-/// object is "not nil", and Rust wants a bool: a record held as
-/// `Option<T>` is `.is_some()`, and one held as the struct itself is
-/// always present, so `true` (keeping a receiver that isn't a plain read
-/// for its effects). Anything else emits as written.
+/// An `if` condition. Ruby's truthiness for every value but a Bool is
+/// "not nil", and Rust wants a bool: one held as `Option<T>` is
+/// `.is_some()`, and one held as the value itself is always present, so
+/// `true` (keeping a receiver that isn't a plain read for its effects).
 ///
-/// An assignment as the condition (`if (rec = @article)`) emits as
-/// `let rec = …`, and stays as written: the `if` is an `if let` that
-/// binds the local for the branches, and a struct always matches. (A
-/// nilable record assigned there keeps that shape too.)
+/// An assignment left in the condition (`a && (rec = @article)`) emits as
+/// `let rec = …`, which a value held as itself always matches; a nilable
+/// one is tested by the next link of the same let chain.
 fn emit_cond(cond: &Expr) -> String {
-    use crate::ty::Ty;
+    if holds_object(cond) {
+        match &*cond.node {
+            ExprNode::BoolOp { op, left, right, .. } => {
+                let and = matches!(op, crate::expr::BoolOpKind::And);
+                let operand = |e: &Expr| {
+                    let s = emit_cond(e);
+                    let or = matches!(&*e.node, ExprNode::BoolOp { op: crate::expr::BoolOpKind::Or, .. });
+                    if and && or { format!("({s})") } else { s }
+                };
+                return format!("{} {} {}", operand(left), if and { "&&" } else { "||" }, operand(right));
+            }
+            ExprNode::Send { recv: Some(inner), method, .. } if method.as_str() == "!" => {
+                return format!("!({})", emit_cond(inner));
+            }
+            _ => {}
+        }
+    }
     let cond_s = emit_expr(cond);
-    let Some(ty) = cond.ty.as_ref() else { return cond_s };
-    if !matches!(ty.peel_nilable(), Ty::Class { .. }) {
+    let assigned = match &*cond.node {
+        ExprNode::Assign { target: LValue::Var { name, .. }, value } => Some((name, value)),
+        _ => None,
+    };
+    let Some(ty) = cond.ty.as_ref().or(assigned.and_then(|(_, v)| v.ty.as_ref())) else { return cond_s };
+    if !is_object(ty) {
         return cond_s;
     }
-    if matches!(&*cond.node, ExprNode::Assign { .. }) {
-        return cond_s;
+    let nilable = !std::ptr::eq(ty.peel_nilable(), ty);
+    if let Some((name, _)) = assigned {
+        let name = super::util::escape_rust_keyword(name.as_str());
+        return if nilable && cond_s.starts_with("let ") { format!("{cond_s} && {name}.is_some()") } else { cond_s };
     }
-    if !std::ptr::eq(ty.peel_nilable(), ty) {
+    if nilable {
         return format!("{cond_s}.is_some()");
     }
     if matches!(&*cond.node, ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::SelfRef) {
         "true".to_string()
     } else {
         format!("{{ let _ = &{cond_s}; true }}")
+    }
+}
+
+/// A type with no `false` in it, `nil` aside.
+fn is_object(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    matches!(ty.peel_nilable(), Ty::Class { .. } | Ty::Str | Ty::Sym | Ty::Int | Ty::Float | Ty::Array { .. } | Ty::Hash { .. })
+}
+
+/// Whether an operand of `&&`, `||` or `!` is a local Rust would not take as a bool.
+fn holds_object(cond: &Expr) -> bool {
+    match &*cond.node {
+        ExprNode::BoolOp { left, right, .. } => holds_object(left) || holds_object(right),
+        ExprNode::Send { recv: Some(inner), method, args, .. } if method.as_str() == "!" && args.is_empty() => holds_object(inner),
+        ExprNode::Var { .. } | ExprNode::Assign { .. } => cond.ty.as_ref().is_some_and(is_object),
+        _ => false,
     }
 }
 

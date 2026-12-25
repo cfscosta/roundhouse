@@ -39,6 +39,9 @@ mod ivar_named_local;
 #[path = "support/record_if_condition.rs"]
 #[allow(dead_code)]
 mod record_if_condition;
+#[path = "support/condition_assign.rs"]
+#[allow(dead_code)]
+mod condition_assign;
 #[path = "support/link_to_template_local.rs"]
 #[allow(dead_code)]
 mod link_to_template_local;
@@ -1454,4 +1457,11 @@ func TestComputedDefaults(t *testing.T) {
 	}
 }
 "#);
+}
+
+/// #1935: a local assigned in a condition is kept, tested as Ruby does and read after the `if` (`condition_assign`).
+#[test]
+#[ignore]
+fn condition_assignments_render() {
+    assert_content_tag_test_passes(condition_assign::app(condition_assign::RECORD_VIEW, condition_assign::RECORD_RENDERS));
 }

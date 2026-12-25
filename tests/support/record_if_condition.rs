@@ -20,10 +20,8 @@ pub fn app(base: Overlay) -> Overlay {
     super::nested_route_helper_record::app(base, false)
 }
 
-/// An assignment as the condition, the record read in the branch. Its
-/// own view: TypeScript, Crystal and Python don't keep the local this
-/// condition assigns (`got is not defined`), so the ruby target, Spinel,
-/// Go and Rust check it.
+/// An assignment as the condition, the record read in the branch, for
+/// the ruby target, Spinel, Go and Rust (`condition_assign` has the rest).
 pub const ASSIGN_VIEW: &str = "L0:<% if (got = @article) %><%= got.title %><% end %>|\n";
 
 pub const ASSIGN_RENDERS: &[&str] = &["L0:t|"];

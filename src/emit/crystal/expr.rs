@@ -678,6 +678,8 @@ fn emit_node(n: &ExprNode) -> String {
             if else_empty
                 && !matches!(&*then_branch.node, ExprNode::Seq { .. })
                 && !then_s.contains('\n')
+                // Not the suffix form: Crystal declares there no local the branch can read.
+                && !assigns_local(cond)
             {
                 format!("{then_s} if {cond_s}")
             } else if else_empty {
@@ -920,15 +922,29 @@ fn emit_bool_op(
     // `||` falls through to the default. Only the read-form `[]` is
     // rewritten — `[]=` and other methods keep their shape.
     if matches!(op, BoolOpKind::Or) {
-        return format!("{} {} {}", emit_or_left(left), op_s, emit_expr(right));
+        // Not `a = b || c` bare: the assignment would take the whole condition.
+        let left_s = if matches!(&*left.node, ExprNode::Assign { .. }) { format!("({})", emit_expr(left)) } else { emit_or_left(left) };
+        return format!("{left_s} {op_s} {}", emit_expr(right));
     }
     // `&&` binds tighter than `||` here as in Ruby, so an `||` operand
     // (`a && (b || c)`, `(a || b) && c`) keeps its parentheses.
     let operand = |e: &Expr| match &*e.node {
-        ExprNode::BoolOp { op: BoolOpKind::Or, .. } => format!("({})", emit_expr(e)),
+        ExprNode::BoolOp { op: BoolOpKind::Or, .. } | ExprNode::Assign { .. } => format!("({})", emit_expr(e)),
         _ => emit_expr(e),
     };
     format!("{} {} {}", operand(left), op_s, operand(right))
+}
+
+fn assigns_local(e: &Expr) -> bool {
+    match &*e.node {
+        ExprNode::Assign { target: LValue::Var { .. }, .. } => true,
+        ExprNode::Lambda { .. } => false,
+        node => {
+            let mut hit = false;
+            node.for_each_child(&mut |c| hit = hit || assigns_local(c));
+            hit
+        }
+    }
 }
 
 /// The left side of `||`, a Hash read as `hash[k]?` so a missing key is nil and the default runs.

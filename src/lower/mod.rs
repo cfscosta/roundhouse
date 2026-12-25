@@ -117,6 +117,7 @@ pub mod errors_index;
 pub mod job_class_side;
 pub mod transaction_after_commit;
 pub mod module_mattr_storage;
+mod condition_assign;
 pub mod counter_cache_target;
 pub mod job_payload;
 mod recurring_tasks;
@@ -825,6 +826,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // so every target (Spinel, Rust, TypeScript, …) emits a concrete regex
     // rather than an undefined `EMAIL_REGEXP` identifier.
     ("stdlib_regexp_consts", &[]),
+    // Last: the passes above read a condition as the app wrote it.
+    ("condition_assign", &["stdlib_regexp_consts"]),
 ];
 
 /// True iff `POST_ANALYZE_PASS_ORDER` is a valid topological order —
@@ -1260,6 +1263,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("respond_to");
     lower_stdlib_regexp_consts(app);
     ran!("stdlib_regexp_consts");
+    condition_assign::apply(app, target);
+    ran!("condition_assign");
     #[cfg(debug_assertions)]
     debug_assert_eq!(
         executed,

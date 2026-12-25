@@ -15,7 +15,7 @@
 
 use std::fmt::Write;
 
-use super::expr::{emit_body, emit_expr};
+use super::expr::{emit_expr, emit_method_body};
 use super::shared::{class_name, indent_py};
 use super::ty::python_ty;
 use crate::dialect::{AccessorKind, LibraryClass, MethodDef, MethodReceiver};
@@ -147,10 +147,11 @@ fn emit_class_method(m: &MethodDef) -> String {
     // `super(args)` in the body renders as `super().<py_name>(args)`.
     let param_names: Vec<String> =
         m.params.iter().map(|p| p.as_str().to_string()).collect();
+    let py_params = param_names.clone();
     let body = super::expr::with_self_ref(leader, || {
         super::expr::with_self_sends(true, || {
             super::expr::with_body_params(param_names, || {
-                super::expr::with_super_method(&py_name, || emit_body(&m.body, &ret_ty))
+                super::expr::with_super_method(&py_name, || emit_method_body(&m.body, &ret_ty, &py_params))
             })
         })
     });
@@ -289,7 +290,8 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
             python_ty(&ret_ty)
         )
         .unwrap();
-        push_indented_body(&mut out, &emit_body(&m.body, &ret_ty));
+        let param_names: Vec<String> = m.params.iter().map(|p| p.as_str().to_string()).collect();
+        push_indented_body(&mut out, &emit_method_body(&m.body, &ret_ty, &param_names));
     }
     Ok(out)
 }
