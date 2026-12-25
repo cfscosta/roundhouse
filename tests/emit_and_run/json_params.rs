@@ -64,3 +64,34 @@ raise "route miss hid invalid form" unless status == 400
 "#;
     contract::blog().run_ruby(script).assert_passes();
 }
+
+#[test]
+fn hosted_controller_errors_sweep_inbound_flash() {
+    super::emit_and_run::real_blog()
+        .edit(
+            "app/controllers/articles_controller.rb",
+            "  def new\n    @article = Article.new\n  end",
+            r#"  def new
+    params.require(:q)
+    respond_to do |format|
+      format.html do
+        flash[:notice] = "updated"
+        render plain: "ok"
+      end
+    end
+  end"#,
+        )
+        .run_ruby(
+            r#"
+[["/articles/new", "", 400], ["/articles/new.json", "q=1", 406], ["/articles/new", "q=1", 200]].each do |path, query, expected|
+  env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => path, "QUERY_STRING" => query,
+          "roundhouse.actions" => ["articles#new"], "roundhouse.flash" => { "notice" => "pending" } }
+  status, = Main.run_rack(env)
+  raise "expected #{expected}, got #{status}" unless status == expected && !env["roundhouse.declined"]
+  persisted = expected == 200 ? { "notice" => "updated" } : {}
+  raise "wrong flash after #{status}" unless env.fetch("roundhouse.flash.out") == persisted
+end
+"#,
+        )
+        .assert_passes();
+}

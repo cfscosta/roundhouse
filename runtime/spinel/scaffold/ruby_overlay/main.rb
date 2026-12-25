@@ -357,6 +357,9 @@ module Main
     ActionController::Current.controller = controller
     controller.assign_action_name(matched.action)
 
+    # A hosted action consumes inbound flash even when a rescue below
+    # returns early. Normal completion replaces this with the next flash.
+    env["roundhouse.flash.out"] = {} if host_flash && !host_flash.empty?
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
       processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
