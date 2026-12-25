@@ -16552,6 +16552,29 @@ fn mentions_constant(src: &str, konst: &str) -> bool {
         })
 }
 
+/// The lines of `src` that hold `text`, each once.
+fn lines_holding<'a>(src: &'a str, text: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = from + src.get(from..)?.find(text)?;
+        let start = src[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = src[at..].find('\n').map_or(src.len(), |i| at + i);
+        from = end + 1;
+        let line = &src[start..end];
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    })
+}
+
+/// Whether `src` spells `defined?(konst)` or `defined? ::konst`, in a comment or a string too: without one there is no
+/// guard for `defined_guard_covers` to find.
+fn spells_guard_of(src: &str, konst: &str) -> bool {
+    src.match_indices("defined?").any(|(at, word)| {
+        let asked = src[at + word.len()..].trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+        // Not read past a comment between the two, `defined?( # why`.
+        asked.starts_with('#') || asked.strip_prefix("::").unwrap_or(asked).starts_with(konst)
+    })
+}
+
 fn names_constant(src: &str, konst: &str) -> bool {
     // Most files never mention this name. Reject those with the optimized
     // substring search before walking/decoding every line of the runtime.
@@ -16564,7 +16587,7 @@ fn names_constant(src: &str, konst: &str) -> bool {
     // pull the library into every program. Only a file that spells a guard
     // is parsed; the covered references read as blanks, so offsets stay put.
     let masked;
-    let src = match src.contains("defined?").then(|| defined_guard_covers(src, konst)).flatten() {
+    let src = match spells_guard_of(src, konst).then(|| defined_guard_covers(src, konst)).flatten() {
         Some(covers) if !covers.is_empty() => {
             let mut bytes = src.as_bytes().to_vec();
             for (from, to) in covers {
@@ -16576,7 +16599,7 @@ fn names_constant(src: &str, konst: &str) -> bool {
         }
         _ => src,
     };
-    src.lines().any(|line| {
+    lines_holding(src, konst).any(|line| {
         if line.trim_start().starts_with('#') {
             return false;
         }
@@ -16650,10 +16673,7 @@ fn names_constant(src: &str, konst: &str) -> bool {
 /// True where the emitted program defines the constant itself, in which
 /// case the bundled library is not what the name refers to.
 fn defines_constant(src: &str, konst: &str) -> bool {
-    if !src.contains(konst) {
-        return false;
-    }
-    src.lines().any(|line| {
+    lines_holding(src, konst).any(|line| {
         let trimmed = line.trim_start();
         ["class ", "module "].iter().any(|kw| {
             trimmed.strip_prefix(kw).is_some_and(|rest| {
@@ -20298,6 +20318,25 @@ mod tests {
         let all = bundled_constants_in(&names.join(" "));
         assert!(names.iter().all(|konst| all.contains(konst)), "{all:?}");
         assert!(bundled_constants_in("class Article; end\n").is_empty());
+    }
+
+    #[test]
+    fn lines_holding_gives_each_line_once_as_str_lines_does() {
+        for src in ["", "Set", "a\nSet Set\n\nb Set", "Set\r\nx\r\n Set\r\n", "é Set é\nSet\n", "none\nhere\n"] {
+            let read: Vec<&str> = lines_holding(src, "Set").collect();
+            let all: Vec<&str> = src.lines().filter(|line| line.contains("Set")).collect();
+            assert_eq!(read, all, "{src:?}");
+        }
+    }
+
+    /// A guard this misses would leave its covered references read as uses.
+    #[test]
+    fn spells_guard_of_sees_every_spelling_a_guard_parses_from() {
+        for src in ["defined?(Set)", "defined? Set", "defined?(::Set)", "defined? ::Set", "defined?( Set )", "defined?(\n  Set\n)", "defined?( # why\n  Set)"] {
+            assert!(spells_guard_of(src, "Set"), "{src:?}");
+        }
+        assert!(!spells_guard_of("defined?(Other) && Set.new", "Set"));
+        assert!(!spells_guard_of("Set.new", "Set"));
     }
 
     #[test]
