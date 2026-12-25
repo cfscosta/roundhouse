@@ -124,10 +124,12 @@ module JsonBuilder
   # Rails' renderer can disable all extra escaping. JSONP retains the
   # encoder's escaping, including its separate JS separator setting.
   def self.escape_json_response(json, escape = Rails.application.action_controller_escape_json_responses)
-    return json unless escape
-    if Rails.application.active_support_escape_html_entities_in_json
-      json = escape_html_entities(json)
-    end
+    escape ? escape_html_entities(json) : json
+  end
+
+  # Not in the response's policy alone: `to_json` and `ActiveSupport::JSON.encode` go by the same two settings.
+  def self.escape_html_entities(json)
+    json = escape_angles(json) if Rails.application.active_support_escape_html_entities_in_json
     if Rails.application.active_support_escape_js_separators_in_json
       json = json.gsub("\u2028", "\\u2028").gsub("\u2029", "\\u2029")
     end
