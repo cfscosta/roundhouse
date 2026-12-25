@@ -1744,7 +1744,9 @@ fn push_dynamic_option(
         // `raw(...)` attr values are html_safe by contract (lobsters'
         // `"data-title" => raw(html)`) — splice unescaped.
         if let Some(inner) = raw_call_arg(v) {
-            parts.push(InterpPart::Expr { expr: to_s(inner.clone()) });
+            parts.push(InterpPart::Expr { expr: quoted(to_s(inner.clone())) });
+        } else if is_truncate_safe(v) {
+            parts.push(InterpPart::Expr { expr: quoted(v.clone()) });
         } else if is_escape_call(v) {
             // `ERB::Util.html_escape(html)` / `h(html)` answers a safe buffer, which Rails' `tag_option` writes as is.
             parts.push(InterpPart::Expr { expr: to_s(v.clone()) });
@@ -1758,6 +1760,16 @@ fn push_dynamic_option(
     parts.push(InterpPart::Text { value: ">".to_string() });
     parts.push(InterpPart::Expr { expr: view_helpers_call("html_escape", vec![text]) });
     parts.push(InterpPart::Text { value: "</option>".to_string() });
+}
+
+/// Not left as it is: Rails' `tag_option` encodes a `"` in an html-safe value too, or it would close the attribute.
+fn quoted(value: Expr) -> Expr {
+    send(Some(value), "gsub", vec![lit_str("\"".to_string()), lit_str("&quot;".to_string())], None, true)
+}
+
+fn is_truncate_safe(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "truncate_safe"
+        && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")))
 }
 
 fn is_escape_call(e: &Expr) -> bool {
@@ -3125,8 +3137,14 @@ fn emit_fields_for(
 }
 
 /// The index a nested child's names carry while its fields are written (`parent[assoc_attributes][<here>][field]`),
-/// replaced by the child's index once they are: letters only, which `name` and the sanitized `id` both keep.
-const CHILD_INDEX_MARK: &str = "rhnestedchildindexmark";
+/// replaced by the child's index once they are, and what an `id` makes of it: its `+` tells the two apart.
+const CHILD_INDEX_MARK: &str = "rhnestedchild+indexmark";
+const CHILD_INDEX_ID_MARK: &str = "rhnestedchild_indexmark";
+
+/// Whether a builder's names hold a mark: what stands there is known when the page is written.
+pub(super) fn named_when_run(model_name: &str) -> bool {
+    model_name.contains(CHILD_INDEX_MARK) || model_name.contains(BUILDER_NAME_MARK)
+}
 
 /// Rails' `fields_for_with_nested_attributes` for a has_many: each child of the association (or the one record or
 /// collection given) under `parent[assoc_attributes][i]`, `i` the explicit `child_index:` or the builder's count,
@@ -3229,6 +3247,16 @@ fn emit_nested_collection_fields(
         assign(&raw, raw_value),
         assign(&child_index, send(Some(var(&raw)), "to_s", Vec::new(), None, false)),
     ];
+    // Only an index the page gives can hold what an attribute must not: the count is digits.
+    let given_index = opt("child_index").is_some();
+    let (child_attr, child_id) = if given_index {
+        let (attr, id) = (format!("rh_{param}_child_attr"), format!("rh_{param}_child_id"));
+        loop_body.push(assign(&attr, view_helpers_call("html_escape", vec![var(&child_index)])));
+        loop_body.push(assign(&id, view_helpers_call("object_name_part", vec![var(&child_index)])));
+        (var(&attr), var(&id))
+    } else {
+        (var(&child_index), var(&child_index))
+    };
     // Not the counter itself: the child's fields may draw another child of the same association, which counts on.
     // A falsy `index:` falls through to the child index, as Rails' `options[:index] || options[:child_index]`.
     let value = if index_bind.is_some() {
@@ -3261,7 +3289,8 @@ fn emit_nested_collection_fields(
         fields.insert(0, object);
     }
     for f in &mut fields {
-        mark_child_index(f, &var(&child_index));
+        mark_text(f, CHILD_INDEX_MARK, &var(&child_index), &child_attr);
+        mark_text(f, CHILD_INDEX_ID_MARK, &child_id, &child_id);
     }
     loop_body.extend(fields);
     let lambda = Expr::new(
@@ -3318,14 +3347,41 @@ fn nested_builder_object(binding: &FormBuilderBinding, param: &Symbol, model_nam
     ))
 }
 
+/// Whether a `render` hands a builder's names beside it (`ingest::form_partial_record`).
+pub(crate) fn hands_names(render: &Expr) -> bool {
+    fn named(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Hash { entries, .. } => entries.iter().any(|(k, v)| {
+                // Beside the builder it names, not any local spelled so.
+                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                    if value.as_str().strip_prefix("__").and_then(|n| n.strip_suffix("_name")).is_some_and(|form| {
+                        entries.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == form))
+                    }))
+                    || named(v)
+            }),
+            _ => false,
+        }
+    }
+    matches!(&*render.node, ExprNode::Send { args, .. } if args.iter().any(named))
+}
+
 /// Whether a block hands its builder to a `render` (`render "poll_fields", f: poll_form`).
 fn hands_to_render(body: &Expr, param: &str) -> bool {
     let mut found = false;
     fn walk(e: &Expr, param: &str, found: &mut bool) {
-        let is_param = |v: &Expr| matches!(&*v.node, ExprNode::Var { name, .. } if name.as_str() == param);
+        // `locals: { cf: cf }` as well as `cf: cf`.
+        fn holds(e: &Expr, param: &str) -> bool {
+            match &*e.node {
+                ExprNode::Var { name, .. } => name.as_str() == param,
+                ExprNode::Hash { entries, .. } => entries.iter().any(|(_, v)| holds(v, param)),
+                _ => false,
+            }
+        }
         if let ExprNode::Send { recv: None, method, args, .. } = &*e.node
             && method.as_str() == "render"
-            && args.iter().any(|a| is_param(a) || matches!(&*a.node, ExprNode::Hash { entries, .. } if entries.iter().any(|(_, v)| is_param(v))))
+            && args.iter().any(|a| holds(a, param))
+            // One that hands the names is bound without the object.
+            && !hands_names(e)
         {
             *found = true;
         }
@@ -3335,12 +3391,40 @@ fn hands_to_render(body: &Expr, param: &str) -> bool {
     found
 }
 
-/// The child's index for [`CHILD_INDEX_MARK`] in every string its fields wrote.
-fn mark_child_index(e: &mut Expr, index: &Expr) {
-    e.node.for_each_child_mut(&mut |c| mark_child_index(c, index));
+/// What stands for the names a partial's caller hands it (`__<form>_name`) while its fields are written, and what that
+/// becomes in an `id`, where a `[` is a `_` and a `]` nothing.
+pub(super) const BUILDER_NAME_MARK: &str = "rhbuildermark[name]";
+pub(super) const BUILDER_ID_MARK: &str = "rhbuildermark_name";
+
+/// `value` for `mark` in every string under `e`: `escaped` in one that writes markup, or is written into one.
+pub(super) fn mark_text(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr) {
+    mark_text_in(e, mark, value, escaped, false);
+}
+
+fn mark_text_in(e: &mut Expr, mark: &str, value: &Expr, escaped: &Expr, inside: bool) {
+    let markup = match &*e.node {
+        ExprNode::Lit { value: Literal::Str { value } } => inside || value.contains("=\""),
+        ExprNode::StringInterp { parts } => {
+            inside || parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains("=\"")))
+        }
+        // The value of one of these is the value of what is in it; a call takes its arguments as they are.
+        ExprNode::If { .. } | ExprNode::BoolOp { .. } | ExprNode::Seq { .. } => inside,
+        _ => false,
+    };
+    e.node.for_each_child_mut(&mut |c| mark_text_in(c, mark, value, escaped, markup));
+    // A rich text editor's `dom_id` suffix, which is a Symbol.
+    if let ExprNode::Lit { value: Literal::Sym { value: name } } = &*e.node
+        && name.as_str().contains(mark)
+    {
+        let mut text = Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: name.as_str().to_string() } });
+        mark_text_in(&mut text, mark, value, escaped, false);
+        *e = send(Some(text), "to_sym", Vec::new(), None, false);
+        return;
+    }
+    let index = if markup { escaped } else { value };
     let split = |text: &str| -> Vec<InterpPart> {
         let mut parts = Vec::new();
-        for (i, piece) in text.split(CHILD_INDEX_MARK).enumerate() {
+        for (i, piece) in text.split(mark).enumerate() {
             if i > 0 {
                 parts.push(InterpPart::Expr { expr: index.clone() });
             }
@@ -3351,15 +3435,15 @@ fn mark_child_index(e: &mut Expr, index: &Expr) {
         parts
     };
     match &mut *e.node {
-        ExprNode::Lit { value: Literal::Str { value } } if value.contains(CHILD_INDEX_MARK) => {
+        ExprNode::Lit { value: Literal::Str { value } } if value.contains(mark) => {
             let parts = split(value);
             *e = Expr::new(e.span, ExprNode::StringInterp { parts });
         }
-        ExprNode::StringInterp { parts } if parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains(CHILD_INDEX_MARK))) => {
+        ExprNode::StringInterp { parts } if parts.iter().any(|p| matches!(p, InterpPart::Text { value } if value.contains(mark))) => {
             let old = std::mem::take(parts);
             for p in old {
                 match p {
-                    InterpPart::Text { value } if value.contains(CHILD_INDEX_MARK) => parts.extend(split(&value)),
+                    InterpPart::Text { value } if value.contains(mark) => parts.extend(split(&value)),
                     other => parts.push(other),
                 }
             }
@@ -3540,6 +3624,13 @@ fn emit_temporal_field(
                 if matches!(value.as_str(), "value" | "min" | "max") && crate::lower::view::is_temporal(v.ty.as_ref()) =>
             {
                 parts.push(InterpPart::Expr { expr: attr(value.as_str(), v.clone()) });
+            }
+            ExprNode::Lit { value: Literal::Sym { value } }
+                if matches!(value.as_str(), "min" | "max") && crate::analyze::reparsed_bound(kind, v) =>
+            {
+                parts.push(InterpPart::Expr {
+                    expr: view_helpers_call("temporal_bound_attr", vec![lit_str(value.as_str().to_string()), lit_str(kind.to_string()), v.clone()]),
+                });
             }
             _ => append_attr_parts(&mut parts, &[(k.clone(), v.clone())]),
         }

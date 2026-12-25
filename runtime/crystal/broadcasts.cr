@@ -86,4 +86,8 @@ module Broadcasts
       %(<turbo-stream#{attributes} action="#{action}" target="#{target}"><template>#{html}</template></turbo-stream>)
     end
   end
+
+  def self.turbo_stream_fragment_with(action : String, target : String, html : String, attributes : String) : String
+    turbo_stream_fragment(action, target, html, attributes)
+  end
 end

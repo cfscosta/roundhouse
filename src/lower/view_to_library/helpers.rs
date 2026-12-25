@@ -53,13 +53,52 @@ pub(super) fn is_turbo_stream_builder(recv: Option<&Expr>) -> bool {
 }
 
 /// `turbo_stream.<action> target, partial: "…"` with optional `locals:`,
-/// `collection:` and `as:`: the option form, rendering a partial.
+/// `collection:`, `as:`, and `method:` (`:morph` / `:replace` on `replace` /
+/// `update`): the option form, rendering a partial.
 pub(super) struct TurboStreamPartial<'a> {
     pub target: &'a Expr,
     pub partial: &'a str,
     pub locals: Option<&'a [(Expr, Expr)]>,
     pub collection: Option<&'a Expr>,
     pub as_name: Option<&'a str>,
+    pub method: Option<&'a str>,
+}
+
+/// Parse a Turbo 8 stream `method:` option (`:morph` / `:replace`, Symbol or
+/// String literal), allowed on `replace` and `update`.
+pub(super) fn turbo_stream_method_opt<'a>(action: &str, v: &'a Expr) -> Option<&'a str> {
+    if !matches!(action, "replace" | "update") {
+        return None;
+    }
+    let val = match &*v.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+        _ => return None,
+    };
+    matches!(val, "morph" | "replace").then_some(val)
+}
+
+/// Parse arguments of a block-form `turbo_stream.<action>(target[, method: :morph]) do … end`.
+/// Returns `Some(None)` for `[target]`, `Some(Some("morph"))` for `[target, { method: :morph }]`,
+/// or `None` when any unrecognized option or extra positional argument is present.
+pub(super) fn turbo_stream_block_method<'a>(action: &str, args: &'a [Expr]) -> Option<Option<&'a str>> {
+    match args {
+        [_] => Some(None),
+        [_, opts] => {
+            let ExprNode::Hash { entries, .. } = &*opts.node else { return None };
+            let mut found = None;
+            for (k, v) in entries {
+                let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
+                if key.as_str() == "method" {
+                    found = Some(turbo_stream_method_opt(action, v)?);
+                } else {
+                    return None;
+                }
+            }
+            Some(found)
+        }
+        _ => None,
+    }
 }
 
 /// The option form the walker lowers, for it and for the render graph
@@ -78,7 +117,7 @@ pub(super) fn turbo_stream_partial<'a>(
     }
     let [target, opts] = args else { return None };
     let ExprNode::Hash { entries, .. } = &*opts.node else { return None };
-    let (mut partial, mut locals, mut collection, mut as_name) = (None, None, None, None);
+    let (mut partial, mut locals, mut collection, mut as_name, mut turbo_method) = (None, None, None, None, None);
     for (k, v) in entries {
         let ExprNode::Lit { value: Literal::Sym { value: key } } = &*k.node else { return None };
         match (key.as_str(), &*v.node) {
@@ -87,13 +126,14 @@ pub(super) fn turbo_stream_partial<'a>(
             ("collection", _) => collection = Some(v),
             ("as", ExprNode::Lit { value: Literal::Sym { value } }) => as_name = Some(value.as_str()),
             ("as", ExprNode::Lit { value: Literal::Str { value } }) => as_name = Some(value.as_str()),
+            ("method", _) => turbo_method = Some(turbo_stream_method_opt(method, v)?),
             _ => return None,
         }
     }
     if as_name.is_some() && collection.is_none() {
         return None;
     }
-    Some(TurboStreamPartial { target, partial: partial?, locals, collection, as_name })
+    Some(TurboStreamPartial { target, partial: partial?, locals, collection, as_name, method: turbo_method })
 }
 
 /// The `<turbo-stream target=…>` value for a `turbo_stream.<action>`
@@ -130,6 +170,32 @@ pub(super) fn turbo_stream_fragment_call(action: &str, target: Expr, html: Expr)
         None,
         true,
     )
+}
+
+pub(super) fn turbo_stream_fragment_with_method_call(
+    action: &str,
+    target: Expr,
+    html: Expr,
+    turbo_method: Option<&str>,
+) -> Expr {
+    match turbo_method {
+        None => turbo_stream_fragment_call(action, target, html),
+        Some(m) => send(
+            Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("Broadcasts")] },
+            )),
+            "turbo_stream_fragment_with",
+            vec![
+                lit_str(action.to_string()),
+                target,
+                html,
+                lit_str(format!(" method=\"{m}\"")),
+            ],
+            None,
+            true,
+        ),
+    }
 }
 
 pub(super) fn emit_turbo_stream_fragment(
@@ -293,9 +359,14 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             // (`truncate(article.body, length: 100)`) and the runtime
             // helper is monomorphic `(String, …) -> String`. Rails
             // renders nil as the empty string here too.
-            let mut args = vec![lit_str_coerce((*text).clone())];
+            let safe = super::walker::truncate_safe_text(text, ctx);
+            let markup = safe.is_some();
+            let mut args = vec![lit_str_coerce(safe.unwrap_or_else(|| (*text).clone()))];
             if let Some(o) = opts {
                 args.push((*o).clone());
+            }
+            if markup {
+                return Some(view_helpers_call("truncate_safe", args));
             }
             let truncated = view_helpers_call("truncate", args);
             Some(view_helpers_call("html_escape", vec![truncated]))
@@ -395,7 +466,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                             // as it is, and `h` leaves one as it is too; a
                             // `pluralize` or any other String is escaped.
                             match super::walker::safe_buffer_value(&lowered, ctx) {
-                                Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+                                Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "truncate_safe" | "+")) => safe,
                                 Some(safe) => lit_str_coerce(safe),
                                 None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
                             }
@@ -465,6 +536,13 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                         {
                             Some(args[0].clone())
                         }
+                        // The runtime `link_to` escapes its label, as the arm above.
+                        ExprNode::Send { recv: Some(r), method, args, .. }
+                            if method.as_str() == "truncate_safe"
+                                && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
+                        {
+                            Some(view_helpers_call("truncate", args.clone()))
+                        }
                         _ => None,
                     };
                     (lowered, pre_escaped)
@@ -495,7 +573,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                 lowered
             } else {
                 match super::walker::safe_buffer_value(&lowered, ctx) {
-                    Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+                    Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "truncate_safe" | "+")) => safe,
                     Some(safe) => lit_str_coerce(safe),
                     None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
                 }
@@ -918,7 +996,7 @@ fn escaped_label(text: &Expr, ctx: &ViewCtx) -> Expr {
     let lowered = rewrite_helpers_in_expr(text, ctx);
     match super::walker::safe_buffer_value(&lowered, ctx) {
         // The view helpers' escape and a `+` of buffers are Strings already.
-        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "truncate_safe" | "+")) => safe,
         Some(safe) => lit_str_coerce(safe),
         None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
     }
@@ -969,6 +1047,13 @@ fn attr_option_values(opts: &Expr, ctx: &ViewCtx) -> Expr {
                             && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
                     {
                         args[0].clone()
+                    }
+                    // The runtime escapes the attribute, so the cut text goes in unescaped too.
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if method.as_str() == "truncate_safe"
+                            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
+                    {
+                        view_helpers_call("truncate", args.clone())
                     }
                     _ => lowered,
                 }

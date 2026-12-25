@@ -169,6 +169,15 @@ fn ingest_registered_model(
         return_table.unwrap_or_else(|| nested_table(class_name.as_str(), &prefix, schema, model_bases).unwrap_or_else(|| format!("{prefix}{}", crate::naming::rails_table_name(class_name.as_str()))))
     };
 
+    let tableless = match class.superclass() {
+        None => super::library_class::includes_active_model(&class),
+        // Not the nearest tableless class of the name: an Active Record base nearer than it is the one Ruby finds.
+        Some(_) => model_bases
+            .resolve_class_superclass(&scope, &nesting, &class)
+            .is_some_and(|parent| model_bases.is_tableless(&parent) && !model_bases.contains(&parent)),
+    };
+    // Not the name the class would map to: every pass looks a model's table up by it.
+    let table_name = if tableless && schema.tables.contains_key(&Symbol::from(table_name.as_str())) { String::new() } else { table_name };
     let attributes = if let Some(table) = schema.tables.get(&Symbol::from(table_name.as_str())) {
         if let Some(settled) = class.body().and_then(|body| super::schema_conditions::settled(source, body, table, table_decl.as_ref().map(|(_, at)| *at), class_name.as_str(), enum_constants)) {
             return ingest_registered_model(&settled, file, schema, prefixes, base_prefixes, enum_constants, model_bases);
@@ -336,8 +345,13 @@ fn ingest_registered_model(
             let stmt = definition.as_ref().unwrap_or(&statement);
             if stmt.as_def_node().is_none() && statement.as_call_node().is_some_and(|c| visibility::marker(&c)) {
                 note_end(&mut prev_end, spliced, &statement);
-                if visibility.names_inherited(&statement) {
-                    carried_markers.insert(statement.location().start_offset());
+                let is_inherited = visibility.names_inherited(&statement);
+                if is_inherited
+                    || (!spliced && visibility::is_direct_named_visibility_marker(&statement))
+                {
+                    if is_inherited {
+                        carried_markers.insert(statement.location().start_offset());
+                    }
                     let mut expr = ingest_expr(&statement, file)?;
                     expr.decisions |= crate::expr::INHERITED_VISIBILITY;
                     body.push(ModelBodyItem::Unknown { expr, leading_comments: Vec::new(), leading_blank_line: false });
@@ -1735,7 +1749,7 @@ pub(super) fn ingest_model_body_item(
             });
         }
         let method = constant_id_str(&call.name()).to_string();
-        if let Some(assoc) = parse_association(&call, owner, &method, file) {
+        if let Some(assoc) = parse_association(&call, owner, &method, file, class_consts) {
             return Ok(ModelBodyItem::Association { assoc, leading_blank_line: false, leading_comments, span });
         }
         // `validate :method_name, :other` — the CUSTOM-validator form,
@@ -2598,6 +2612,11 @@ struct ConstTaint {
     /// define. A call on one, or a variable holding one, is not a change
     /// to a constant (`Gadget.count`); see [`ConstTaint::names_boot_namespace`].
     boot_namespaces: Option<crate::det::HashSet<String>>,
+    /// True during single-owner [`ConstTaint::scan_with_proven_reads`]: bare
+    /// `NAME = …` inside a nested `class`/`module` defines on that nested owner,
+    /// not the outer owner being collected.
+    ignore_nested_writes: bool,
+    nested_scope_depth: usize,
     /// Constants only an element read lets out (`label = CHANNELS.fetch(c)`,
     /// `CHANNELS[c] << x`): the element may change, the Hash's keys may not
     /// (Ruby freezes a String key and a Symbol never changes), so a key
@@ -3133,6 +3152,8 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            ignore_nested_writes: true,
+            nested_scope_depth: 0,
             element_escapes: Default::default(),
         };
         for stmt in stmts {
@@ -3169,6 +3190,8 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            ignore_nested_writes: true,
+            nested_scope_depth: 0,
             element_escapes: Default::default(),
         };
         fn visit_load_time(scan: &mut ConstTaint, stmts: &[Node<'_>]) {
@@ -3218,6 +3241,8 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            ignore_nested_writes: false,
+            nested_scope_depth: 0,
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -3275,6 +3300,8 @@ impl ConstTaint {
             reopened: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
+            ignore_nested_writes: false,
+            nested_scope_depth: 0,
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -3428,7 +3455,45 @@ impl ConstTaint {
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        if self.ignore_nested_writes {
+            let prev = self.nested_scope_depth;
+            // Only an unqualified `class Inner` (`ConstantReadNode`) is guaranteed
+            // to open a nested distinct owner (`Owner::Inner`). A rooted or
+            // qualified declaration (`class ::Gadget`, `class Outer::Gadget`) can
+            // reopen the enclosing owner and must keep tainting its constants.
+            self.nested_scope_depth = if node.constant_path().as_constant_read_node().is_some() {
+                prev + 1
+            } else {
+                0
+            };
+            ruby_prism::visit_class_node(self, node);
+            self.nested_scope_depth = prev;
+        } else {
+            ruby_prism::visit_class_node(self, node);
+        }
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        if self.ignore_nested_writes {
+            let prev = self.nested_scope_depth;
+            self.nested_scope_depth = if node.constant_path().as_constant_read_node().is_some() {
+                prev + 1
+            } else {
+                0
+            };
+            ruby_prism::visit_module_node(self, node);
+            self.nested_scope_depth = prev;
+        } else {
+            ruby_prism::visit_module_node(self, node);
+        }
+    }
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
+        if self.ignore_nested_writes && self.nested_scope_depth > 0 {
+            let value = make_shareable_value(&node.value()).unwrap_or_else(|| node.value());
+            self.escape(&value);
+            ruby_prism::visit_constant_write_node(self, node);
+            return;
+        }
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
             self.top_write(name, &node.value());
@@ -3854,6 +3919,19 @@ pub(super) struct ClassConsts {
     redefined_reads: crate::det::HashSet<(usize, usize)>,
     enum_key_lists: crate::det::HashMap<(usize, usize), Vec<Literal>>,
     enum_key_constants: crate::det::HashSet<String>,
+    /// True when folding constants for a deferred concern hook (`included do` /
+    /// `prepended do`), which executes after the module body finishes defining
+    /// its constants. Immediate model class bodies keep `false` so a constant
+    /// written after a declaration does not bind it.
+    deferred: bool,
+    /// Source end offset of each top-level `NAME = …` written in this class
+    /// body, so macros that resolve a constant name check declaration order
+    /// rather than reading an assignment that runs later in the body.
+    local_written_at: crate::det::HashMap<String, usize>,
+    /// Scalar values inherited from enclosing scopes for bare constant names
+    /// that this class body also writes locally — used by [`Self::scalar_at`]
+    /// when a declaration runs above the class's own later write.
+    enclosing_scalars: crate::det::HashMap<String, Literal>,
 }
 
 /// The operators [`ClassConsts::int_expr`] folds.
@@ -4123,7 +4201,9 @@ impl ClassConsts {
         self.tainted_names.extend(tainted.iter().cloned());
         for stmt in stmts {
             self.collect_stmt_with_load_tainted(stmt, &tainted, &keys_tainted, &load_tainted, file);
+            let multi_end = stmt.location().end_offset();
             for (name, value) in super::multi_constants::pairs_to_fold(stmt).unwrap_or_default() {
+                self.local_written_at.entry(name.clone()).or_insert(multi_end);
                 self.collect_write(name, value, &tainted, &keys_tainted, &load_tainted, file);
             }
         }
@@ -4197,8 +4277,10 @@ impl ClassConsts {
         }
         record_local_classes(stmt, "", &mut self.local_defined_classes);
         let Some(cw) = stmt.as_constant_write_node() else { return };
+        let name = constant_id_str(&cw.name()).to_string();
+        self.local_written_at.entry(name.clone()).or_insert(cw.location().end_offset());
         self.collect_write(
-            constant_id_str(&cw.name()).to_string(),
+            name,
             cw.value(),
             tainted,
             keys_tainted,
@@ -4985,11 +5067,21 @@ impl ClassConsts {
             if let Some(cw) = stmt.as_constant_write_node() {
                 local_top_writes.insert(constant_id_str(&cw.name()).to_string());
             }
+            for (name, _) in super::multi_constants::pairs_to_fold(stmt).unwrap_or_default() {
+                local_top_writes.insert(name);
+            }
             ruby_prism::Visit::visit(&mut reads, stmt);
         }
         let own = owners.first().map(String::as_str);
         for key in reads.0 {
-            if !key.contains("::") && local_top_writes.contains(&key) && !self.element_hash_keys.contains_key(&key) {
+            if !key.contains("::") && (local_top_writes.contains(&key) || self.local_written_at.contains_key(&key)) && !self.element_hash_keys.contains_key(&key) {
+                if owners.len() > 1 {
+                    if let Some((_, member, table)) = constants.owner_constant(&key, &owners[1..])
+                        && let Some(value) = table.scalars.get(&member)
+                    {
+                        self.enclosing_scalars.insert(key.clone(), value.clone());
+                    }
+                }
                 continue;
             }
             if self.scalars.contains_key(&key)
@@ -5352,6 +5444,53 @@ impl ClassConsts {
             return self.scalars.get(&key).cloned();
         }
         None
+    }
+
+    pub(super) fn for_deferred_hook(mut self) -> Self {
+        self.deferred = true;
+        self
+    }
+
+    /// Like [`Self::scalar`], but when a constant's local assignment in this
+    /// class body appears after `before_offset` (`has_many NAME` above
+    /// `NAME = :spares`), falls back to any enclosing lexical binding instead
+    /// of reading the later local write.
+    fn scalar_at(&self, node: &Node<'_>, before_offset: usize) -> Option<Literal> {
+        if self.deferred {
+            return self.scalar(node);
+        }
+        if let Some(call) = node.as_call_node()
+            && constant_id_str(&call.name()) == "freeze"
+            && call.arguments().is_none()
+        {
+            return self.scalar_at(&call.receiver()?, before_offset);
+        }
+        if let Some(cr) = node.as_constant_read_node() {
+            let name = constant_id_str(&cr.name());
+            if self.local_written_at.get(name).is_some_and(|&at| at > before_offset) {
+                return self.enclosing_scalars.get(name).cloned();
+            }
+            return self.scalars.get(name).cloned();
+        }
+        struct Later<'a> {
+            written_at: &'a crate::det::HashMap<String, usize>,
+            before_offset: usize,
+            found: bool,
+        }
+        impl<'pr> ruby_prism::Visit<'pr> for Later<'_> {
+            fn visit_constant_read_node(&mut self, node: &ruby_prism::ConstantReadNode<'pr>) {
+                let name = constant_id_str(&node.name());
+                if self.written_at.get(name).is_some_and(|&at| at > self.before_offset) {
+                    self.found = true;
+                }
+            }
+        }
+        let mut check = Later { written_at: &self.local_written_at, before_offset, found: false };
+        ruby_prism::Visit::visit(&mut check, node);
+        if check.found {
+            return None;
+        }
+        self.scalar(node)
     }
 
 
@@ -6762,7 +6901,8 @@ fn unrolled_association(expr: &Expr, owner: &ClassId) -> Option<crate::dialect::
                         "delete" => Some(Dependent::Delete),
                         "delete_all" => Some(Dependent::DeleteAll),
                         "nullify" => Some(Dependent::Nullify),
-                        "restrict_with_exception" | "restrict_with_error" => Some(Dependent::Restrict),
+                        "restrict_with_exception" => Some(Dependent::RestrictWithException),
+                        "restrict_with_error" => Some(Dependent::RestrictWithError),
                         _ => return None,
                     };
                 }
@@ -7110,6 +7250,7 @@ fn parse_association(
     owner: &ClassId,
     method: &str,
     file: &str,
+    class_consts: &ClassConsts,
 ) -> Option<crate::dialect::Association> {
     use super::util::{bool_value, string_value};
     use crate::dialect::{Association, Dependent};
@@ -7118,7 +7259,13 @@ fn parse_association(
     let all_args = args.arguments();
     let mut iter = all_args.iter();
     let first = iter.next()?;
-    let name_str = symbol_value(&first)?;
+    let name_str = symbol_value(&first).or_else(|| {
+        match class_consts.scalar_at(&first, call.location().start_offset()) {
+            Some(Literal::Sym { value }) => Some(value.as_str().to_string()),
+            Some(Literal::Str { value }) => Some(value),
+            _ => None,
+        }
+    })?;
     let name = Symbol::from(name_str.as_str());
 
     let mut class_name: Option<String> = None;
@@ -7662,7 +7809,8 @@ pub(crate) fn dependent_from_sym(s: &str) -> Option<crate::dialect::Dependent> {
         "delete" => Dependent::Delete,
         "delete_all" => Dependent::DeleteAll,
         "nullify" => Dependent::Nullify,
-        "restrict_with_exception" | "restrict_with_error" => Dependent::Restrict,
+        "restrict_with_exception" => Dependent::RestrictWithException,
+        "restrict_with_error" => Dependent::RestrictWithError,
         _ => return None,
     })
 }

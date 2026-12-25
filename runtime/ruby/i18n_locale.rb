@@ -308,7 +308,12 @@ module I18n
     end
     unless matched_at.empty?
       kind = opaque.fetch(matched_at, []).first.to_s
-      return translate_items(matched_full, options) if kind == "A"
+      if kind == "A"
+        fields = opaque.fetch(matched_at, [])
+        return translate_nullable_items(matched_full, options) if fields.any? { |f| f == "n" }
+        return translate_items(matched_full, options)
+      end
+      return translate_hashes(matched_full, options) if kind == "H"
       return translate_integer(matched_full, options) if kind == "I"
       return translate_float(matched_full, options) if kind == "F"
       return translate_boolean(matched_full, options) if kind == "B"
@@ -363,6 +368,21 @@ module I18n
     items.map { |item| item.start_with?("y") ? item[1, item.length - 1].to_s.to_sym : interpolate_runtime(item[1, item.length - 1].to_s, options, false) }
   end
 
+  def self.translate_nullable_items(full, options)
+    found = opaque_fields(full, options)
+    return [] if found.length < 2
+    items = found[1, found.length - 1] || []
+    items.map do |item|
+      if item == "n"
+        nil
+      elsif item.start_with?("y")
+        item[1, item.length - 1].to_s.to_sym
+      else
+        interpolate_runtime(item[1, item.length - 1].to_s, options, false)
+      end
+    end
+  end
+
   def self.translate_strings(full, options)
     found = opaque_fields(full, options)
     return [] if found.length < 2
@@ -384,6 +404,77 @@ module I18n
 
   def self.translate_boolean(full, options)
     opaque_fields(full, options)[1].to_s == "true"
+  end
+
+  def self.translate_hashes(full, options)
+    found = opaque_fields(full, options)
+    at = 1
+    out = []
+    while at < found.length && found[at] == "{"
+      out << decode_opaque_map(found, at + 1, options)
+      at = opaque_after(found, at)
+    end
+    out
+  end
+
+  # Not a cursor the decoders move: Spinel refuses an Array[Integer] parameter that is written to in a program whose
+  # sends may pass it any Array
+  def self.opaque_after(fields, at)
+    depth = 0
+    here = at
+    while here < fields.length
+      token = fields[here].to_s
+      depth = depth + 1 if token == "{" || token == "["
+      depth = depth - 1 if token == "}" || token == "]"
+      here = here + 1
+      return here if depth <= 0
+    end
+    here
+  end
+
+  def self.decode_opaque_map(fields, from, options)
+    out = {}
+    at = from
+    while at < fields.length && fields[at] != "}"
+      raw_key = fields[at].to_s
+      key = raw_key[1, raw_key.length - 1].to_s.to_sym
+      out[key] = decode_opaque_value(fields, at + 1, options)
+      at = opaque_after(fields, at + 1)
+    end
+    out
+  end
+
+  def self.decode_opaque_array(fields, from, options)
+    out = []
+    at = from
+    while at < fields.length && fields[at] != "]"
+      out << decode_opaque_value(fields, at, options)
+      at = opaque_after(fields, at)
+    end
+    out
+  end
+
+  def self.decode_opaque_value(fields, at, options)
+    return nil if at >= fields.length
+    token = fields[at].to_s
+    if token == "{"
+      decode_opaque_map(fields, at + 1, options)
+    elsif token == "["
+      decode_opaque_array(fields, at + 1, options)
+    elsif token == "n"
+      nil
+    elsif token.start_with?("y")
+      token[1, token.length - 1].to_s.to_sym
+    elsif token.start_with?("i")
+      token[1, token.length - 1].to_s.to_i
+    elsif token.start_with?("f")
+      token[1, token.length - 1].to_s.to_f
+    elsif token.start_with?("b")
+      token[1, token.length - 1].to_s == "true"
+    else
+      raw = token[1, token.length - 1].to_s
+      options[:deep_interpolation] == true ? interpolate_runtime(raw, options, false) : raw
+    end
   end
 
   # An empty mapping in the files (`feed: {}`), which I18n answers as `{}`.

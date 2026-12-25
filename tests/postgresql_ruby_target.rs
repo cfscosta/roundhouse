@@ -516,7 +516,7 @@ fn integer_query_limits_follow_the_database() {
         let (emitted, errors) = integer_query_app(database_yml).emit(BuildTarget::Ruby);
         assert!(errors.is_empty(), "{errors:#?}");
         let model = read(&emitted, "app/models/export.rb");
-        assert!(model.contains(&format!("def self.schema_integer_query_limits\n    {limits}\n  end")), "{model}");
+        assert!(model.contains(&format!("def self.schema_integer_query_limits\n    {limits}.freeze\n  end")), "{model}");
     }
 }
 

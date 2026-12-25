@@ -188,6 +188,7 @@ pub mod route_format_suffix;
 pub mod route_url_options;
 pub mod route_helper_receiver;
 pub mod config_reader;
+pub(crate) mod deep_merge;
 pub mod symbolize_keys;
 pub mod enum_mapping_keys;
 pub mod exists_conditions;
@@ -201,6 +202,7 @@ pub mod redirect_back;
 mod render_content_type;
 pub mod numeric_unary;
 pub mod tag_builder;
+pub mod view_helper_proxy;
 pub mod kwsplat;
 pub mod arel_sql_order;
 pub mod literal_append;
@@ -246,6 +248,7 @@ pub mod plain_text_attr;
 pub mod capture_inline;
 pub mod partial_qualify;
 pub mod time_current;
+pub mod time_tag_text;
 pub mod transaction_ground;
 pub mod update_kwargs;
 pub(crate) mod typed_store;
@@ -375,6 +378,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Deletes provably-dead `false && …` tails before any pass can
     // ledger residue for (or rewrite inside) code that cannot run.
     ("bool_fold", &[]),
+    // Before `time_calendar`, which renames the `iso8601` this reads the time from.
+    ("time_tag_text", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -389,6 +394,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // After the ledger, which reads the calls this rewrites; before the controller lowering turns `params` into `@params`.
     ("params_permit", &["params_residue"]),
     ("params_value_reads", &["params_permit"]),
+    // Not with `symbolize_keys`: by then `update!(settings: …)`, which says a merge goes into a JSON column, is taken apart.
+    ("deep_merge", &["forwarding_keywords", "params_value_reads"]),
     // Before the fused rewrites, which key on the plain Hash type this pass leaves on an indifferent hash.
     ("indifferent_access", &[]),
     // Independent send rewrites: one fused tree walk in
@@ -544,7 +551,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // fusing with mid would skip mid rewrites on those new children.
     // Must not move after `kwsplat` (would change kwsplat's view of
     // argument lists).
-    ("tag_builder", &[]),
+    ("view_helper_proxy", &[]),
+    ("tag_builder", &["view_helper_proxy"]),
     // Independent rewrites after tag_builder, before kwsplat: one fused
     // controller/library/model walk in `fused::apply_fused_narrow_rewrites`
     // plus one fused hook+view+test walk in `fused::apply_fused_mid_rewrites`.
@@ -928,6 +936,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("spliced_concern_bodies");
     bool_fold::apply_bool_fold_lowering(app);
     ran!("bool_fold");
+    time_tag_text::apply_time_tag_text_lowering(app);
+    ran!("time_tag_text");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
@@ -947,6 +957,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
         matches!(target, crate::build_target::BuildTarget::Ruby | crate::build_target::BuildTarget::Jruby),
     );
     ran!("params_value_reads");
+    if symbolize_keys::guards_untyped_keys(target) {
+        deep_merge::apply(app);
+    }
+    ran!("deep_merge");
     diags.extend(indifferent_access::apply_indifferent_access_lowering(app));
     ran!("indifferent_access");
     // Not fused: a local bound to `arel_table` is a whole-body fact, which a per-node rewrite cannot see
@@ -954,7 +968,15 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     crate::timings::phase("post-analyze: fused send rewrites", || {
         fused::apply_fused_independent_rewrites(app, target);
     });
-    save_without_validation::apply_bare_model_saves(app);
+    save_without_validation::apply_bare_model_saves_for(
+        app,
+        matches!(
+            target,
+            crate::build_target::BuildTarget::Ruby
+                | crate::build_target::BuildTarget::Jruby
+                | crate::build_target::BuildTarget::Spinel
+        ),
+    );
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
     ran!("pathname_ctor");
     ran!("array_ordinal");
@@ -1065,6 +1087,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("controller_class_render");
     ran!("sum_symbol");
     ran!("uploaded_copy_stream");
+    diags.extend(view_helper_proxy::apply_view_helper_proxy_lowering(app, target));
+    ran!("view_helper_proxy");
     diags.extend(tag_builder::apply_tag_builder_lowering(app, registry));
     ran!("tag_builder");
     crate::timings::phase("post-analyze: fused narrow rewrites", || {
@@ -2059,7 +2083,7 @@ pub use importmap_to_library::lower_importmap_to_library_functions;
 pub use library_extras::{extras_from_funcs, extras_from_lcs};
 pub use routes_to_library::{
     lower_routes_to_dispatch_functions, lower_routes_to_library_functions,
-    lower_cruby_route_helpers, lower_routes_to_library_functions_without_hash_query, lower_ruby_family_route_helpers, url_options_helper_name,
+    lower_cruby_route_helpers, lower_rust_route_helpers, lower_typescript_route_helpers, lower_ruby_family_route_helpers, url_options_helper_name,
 };
 pub use schema_to_library::{lower_schema_module_functions, lower_schema_to_library_functions};
 pub use migrations_to_library::lower_migrations_module_functions;
@@ -2105,6 +2129,7 @@ pub use fixtures::{
 pub use persistence::{lower_persistence, BelongsToCheck, DependentChild, LoweredPersistence};
 pub use routes::{flatten_routes, standard_resource_actions, FlatRoute};
 pub use validations::{lower_validations, Check, InclusionValue, LoweredValidation};
+pub(crate) use view_to_library::hands_builder_names;
 pub use view::{
     classify_class_value, classify_errors_field_predicate, classify_form_builder_args,
     classify_form_builder_method, classify_nested_form_child, classify_nested_url_element,

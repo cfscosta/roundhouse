@@ -271,7 +271,10 @@ fn targets(
                     let replace = match dependent {
                         Dependent::Destroy => Replace::Destroy,
                         Dependent::Delete => Replace::Delete,
-                        Dependent::None | Dependent::Nullify | Dependent::Restrict => Replace::Nullify,
+                        Dependent::None
+                        | Dependent::Nullify
+                        | Dependent::RestrictWithException
+                        | Dependent::RestrictWithError => Replace::Nullify,
                         Dependent::DestroyAsync | Dependent::DeleteAll => return None,
                     };
                     (Kind::HasOne, target, foreign_key, as_interface, replace)
@@ -491,7 +494,9 @@ fn source(target: &Target) -> String {
             destroy_target = destroy_marked(&format!("        self.{foreign_key} = nil\n"), "throw :abort if __rh_target.persisted? && !__rh_target.destroy")
         ),
         Kind::HasMany | Kind::HasOne => {
-            let reset = if *kind == Kind::HasMany { format!("    reload_{name}\n") } else { destroy_marked("", "__rh_target.destroy if __rh_target.persisted?") };
+            // Not on every save: Rails leaves a list alone that the save was given nothing for, unread or as it was read.
+            let given = if *kind == Kind::HasMany { format!("    __rh_given = !{ivar}.nil? || !{doomed}.nil?\n") } else { String::new() };
+            let reset = if *kind == Kind::HasMany { format!("    reload_{name} if __rh_given\n") } else { destroy_marked("", "__rh_target.destroy if __rh_target.persisted?") };
             let set_type = polymorphic_type
                 .as_ref()
                 .map(|(column, owner_type)| format!("        child.{column} = \"{owner_type}\"\n"))
@@ -518,7 +523,7 @@ fn source(target: &Target) -> String {
                 )
             };
             replace_old + &format!(
-                "  def __nested_{name}_save\n    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.{foreign_key} = id\n{set_type}        child.save!\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
+                "  def __nested_{name}_save\n{given}    unless {ivar}.nil?\n      children = {ivar}\n      {ivar} = nil\n      children.each do |child|\n        next if child.marked_for_destruction?\n        child.{foreign_key} = id\n{set_type}        child.save!\n      end\n    end\n{destroy_doomed}{reset}  end\n\n  after_save :__nested_{name}_save\n\n"
             )
         }
     };

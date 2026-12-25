@@ -13,10 +13,40 @@
 # A campfire fragment key on rubix2 (2026-10-22): 5.85 -> 4.55 us, and
 # with `escape: false` (encode_without_escape) 0.77.
 require "json"
+require "time"
 
 module ActiveSupport
   module JSON
     class << self
+      # O(1) lookup set for UTC zone names (replaces linear Array#include?).
+      UTC_ZONE_NAME_SET = {
+        "UTC" => true,
+        "Etc/UTC" => true,
+        "Universal" => true,
+        "Etc/Universal" => true,
+        "Zulu" => true,
+        "Etc/Zulu" => true,
+        "UCT" => true,
+        "Etc/UCT" => true,
+      }.freeze
+
+      def utc_zone_name?(name)
+        UTC_ZONE_NAME_SET.key?(name)
+      end
+
+      # Single-allocation C `Time#xmlschema(3)` fast path matching shared
+      # `ActiveSupport::JSON.time_json` byte-for-byte (3 truncated fractional
+      # digits, `Z` for UTC or zero-offset under a UTC app zone, `±HH:MM`
+      # otherwise).
+      def time_json(t)
+        return t.xmlschema(3) if t.utc?
+        if t.zone == "UTC"
+          return t.utc_offset == 0 ? t.getutc.xmlschema(3) : "#{t.strftime("%Y-%m-%dT%H:%M:%S.%3N")}Z"
+        end
+        return t.xmlschema(3) if t.utc_offset != 0
+        utc_zone? ? t.getutc.xmlschema(3) : t.xmlschema(3)
+      end
+
       # The generated document is fresh and unfrozen, as `gsub`'s copy of it
       # would be: with none of the three characters in it, it is the answer.
       # Looked for with `include?`, not the shared ASCII pattern: CRuby builds
@@ -44,11 +74,7 @@ module ActiveSupport
           escape = false if options[:escape] == false
         end
         json = encode_without_escape(value)
-        return json unless escape
-        json = json.split("<", -1).join("\\u003c") if json.include?("<")
-        json = json.split(">", -1).join("\\u003e") if json.include?(">")
-        json = json.split("&", -1).join("\\u0026") if json.include?("&")
-        json
+        escape ? JsonBuilder.escape_html_entities(json) : json
       end
 
       # One frozen Hash: a literal `strict: true` was a new Hash for every
@@ -146,3 +172,23 @@ module ActiveSupport
   end
 end
 [String, Symbol, Array, Hash].each { |owner| owner.prepend(ActiveSupport::ToJsonEscapingEntities) }
+
+# Rails' `Enumerable#as_json` and `Struct#as_json`, for the two the json gem writes as their `to_s`. Not on Enumerable
+# itself: a Relation and an app's own collection have their `to_json`.
+module ActiveSupport
+  module ToJsonThroughCollection
+    def to_json(state = nil, *)
+      value = is_a?(Struct) ? to_h : to_a
+      # Not Rails' `to_s` for `JSON.generate(set)`: a Set inside a Hash comes here with the same state, and is an Array there.
+      return ActiveSupport::JSON.encode_without_escape(value) if state.is_a?(::JSON::State) || state.is_a?(Hash) && state[:escape] == false
+      ActiveSupport::JSON.encode(value)
+    end
+  end
+end
+[Set, Struct].each { |owner| owner.prepend(ActiveSupport::ToJsonThroughCollection) }
+
+class Time
+  def as_json(_options = nil)
+    ActiveSupport::JSON.time_json(self)
+  end
+end

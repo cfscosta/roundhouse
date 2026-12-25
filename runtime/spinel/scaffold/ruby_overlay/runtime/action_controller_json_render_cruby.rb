@@ -25,7 +25,7 @@ module ActionController
         next obj.to_s if is_key
         case obj
         when ::Time
-          obj.respond_to?(:as_json) ? obj.as_json : obj.iso8601(3)
+          obj.respond_to?(:as_json) ? obj.as_json : ActiveSupport::JSON.time_json(obj)
         when ::Hash, ::Array
           jsonify_structural(obj)
         when ::String
@@ -66,22 +66,19 @@ end
 
 module JsonBuilder
   def self.escape_html_entities(json)
-    return json unless json.include?("<") || json.include?(">") || json.include?("&")
-    json = json.split("<", -1).join("\\u003c") if json.include?("<")
-    json = json.split(">", -1).join("\\u003e") if json.include?(">")
-    json = json.split("&", -1).join("\\u0026") if json.include?("&")
-    json
-  end
-
-  def self.escape_json_response(json, escape = Rails.application.action_controller_escape_json_responses)
-    return json unless escape
     if Rails.application.active_support_escape_html_entities_in_json
-      json = escape_html_entities(json)
+      json = json.split("<", -1).join("\\u003c") if json.include?("<")
+      json = json.split(">", -1).join("\\u003e") if json.include?(">")
+      json = json.split("&", -1).join("\\u0026") if json.include?("&")
     end
     if Rails.application.active_support_escape_js_separators_in_json
       json = json.gsub("\u2028", "\\u2028") if json.include?("\u2028")
       json = json.gsub("\u2029", "\\u2029") if json.include?("\u2029")
     end
     json
+  end
+
+  def self.escape_json_response(json, escape = Rails.application.action_controller_escape_json_responses)
+    escape ? escape_html_entities(json) : json
   end
 end

@@ -78,8 +78,9 @@ module ActionView
     end
 
     def self.content_for_set(slot, value)
+      return nil if value.nil?
       prior = get_slot(slot)
-      __slots[slot] = prior + value
+      __slots[slot] = prior + value.to_s
       nil
     end
 
@@ -388,7 +389,7 @@ module TypedStore
     cached_key = Thread.current[:typed_store_key]
     cached = Thread.current[:typed_store_val]
     return cached if !cached_key.nil? && s == cached_key && !cached.nil?
-    h = s.empty? ? {} : YAML.safe_load(s)
+    h = s.empty? ? {} : load_yaml(s)
     h = {} unless h.is_a?(Hash)
     Thread.current[:typed_store_key] = s
     Thread.current[:typed_store_val] = h

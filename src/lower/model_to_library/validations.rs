@@ -501,7 +501,11 @@ fn secure_password_validates(model: &Model) -> bool {
 /// Skipped when the source writes its own `initialize` — campfire's
 /// `Opengraph::Location` does, and its one positional arg is the whole
 /// point of that class.
-pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model: &Model) {
+pub(super) fn push_active_model_constructor(
+    methods: &mut Vec<MethodDef>,
+    model: &Model,
+    ancestor_defines_persisted: bool,
+) {
     if !includes_active_model_model(model) {
         return;
     }
@@ -631,6 +635,20 @@ pub(super) fn push_active_model_constructor(methods: &mut Vec<MethodDef>, model:
                 &assignable,
             ));
         }
+    }
+    // `ActiveModel::API#persisted?` — a tableless model is not persisted
+    // unless the class defines its own predicate (matching `active_model_model`).
+    let defines_persisted = model.body.iter().any(|item| matches!(
+        item,
+        crate::dialect::ModelBodyItem::Method { method, .. }
+            if method.receiver == MethodReceiver::Instance && method.name.as_str() == "persisted?"
+    )) || methods.iter().any(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == "persisted?");
+    if !defines_persisted && !ancestor_defines_persisted {
+        methods.push(crate::lower::active_model_model::constant_predicate(
+            &model.name,
+            "persisted?",
+            false,
+        ));
     }
 }
 

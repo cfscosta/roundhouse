@@ -234,9 +234,22 @@ pub(super) fn settle(app: &mut App) {
         lc.is_module = is_module;
         keep.push(lc);
     }
+    let has_source_rails = keep.iter().any(|c| {
+        c.name.0.as_str() == "Rails" || c.name.0.as_str().ends_with("::Rails")
+    });
     for mut lc in factory_constants {
-        let factory = keep.iter_mut().find(|c| c.name == lc.name && c.origin == lc.origin)
-            .filter(|c| !c.constants.iter().any(|(name, _)| *name == lc.constants[0].0));
+        let shadowed_rails = has_source_rails
+            && lc
+                .constants
+                .first()
+                .is_some_and(|(_, value)| super::library_class::is_rails_root_path(value));
+        let factory = (!shadowed_rails)
+            .then(|| {
+                keep.iter_mut()
+                    .find(|c| c.name == lc.name && c.origin == lc.origin)
+                    .filter(|c| !c.constants.iter().any(|(name, _)| *name == lc.constants[0].0))
+            })
+            .flatten();
         match factory {
             Some(factory) => factory.constants.append(&mut lc.constants),
             None => {

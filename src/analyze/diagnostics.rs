@@ -414,7 +414,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     _ => false,
                 }
             }
-            if args.iter().any(|a| hands(a, params)) {
+            if args.iter().any(|a| hands(a, params)) && !crate::lower::hands_builder_names(expr) {
                 // The Ruby family builds Rails' FormBuilder for it, which no other tree carries.
                 out.push(Diagnostic::unsupported(
                     expr.span,
@@ -502,9 +502,10 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr], kind: 
         if let Some(v) = option(name)
             && !formatted(v)
             && !matches!(&*v.node, ExprNode::Lit { value: Literal::Nil })
-            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if already_formatted(kind, value))
+            && !matches!(&*v.node, ExprNode::Lit { value: Literal::Str { value } } if already_formatted(kind, value) || iso_moment(value))
+            && (matches!(&*v.node, ExprNode::Lit { .. }) || !reparsed_bound(kind, v))
         {
-            return Some(format!("a `{name}:` that is not a date, a time or a String in the field's own format is reparsed by Rails at render, which the lowering doesn't model"));
+            return Some(format!("a `{name}:` that is not a date, a time or a String (a literal one in ISO 8601) is read by Rails at render in a form the lowering doesn't model"));
         }
     }
     let value = option("value");
@@ -546,6 +547,34 @@ fn holds_time(ty: Option<&Ty>) -> bool {
         Some(Ty::Union { variants }) => variants.iter().any(|t| matches!(t, Ty::Time)),
         _ => false,
     }
+}
+
+// Not a literal already in the field's format, which every target writes as it is.
+pub(crate) fn reparsed_bound(kind: &str, value: &Expr) -> bool {
+    use crate::expr::Literal;
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Str { value } } => !already_formatted(kind, value),
+        ExprNode::Lit { .. } => false,
+        _ => match value.ty.as_ref() {
+            Some(Ty::Str) => true,
+            Some(Ty::Union { variants }) => {
+                variants.contains(&Ty::Str) && variants.iter().all(|t| matches!(t, Ty::Str | Ty::Nil))
+            }
+            _ => false,
+        },
+    }
+}
+
+// Not whatever `DateTime.parse` reads: Spinel's tree has only `temporal_bound_text`'s forms.
+fn iso_moment(text: &str) -> bool {
+    let Some(day) = text.get(..10) else { return false };
+    let clock = match text.get(10..).and_then(|rest| rest.strip_prefix(['T', ' '])) {
+        None if text.len() == 10 => "00:00:00".to_string(),
+        Some(clock) if clock.len() == 5 => format!("{clock}:00"),
+        Some(clock) => clock.to_string(),
+        None => return false,
+    };
+    already_formatted("datetime-local", &format!("{day}T{clock}"))
 }
 
 /// Whether a written-out `min:` or `max:` is what Rails' reparse would write again: the format's shape, and a day and an
@@ -610,8 +639,9 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<(crate::span::Span, Sy
                 _ => None,
             };
             let given = opts.unwrap_or_default().iter().any(|(k, v)| {
-                matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if matches!(value.as_str(), "value" | "min" | "max"))
-                    && crate::lower::view::is_temporal(v.ty.as_ref())
+                let ExprNode::Lit { value: crate::expr::Literal::Sym { value: name } } = &*k.node else { return false };
+                (matches!(name.as_str(), "value" | "min" | "max") && crate::lower::view::is_temporal(v.ty.as_ref()))
+                    || (matches!(name.as_str(), "min" | "max") && reparsed_bound(kind, v))
             });
             let read = !has_value
                 && column.is_some_and(|c| {
@@ -1012,9 +1042,7 @@ fn unlowered_time_tags(app: &App) -> Vec<Diagnostic> {
         expr.node.for_each_child(&mut |child| visit(child, unreachable, out));
     }
     let mut out = Vec::new();
-    // A template no request reaches keeps its errors as warnings, found by
-    // its name: its body's own span can be synthetic (a Jbuilder template's
-    // leading `return if …` guard), which the downgrade below misses (#1689).
+    // A template no request reaches keeps its errors as warnings, found by its name.
     for view in &app.views {
         visit(&view.body, app.unreachable_views.contains(&view.name), &mut out);
     }
@@ -1141,6 +1169,79 @@ fn unrenderable_association_joins(app: &App) -> Vec<Diagnostic> {
     out
 }
 
+/// Not left to the type alone: a grouped calculation typed as a Hash checks clean and then raises or answers other keys.
+fn unanswered_grouped_calculations(app: &App) -> Vec<Diagnostic> {
+    use crate::expr::Literal;
+    let models: HashMap<&crate::ident::ClassId, &crate::dialect::Model> = app.models.iter().map(|m| (&m.name, m)).collect();
+    let literal = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => Some(value.clone()),
+        ExprNode::Lit { value: Literal::Str { value } } => Some(crate::ident::Symbol::from(value.as_str())),
+        _ => None,
+    };
+    // Not any name with a dot: the runtime takes `entries.amount` and raises on `entries.amount * 2`.
+    let qualified = |name: &str| {
+        let plain = |part: &str| {
+            part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        name.split_once('.').is_some_and(|(table, column)| plain(table) && plain(column))
+    };
+    let refusal = |expr: &Expr| -> Option<(&'static str, String)> {
+        let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return None };
+        let name = match method.as_str() {
+            // Lowering's own names for a grouped `sum`, which an emit diagnoses after it.
+            "sum" | "group_sum" | "group_sum_integer" => "sum",
+            "average" => "average",
+            "minimum" => "minimum",
+            "maximum" => "maximum",
+            _ => return None,
+        };
+        let model = match recv.ty.as_ref()?.peel_nilable() {
+            Ty::Relation { of } => *models.get(of)?,
+            Ty::Array { elem } => match &**elem {
+                Ty::Class { id, .. } => *models.get(id)?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let mut group = crate::lower::group_count::group_in_relation_chain(recv)?;
+        let mut group_args: Vec<&Expr> = group.group_args.iter().collect();
+        // Not the nearest `group` alone: Rails keys the Hash by each one's columns.
+        while let Some(outer) = group.base.and_then(crate::lower::group_count::group_in_relation_chain) {
+            group_args.extend(outer.group_args);
+            group = outer;
+        }
+        if name == "average" {
+            return Some((name, "no runtime computes a grouped average".to_string()));
+        }
+        let Some(arg) = args.first() else {
+            return Some((name, "it names no column".to_string()));
+        };
+        if name != "sum"
+            && let Some(column) = literal(arg)
+            && !qualified(column.as_str())
+            && !model.attributes.fields.is_empty()
+            && !model.attributes.fields.contains_key(&column)
+            // Not an alias's accessor: the lowering reads its column.
+            && !model.methods().any(|m| m.name == column)
+        {
+            return Some((name, format!("`{column}` is not a column of `{}`", model.name.0)));
+        }
+        let label = group_args.iter().filter_map(|e| literal(e)).find(|column| model.enums.contains_key(column))?;
+        Some((name, format!("Rails keys the Hash by the labels of the enum `{label}`, and the runtime by its stored values")))
+    };
+    fn visit(expr: &Expr, refusal: &dyn Fn(&Expr) -> Option<(&'static str, String)>, out: &mut Vec<Diagnostic>) {
+        if !expr.span.is_synthetic()
+            && let Some((name, why)) = refusal(expr)
+        {
+            out.push(Diagnostic::unsupported(expr.span, None, format!("grouped {name}").as_str(), why));
+        }
+        expr.node.for_each_child(&mut |child| visit(child, refusal, out));
+    }
+    let mut out = Vec::new();
+    crate::lower::for_each_emit_body_ref(app, &mut |body| visit(body, &refusal, &mut out));
+    out
+}
+
 /// A `turbo_refresh_method_tag` / `turbo_refresh_scroll_tag` in a
 /// template that the view lowering can't fold to its `<meta>` element
 /// (`lower::view::turbo_refresh_tag_form` gives the reason). No runtime
@@ -1163,6 +1264,34 @@ fn unlowered_turbo_refresh_tags(app: &App) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for view in &app.views {
         visit(app, &view.body, &mut out);
+    }
+    out
+}
+
+// Not left to `lower::time_current`'s own report, which is dropped outside an emit.
+fn registered_date_formats(app: &App) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if app.date_format_names.is_empty() {
+        return out;
+    }
+    fn visit(expr: &Expr, app: &App, out: &mut Vec<Diagnostic>) {
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*expr.node
+            && matches!(method.as_str(), "to_fs" | "to_formatted_s")
+            && matches!(recv.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Date))
+        {
+            let name = match args.first() {
+                None => Some("default".to_string()),
+                Some(format) => crate::lower::time_current::format_name(format),
+            };
+            if name.is_some_and(|name| app.date_format_names.contains(&Symbol::from(name))) {
+                out.push(Diagnostic::unsupported(expr.span, None, "Date#to_fs", "the app registers this format in `Date::DATE_FORMATS`, which is not lowered"));
+            }
+        }
+        expr.node.for_each_child(&mut |child| visit(child, app, out));
+    }
+    crate::lower::for_each_hook_body_ref(app, &mut |body| visit(body, app, &mut out));
+    for view in &app.views {
+        visit(&view.body, app, &mut out);
     }
     out
 }
@@ -1705,7 +1834,9 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(unlowered_time_tags(app));
     out.extend(unrenderable_association_joins(app));
     out.extend(unlowered_simple_format(app));
+    out.extend(registered_date_formats(app));
     out.extend(unlowered_turbo_refresh_tags(app));
+    out.extend(unanswered_grouped_calculations(app));
     out.extend(controller_shadowed_view_helpers(app));
     out.extend(link_to_if_params_shadowing_nested_locals(app));
     out.extend(devise_refusals(app));

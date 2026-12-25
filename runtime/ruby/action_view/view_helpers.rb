@@ -600,6 +600,16 @@ module ActionView
     # unchanged from before.
     def self.truncate(s, length: 30, omission: "...", separator: nil)
       return s if s.length <= length
+      truncate_cut(s, length, omission, separator)
+    end
+
+    def self.truncate_safe(s, length: 30, omission: "...", separator: nil)
+      return s if s.length <= length
+      html_escape(truncate_cut(s, length, omission, separator))
+    end
+
+    # Positional: Go and Rust don't bind keywords in a call one runtime method makes to another.
+    def self.truncate_cut(s, length, omission, separator)
       cutoff = length - omission.length
       return omission if cutoff <= 0
       unless separator.nil?
@@ -1211,6 +1221,10 @@ module ActionView
     # then the pipeline unless the path is absolute, with a `?…`/`#…` tail
     # kept at the end. String ops only: no portable Regexp.
     def self.stylesheet_href(source)
+      asset_href(source, ".css")
+    end
+
+    def self.asset_href(source, ext)
       return "" if blank_source?(source)
       return source if asset_url?(source)
       cut = first_char_index(source, "?")
@@ -1224,7 +1238,7 @@ module ActionView
       cut = source.length if cut < 0 || cut == source.length - 1
       path = source[0, cut]
       tail = source[cut, source.length - cut]
-      path = path + ".css" unless css_extname?(path)
+      path = path + ext unless asset_extname?(path, ext)
       path = digested_asset_path(path) unless path.start_with?("/")
       path + tail
     end
@@ -1259,9 +1273,9 @@ module ActionView
       s.length
     end
 
-    # `File.extname(path) == ".css"`: the last segment ends in `.css` after
+    # `File.extname(path) == ext`: the last segment ends in `ext` after
     # a name (`.css` alone has no extname).
-    def self.css_extname?(path)
+    def self.asset_extname?(path, ext)
       slash = -1
       i = 0
       while i < path.length
@@ -1269,7 +1283,7 @@ module ActionView
         i += 1
       end
       base = path[slash + 1, path.length - slash - 1]
-      base.length > 4 && base.end_with?(".css")
+      base.length > ext.length && base.end_with?(ext)
     end
 
     # The index of the first `ch` in `s`, or -1.
@@ -1282,15 +1296,11 @@ module ActionView
       -1
     end
 
-    # `<script src>` include for a JS source. The source resolves through
-    # the same emitted asset table as `image_path`.
-    # Absolute paths and URLs pass verbatim. Rails takes a Symbol source
+    # `<script src>` include for a JS source, its path as
+    # `stylesheet_href`'s with `.js`. Rails takes a Symbol source
     # too, and a value can hold one, so the source becomes a String here.
     def self.javascript_include_tag(source, opts = EMPTY_HTML_OPTS)
-      source_s = source.to_s
-      name = source_s.include?(".") ? source_s : "#{source_s}.js"
-      src = name.start_with?("/") || name.include?("://") ? name : digested_asset_path(name)
-      attrs = render_attrs({ src: src }.merge(opts.to_h))
+      attrs = render_attrs({ src: asset_href(source.to_s, ".js") }.merge(opts.to_h))
       "<script#{attrs}></script>"
     end
 
@@ -1907,6 +1917,23 @@ module ActionView
       name.bytes.map { |b| sanitize_id_byte(b) }.join("")
     end
 
+    # A form builder's name in its fields' ids, by `Tags::Base#sanitized_object_name`: a `]` alone is a `_` there,
+    # where `sanitize_to_id` drops it. `object_name_part` is a piece from the middle of one, whose last `_` stays.
+    def self.object_name_part(name)
+      name.gsub("][", "_").bytes.map { |b| object_name_byte(b) }.join("")
+    end
+
+    # Not a condition in the block above: Go has none that answers a value there.
+    def self.object_name_byte(b)
+      return "_" if b == 93
+      sanitize_id_byte(b)
+    end
+
+    def self.object_name_id(name)
+      id = object_name_part(name)
+      id.end_with?("_") ? id[0, id.length - 1].to_s : id
+    end
+
     # Rails' `sanitized_value`, a value's part of a radio button's or a
     # check box's id. A character past ASCII is kept: Rails drops the
     # ones that are no letter.
@@ -2133,12 +2160,14 @@ module ActionView
       m = src[14, 2].to_i
       h = hour if !given && hour >= 0
       m = minute if !given && minute >= 0
-      out = %(<input type="hidden" id="#{id}_1i" name="#{name}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
-      out = out + %(<input type="hidden" id="#{id}_2i" name="#{name}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
-      out = out + %(<input type="hidden" id="#{id}_3i" name="#{name}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
-      out = out + time_select_options(name, id, 4, h, 24, attrs)
+      # A nested builder's name can hold an index the page gave.
+      shown = html_escape(name)
+      out = %(<input type="hidden" id="#{id}_1i" name="#{shown}(1i)]" value="#{y}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_2i" name="#{shown}(2i)]" value="#{mo}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + %(<input type="hidden" id="#{id}_3i" name="#{shown}(3i)]" value="#{d}" autocomplete="off"#{hidden_attrs} />\n)
+      out = out + time_select_options(shown, id, 4, h, 24, attrs)
       out = out + separator
-      out = out + time_select_options(name, id, 5, m, 60, attrs)
+      out = out + time_select_options(shown, id, 5, m, 60, attrs)
       out
     end
 
@@ -2160,6 +2189,81 @@ module ActionView
       return "" if value.nil?
       text = temporal_text(kind, value.to_s)
       text == "" ? "" : " #{name}=\"#{html_escape(text)}\""
+    end
+
+    def self.temporal_bound_attr(name, kind, value)
+      return "" if value.nil?
+      text = temporal_bound_text(kind, value)
+      text == "" ? "" : temporal_attr(name, kind, text)
+    end
+
+    # Not a guess at the forms only `DateTime.parse` reads ("Jan 5", "24:00"): those raise, but for CRuby, which has it.
+    def self.temporal_bound_text(kind, value)
+      return "" if value == ""
+      # Not the month itself: `DateTime.parse("2026-01")` raises, and Rails leaves the bound out.
+      return "" if value.length == 7 && digit_shape?(value, "0000-00")
+      if kind == "week" && value.length == 8 && digit_shape?(value, "0000-W00")
+        week = value[6, 2].to_s.to_i
+        last = iso_week_text(value[0, 4].to_s.to_i, 12, 28)
+        return week > 0 && week <= last[6, 2].to_s.to_i ? value : ""
+      end
+      s = kind == "time" && digit_shape?(value, "00:00") ? "2000-01-01T" + value : value
+      raise("a date or time field's bound #{value} is not ISO 8601") unless digit_shape?(s, "0000-00-00")
+      return "" unless calendar_day?(s[0, 4].to_s.to_i, s[5, 2].to_s.to_i, s[8, 2].to_s.to_i)
+      day = s[0, 10].to_s
+      return day if s.length == 10
+      mark = s[10, 1].to_s
+      clock = s[11, 5].to_s
+      seconds = digit_shape?(s[16, 3].to_s, ":00") ? s[16, 3].to_s : ""
+      from = seconds == "" ? 16 : 19
+      fraction = ""
+      if seconds != "" && s[from, 1].to_s == "."
+        fraction = leading_digits(s[20, s.length - 20].to_s)
+        from = 20 + fraction.length
+      end
+      zone = from < s.length ? s[from, s.length - from].to_s : ""
+      read = (mark == "T" || mark == " ") && digit_shape?(clock, "00:00") && zone_suffix?(zone)
+      read = false if clock[0, 2].to_s.to_i > 23 || clock[3, 2].to_s.to_i > 59 || seconds[1, 2].to_s.to_i > 59
+      raise("a date or time field's bound #{value} is not ISO 8601") unless read
+      out = day + " " + clock + (seconds == "" ? ":00" : seconds)
+      fraction == "" ? out : out + "." + fraction
+    end
+
+    def self.digit_shape?(s, shape)
+      return false if s.length < shape.length
+      i = 0
+      while i < shape.length
+        want = shape[i, 1].to_s
+        got = s[i, 1].to_s
+        return false if want == "0" && !"0123456789".include?(got)
+        return false if want != "0" && want != got
+        i += 1
+      end
+      true
+    end
+
+    def self.leading_digits(s)
+      out = ""
+      i = 0
+      while i < s.length && "0123456789".include?(s[i, 1].to_s)
+        out = out + s[i, 1].to_s
+        i += 1
+      end
+      out
+    end
+
+    def self.zone_suffix?(s)
+      return true if s == "" || s == "Z" || s == " UTC"
+      zone = s[0, 1].to_s == " " ? s[1, s.length - 1].to_s : s
+      return true if zone.length == 5 && (digit_shape?(zone, "+0000") || digit_shape?(zone, "-0000"))
+      zone.length == 6 && (digit_shape?(zone, "+00:00") || digit_shape?(zone, "-00:00"))
+    end
+
+    def self.calendar_day?(year, month, day)
+      return false if month < 1 || month > 12 || day < 1
+      next_year = month == 12 ? year + 1 : year
+      next_month = month == 12 ? 1 : month + 1
+      day <= day_number(next_year, next_month, 1) - day_number(year, month, 1)
     end
 
     def self.temporal_text(kind, s)

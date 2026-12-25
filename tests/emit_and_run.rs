@@ -55,6 +55,8 @@ mod active_model_serializer_08;
 mod respond_to_core_class;
 #[path = "emit_and_run/deep_stringify_keys.rs"]
 mod deep_stringify_keys;
+#[path = "emit_and_run/deep_merge_untyped_receiver.rs"]
+mod deep_merge_untyped_receiver;
 #[path = "emit_and_run/fixture_explicit_id.rs"]
 mod fixture_explicit_id;
 #[path = "emit_and_run/controller_content_type_writer.rs"]
@@ -96,8 +98,12 @@ mod scheduled_jobs;
 mod recurring_tasks;
 #[path = "emit_and_run/inertia_runtime_props.rs"]
 mod inertia_runtime_props;
+#[path = "emit_and_run/broadcasts_to_record.rs"]
+mod broadcasts_to_record;
 #[path = "emit_and_run/grouped_aggregates.rs"]
 mod grouped_aggregates;
+#[path = "emit_and_run/grouped_calculation_types.rs"]
+mod grouped_calculation_types;
 #[path = "support/form_choice_fields_app.rs"]
 mod form_choice_fields_app;
 #[path = "emit_and_run/form_choice_fields.rs"]
@@ -205,6 +211,10 @@ mod previewer_open_tempfile_app;
 mod previewer_open_tempfile;
 #[path = "emit_and_run/framework_surface_rest.rs"]
 mod framework_surface_rest;
+#[path = "support/time_zone_readers_app.rs"]
+mod time_zone_readers_app;
+#[path = "emit_and_run/time_zone_readers.rs"]
+mod time_zone_readers;
 #[path = "support/time_current_zone_app.rs"]
 mod time_current_zone_app;
 #[path = "emit_and_run/time_current_zone.rs"]
@@ -325,6 +335,18 @@ mod human_attribute_name_dynamic;
 mod params_symbol_key_nul;
 #[path = "emit_and_run/boot_with_options.rs"]
 mod boot_with_options;
+#[path = "support/params_inherited_json_app.rs"]
+mod params_inherited_json_app;
+#[path = "emit_and_run/params_inherited_json.rs"]
+mod params_inherited_json;
+#[path = "support/params_splat_lists_app.rs"]
+mod params_splat_lists_app;
+#[path = "emit_and_run/params_splat_lists.rs"]
+mod params_splat_lists;
+#[path = "support/controller_build_hash_var_app.rs"]
+mod controller_build_hash_var_app;
+#[path = "emit_and_run/controller_build_hash_var.rs"]
+mod controller_build_hash_var;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "emit_and_run/class_param_or_assign.rs"]
@@ -449,6 +471,10 @@ mod built_accessor_send_app;
 mod alias_method_targets;
 #[path = "emit_and_run/built_accessor_send.rs"]
 mod built_accessor_send;
+#[path = "support/built_send_subclass_app.rs"]
+mod built_send_subclass_app;
+#[path = "emit_and_run/built_send_subclass.rs"]
+mod built_send_subclass;
 #[path = "emit_and_run/time_zone_default.rs"]
 mod time_zone_default;
 #[path = "emit_and_run/form_option_presence.rs"]
@@ -734,6 +760,10 @@ mod routing_redirect_host;
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
 mod time_zone_missing_zonefile;
+#[path = "support/fields_for_partial_app.rs"]
+mod fields_for_partial_app;
+#[path = "emit_and_run/fields_for_partial.rs"]
+mod fields_for_partial;
 #[path = "emit_and_run/param_collections.rs"]
 mod param_collections;
 #[path = "support/param_collections_app.rs"]
@@ -822,6 +852,26 @@ mod format_js;
 mod format_js_app;
 #[path = "emit_and_run/string_in_time_zone.rs"]
 mod string_in_time_zone;
+#[path = "support/zoned_datetime_input_app.rs"]
+mod zoned_datetime_input_app;
+#[path = "emit_and_run/zoned_datetime_input.rs"]
+mod zoned_datetime_input;
+#[path = "support/bigint_string_app.rs"]
+mod bigint_string_app;
+#[path = "emit_and_run/bigint_string.rs"]
+mod bigint_string;
+#[path = "support/inline_batch_walks_app.rs"]
+mod inline_batch_walks_app;
+#[path = "emit_and_run/inline_batch_walks.rs"]
+mod inline_batch_walks;
+#[path = "support/has_many_find_or_create_bang_app.rs"]
+mod has_many_find_or_create_bang_app;
+#[path = "emit_and_run/has_many_find_or_create_bang.rs"]
+mod has_many_find_or_create_bang;
+#[path = "support/rich_text_markup_app.rs"]
+mod rich_text_markup_app;
+#[path = "emit_and_run/rich_text_markup.rs"]
+mod rich_text_markup;
 #[path = "support/string_in_time_zone_app.rs"]
 mod string_in_time_zone_app;
 #[path = "support/job_literal_defaults_app.rs"]
@@ -17400,6 +17450,10 @@ mod preload_scope_order_app;
 mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
+#[path = "support/model_markup_app.rs"]
+mod model_markup_app;
+#[path = "emit_and_run/model_markup.rs"]
+mod model_markup;
 #[path = "support/data_attribute_app.rs"]
 mod data_attribute_app;
 #[path = "emit_and_run/data_attribute_values.rs"]
@@ -17412,6 +17466,10 @@ mod helper_escaping_app;
 mod helper_escaping;
 #[path = "emit_and_run/class_body_unknown_call.rs"]
 mod class_body_unknown_call;
+#[path = "support/json_separators_app.rs"]
+mod json_separators_app;
+#[path = "emit_and_run/json_separators.rs"]
+mod json_separators;
 #[path = "support/to_json_escapes_app.rs"]
 mod to_json_escapes_app;
 #[path = "emit_and_run/to_json_escapes.rs"]
@@ -17422,6 +17480,14 @@ mod string_to_d;
 mod helper_text_methods;
 #[path = "emit_and_run/pluralize_words.rs"]
 mod pluralize_words;
+#[path = "emit_and_run/javascript_include_tag_extname.rs"]
+mod javascript_include_tag_extname;
+#[path = "support/time_tag_text_app.rs"]
+mod time_tag_text_app;
+#[path = "support/truncate_html_safe_app.rs"]
+mod truncate_html_safe_app;
+#[path = "emit_and_run/truncate_html_safe.rs"]
+mod truncate_html_safe;
 #[path = "emit_and_run/current_delegate_method.rs"]
 mod current_delegate_method;
 
@@ -20861,6 +20927,12 @@ fn render_inertia_answers_html_and_json_visits() {
             "config/initializers/inertia_rails.rb",
             "InertiaRails.configure do |config|\n  config.use_script_element_for_initial_page = true\nend\n",
         )
+        // The page inside `<script>` is escaped all the same.
+        .edit(
+            "config/application.rb",
+            "config.load_defaults 8.1\n",
+            "config.load_defaults 8.1\n    config.active_support.escape_html_entities_in_json = false\n",
+        )
         .write(
             "app/controllers/pages_controller.rb",
             r#"class PagesController < ApplicationController
@@ -20880,6 +20952,7 @@ end
 
 class PagesControllerTest < ActionDispatch::IntegrationTest
   test "a first visit renders the page object inside the layout" do
+    assert_equal "\"<\"", "<".to_json
     get "/pages/show"
     assert_response :success
     page = %({"component":"pages/show","props":{"title":"Hello \\u003c/script\\u003e","count":#{Article.count},"label":"eager-lambda"},) +
@@ -22018,6 +22091,11 @@ mod module_protocol_receivers;
 mod module_protocol_block_self;
 #[path = "emit_and_run/ipaddr_include.rs"]
 mod ipaddr_include;
+
+#[path = "support/surfguard_app.rs"]
+mod surfguard_app;
+#[path = "emit_and_run/surfguard_policy.rs"]
+mod surfguard_policy;
 #[path = "emit_and_run/pp_require.rs"]
 mod pp_require;
 #[path = "emit_and_run/weakref_observable.rs"]
@@ -22098,6 +22176,9 @@ mod string_prepend;
 mod parameterized_mailer;
 #[path = "emit_and_run/change_table_migrations.rs"]
 mod change_table_migrations;
+
+#[path = "emit_and_run/rebuild_with_old_violations.rs"]
+mod rebuild_with_old_violations;
 #[path = "emit_and_run/model_delegate_to_reader.rs"]
 mod model_delegate_to_reader;
 #[path = "emit_and_run/private_calls.rs"]
@@ -22112,10 +22193,24 @@ mod dynamic_where_forms;
 mod enum_cross_class_mapping;
 #[path = "emit_and_run/jbuilder_record_values.rs"]
 mod jbuilder_record_values;
+#[path = "support/jbuilder_cases.rs"]
+mod jbuilder_cases;
+#[path = "emit_and_run/jbuilder_extract_temporal.rs"]
+mod jbuilder_extract_temporal;
+#[path = "emit_and_run/jbuilder_block_next.rs"]
+mod jbuilder_block_next;
+#[path = "emit_and_run/jbuilder_late_values.rs"]
+mod jbuilder_late_values;
+#[path = "emit_and_run/jbuilder_partial_empty_value.rs"]
+mod jbuilder_partial_empty_value;
+#[path = "emit_and_run/jbuilder_partial_run_time_key.rs"]
+mod jbuilder_partial_run_time_key;
 #[path = "support/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial;
 #[path = "emit_and_run/jbuilder_dynamic_partial.rs"]
 mod jbuilder_dynamic_partial_test;
+#[path = "emit_and_run/jbuilder_partial_local_types.rs"]
+mod jbuilder_partial_local_types;
 #[path = "emit_and_run/nil_operand.rs"]
 mod nil_operand;
 #[path = "emit_and_run/descendant_ivar.rs"]
@@ -22505,6 +22600,8 @@ mod namespaced_class_consts;
 
 #[path = "emit_and_run/boolop_precedence.rs"]
 mod boolop_precedence;
+#[path = "emit_and_run/concern_marker_then_copy.rs"]
+mod concern_marker_then_copy;
 #[path = "emit_and_run/concern_with_options.rs"]
 mod concern_with_options;
 
@@ -24070,6 +24167,8 @@ mod validation_reads_singleton_reader;
 mod has_one_autosave_validates;
 #[path = "emit_and_run/nested_built_child_errors.rs"]
 mod nested_built_child_errors;
+#[path = "emit_and_run/nested_save_leaves_list.rs"]
+mod nested_save_leaves_list;
 #[path = "emit_and_run/nested_validate_new_children.rs"]
 mod nested_validate_new_children;
 
@@ -24146,6 +24245,8 @@ mod module_method_missing_includer;
 // Declarations: a rooted class or module name inside a module.
 #[path = "emit_and_run/rooted_class_declarations.rs"]
 mod rooted_class_declarations;
+#[path = "emit_and_run/compact_module_lookup.rs"]
+mod compact_module_lookup;
 // A model whose include defines `method_missing`: ActiveRecord's own methods still answer.
 #[path = "emit_and_run/model_method_missing_active_record.rs"]
 mod model_method_missing_active_record;
@@ -24759,3 +24860,39 @@ fn a_declared_reader_in_a_superclass_is_trusted_on_spinel() {
 fn a_source_gems_shipped_sig_declares_its_reader_on_spinel() {
     memoized_reader::app(memoized_reader::SHIPPED_SIG).run_spinel(&memoized_reader::render_script(memoized_reader::SHIPPED_SIG)).assert_passes();
 }
+#[path = "support/params_named_multiparameter_app.rs"]
+mod params_named_multiparameter_app;
+#[path = "emit_and_run/params_named_multiparameter.rs"]
+mod params_named_multiparameter;
+#[path = "support/typed_store_dates_app.rs"]
+mod typed_store_dates_app;
+#[path = "emit_and_run/typed_store_dates.rs"]
+mod typed_store_dates;
+#[path = "support/tableless_named_for_table_app.rs"]
+mod tableless_named_for_table_app;
+#[path = "emit_and_run/tableless_named_for_table.rs"]
+mod tableless_named_for_table;
+#[path = "support/temporal_bounds_app.rs"]
+mod temporal_bounds_app;
+#[path = "emit_and_run/temporal_bounds.rs"]
+mod temporal_bounds;
+#[path = "support/base_helpers_app.rs"]
+mod base_helpers_app;
+#[path = "emit_and_run/base_helpers.rs"]
+mod base_helpers;
+#[path = "support/literal_hash_labels_app.rs"]
+mod literal_hash_labels_app;
+#[path = "emit_and_run/literal_hash_labels.rs"]
+mod literal_hash_labels;
+#[path = "support/repeated_model_macro_app.rs"]
+mod repeated_model_macro_app;
+#[path = "emit_and_run/repeated_model_macro.rs"]
+mod repeated_model_macro;
+#[path = "support/splat_constants_app.rs"]
+mod splat_constants_app;
+#[path = "emit_and_run/splat_constants.rs"]
+mod splat_constants;
+#[path = "support/singleton_mixins_app.rs"]
+mod singleton_mixins_app;
+#[path = "emit_and_run/singleton_mixins.rs"]
+mod singleton_mixins;

@@ -3282,7 +3282,7 @@ end
                     if drop_unharnessed(&mut app, &tm, &helper_rb, &mut unharnessed) {
                         continue;
                     }
-                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
+                    let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())).collect();
                     let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                     splice_test_helpers(&mut tm, &helpers);
                     carry_reopened_base_nested_classes(&mut tm, &app.test_modules, &reopened_bases.nested);
@@ -3455,7 +3455,7 @@ end
                 // superclass and the modules every test case includes, so
                 // a name they define is not copied over from those.
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
-                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|(_, cs, _)| cs.iter())).collect();
+                let modules: Vec<&LibraryClass> = app.library_classes.iter().chain(included_test_helpers.iter().flat_map(|h| h.classes.iter())).collect();
                 let helpers = test_case_helpers(&tm, &app.test_modules, &reopened_bases.bases, &shared_test_helpers.modules, &modules);
                 splice_test_helpers(&mut tm, &helpers);
                 carry_included_test_helpers(&mut tm, &included_test_helpers);
@@ -4032,6 +4032,8 @@ end
         super::error_site::note(&err, span.start as usize, span.end as usize);
         record_library_ingest_failure(&mut app, &sources[span.file.0 as usize - 1].path, &err);
     }
+    // Not after the names resolve: an `extend` made here names its module as a written one does.
+    super::singleton_mixins::settle(&mut app);
     super::written_names::resolve(&mut app, &sources, &const_resolver.for_sources(&sources));
     // After the names resolve and before the concern splices copy a module's methods onto its includers: a
     // library body's `Const.class_eval { def … }` defines on `Const` (#2519).
@@ -4054,8 +4056,19 @@ end
     // `def self.included(base); base.class_eval { include X }; end` mixes X
     // into every includer: written into each of them first, so the splices
     // below carry X's own block and class methods there.
-    super::included_hook_includes::carry(&mut app);
-    super::library_concern_items::splice(&mut app);
+    let (hook_include_origins, hook_include_hops) = super::included_hook_includes::carry(&mut app);
+    let concerns: crate::det::HashSet<crate::ident::ClassId> = concern_modules(&concern_class_method_spans)
+        .into_iter()
+        .map(|name| crate::ident::ClassId(crate::ident::Symbol::from(name)))
+        .collect();
+    let concern_deps = concern_dependencies(&app, &concern_class_method_spans);
+    super::library_concern_items::splice(
+        &mut app,
+        &hook_include_origins,
+        &hook_include_hops,
+        &concerns,
+        &concern_deps,
+    );
     let mut carried_blocks = super::included_blocks::Carried::default();
     super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     super::thread_mattr::lower_thread_mattr(&mut app);
@@ -4142,7 +4155,7 @@ end
     // The blocks of what an `on_load` hook or another class's body included since.
     super::included_blocks::carry(&mut app, &sources, &const_resolver.for_sources(&sources), &mut carried_blocks);
     class_methods_includes(&mut app, &mut concern_class_method_spans);
-    splice_concerns_into_models(&mut app, &concern_class_method_spans);
+    splice_concerns_into_models(&mut app, &concern_class_method_spans, &hook_include_hops);
     splice_concern_class_methods_into_includers(&mut app, &concern_class_method_spans);
     // After both splices: a concern's `included do self.table_name = compute_…` and the class method it calls are the model's now.
     super::configured_superclass::fold_table_names(vfs, dir, &mut app);
@@ -4321,7 +4334,7 @@ end
     // first pass (doubled scopes, unique-constraint failures at run).
     let late_on_load = super::on_load_reopen::apply_pending(&mut app);
     if !late_on_load.is_empty() {
-        splice_concerns_into_models_named(&mut app, &late_on_load, &concern_class_method_spans);
+        splice_concerns_into_models_named(&mut app, &late_on_load, &concern_class_method_spans, &hook_include_hops);
     }
     // After every association splice, the late one above included: the
     // splice rehomes a defaulted key first.
@@ -5385,8 +5398,12 @@ fn decline_owned_validate_calls(
 /// its DSL never ran; that's exactly the half this splice supplies).
 /// Strict targets get the DSL items the same way; module
 /// methods-via-include remain their separate, ledger-visible gap.
-fn splice_concerns_into_models(app: &mut App, carriers: &[ConcernClassMethodSpans]) {
-    splice_concerns_into_models_named(app, &[], carriers);
+fn splice_concerns_into_models(
+    app: &mut App,
+    carriers: &[ConcernClassMethodSpans],
+    hook_include_hops: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+) {
+    splice_concerns_into_models_named(app, &[], carriers, hook_include_hops);
 }
 
 /// Splice concern `included do` bodies into models.
@@ -5396,7 +5413,12 @@ fn splice_concerns_into_models(app: &mut App, carriers: &[ConcernClassMethodSpan
 /// `on_load(:active_storage_attachment)` path after Attachment /
 /// Markdown synthesis, which must not re-expand includes already
 /// spliced on the first pass.
-fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol], carriers: &[ConcernClassMethodSpans]) {
+fn splice_concerns_into_models_named(
+    app: &mut App,
+    only: &[crate::ident::Symbol],
+    carriers: &[ConcernClassMethodSpans],
+    hook_include_hops: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+) {
     use crate::dialect::ModelBodyItem;
     use crate::expr::ExprNode;
 
@@ -5449,15 +5471,176 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
     let facts = super::gem_hooks::Facts::of(app);
     let mut model_blocks: Vec<(crate::ident::ClassId, crate::app::IncludedBlock)> = Vec::new();
 
-    for model in &mut app.models {
+    let known_modules: crate::det::HashSet<String> = app
+        .library_classes
+        .iter()
+        .filter(|c| c.is_module)
+        .map(|c| c.name.0.as_str().to_string())
+        .collect();
+    // Resolve a mixin `Const` arg without re-running lexical lookup over an
+    // ID `written_names` already canonicalized (e.g. `module N::Outer; include
+    // HideToken` where `N::HideToken` also exists).
+    let resolve_include_arg = |owner: &str,
+                               arg: &crate::expr::Expr,
+                               path: &[crate::ident::Symbol],
+                               concerns_map: &crate::det::HashMap<crate::ident::ClassId, Vec<ModelBodyItem>>|
+     -> crate::ident::ClassId {
+        if path.first().is_some_and(|s| s.as_str().is_empty()) {
+            let joined = path
+                .iter()
+                .filter(|s| !s.as_str().is_empty())
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            return crate::ident::ClassId(crate::ident::Symbol::from(joined));
+        }
+        if arg.decisions & crate::expr::RESOLVED_MIXIN != 0 {
+            let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+            let id = crate::ident::ClassId(crate::ident::Symbol::from(written.as_str()));
+            if known_modules.contains(&written) || concerns_map.contains_key(&id) {
+                return id;
+            }
+        }
+        concern_named(owner, path, concerns_map)
+    };
+    let resolve_module_id = |scope: &str, written: &str| -> crate::ident::ClassId {
+        if let Some(top) = written.strip_prefix("::") {
+            return crate::ident::ClassId(crate::ident::Symbol::from(top));
+        }
+        if known_modules.contains(written) {
+            return crate::ident::ClassId(crate::ident::Symbol::from(written));
+        }
+        let mut cur = Some(scope);
+        while let Some(prefix) = cur {
+            let candidate = format!("{prefix}::{written}");
+            if known_modules.contains(&candidate) {
+                return crate::ident::ClassId(crate::ident::Symbol::from(candidate));
+            }
+            cur = prefix.rsplit_once("::").map(|(outer, _)| outer);
+        }
+        crate::ident::ClassId(crate::ident::Symbol::from(written))
+    };
+    let mut module_all_body_includes: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> =
+        Default::default();
+    let mut module_plain_body_includes: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> =
+        Default::default();
+    for lc in app.library_classes.iter().filter(|lc| lc.is_module) {
+        let deferred = dependencies.get(&lc.name);
+        let all_entry = module_all_body_includes.entry(lc.name.clone()).or_default();
+        let plain_entry = module_plain_body_includes.entry(lc.name.clone()).or_default();
+        for inc in &lc.includes {
+            let resolved = resolve_module_id(lc.name.0.as_str(), inc.0.as_str());
+            if resolved == lc.name {
+                continue;
+            }
+            if !all_entry.contains(&resolved) {
+                all_entry.push(resolved.clone());
+            }
+            let is_deferred = deferred.is_some_and(|deps| deps.contains(&resolved));
+            if !is_deferred && !plain_entry.contains(&resolved) {
+                plain_entry.push(resolved);
+            }
+        }
+    }
+    // Precompute modules already in each model's superclass ancestry (order-
+    // independent across `app.models`) so a subclass repeating `include M`
+    // does not replay `M`'s `included do` hook.
+    let expand_ancestry_with_hooks = |out: &mut crate::det::HashSet<crate::ident::ClassId>, include_hops: bool| {
+        let mut queue: Vec<crate::ident::ClassId> = out.iter().cloned().collect();
+        while let Some(m) = queue.pop() {
+            if let Some(deps) = dependencies.get(&m) {
+                for dep in deps {
+                    if out.insert(dep.clone()) {
+                        queue.push(dep.clone());
+                    }
+                }
+            }
+            if let Some(incs) = module_all_body_includes.get(&m) {
+                for inc in incs {
+                    if out.insert(inc.clone()) {
+                        queue.push(inc.clone());
+                    }
+                }
+            }
+            if include_hops
+                && let Some(hops) = hook_include_hops.get(&m)
+            {
+                for hop in hops {
+                    if out.insert(hop.clone()) {
+                        queue.push(hop.clone());
+                    }
+                }
+            }
+            if let Some(citems) = app.concern_model_items.get(&m) {
+                for item in citems {
+                    let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                        continue;
+                    };
+                    if method.as_str() != "include" {
+                        continue;
+                    }
+                    for arg in args {
+                        let ExprNode::Const { path } = &*arg.node else { continue };
+                        let id = resolve_include_arg(m.0.as_str(), arg, path, &app.concern_model_items);
+                        if out.insert(id.clone()) {
+                            queue.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let inherited_by_model: Vec<crate::det::HashSet<crate::ident::ClassId>> = app
+        .models
+        .iter()
+        .map(|model| {
+            let mut out: crate::det::HashSet<crate::ident::ClassId> = Default::default();
+            let mut walked: crate::det::HashSet<crate::ident::ClassId> = Default::default();
+            let mut next = model.parent.clone();
+            while let Some(parent_id) = next.take() {
+                if !walked.insert(parent_id.clone()) {
+                    break;
+                }
+                for pm in app.models.iter().filter(|m| m.name == parent_id) {
+                    for item in &pm.body {
+                        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                        let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                            continue;
+                        };
+                        if !matches!(method.as_str(), "include" | "prepend") {
+                            continue;
+                        }
+                        for arg in args {
+                            let ExprNode::Const { path } = &*arg.node else { continue };
+                            let id = resolve_include_arg(pm.name.0.as_str(), arg, path, &app.concern_model_items);
+                            out.insert(id);
+                        }
+                    }
+                    next = next.or_else(|| pm.parent.clone());
+                }
+                for plc in app.library_classes.iter().filter(|c| !c.is_module && c.name == parent_id) {
+                    for inc in &plc.includes {
+                        out.insert(resolve_module_id(plc.name.0.as_str(), inc.0.as_str()));
+                    }
+                    next = next.or_else(|| plc.parent.clone());
+                }
+            }
+            expand_ancestry_with_hooks(&mut out, true);
+            out
+        })
+        .collect();
+
+    for (model_idx, model) in app.models.iter_mut().enumerate() {
         if !only.is_empty() && !only.iter().any(|n| n == &model.name.0) {
             continue;
         }
-        // Concerns already spliced into this model. A spliced item may
-        // itself be an `include` (a concern's `included do include
-        // Other end`), whose own items are spliced in turn; a concern
-        // is spliced once, so an include cycle terminates.
+        // Concerns and modules already in this model's ancestry (seeded with
+        // superclass ancestry so repeating an ancestor's concern does not
+        // replay its hook). A concern is spliced once, so cycles terminate.
         let mut spliced: crate::det::HashSet<crate::ident::ClassId> =
+            inherited_by_model[model_idx].clone();
+        let mut prepended_spliced: crate::det::HashSet<crate::ident::ClassId> =
             crate::det::HashSet::default();
         // Class-attribute names that a concern's `included do` block has
         // seeded in this model so far, in body order: a later concern's
@@ -5491,8 +5674,9 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                         let named: Vec<crate::ident::ClassId> = args
                             .iter()
                             .filter_map(|arg| match &*arg.node {
-                                ExprNode::Const { path } => Some(concern_named(
+                                ExprNode::Const { path } => Some(resolve_include_arg(
                                     model.name.0.as_str(),
+                                    arg,
                                     path,
                                     concerns,
                                 )),
@@ -5542,27 +5726,6 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                 i += 1;
                 continue;
             }
-            // A Concern's own Concern dependencies run on the includer
-            // first (concern.rb `append_features`). `prepend_features`
-            // prepends them instead; such a prepend was refused above, so
-            // nothing reaching here has one left to expand.
-            //
-            // `prepend A, B` and `include A, B` run from the last argument
-            // back (`mods.reverse_each`: B's `prepended do` or `included do`,
-            // then A's), so A ends up ahead. The splice inserts the blocks in
-            // that order (`seed_order` below); separate statements run in
-            // source order.
-            let ordered: Vec<crate::ident::ClassId> = if prepended {
-                named.iter().rev().cloned().collect()
-            } else {
-                named.clone()
-            };
-            // One expansion per argument, each concern after its own
-            // dependencies: what the splice inserts, and, reversed, the
-            // order its seeds merge in (see `seed_order`).
-            let groups: Vec<Vec<crate::ident::ClassId>> =
-                ordered.iter().map(|id| with_dependencies(id, &dependencies, &mut Vec::new())).collect();
-            let concern_ids: Vec<crate::ident::ClassId> = groups.iter().flatten().cloned().collect();
             if claimed
                 && let ModelBodyItem::Unknown { expr, .. } = &mut model.body[i]
             {
@@ -5572,58 +5735,59 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                 expr.decisions |= crate::expr::CONCERN_PREPEND;
             }
             let model_name = model.name.clone();
-            let fresh: Vec<crate::ident::ClassId> = concern_ids
-                .iter()
-                .filter(|id| spliced.insert((*id).clone()))
-                .cloned()
-                .collect();
-            // The block's `cattr_*` / `mattr_*` seeds are the includer's
-            // class variables, as they are on the concern's own module:
-            // carried beside the accessors the items above declare. A
-            // prepended block's seeds are refused where they are
-            // collected, so none of these belong to a prepender.
-            //
-            // Rails runs the class body top to bottom, and decides each
-            // declaration by the VALUE of its default: a non-nil default
-            // always sets the class variable, while no default — and an
-            // explicit `default: nil` — sets it only when nothing has
-            // (`class_variable_set(...) unless sym_default_value.nil? &&
-            // class_variable_defined?`). So a concern's seed at this
-            // `include` replaces a non-nil declaration the model ran
-            // ABOVE it and loses to one below it, while a `nil`
-            // declaration never blocks it. Where the order cannot be
-            // established, or the default's value cannot be evaluated,
-            // the overlap is refused rather than guessed.
-            //
-            // One statement's arguments run LAST first: `include First,
-            // Second` runs Second's `included do` block before First's
-            // (`Module#include` appends from the end, so First ends up
-            // ahead), and First's seed is the one left standing. Each
-            // concern's own dependencies run before it. Separate
-            // statements are their own pass through this loop, so they
-            // keep source order.
-            let seed_order: Vec<crate::ident::ClassId> = if prepended {
-                Vec::new()
-            } else {
-                // A dependency two arguments share runs once, before the
-                // first of them to run: the second finds it an ancestor.
-                let mut order: Vec<crate::ident::ClassId> = Vec::new();
-                for id in groups.iter().rev().flatten().filter(|id| fresh.contains(id)) {
-                    if !order.contains(id) {
-                        order.push(id.clone());
-                    }
-                }
-                order
-            };
             let seed_at = match &model.body[i] {
                 ModelBodyItem::Unknown { expr, .. } => Some(expr.span),
                 _ => None,
             };
-            for id in &seed_order {
-                let Some(defaults) = app.concern_class_attr_defaults.get(id) else { continue };
-                for (name, value) in defaults {
+            let mut items: Vec<ModelBodyItem> = Vec::new();
+            let mut run_order: Vec<crate::ident::ClassId> = Vec::new();
+            if prepended {
+                // Ruby runs a multi-argument `prepend A, B` from the last
+                // argument back (B's `prepend_features`, then A's), so their
+                // `prepended do` items run in that order; separate statements
+                // run in source order. Prepends with Concern dependencies were
+                // refused above.
+                for id in named.iter().rev() {
+                    if !prepended_spliced.insert(id.clone()) {
+                        continue;
+                    }
+                    spliced.insert(id.clone());
+                    run_order.push(id.clone());
+                    let plain: &[ModelBodyItem] =
+                        app.concern_prepended_items.get(id).map_or(&[], Vec::as_slice);
+                    for item in plain {
+                        let mut item = rehome_default_fk(item, id, &model_name);
+                        if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            qualify_carried_constants(expr, id.0.as_str(), &defined);
+                            if let Some(consts) = literals.get(id) {
+                                inline_concern_literals(expr, consts);
+                            }
+                        }
+                        items.push(item);
+                    }
+                }
+            } else {
+                // One statement's arguments run LAST first: `include First,
+                // Second` runs Second's `included do` block before First's
+                // (`Module#include` appends from the end, so First ends up
+                // ahead). Each concern's own Concern dependencies run before
+                // it, plain module-body ancestors enter `spliced` without
+                // replaying their hooks, any nested `include` inside its
+                // `included do` block expands immediately at that execution
+                // point, and plain `def self.included` hops expand right on
+                // their triggering argument before the next argument runs.
+                #[allow(clippy::too_many_arguments)]
+                fn apply_class_attr_default(
+                    id: &crate::ident::ClassId,
+                    name: &crate::ident::Symbol,
+                    value: &crate::expr::Expr,
+                    seed_at: Option<crate::span::Span>,
+                    defined: &crate::det::HashSet<String>,
+                    concern_seeded: &mut crate::det::HashSet<crate::ident::Symbol>,
+                    model_class_attr_defaults: &mut indexmap::IndexMap<crate::ident::Symbol, crate::expr::Expr>,
+                ) {
                     let seed = super::model::Seed::of(value);
-                    let existing = model.class_attr_defaults.get(name);
+                    let existing = model_class_attr_defaults.get(name);
                     let stored = match existing {
                         None => true,
                         // No default, or a literal `nil`: the variable is
@@ -5698,37 +5862,368 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                                 id.0.as_str(),
                             ),
                         ));
-                        continue;
+                        return;
                     }
                     // Only a seed that holds: one the model's own later
                     // declaration overrode must not let the next concern's
                     // seed replace that declaration.
                     if stored {
                         let mut value = value.clone();
-                        qualify_seed_constants(&mut value, id.0.as_str(), &defined);
-                        model.class_attr_defaults.insert(name.clone(), value);
+                        qualify_seed_constants(&mut value, id.0.as_str(), defined);
+                        model_class_attr_defaults.insert(name.clone(), value);
                         if !matches!(seed, super::model::Seed::Absent) {
                             concern_seeded.insert(name.clone());
                         }
                     }
                 }
+                #[allow(clippy::too_many_arguments)]
+                fn expand_included_concern(
+                    id: &crate::ident::ClassId,
+                    seed_at: Option<crate::span::Span>,
+                    model_name: &crate::ident::ClassId,
+                    dependencies: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+                    module_plain_body_includes: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+                    module_all_body_includes: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+                    hook_include_hops: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>>,
+                    known_modules: &crate::det::HashSet<String>,
+                    concern_class_attr_defaults: &crate::det::HashMap<crate::ident::ClassId, indexmap::IndexMap<crate::ident::Symbol, crate::expr::Expr>>,
+                    concern_model_items: &crate::det::HashMap<crate::ident::ClassId, Vec<ModelBodyItem>>,
+                    concern_guarded_items: &crate::det::HashMap<crate::ident::ClassId, Vec<crate::app::ConcernGuardedItem>>,
+                    facts: &super::gem_hooks::Facts,
+                    defined: &crate::det::HashSet<String>,
+                    literals: &crate::det::HashMap<crate::ident::ClassId, Vec<(crate::ident::Symbol, crate::expr::Expr)>>,
+                    spliced: &mut crate::det::HashSet<crate::ident::ClassId>,
+                    run_order: &mut Vec<crate::ident::ClassId>,
+                    concern_seeded: &mut crate::det::HashSet<crate::ident::Symbol>,
+                    model_class_attr_defaults: &mut indexmap::IndexMap<crate::ident::Symbol, crate::expr::Expr>,
+                    out: &mut Vec<ModelBodyItem>,
+                ) {
+                    if !spliced.insert(id.clone()) {
+                        return;
+                    }
+                    if let Some(deps) = dependencies.get(id) {
+                        for dep in deps {
+                            expand_included_concern(
+                                dep,
+                                seed_at,
+                                model_name,
+                                dependencies,
+                                module_plain_body_includes,
+                                module_all_body_includes,
+                                hook_include_hops,
+                                known_modules,
+                                concern_class_attr_defaults,
+                                concern_model_items,
+                                concern_guarded_items,
+                                facts,
+                                defined,
+                                literals,
+                                spliced,
+                                run_order,
+                                concern_seeded,
+                                model_class_attr_defaults,
+                                out,
+                            );
+                        }
+                    }
+                    run_order.push(id.clone());
+                    // Ordinary (non-deferred) module-body ancestors enter this
+                    // model's ancestry via `append_features` without replaying
+                    // their hooks onto the model.
+                    if let Some(plain_incs) = module_plain_body_includes.get(id) {
+                        let mut queue: Vec<crate::ident::ClassId> = Vec::new();
+                        for inc in plain_incs {
+                            if spliced.insert(inc.clone()) {
+                                queue.push(inc.clone());
+                            }
+                        }
+                        while let Some(anc) = queue.pop() {
+                            if let Some(more) = module_all_body_includes.get(&anc) {
+                                for m in more {
+                                    if spliced.insert(m.clone()) {
+                                        queue.push(m.clone());
+                                    }
+                                }
+                            }
+                            if let Some(citems) = concern_model_items.get(&anc) {
+                                for item in citems {
+                                    let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+                                    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+                                        continue;
+                                    };
+                                    if method.as_str() != "include" {
+                                        continue;
+                                    }
+                                    for arg in args {
+                                        let ExprNode::Const { path } = &*arg.node else { continue };
+                                        let inc_id = if path.first().is_some_and(|s| s.as_str().is_empty()) {
+                                            crate::ident::ClassId(crate::ident::Symbol::from(
+                                                path.iter().filter(|s| !s.as_str().is_empty()).map(|s| s.as_str()).collect::<Vec<_>>().join("::"),
+                                            ))
+                                        } else {
+                                            let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                                            let candidate = crate::ident::ClassId(crate::ident::Symbol::from(written.as_str()));
+                                            if arg.decisions & crate::expr::RESOLVED_MIXIN != 0
+                                                && (known_modules.contains(&written) || concern_model_items.contains_key(&candidate))
+                                            {
+                                                candidate
+                                            } else {
+                                                concern_named(anc.0.as_str(), path, concern_model_items)
+                                            }
+                                        };
+                                        if spliced.insert(inc_id.clone()) {
+                                            queue.push(inc_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // The module's unconditional items with the guarded ones that
+                    // admit this model, in source order (a callback's place in the
+                    // chain is its order).
+                    let plain: &[ModelBodyItem] =
+                        concern_model_items.get(id).map_or(&[], Vec::as_slice);
+                    let guarded: &[crate::app::ConcernGuardedItem] =
+                        concern_guarded_items.get(id).map_or(&[], Vec::as_slice);
+                    let includer = model_name.0.as_str();
+                    let mut ordered: Vec<&ModelBodyItem> = Vec::new();
+                    for idx in 0..=plain.len() {
+                        for g in guarded {
+                            let here = if idx == plain.len() { g.at >= idx } else { g.at == idx };
+                            // Not admitted where the module's question goes unanswered: neither branch is known to run.
+                            let admitted = match &g.guard.asked {
+                                Some((module, method)) => super::gem_hooks::includer_answer(facts, module, method, includer).is_some_and(|answer| answer != g.guard.negate),
+                                None => g.guard.admits(includer),
+                            };
+                            if here && admitted {
+                                ordered.push(&g.item);
+                            }
+                        }
+                        if let Some(item) = plain.get(idx) {
+                            ordered.push(item);
+                        }
+                    }
+                    // Apply `cattr_*` / `mattr_*` defaults at their declaration
+                    // position relative to nested `include` statements inside
+                    // this `included do` block so `include D; cattr_accessor :x,
+                    // default: 2` lets `2` override D while `cattr_accessor :x,
+                    // default: 2; include D` lets D override `2`.
+                    let defaults_for_id = concern_class_attr_defaults.get(id);
+                    let mut applied_defaults: crate::det::HashSet<crate::ident::Symbol> =
+                        crate::det::HashSet::default();
+                    for (pos, raw_item) in ordered.iter().enumerate() {
+                        let mut item = rehome_default_fk(raw_item, id, model_name);
+                        if let ModelBodyItem::Unknown { expr, .. } = &mut item {
+                            qualify_carried_constants(expr, id.0.as_str(), defined);
+                            if let Some(consts) = literals.get(id) {
+                                inline_concern_literals(expr, consts);
+                            }
+                        }
+                        if let Some(defaults) = defaults_for_id {
+                            if let ModelBodyItem::Method { method, .. } = &item
+                                && method.name_span.is_synthetic()
+                            {
+                                let attr_name = crate::ident::Symbol::from(method.name.as_str().trim_end_matches('='));
+                                if !applied_defaults.contains(&attr_name)
+                                    && let Some(value) = defaults.get(&attr_name)
+                                {
+                                    // If a later same-file `include` precedes `value.span`,
+                                    // this seed comes from a later `cattr_*` declaration
+                                    // after that include, so wait for it there.
+                                    let deferred_past_later_include = !value.span.is_synthetic()
+                                        && ordered[pos + 1..].iter().any(|later| {
+                                            matches!(
+                                                later,
+                                                ModelBodyItem::Unknown { expr, .. }
+                                                    if !expr.span.is_synthetic()
+                                                        && expr.span.file == value.span.file
+                                                        && expr.span.start < value.span.start
+                                                        && matches!(
+                                                            &*expr.node,
+                                                            ExprNode::Send { recv: None, method, block: None, .. }
+                                                                if method.as_str() == "include"
+                                                        )
+                                            )
+                                        });
+                                    if !deferred_past_later_include {
+                                        apply_class_attr_default(
+                                            id,
+                                            &attr_name,
+                                            value,
+                                            seed_at,
+                                            defined,
+                                            concern_seeded,
+                                            model_class_attr_defaults,
+                                        );
+                                        applied_defaults.insert(attr_name);
+                                    }
+                                }
+                            }
+                        }
+                        let (nested_includes, include_span): (Vec<crate::ident::ClassId>, Option<crate::span::Span>) = match &item {
+                            ModelBodyItem::Unknown { expr, .. } => match &*expr.node {
+                                ExprNode::Send { recv: None, method, args, block: None, .. }
+                                    if method.as_str() == "include" =>
+                                {
+                                    let list = args
+                                        .iter()
+                                        .rev()
+                                        .filter_map(|arg| match &*arg.node {
+                                            ExprNode::Const { path } => {
+                                                if path.first().is_some_and(|s| s.as_str().is_empty()) {
+                                                    let joined = path
+                                                        .iter()
+                                                        .filter(|s| !s.as_str().is_empty())
+                                                        .map(|s| s.as_str())
+                                                        .collect::<Vec<_>>()
+                                                        .join("::");
+                                                    Some(crate::ident::ClassId(crate::ident::Symbol::from(joined)))
+                                                } else {
+                                                    let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
+                                                    let candidate = crate::ident::ClassId(crate::ident::Symbol::from(written.as_str()));
+                                                    if arg.decisions & crate::expr::RESOLVED_MIXIN != 0
+                                                        && (known_modules.contains(&written) || concern_model_items.contains_key(&candidate))
+                                                    {
+                                                        Some(candidate)
+                                                    } else {
+                                                        Some(concern_named(
+                                                            id.0.as_str(),
+                                                            path,
+                                                            concern_model_items,
+                                                        ))
+                                                    }
+                                                }
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    (list, (!expr.span.is_synthetic()).then_some(expr.span))
+                                }
+                                _ => (Vec::new(), None),
+                            },
+                            _ => (Vec::new(), None),
+                        };
+                        if let (Some(defaults), Some(inc_span)) = (defaults_for_id, include_span) {
+                            for (name, value) in defaults {
+                                if !applied_defaults.contains(name)
+                                    && !value.span.is_synthetic()
+                                    && value.span.file == inc_span.file
+                                    && value.span.start < inc_span.start
+                                {
+                                    apply_class_attr_default(
+                                        id,
+                                        name,
+                                        value,
+                                        seed_at,
+                                        defined,
+                                        concern_seeded,
+                                        model_class_attr_defaults,
+                                    );
+                                    applied_defaults.insert(name.clone());
+                                }
+                            }
+                        }
+                        out.push(item);
+                        for nested_id in nested_includes {
+                            expand_included_concern(
+                                &nested_id,
+                                seed_at,
+                                model_name,
+                                dependencies,
+                                module_plain_body_includes,
+                                module_all_body_includes,
+                                hook_include_hops,
+                                known_modules,
+                                concern_class_attr_defaults,
+                                concern_model_items,
+                                concern_guarded_items,
+                                facts,
+                                defined,
+                                literals,
+                                spliced,
+                                run_order,
+                                concern_seeded,
+                                model_class_attr_defaults,
+                                out,
+                            );
+                        }
+                    }
+                    if let Some(defaults) = defaults_for_id {
+                        for (name, value) in defaults {
+                            if !applied_defaults.contains(name) {
+                                apply_class_attr_default(
+                                    id,
+                                    name,
+                                    value,
+                                    seed_at,
+                                    defined,
+                                    concern_seeded,
+                                    model_class_attr_defaults,
+                                );
+                                applied_defaults.insert(name.clone());
+                            }
+                        }
+                    }
+                    // Plain `def self.included(base); base.include(X); end` hooks
+                    // run immediately on their triggering include argument, before
+                    // any earlier argument of `include ShowToken, Loader`.
+                    if let Some(hops) = hook_include_hops.get(id) {
+                        for hop in hops {
+                            expand_included_concern(
+                                hop,
+                                seed_at,
+                                model_name,
+                                dependencies,
+                                module_plain_body_includes,
+                                module_all_body_includes,
+                                hook_include_hops,
+                                known_modules,
+                                concern_class_attr_defaults,
+                                concern_model_items,
+                                concern_guarded_items,
+                                facts,
+                                defined,
+                                literals,
+                                spliced,
+                                run_order,
+                                concern_seeded,
+                                model_class_attr_defaults,
+                                out,
+                            );
+                        }
+                    }
+                }
+                for id in named.iter().rev() {
+                    expand_included_concern(
+                        id,
+                        seed_at,
+                        &model_name,
+                        &dependencies,
+                        &module_plain_body_includes,
+                        &module_all_body_includes,
+                        hook_include_hops,
+                        &known_modules,
+                        &app.concern_class_attr_defaults,
+                        &app.concern_model_items,
+                        &app.concern_guarded_items,
+                        &facts,
+                        &defined,
+                        &literals,
+                        &mut spliced,
+                        &mut run_order,
+                        &mut concern_seeded,
+                        &mut model.class_attr_defaults,
+                        &mut items,
+                    );
+                }
             }
-            // An `include`'s blocks in the order they run, which `seed_order`
-            // already is; a `prepend`'s are `ordered` from the start.
-            let run_order: &[crate::ident::ClassId] = if prepended { &fresh } else { &seed_order };
-            // Where each block runs, for the emitter: its statements keep the
-            // Concern's spans (`App::included_blocks`). Only for an `include`
-            // the model's file writes: one a macro's body writes (devise's
-            // `devise :…`) stands where the macro call does, beside the
-            // macro's own statements, so its place among them is not read.
             let written = |at: &crate::span::Span| {
                 let path = super::sources::path_of(at.file);
                 let text = path.and_then(|path| super::sources::with_text(&path, |text| text.get(at.start as usize..at.end as usize).map(str::to_string)));
                 text.flatten().is_some_and(|text| text.starts_with("include") || text.starts_with("prepend"))
             };
             if let Some(at) = seed_at.filter(|at| !at.is_synthetic() && written(at)) {
-                // One a recorded block writes runs where that block does,
-                // between the statements above it and those below it.
                 let outer = model_blocks.iter().position(|(m, block)| *m == model_name && block.part.contains(at));
                 let place = match outer {
                     Some(k) => {
@@ -5751,57 +6246,6 @@ fn splice_concerns_into_models_named(app: &mut App, only: &[crate::ident::Symbol
                     model_blocks.splice(k..k, ran);
                 }
             }
-            let items: Vec<ModelBodyItem> = run_order
-                .iter()
-                .flat_map(|id| {
-                    // The module's unconditional items with the guarded
-                    // ones that admit this model, in source order (a
-                    // callback's place in the chain is its order). A
-                    // prepended block's items carry no guard: the
-                    // collector refuses those instead.
-                    let plain: &[ModelBodyItem] = if prepended {
-                        app.concern_prepended_items.get(id).map_or(&[], Vec::as_slice)
-                    } else {
-                        app.concern_model_items.get(id).map_or(&[], Vec::as_slice)
-                    };
-                    // A module's guards were asked in its `included do`,
-                    // which a prepender never runs: it is the includers'
-                    // question, so a prepended block's items carry none.
-                    let guarded: &[crate::app::ConcernGuardedItem] = if prepended {
-                        &[]
-                    } else {
-                        app.concern_guarded_items.get(id).map_or(&[], Vec::as_slice)
-                    };
-                    let includer = model_name.0.as_str();
-                    let mut ordered: Vec<&ModelBodyItem> = Vec::new();
-                    for i in 0..=plain.len() {
-                        for g in guarded {
-                            let here = if i == plain.len() { g.at >= i } else { g.at == i };
-                            // Not admitted where the module's question goes unanswered: neither branch is known to run.
-                            let admitted = match &g.guard.asked {
-                                Some((module, method)) => super::gem_hooks::includer_answer(&facts, module, method, includer).is_some_and(|answer| answer != g.guard.negate),
-                                None => g.guard.admits(includer),
-                            };
-                            if here && admitted {
-                                ordered.push(&g.item);
-                            }
-                        }
-                        if let Some(item) = plain.get(i) {
-                            ordered.push(item);
-                        }
-                    }
-                    ordered.into_iter().map(|item| {
-                        let mut item = rehome_default_fk(item, id, &model_name);
-                        if let ModelBodyItem::Unknown { expr, .. } = &mut item {
-                            qualify_carried_constants(expr, id.0.as_str(), &defined);
-                            if let Some(consts) = literals.get(id) {
-                                inline_concern_literals(expr, consts);
-                            }
-                        }
-                        item
-                    }).collect::<Vec<_>>()
-                })
-                .collect();
             if items.is_empty() {
                 i += 1;
                 continue;
@@ -5824,25 +6268,62 @@ fn concern_modules(carriers: &[ConcernClassMethodSpans]) -> crate::det::HashSet<
     carriers.iter().filter(|c| !c.concern_extensions.is_empty()).map(|c| c.owner.0.as_str()).collect()
 }
 
-/// Each ActiveSupport::Concern's includes that are Concerns too: Ruby
-/// defers them to the Concern's includer (concern.rb's `@_dependencies`),
-/// resolved from the Concern's namespace outward.
+/// Each ActiveSupport::Concern's includes that are Concerns too and run AFTER
+/// `extend ActiveSupport::Concern`: Ruby defers those to the Concern's includer
+/// (`concern.rb`'s `@_dependencies`), whereas an include before `extend
+/// ActiveSupport::Concern` runs on the module itself.
 fn concern_dependencies(
     app: &App,
     carriers: &[ConcernClassMethodSpans],
 ) -> crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> {
     let concerns = concern_modules(carriers);
+    let known_modules: crate::det::HashSet<&str> = app
+        .library_classes
+        .iter()
+        .filter(|c| c.is_module)
+        .map(|c| c.name.0.as_str())
+        .collect();
+    let include_after_concern_ext = |owner: &crate::ident::ClassId, inc_span: crate::span::Span| -> bool {
+        let mut openings = carriers.iter().filter(|c| &c.owner == owner);
+        if inc_span.is_synthetic() {
+            return openings.any(|c| !c.concern_extensions.is_empty());
+        }
+        // Not by opening: a file may open the module twice, and Ruby runs both in the order written.
+        if carriers.iter().filter(|c| &c.owner == owner).flat_map(|c| &c.concern_extensions).any(|e| {
+            !e.is_synthetic() && e.file == inc_span.file && e.start < inc_span.start
+        }) {
+            return true;
+        }
+        openings
+            .take_while(|c| !c.concern_calls.iter().chain(&c.concern_extensions).any(|s| !s.is_synthetic() && s.file == inc_span.file))
+            .any(|c| !c.concern_extensions.is_empty())
+    };
     let mut out: crate::det::HashMap<crate::ident::ClassId, Vec<crate::ident::ClassId>> = Default::default();
     for lc in app.library_classes.iter().filter(|lc| lc.is_module && concerns.contains(lc.name.0.as_str())) {
-        for include in &lc.includes {
+        let has_spans = lc.include_spans.len() == lc.includes.len();
+        for idx in super::included_hook_includes::include_exec_order(lc) {
+            let inc_span = if has_spans { lc.include_spans[idx] } else { crate::span::Span::synthetic() };
+            if !include_after_concern_ext(&lc.name, inc_span) {
+                continue;
+            }
+            let include = &lc.includes[idx];
             let written = include.0.as_str();
             let found = match written.strip_prefix("::") {
                 Some(top) => concerns.contains(top).then(|| top.to_string()),
+                None if known_modules.contains(written) => {
+                    // Already canonicalized by `written_names`; do not re-apply
+                    // lexical prefix lookup that could hijack top-level `M` to `N::M`.
+                    concerns.contains(written).then(|| written.to_string())
+                }
                 None => {
                     let mut scope = Some(lc.name.0.as_str());
                     let mut found = None;
                     while let Some(prefix) = scope {
                         let candidate = format!("{prefix}::{written}");
+                        if known_modules.contains(candidate.as_str()) {
+                            found = concerns.contains(candidate.as_str()).then_some(candidate);
+                            break;
+                        }
                         if concerns.contains(candidate.as_str()) {
                             found = Some(candidate);
                             break;
@@ -20082,8 +20563,27 @@ fn collect_test_module_consts(
         }
     }
     for ic in &tm.inner_classes {
+        if let Some(parent) = &ic.parent {
+            let p = parent.0.as_str().trim_start_matches("::");
+            if let Some(first) = p.split("::").next().filter(|s| !s.is_empty()) {
+                needed.insert(Symbol::from(first));
+            }
+            needed.insert(Symbol::from(p));
+        }
+        for inc in &ic.includes {
+            let inc_name = inc.0.as_str().trim_start_matches("::");
+            if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
+                needed.insert(Symbol::from(first));
+            }
+            needed.insert(Symbol::from(inc_name));
+        }
         for m in &ic.methods {
             collect_referenced_names(&m.body, ignored, needed);
+            for p in &m.params {
+                if let Some(d) = &p.default {
+                    collect_referenced_names(d, ignored, needed);
+                }
+            }
         }
         for (_, v) in &ic.constants {
             collect_referenced_names(v, ignored, needed);
@@ -20282,15 +20782,24 @@ fn ingest_test_helper_modules<V: Vfs + ?Sized>(
     Ok(SharedTestHelpers { modules: out, nested })
 }
 
+struct IncludedTestHelper {
+    module: crate::ident::ClassId,
+    classes: Vec<LibraryClass>,
+    prepends: Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>,
+    file_requires: Vec<String>,
+    gem_requires: Vec<String>,
+}
+
 /// Each `test/test_helpers/` or `test/support/` file that is not spliced into
 /// every test case (plus top-level helper modules defined in `test/test_helper.rb`),
-/// as (its top-level module/class, every class the file defines).
+/// as its top-level module/class, every class the file defines, and any
+/// top-level migration/gem requires it relies on.
 fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
     vfs: &V,
     dir: &Path,
     shared: &[LibraryClass],
     test_files: &[PathBuf],
-) -> IngestResult<Vec<(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)>> {
+) -> IngestResult<Vec<IncludedTestHelper>> {
     let mut candidates: Vec<(PathBuf, bool)> = test_helper_dir_files(vfs, dir)?
         .into_iter()
         .map(|f| (f, false))
@@ -20317,7 +20826,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
         candidates.extend(root_entries.into_iter().map(|entry| (entry, false)));
     }
     candidates.extend(test_files.iter().map(|f| (f.clone(), true)));
-    let mut out = Vec::new();
+    let mut out: Vec<IncludedTestHelper> = Vec::new();
     for (entry, in_test_folder) in candidates {
         let Some(source) = read_or_ledger(vfs, &entry)? else { continue };
         // A test folder's file is a helper only when it holds no test
@@ -20356,8 +20865,19 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                 restore_source_keywords(&mut m.params);
             }
         }
-        let prepends = extract_helper_module_prepends(&source, &entry.display().to_string(), &classes);
-        out.push((top, classes, prepends));
+        let file_str = entry.display().to_string();
+        let prepends = extract_helper_module_prepends(&source, &file_str, &classes);
+        let parsed = ruby_prism::parse(&source);
+        let root = parsed.node();
+        let file_requires = super::test::collect_migration_requires(&root, &file_str);
+        let gem_requires = super::test::collect_gem_requires(&root);
+        out.push(IncludedTestHelper {
+            module: top,
+            classes,
+            prepends,
+            file_requires,
+            gem_requires,
+        });
     }
     // Top-level helper modules defined directly in `test/test_helper.rb`
     // (e.g. `module WithoutStuckSessionRule`) that individual tests `include`.
@@ -20374,7 +20894,7 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         || name.contains("::")
                         || RAILS_TEST_BASES.iter().any(|(b, _)| *b == name)
                         || shared.iter().any(|s| s.name == lc.name)
-                        || out.iter().any(|(m, _, _)| *m == lc.name)
+                        || out.iter().any(|h| h.module == lc.name)
                     {
                         continue;
                     }
@@ -20382,7 +20902,13 @@ fn ingest_included_test_helper_files<V: Vfs + ?Sized>(
                         restore_source_keywords(&mut m.params);
                     }
                     let top = lc.name.clone();
-                    out.push((top, vec![lc], Vec::new()));
+                    out.push(IncludedTestHelper {
+                        module: top,
+                        classes: vec![lc],
+                        prepends: Vec::new(),
+                        file_requires: Vec::new(),
+                        gem_requires: Vec::new(),
+                    });
                 }
             }
         }
@@ -20598,7 +21124,7 @@ fn extract_helper_module_prepends(
 /// lower cleanly.
 fn carry_included_test_helpers(
     tm: &mut TestModule,
-    helpers: &[(crate::ident::ClassId, Vec<LibraryClass>, Vec<(crate::ident::ClassId, crate::ident::ClassId, crate::span::Span)>)],
+    helpers: &[IncludedTestHelper],
 ) {
     let mut ignored = crate::det::HashSet::default();
     let mut referenced_consts = crate::det::HashSet::default();
@@ -20606,7 +21132,14 @@ fn carry_included_test_helpers(
 
     loop {
         let mut grew = false;
-        for (module, classes, prepends) in helpers {
+        for helper in helpers {
+            let IncludedTestHelper {
+                module,
+                classes,
+                prepends,
+                file_requires,
+                gem_requires,
+            } = helper;
             let is_included = tm.includes.contains(module);
             let is_referenced = referenced_consts.contains(&module.0);
             if !is_included && !is_referenced {
@@ -20624,6 +21157,9 @@ fn carry_included_test_helpers(
                     }
                     for inc in &lc.includes {
                         let inc_name = inc.0.as_str().trim_start_matches("::");
+                        if let Some(first) = inc_name.split("::").next().filter(|s| !s.is_empty()) {
+                            referenced_consts.insert(Symbol::from(first));
+                        }
                         referenced_consts.insert(Symbol::from(inc_name));
                     }
                     for m in &lc.methods {
@@ -20644,6 +21180,18 @@ fn carry_included_test_helpers(
             for (model, mod_id, span) in prepends {
                 if !tm.prepends.iter().any(|(m, md, _)| m == model && md == mod_id) {
                     tm.prepends.push((model.clone(), mod_id.clone(), *span));
+                    grew = true;
+                }
+            }
+            for req in file_requires {
+                if !tm.file_requires.contains(req) {
+                    tm.file_requires.push(req.clone());
+                    grew = true;
+                }
+            }
+            for req in gem_requires {
+                if !tm.gem_requires.contains(req) {
+                    tm.gem_requires.push(req.clone());
                     grew = true;
                 }
             }
@@ -21410,7 +21958,17 @@ fn collect_referenced_names(
             methods.insert(name.clone());
         }
         EN::Const { path } => {
+            if let Some(first) = path.first() {
+                let trimmed = first.as_str().trim_start_matches("::");
+                if let Some(head) = trimmed.split("::").next().filter(|s| !s.is_empty()) {
+                    consts.insert(Symbol::from(head));
+                }
+            }
             if let Some(last) = path.last() {
+                let trimmed = last.as_str().trim_start_matches("::");
+                if let Some(tail) = trimmed.rsplit("::").next().filter(|s| !s.is_empty()) {
+                    consts.insert(Symbol::from(tail));
+                }
                 consts.insert(last.clone());
             }
         }

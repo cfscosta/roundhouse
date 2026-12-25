@@ -2034,8 +2034,17 @@ impl AssocRegistry {
     /// Such receivers must not fall through to untyped variable-name guessing,
     /// because the lowered `ActiveRecord::Relation` seed reads `<owner>.<assoc>_target`
     /// which the non-model variant does not define.
-    fn owner_has_non_model_type(&self, owner: &Expr) -> bool {
+    /// A built-in type counts only where it has a method of the association's name (`lines`, `values`): a String answers no
+    /// `boosts`, so an owner typed one that reads them was typed wrong, and its name is the better guess.
+    fn owner_has_non_model_type(&self, owner: &Expr, assoc: &Symbol) -> bool {
         use crate::ty::Ty;
+        let answers = |class: &str| {
+            let name = assoc.as_str();
+            crate::ruby_core::instance_methods::object_answers(name)
+                || super::active_support_instance_methods::emitted_object_answers(name)
+                || crate::ruby_core::instance_methods::core_value_definers(name).contains(&class)
+                || super::active_support_instance_methods::core_value_definers(name).contains(&class)
+        };
         let is_non_model_class = |id: &ClassId| {
             !self.is_model(id)
                 && !self.model_parents.values().any(|p| p == id)
@@ -2047,6 +2056,13 @@ impl AssocRegistry {
                 self.non_model_classes.contains(id)
                     || (in_mixed_union && is_non_model_class(id))
             }
+            // Beside a model, the value may be that model, and the name could pick another.
+            Ty::Str => in_mixed_union || answers("String"),
+            Ty::Sym => in_mixed_union || answers("Symbol"),
+            Ty::Int => in_mixed_union || answers("Integer"),
+            Ty::Float => in_mixed_union || answers("Float"),
+            Ty::Array { .. } => in_mixed_union || answers("Array"),
+            Ty::Hash { .. } => in_mixed_union || answers("Hash"),
             _ => true,
         };
         match owner.ty.as_ref() {
@@ -2140,7 +2156,7 @@ impl AssocRegistry {
             Some(models) => {
                 models.into_iter().map(|model| self.declaring_class(model, assoc).and_then(read)).collect()
             }
-            None if self.owner_has_non_model_type(owner)
+            None if self.owner_has_non_model_type(owner, assoc)
                 || self.non_model_assoc_methods.contains(assoc) =>
             {
                 return AssocBuildTarget::Declined;
@@ -3878,6 +3894,7 @@ pub fn mentions_assoc_lookup(expr: &Expr, assocs: &AssocRegistry) -> bool {
                             | "minimum"
                             // Array answers neither: acts_as_follower's `follows.find_or_create_by(…)`
                             | "find_or_create_by"
+                            | "find_or_create_by!"
                             | "find_or_initialize_by"
                             | "create_or_find_by"
                             | "create_or_find_by!"
@@ -4567,6 +4584,7 @@ fn is_relation_terminal(name: &str, args: &[Expr], block: Option<&Expr>) -> bool
                 // `merge_scope_attributes`', because the query half needs
                 // the same conditions anyway.
                 | "find_or_create_by"
+                | "find_or_create_by!"
                 // The same lookup, building rather than saving on a miss:
                 // `Relation#find_or_initialize_by` gives the new record the
                 // scope's attributes, as Rails' does through an
@@ -4798,7 +4816,7 @@ pub fn assoc_read_target(
         let (target, fk) = assocs.has_many_fk(class, aname)?.clone();
         return Some((Some(class.clone()), target, fk));
     }
-    if assocs.owner_has_non_model_type(owner)
+    if assocs.owner_has_non_model_type(owner, aname)
         || assocs.non_model_assoc_methods.contains(aname)
     {
         return None;
@@ -4843,7 +4861,7 @@ pub(crate) fn owner_reads_once(owner: &Expr) -> bool {
 /// `__hold_<name>`'s receiver and inside the constructor's key (or
 /// inverse) argument — so an owner this does not admit (`Shelf.counted`,
 /// `Room.find(id)`) would be evaluated once per mention.
-fn owner_repeats_safely(owner: &Expr) -> bool {
+pub(crate) fn owner_repeats_safely(owner: &Expr) -> bool {
     matches!(&*owner.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::SelfRef)
 }
 
@@ -7249,6 +7267,14 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                             ExprNode::Hash { entries, kwargs: true },
                                         )])
                                     }
+                                    // Not the arm below, which keeps a caller's `<belongs_to>:` over the key.
+                                    ExprNode::Send { recv: Some(attributes), method: m, args: margs, block: None, .. }
+                                        if ctx.controller_body
+                                            && m.as_str() == "merge"
+                                            && matches!(margs.as_slice(), [none] if matches!(&*none.node, ExprNode::Hash { entries, kwargs: true } if entries.is_empty())) =>
+                                    {
+                                        Some(vec![merge_last(span, except_keys(span, attributes.clone(), &dropped), preset.clone())])
+                                    }
                                     // `<anything>.merge(k: v)` — the
                                     // foreign key joins the LITERAL the
                                     // merge already carries. The value
@@ -7304,8 +7330,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     // is not one value. A controller body is
                                     // left to the controller lowering, which
                                     // owns its association builds (see
-                                    // `Registries::controller_body`); a value
-                                    // build there that it declines stays
+                                    // `Registries::controller_body`), but for
+                                    // a value it proved a Hash (above); a
+                                    // value build there that it declines stays
                                     // unhandled (KNOWN GAP).
                                     ExprNode::Array { .. }
                                     | ExprNode::Splat { .. }
@@ -8180,6 +8207,24 @@ mod tests {
     }
     fn is_rel(e: &Expr) -> bool {
         matches!(&*e.node, ExprNode::Var { name, .. } if name.as_str() == "__rel")
+    }
+
+    #[test]
+    fn a_built_in_type_rules_a_model_out_only_where_it_has_the_name() {
+        use crate::ty::Ty;
+        // Campfire's `message.boosts.ordered` in a partial whose `message` was typed `String | nil`.
+        let reg = AssocRegistry::default();
+        let mut owner = Expr::new(span(), ExprNode::Var { id: VarId(0), name: Symbol::from("message") });
+        let mut ruled_out = |ty: Ty, assoc: &str| {
+            owner.ty = Some(ty);
+            reg.owner_has_non_model_type(&owner, &Symbol::from(assoc))
+        };
+        let text = || Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
+        assert!(!ruled_out(text(), "boosts"));
+        assert!(ruled_out(text(), "lines"));
+        assert!(!ruled_out(text(), "values"));
+        assert!(ruled_out(text(), "itself"));
+        assert!(ruled_out(Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Str) }, "values"));
     }
 
     #[test]

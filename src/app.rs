@@ -562,9 +562,10 @@ pub struct App {
     pub spliced_class_methods: crate::det::HashSet<Symbol>,
     /// The `time_tag` calls `ingest::time_tag` rewrote to the `tag.time`
     /// builder, by span: `project::report_time_tag_calls` refuses them on the
-    /// targets whose `iso8601` of a record's time differs from Rails'.
+    /// targets whose `iso8601` of a record's time differs from Rails'. Each
+    /// with its literal `format:`, which `lower::time_tag_text` reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub time_tag_calls: Vec<crate::span::Span>,
+    pub time_tag_calls: Vec<(crate::span::Span, Option<crate::expr::Literal>)>,
     /// Partial → local name → type, harvested by the analyzer from the
     /// RENDER SITES that pass each local (`render partial: "form",
     /// locals: { new_message: @new_message }` with `@new_message` typed
@@ -620,6 +621,9 @@ pub struct App {
     /// `(class, method, singleton)`: what a helper's `link_to` label may be written unescaped on.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub html_safe_whole_defs: BTreeSet<(String, String, bool)>,
+    /// The marked methods that answer text on some path, each with a copy for the view (`markup_text::twin_name`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub html_safe_twins: BTreeSet<(String, String, bool)>,
     /// App-registered `to_fs` formats from `config/initializers/`, in
     /// both spellings Rails accepts: the current
     /// `ActiveSupport::TimeFormats.register(:name, fmt)` and the
@@ -639,11 +643,6 @@ pub struct App {
     /// written (`lower::time_current`), not formatted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub date_format_names: BTreeSet<Symbol>,
-    /// The `typed_store` attributes declared `date`. They are typed `Time`
-    /// like a `time` one, so `lower::time_current` keeps this list to tell
-    /// their bare `to_fs` from a Time's. Filled by that lowering.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub typed_store_date_attrs: BTreeSet<Symbol>,
     /// `X.prepend Y` / `X.include Y` registered by a
     /// `config/initializers/` file — the one initializer shape that
     /// CHANGES METHOD LOOKUP, and therefore the one a tree cannot
@@ -1810,9 +1809,9 @@ impl App {
             html_safe_method_owners: BTreeSet::new(),
             html_safe_method_defs: BTreeSet::new(),
             html_safe_whole_defs: BTreeSet::new(),
+            html_safe_twins: BTreeSet::new(),
             time_formats: BTreeMap::new(),
             date_format_names: BTreeSet::new(),
-            typed_store_date_attrs: BTreeSet::new(),
             module_mixins: Vec::new(),
             rake_tasks_source: None,
             rake_task_gaps: Vec::new(),

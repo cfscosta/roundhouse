@@ -101,6 +101,7 @@ module ActiveRecord
     # shared escape_list feeds values straight to the adapter, which only
     # knows scalars — so the record→id cast happens here, on the overlay.
     def escape_list(vals, separator = ", ")
+      return vals.join(separator) if vals.is_a?(Array) && vals.all?(Integer)
       out = []
       vals.each do |v|
         v = v._primary_key_value if v.is_a?(ActiveRecord::Base)
@@ -125,21 +126,29 @@ module ActiveRecord
       unless vals.empty?
         max = limit == 4 ? 2147483647 : 9223372036854775807
         min = -max - 1
-        return "#{qcol} IN (#{escape_list(vals)})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
+        return "#{qcol} IN (#{vals.join(", ")})" if vals.all? { |x| x.instance_of?(Integer) && x >= min && x <= max }
       end
       rh_shared_integer_list_predicate(qcol, vals, limit)
     end
 
-    # Rails' FROZEN_EMPTY_ARRAY: what a relation answers for a list nothing was added to.
+    # Rails' FROZEN_EMPTY_ARRAY / FROZEN_EMPTY_HASH: what a relation answers
+    # for a list or scope-attributes hash nothing was added to.
     NO_LIST = [].freeze
+    NO_HASH = {}.freeze
 
     # A page builds about ten relations, and most of a relation's twelve lists are never written. All start from
     # one empty list, marked shared as `spawn` marks a fork's, so the first write to a list copies it (`own_wheres`,
-    # `own_orders`, …). `@annotations` and `@hash_columns` have no mark: a new list takes their place before each write.
+    # `own_orders`, …). `@annotations`, `@hash_columns`, and `@scope_attributes` are replaced on write, never mutated.
     def _start_lists
       @wheres = @where_cols = @where_null = @joins = @orders = @groups = NO_LIST
       @havings = @ctes = @includes = @references = @annotations = @hash_columns = NO_LIST
+      @scope_attributes = NO_HASH
       share_lists
+    end
+
+    def copy_scope_attributes(attrs)
+      return NO_HASH if attrs.nil? || attrs.empty?
+      attrs.dup
     end
 
     # Rails' 2-argument `from(sql_string, subquery_name)`: delegate Relation
@@ -474,6 +483,7 @@ module ActiveRecord
     # columns from joined tables return typed Ruby values (`true`/`false`, etc.)
     # rather than raw `1`/`0` integers.
     QUALIFIED_COLUMN_RE = /\A[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\z/.freeze
+    PLUCK_DECODE_PROBE = '["__rh_probe__"]'.freeze
 
     alias_method :rh_shared_pluck, :pluck
 
@@ -514,37 +524,308 @@ module ActiveRecord
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
       prior = @select_sql
-      begin
+      sql = begin
         @select_sql = projections.join(", ")
-        rows = ActiveRecord.adapter.select_rows(bound_sql)
+        bound_sql
       ensure
         @select_sql = prior
       end
       decoders = columns.each_with_index.map do |col, idx|
-        target_model, target_col = _cruby_pluck_decoder(col)
-        col_type = if target_col.is_a?(Symbol)
-          table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
-          _cruby_column_type(target_model, table_name, target_col)
-        end
         row_key = unambiguous ? plain_keys[idx] : "v#{idx}"
-        [target_model, target_col, col_type, row_key]
-      end
-      if columns.length == 1
-        target_model, target_col, col_type, first_key = decoders[0]
-        return rows.map { |row| _cruby_decode_plucked_typed(target_model, target_col, col_type, row[first_key]) }
+        _cruby_build_pluck_decoder(col, row_key)
       end
       ncols = columns.length
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
+        if stmt_cols.length == ncols
+          return _cruby_decode_positional_rows(rows, decoders, types, ncols)
+        end
+      end
+      rows = ActiveRecord.adapter.select_rows(sql)
+      if ncols == 1
+        target_model, target_col, col_type, first_key, raw_pass = decoders[0]
+        return raw_pass ? rows.map { |row| row[first_key] } : rows.map { |row| _cruby_decode_plucked_typed(target_model, target_col, col_type, row[first_key]) }
+      end
       rows.map do |row|
         values = Array.new(ncols)
         i = 0
         while i < ncols
-          target_model, target_col, col_type, row_key = decoders[i]
-          values[i] = _cruby_decode_plucked_typed(target_model, target_col, col_type, row[row_key])
+          d = decoders[i]
+          v = row[d[3]]
+          values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
           i += 1
         end
         values
       end
     end
+
+    alias_method :rh_shared_sql_projection_width, :sql_projection_width
+
+    # Byte-scanning CRuby override of `sql_projection_width`: avoids allocating
+    # a 1-character String per byte of multi-KB SQL projection expressions and
+    # short-circuits single non-wildcard projections in O(1) C `include?`.
+    # Restricts byte scanning to UTF-8 / US-ASCII / BINARY so encodings whose
+    # multibyte trail bytes overlap ASCII delimiters (e.g. Shift_JIS) use the
+    # shared character-by-character scanner.
+    def sql_projection_width(sql)
+      enc = sql.encoding
+      return rh_shared_sql_projection_width(sql) unless enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
+      return 1 if !sql.include?(",") && !sql.include?("*")
+      width = 0
+      depth = 0
+      quote = 0
+      start = 0
+      i = 0
+      n = sql.bytesize
+      while i < n
+        b = sql.getbyte(i)
+        if quote != 0
+          quote = 0 if b == quote
+        elsif b == 39 || b == 34 || b == 96 # ' " `
+          quote = b
+        elsif b == 40 || b == 91 # ( [
+          depth += 1
+        elsif b == 41 || b == 93 # ) ]
+          depth -= 1
+        elsif b == 44 && depth == 0 # ,
+          width += sql_item_width(sql.byteslice(start, i - start).strip)
+          start = i + 1
+        end
+        i += 1
+      end
+      width + sql_item_width(sql.byteslice(start, n - start).strip)
+    end
+
+    def _cruby_build_pluck_decoder(col, row_key, allow_probe: true)
+      target_model, target_col = _cruby_pluck_decoder(col)
+      col_type = if target_col.is_a?(Symbol)
+        table_name = target_model.respond_to?(:table_name) ? target_model.table_name : nil
+        _cruby_column_type(target_model, table_name, target_col)
+      end
+      custom_decode = if target_model.method(:decode_plucked).owner == ActiveRecord::Base.singleton_class
+        false
+      elsif !allow_probe || col_type == :json || col_type == :jsonb ||
+            (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
+        true
+      else
+        begin
+          !target_model.decode_plucked(target_col, PLUCK_DECODE_PROBE).equal?(PLUCK_DECODE_PROBE)
+        rescue StandardError
+          true
+        end
+      end
+      raw_pass = !custom_decode && col_type != :boolean && col_type != :datetime && col_type != :date && col_type != :decimal
+      [target_model, target_col, col_type, row_key, raw_pass]
+    end
+    private :_cruby_build_pluck_decoder
+
+    def _cruby_decode_positional_rows(rows, decoders, types, ncols)
+      n = rows.length
+      return [] if n == 0
+      is_blob = Array.new(ncols) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
+      out = Array.new(n)
+      if ncols == 1
+        target_model, target_col, col_type, _row_key, raw_pass = decoders[0]
+        blob0 = is_blob[0]
+        r = 0
+        if raw_pass
+          while r < n
+            v = rows[r][0]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            out[r] = v
+            r += 1
+          end
+        else
+          while r < n
+            v = rows[r][0]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            out[r] = _cruby_decode_plucked_typed(target_model, target_col, col_type, v)
+            r += 1
+          end
+        end
+        return out
+      end
+      all_raw = decoders.all? { |d| d[4] }
+      r = 0
+      if all_raw
+        while r < n
+          raw = rows[r]
+          values = Array.new(ncols)
+          i = 0
+          while i < ncols
+            v = raw[i]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            values[i] = v
+            i += 1
+          end
+          out[r] = values
+          r += 1
+        end
+      else
+        while r < n
+          raw = rows[r]
+          values = Array.new(ncols)
+          i = 0
+          while i < ncols
+            v = raw[i]
+            if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+              utf8 = v.dup.force_encoding(Encoding::UTF_8)
+              v = utf8 if utf8.valid_encoding?
+            end
+            d = decoders[i]
+            values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
+            i += 1
+          end
+          out[r] = values
+          r += 1
+        end
+      end
+      out
+    end
+    private :_cruby_decode_positional_rows
+
+    alias_method :rh_shared_pluck_sql, :pluck_sql
+
+    def pluck_sql(cols)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_pluck_sql(cols)
+      end
+      projections = []
+      plain = {}
+      expected = 0
+      cols.each_with_index do |col, index|
+        if col.is_a?(Arel::Nodes::SqlLiteral)
+          sql = col.to_s
+          projections << sql
+          expected += sql_projection_width(sql)
+        else
+          projections << "#{pluck_column_sql(col)} AS v#{index}"
+          plain["v#{index}"] = col
+          expected += 1
+        end
+      end
+      prior = @select_sql
+      sql = begin
+        @select_sql = projections.join(", ")
+        bound_sql
+      ensure
+        @select_sql = prior
+      end
+      rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
+      return [] if rows.empty?
+      ncols = stmt_cols.length
+      unique_cols = stmt_cols.uniq.length
+      if ncols < expected || unique_cols < expected
+        raise ArgumentError, "pluck expected #{expected} columns but the row has #{unique_cols}: result columns share a name, give them distinct names with AS"
+      end
+      decoders = Array.new(ncols) do |idx|
+        name = stmt_cols[idx]
+        col_spec = plain.key?(name) ? plain[name] : name
+        _cruby_build_pluck_decoder(col_spec, name, allow_probe: false)
+      end
+      _cruby_decode_positional_rows(rows, decoders, types, ncols)
+    end
+
+    alias_method :rh_shared_count_rows, :count_rows
+    alias_method :rh_shared_probe_existence, :probe_existence
+
+    def count_rows(sql)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        return rh_shared_count_rows(sql)
+      end
+      stmt = Db.prepare(sql)
+      begin
+        Db.step?(stmt) ? Db.column_int(stmt, 0) : 0
+      ensure
+        Db.finalize(stmt)
+      end
+    end
+
+    def probe_existence(n)
+      return 0 if @null
+      return 0 if @limit == 0
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        return rh_shared_probe_existence(n)
+      end
+      stmt = Db.prepare(bound_exists_sql(n))
+      found = 0
+      begin
+        found += 1 while found < n && Db.step?(stmt)
+      ensure
+        Db.finalize(stmt)
+      end
+      found
+    end
+
+    def _cruby_group_casts
+      @groups.map { |g| schema_group_column(g) }
+    end
+    private :_cruby_group_casts
+
+    def _cruby_decode_group_rows(sql, val_col_name, val_mode, cast_val_col = nil)
+      rows, stmt_cols, types = Db._fetch_rows_with_meta(sql)
+      return {} if rows.empty?
+      group_casts = _cruby_group_casts
+      gcount = @groups.length
+      g_indices = Array.new(gcount) { |idx| stmt_cols.rindex("__rh_group_#{idx}") }
+      v_idx = stmt_cols.rindex(val_col_name)
+      return nil if v_idx.nil? || g_indices.any?(&:nil?)
+      is_blob = Array.new(stmt_cols.length) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
+      out = {}
+      n = rows.length
+      r = 0
+      while r < n
+        raw = rows[r]
+        if gcount == 1
+          gi = g_indices[0]
+          gv = raw[gi]
+          if gv.is_a?(String) && gv.encoding == Encoding::BINARY && !is_blob[gi]
+            utf8 = gv.dup.force_encoding(Encoding::UTF_8)
+            gv = utf8 if utf8.valid_encoding?
+          end
+          gc = group_casts[0]
+          key = gc.nil? ? gv : cast_schema_value(gv, gc)
+        else
+          key = Array.new(gcount)
+          j = 0
+          while j < gcount
+            gi = g_indices[j]
+            gv = raw[gi]
+            if gv.is_a?(String) && gv.encoding == Encoding::BINARY && !is_blob[gi]
+              utf8 = gv.dup.force_encoding(Encoding::UTF_8)
+              gv = utf8 if utf8.valid_encoding?
+            end
+            gc = group_casts[j]
+            key[j] = gc.nil? ? gv : cast_schema_value(gv, gc)
+            j += 1
+          end
+        end
+        vv = raw[v_idx]
+        if vv.is_a?(String) && vv.encoding == Encoding::BINARY && !is_blob[v_idx]
+          utf8 = vv.dup.force_encoding(Encoding::UTF_8)
+          vv = utf8 if utf8.valid_encoding?
+        end
+        out[key] = case val_mode
+        when :int then vv.to_i
+        when :float then vv.to_f
+        when :sum_auto then vv.nil? ? 0 : (vv.is_a?(Integer) ? vv : vv.to_f)
+        when :extreme then cast_val_col.nil? ? vv : cast_schema_value(vv, cast_val_col)
+        else vv
+        end
+        r += 1
+      end
+      out
+    end
+    private :_cruby_decode_group_rows
 
     # Rails' `unscope(*args)`: accepts positional part symbols (`:order`,
     # `:where`, `:limit`, `:offset`, `:group`, `:having`, `:select`, `:distinct`,
@@ -577,30 +858,61 @@ module ActiveRecord
       rel
     end
 
+    def unscope_where!
+      @wheres = NO_LIST
+      @where_cols = NO_LIST
+      @where_null = NO_LIST
+      @shared_wheres = true
+      @opaque_wheres = false
+      @scope_attributes = NO_HASH
+      @null = @none
+      push_where_cols("(1 = 0)", [], true) if @none
+      unload_records
+      self
+    end
+
     def unscope_cruby_part!(part)
       case part
-      when :where, :order, :limit, :offset
+      when :where
+        unscope_where!
+      when :order
+        @orders = NO_LIST
+        @shared_orders = true
+        unload_records
+      when :limit, :offset
         unscope_part!(part)
       when :group
-        own_lists
-        @groups = []
+        @groups = NO_LIST
+        @shared_groups = true
+        unload_records
       when :having
-        own_lists
-        @havings = []
+        @havings = NO_LIST
+        @shared_havings = true
+        unload_records
       when :select
         @select_sql = nil
+        unload_records
       when :distinct
         @distinct = false
+        unload_records
       when :joins
-        own_lists
-        @joins = []
+        @joins = NO_LIST
+        @shared_joins = true
+        unload_records
       when :includes, :preload, :eager_load
-        own_lists
-        @includes = []
+        @includes = NO_LIST
+        @shared_includes = true
+        unload_records
       when :from
         @from = nil
-      when :lock, :readonly
-        nil
+        @from_name = nil
+        unload_records
+      when :lock
+        @lock_clause = ""
+        unload_records
+      when :readonly
+        @readonly = false
+        unload_records
       else
         raise ArgumentError, "Called unscope() with invalid unscoping argument ':#{part}'"
       end
@@ -621,6 +933,15 @@ module ActiveRecord
         return {} if @null
         return grouped_sum(expr, false)
       end
+      return 0.0 if @null
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        stmt = Db.prepare(sum_sql(expr))
+        begin
+          return Db.step?(stmt) ? Db.column_float(stmt, 0) : 0.0
+        ensure
+          Db.finalize(stmt)
+        end
+      end
       rh_shared_sum(expr)
     end
 
@@ -629,18 +950,137 @@ module ActiveRecord
         return {} if @null
         return grouped_sum(expr, true)
       end
+      return 0 if @null
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:prepare)
+        stmt = Db.prepare(sum_sql(expr))
+        begin
+          return Db.step?(stmt) ? Db.column_int(stmt, 0) : 0
+        ensure
+          Db.finalize(stmt)
+        end
+      end
       rh_shared_sum_integer(expr)
     end
 
     def grouped_sum(expr, integer_only)
+      sql = grouped_aggregate_sql("SUM", expr)
+      alias_name = grouped_alias("SUM", expr)
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        fast = _cruby_decode_group_rows(sql, alias_name, integer_only ? :int : :sum_auto)
+        return fast unless fast.nil?
+      end
       grouped = {}
-      ActiveRecord.adapter.select_rows(grouped_aggregate_sql("SUM", expr)).each do |row|
-        raw = row[grouped_alias("SUM", expr)]
+      ActiveRecord.adapter.select_rows(sql).each do |row|
+        raw = row[alias_name]
         grouped[grouped_key(row)] = integer_only || raw.nil? ? raw.to_i : raw.is_a?(Integer) ? raw : raw.to_f
       end
       grouped
     end
     private :grouped_sum
+
+    alias_method :rh_shared_group_count, :group_count
+    alias_method :rh_shared_group_sum, :group_sum
+    alias_method :rh_shared_group_sum_integer, :group_sum_integer
+    alias_method :rh_shared_group_count_of, :group_count_of
+    alias_method :rh_shared_grouped_extreme, :grouped_extreme
+
+    def group_count
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_count
+      end
+      windowed = !(@limit.nil? && @offset.nil?)
+      if @distinct && windowed && !@select_sql.nil?
+        raise NotImplementedError, "a grouped count of a distinct select with a limit"
+      end
+      return group_count_of(primary_key.to_sym) if @distinct && @select_sql.nil? && (windowed || !@orders.empty?)
+      key = @groups.join(", ")
+      names = []
+      selects = []
+      survivors_selects = []
+      survivor_names = []
+      @groups.each_with_index do |group, index|
+        name = "__rh_group_#{index}"
+        survivor_name = "__rh_survivor_#{index}"
+        names << name
+        selects << "#{group} AS #{name}"
+        survivor_names << survivor_name
+        survivors_selects << "#{group} AS #{survivor_name}"
+      end
+      projection = selects.join(", ")
+      group_names = names.join(", ")
+      sql = if @distinct
+        inner = append_join_where(
+          "#{cte_prefix}SELECT DISTINCT #{distinct_count_columns}, #{projection} FROM #{from_source}"
+        )
+        if @havings.length > 0
+          survivors = append_group_having(
+            append_join_where("#{cte_prefix}SELECT #{survivors_selects.join(", ")} FROM #{from_source}")
+          )
+          key_tuple = names.length == 1 ? key : "(#{key})"
+          clause = "#{key_tuple} IN (SELECT #{survivor_names.join(", ")} FROM (#{survivors}) AS __rh_surv)"
+          inner = @wheres.length > 0 ? "#{inner} AND #{clause}" : "#{inner} WHERE #{clause}"
+        end
+        "SELECT #{group_names}, COUNT(*) AS count_all FROM (#{inner}) AS __rh_gc GROUP BY #{group_names}"
+      else
+        proj = @select_sql.nil? ? "#{projection}, COUNT(*) AS count_all" : "#{@select_sql}, #{projection}, COUNT(*) AS count_all"
+        append_window(append_group_having(
+          append_join_where("#{cte_prefix}SELECT #{proj} FROM #{from_source}")
+        ))
+      end
+      fast = _cruby_decode_group_rows(sql, "count_all", :int)
+      fast.nil? ? rh_shared_group_count : fast
+    end
+
+    def group_sum(expr)
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_sum(expr)
+      end
+      fast = _cruby_decode_group_rows(grouped_aggregate_sql("SUM", expr), grouped_alias("SUM", expr), :float)
+      fast.nil? ? rh_shared_group_sum(expr) : fast
+    end
+
+    def group_sum_integer(expr)
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_sum_integer(expr)
+      end
+      fast = _cruby_decode_group_rows(grouped_aggregate_sql("SUM", expr), grouped_alias("SUM", expr), :int)
+      fast.nil? ? rh_shared_group_sum_integer(expr) : fast
+    end
+
+    def group_count_of(column)
+      if column.is_a?(Symbol) && column.to_s == "all"
+        return group_count_of(primary_key.to_sym) if @distinct
+        return group_count
+      end
+      return {} if @null
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_group_count_of(column)
+      end
+      fast = _cruby_decode_group_rows(grouped_aggregate_sql("COUNT", column), grouped_alias("COUNT", column), :int)
+      fast.nil? ? rh_shared_group_count_of(column) : fast
+    end
+
+    def grouped_extreme(column, function)
+      unless defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_fetch_rows_with_meta)
+        return rh_shared_grouped_extreme(column, function)
+      end
+      selects = []
+      @groups.each_with_index do |group, index|
+        selects << "#{group} AS __rh_group_#{index}"
+      end
+      col_sql = column.include?(".") ? quote_qualified_ident(column) : aggregate_column(column)
+      selects << "#{function}(#{col_sql}) AS value"
+      selects.unshift(@select_sql) if @havings.length > 0 && !@select_sql.nil?
+      scoped = reselect(selects.join(", "))
+      scoped.clear_ordering
+      cast_col = extreme_cast_column(column)
+      fast = _cruby_decode_group_rows(scoped.bound_sql, "value", :extreme, cast_col)
+      fast.nil? ? rh_shared_grouped_extreme(column, function) : fast
+    end
+    private :grouped_extreme
 
     # Rails' `ActiveRecord::Relation#first_or_create(attributes = nil, &block)`:
     # a record that is not valid is answered unsaved.
@@ -706,10 +1146,19 @@ module ActiveRecord
     # `where.not` (`where(user: u)`, `where(column: [c1, c2])`, `where(owner: poly)`)
     # into their foreign-key (and polymorphic `*_type`) columns. Lowering rewrites
     # statically-typed call sites; dynamic hashes and test-side calls arrive here.
+    # Resolve once per entry point so nested `where_args! -> add_condition ->
+    # hash_conditions` calls do not re-scan and re-allocate the condition Hash.
     alias_method :rh_shared_where_args!, :where_args!
 
     def where_args!(condition, args)
-      rh_shared_where_args!(resolve_belongs_to_conditions(condition), args)
+      resolved = resolve_belongs_to_conditions(condition)
+      prev = @__rh_cond_resolved
+      @__rh_cond_resolved = true
+      begin
+        rh_shared_where_args!(resolved, args)
+      ensure
+        @__rh_cond_resolved = prev
+      end
     end
 
     alias_method :rh_shared_not, :not
@@ -724,24 +1173,49 @@ module ActiveRecord
     alias_method :rh_shared_add_condition, :add_condition
 
     def add_condition(condition, args, negate)
-      rh_shared_add_condition(resolve_belongs_to_conditions(condition), args, negate)
+      return rh_shared_add_condition(condition, args, negate) if @__rh_cond_resolved
+      resolved = resolve_belongs_to_conditions(condition)
+      prev = @__rh_cond_resolved
+      @__rh_cond_resolved = true
+      begin
+        rh_shared_add_condition(resolved, args, negate)
+      ensure
+        @__rh_cond_resolved = prev
+      end
     end
 
     alias_method :rh_shared_hash_conditions, :hash_conditions
 
     def hash_conditions(hash)
+      return rh_shared_hash_conditions(hash) if @__rh_cond_resolved
       rh_shared_hash_conditions(resolve_belongs_to_conditions(hash))
     end
 
     def resolve_belongs_to_conditions(condition)
       return condition unless condition.is_a?(Hash) && !condition.empty?
+      cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
+      if cols
+        all_schema_syms = true
+        condition.each_key do |k|
+          if k.is_a?(Symbol)
+            unless cols.include?(k)
+              all_schema_syms = false
+              break
+            end
+          else
+            all_schema_syms = false
+            break
+          end
+        end
+        return condition if all_schema_syms
+      end
       if @model.respond_to?(:reflect_on_association)
-        cols = @model.respond_to?(:schema_columns) ? @model.schema_columns : nil
         rewritten = nil
         condition.each do |k, v|
-          ks = k.to_s
-          if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(k.to_sym))
-            refl = @model.reflect_on_association(k)
+          ks = k.is_a?(Symbol) ? k.name : k.to_s
+          ksym = k.is_a?(Symbol) ? k : k.to_sym
+          if !v.is_a?(Hash) && !ks.include?(".") && !(cols && cols.include?(ksym))
+            refl = @model.reflect_on_association(ksym)
             if refl && refl.macro == :belongs_to
               unless rewritten
                 rewritten = {}
@@ -753,7 +1227,7 @@ module ActiveRecord
               rewritten[refl.foreign_key.to_sym] = coerce_belongs_to_value(v)
               if refl.polymorphic?
                 type_key = :"#{ks}_type"
-                unless condition.key?(type_key) || condition.key?(type_key.to_s)
+                unless condition.key?(type_key) || condition.key?(type_key.name)
                   if v.is_a?(ActiveRecord::Base)
                     rewritten[type_key] = v.class.respond_to?(:polymorphic_name) ? v.class.polymorphic_name : v.class.name
                   elsif v.nil?
@@ -771,7 +1245,7 @@ module ActiveRecord
         end
         condition = rewritten if rewritten
       end
-      _expand_association_conditions(condition)
+      _expand_association_conditions(condition, cols)
     end
 
     def coerce_belongs_to_value(val)
@@ -1177,38 +1651,37 @@ module ActiveRecord
 
     private
 
-    def _expand_association_conditions(hash)
-      cols = @model.schema_columns
-      changed = false
-      out = {}
+    def _expand_association_conditions(hash, cols = nil)
+      cols ||= @model.schema_columns
+      out = nil
       hash.each do |k, v|
-        ksym = k.to_sym
+        ksym = k.is_a?(Symbol) ? k : k.to_sym
         if !cols.include?(ksym) && !v.is_a?(Hash)
-          type_col = :"#{ksym}_type"
-          id_col = :"#{ksym}_id"
+          ks = k.is_a?(Symbol) ? k.name : k.to_s
+          type_col = :"#{ks}_type"
+          id_col = :"#{ks}_id"
           if cols.include?(type_col) && cols.include?(id_col)
             if v.is_a?(ActiveRecord::Base)
-              changed = true
-              out[type_col] = v.class.name
+              out ||= _copy_prefix_hash(hash, k)
+              out[type_col] = v.class.respond_to?(:base_class) ? v.class.base_class.name : v.class.name
               out[id_col] = v._primary_key_value
+              next
             elsif v.nil?
-              changed = true
+              out ||= _copy_prefix_hash(hash, k)
               out[type_col] = nil
               out[id_col] = nil
+              next
             elsif v.is_a?(Array) && !v.empty? && v.all? { |item| item.is_a?(ActiveRecord::Base) }
-              types = v.map { |item| item.class.name }.uniq
+              types = v.map { |item| item.class.respond_to?(:base_class) ? item.class.base_class.name : item.class.name }.uniq
               if types.length == 1
-                changed = true
+                out ||= _copy_prefix_hash(hash, k)
                 out[type_col] = types[0]
                 out[id_col] = v.map(&:_primary_key_value)
-              else
-                out[k] = v
+                next
               end
-            else
-              out[k] = v
             end
           elsif cols.include?(id_col)
-            changed = true
+            out ||= _copy_prefix_hash(hash, k)
             if v.is_a?(ActiveRecord::Base)
               out[id_col] = v._primary_key_value
             elsif v.is_a?(Array)
@@ -1216,15 +1689,23 @@ module ActiveRecord
             else
               out[id_col] = v
             end
-          else
-            out[k] = v
+            next
           end
-        else
-          out[k] = v
         end
+        out[k] = v if out
       end
-      changed ? out : hash
+      out || hash
     end
+
+    def _copy_prefix_hash(hash, stop_key)
+      copied = {}
+      hash.each do |pk, pv|
+        break if pk.equal?(stop_key)
+        copied[pk] = pv
+      end
+      copied
+    end
+    private :_copy_prefix_hash
 
     def _cruby_pluck_decoder(col)
       if col.is_a?(String) && col.include?(".")
@@ -1241,7 +1722,13 @@ module ActiveRecord
           end
         end
       end
-      [@model, col.respond_to?(:to_sym) ? col.to_sym : col]
+      if col.is_a?(Symbol)
+        [@model, col]
+      elsif col.is_a?(String) && /\A[A-Za-z_][A-Za-z0-9_]*\z/.match?(col)
+        [@model, col.to_sym]
+      else
+        [@model, col]
+      end
     end
 
     def _cruby_column_type(target_model, table_name, attr_sym)
@@ -1425,6 +1912,276 @@ module ActiveRecord
     end
   end
   Relation.prepend(RelationInstantiationInstrumentation)
+
+  # Level-wise cross-branch preloader for CRuby nested `includes` trees: merges
+  # identical target models reached across sibling branches at the same depth
+  # (e.g. `from_node: { parent: :items }, to_node: { parent: :items }`) into one
+  # `IN (...)` batch per `(model, association)` and shares `bt_group` batches
+  # across Hash branches with identical owners.
+  module PreloaderBatch
+    def self.run(root_model, root_records, root_specs)
+      return nil if root_records.nil? || root_records.empty? || root_specs.nil? || root_specs.empty?
+      frontier = [[root_model, root_records, root_specs]]
+      until frontier.empty?
+        by_model = {}
+        frontier.each do |entry|
+          recs = entry[1]
+          next if recs.nil? || recs.empty?
+          root_cls = entry[0]
+          homogeneous = true
+          i = 0
+          n = recs.length
+          while i < n
+            unless recs[i].instance_of?(root_cls)
+              homogeneous = false
+              break
+            end
+            i += 1
+          end
+          if homogeneous
+            (by_model[root_cls] ||= []) << entry
+          else
+            recs.group_by(&:class).each do |cls, grp|
+              (by_model[cls] ||= []) << [cls, grp, entry[2]]
+            end
+          end
+        end
+        next_frontier = []
+        by_model.each do |model, entries|
+          targets = if model.respond_to?(:_rh_preload_targets) &&
+                       model.method(:_rh_preload_targets).owner == model.singleton_class
+            model._rh_preload_targets
+          end
+          if targets.nil?
+            entries.each do |entry|
+              model.preload_associations(entry[1], entry[2]) if model.respond_to?(:preload_associations)
+            end
+            next
+          end
+          bt_groups = if model.respond_to?(:_rh_preload_bt_groups) &&
+                         model.method(:_rh_preload_bt_groups).owner == model.singleton_class
+            model._rh_preload_bt_groups
+          end
+          assoc_owners = {}
+          assoc_seen = {}
+          assoc_nested_branches = {}
+          eager_calls = []
+          entries.each do |entry|
+            recs = entry[1]
+            next if recs.nil? || recs.empty?
+            collect_specs(recs, entry[2], assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+          end
+
+          # Apply eager filters before ordinary batches so filtered caches are
+          # retained and reused when collecting nested targets below.
+          eager_calls.each do |call|
+            model._eager_dispatch(call[2], call[0], call[1]) if model.respond_to?(:_eager_dispatch)
+          end
+
+          # Execute multi-association belongs_to groups sharing identical owners in one SQL query.
+          consumed = {}
+          if bt_groups && !bt_groups.empty?
+            grouped_by_idx = {}
+            assoc_owners.each_key do |sym|
+              gidx = bt_groups[sym]
+              (grouped_by_idx[gidx] ||= []) << sym unless gidx.nil?
+            end
+            grouped_by_idx.each do |gidx, syms|
+              next if syms.length < 2
+              # Partition by identical owner lists (preserving object identity) so we never
+              # preload an association onto records whose branch did not ask for it.
+              owner_buckets = []
+              syms.each do |sym|
+                owners = assoc_owners[sym]
+                bucket = owner_buckets.find { |b| same_owner_list?(b[0], owners) }
+                if bucket
+                  bucket[1] << sym
+                else
+                  owner_buckets << [owners, [sym]]
+                end
+              end
+              owner_buckets.each do |owners, group_syms|
+                next if group_syms.length < 2
+                group_method = :"_preload_batch_bt_group_#{gidx}"
+                next unless model.respond_to?(group_method)
+                model.public_send(group_method, owners, group_syms)
+                group_syms.each do |sym|
+                  consumed[sym] = true
+                  branches = assoc_nested_branches[sym]
+                  next if branches.nil? || branches.empty?
+                  enqueue_nested_branches(next_frontier, targets[sym], sym, owners, nil, branches)
+                end
+              end
+            end
+          end
+
+          assoc_owners.each do |sym, owners|
+            next if consumed[sym]
+            branches = assoc_nested_branches[sym]
+            batch_method = :"_preload_batch_#{sym}"
+            if targets.key?(sym) && model.respond_to?(batch_method)
+              loaded = model.public_send(batch_method, owners)
+              next if branches.nil? || branches.empty?
+              enqueue_nested_branches(next_frontier, targets[sym], sym, owners, loaded, branches)
+            elsif model.respond_to?(:_preload_dispatch)
+              if branches.nil? || branches.empty?
+                model._preload_dispatch(owners, sym, nil)
+              else
+                branches.each do |branch|
+                  model._preload_dispatch(branch[0], sym, branch[1])
+                end
+              end
+            end
+          end
+        end
+        frontier = next_frontier
+      end
+      nil
+    end
+
+    def self.enqueue_nested_branches(next_frontier, target_cls, sym, all_owners, batch_loaded, branches)
+      if branches.length == 1 && !batch_loaded.nil? && same_owner_list?(branches[0][0], all_owners)
+        return if batch_loaded.empty?
+        push_frontier_targets(next_frontier, target_cls, batch_loaded, branches[0][1])
+        return
+      end
+      branches.each do |branch|
+        branch_owners = branch[0]
+        branch_nested = branch[1]
+        next if branch_nested.nil? || branch_nested.empty?
+        branch_targets = if !batch_loaded.nil? && same_owner_list?(branch_owners, all_owners)
+          batch_loaded
+        else
+          collect_loaded_targets(branch_owners, sym)
+        end
+        next if branch_targets.empty?
+        push_frontier_targets(next_frontier, target_cls, branch_targets, branch_nested)
+      end
+    end
+    private_class_method :enqueue_nested_branches
+
+    def self.push_frontier_targets(next_frontier, target_cls, targets_list, nested_specs)
+      if target_cls
+        next_frontier << [target_cls, targets_list, nested_specs]
+      else
+        targets_list.group_by(&:class).each do |cls, grp|
+          next_frontier << [cls, grp, nested_specs] if cls.respond_to?(:preload_associations)
+        end
+      end
+    end
+    private_class_method :push_frontier_targets
+
+    def self.collect_specs(recs, specs, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+      specs.each do |spec|
+        if spec.is_a?(Hash)
+          spec.each do |name, nested|
+            sym = name.is_a?(Symbol) ? name : name.to_sym
+            if nested.is_a?(ActiveRecord::EagerFilter)
+              eager_calls << [sym, nested, recs]
+            else
+              add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
+            end
+          end
+        elsif spec.is_a?(Array)
+          collect_specs(recs, spec, assoc_owners, assoc_seen, assoc_nested_branches, eager_calls)
+        elsif !spec.nil?
+          sym = spec.is_a?(Symbol) ? spec : spec.to_sym
+          add_assoc_branch(sym, recs, nil, assoc_owners, assoc_seen, assoc_nested_branches)
+        end
+      end
+    end
+    private_class_method :collect_specs
+
+    def self.add_assoc_branch(sym, recs, nested, assoc_owners, assoc_seen, assoc_nested_branches)
+      owners = assoc_owners[sym]
+      if owners.nil?
+        seen = {}
+        owners = []
+        recs.each do |r|
+          oid = r.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            owners << r
+          end
+        end
+        assoc_owners[sym] = owners
+        assoc_seen[sym] = seen
+      else
+        seen = assoc_seen[sym]
+        recs.each do |r|
+          oid = r.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            owners << r
+          end
+        end
+      end
+      unless nested.nil?
+        branches = (assoc_nested_branches[sym] ||= [])
+        nested_list = nested.is_a?(Array) ? nested : [nested]
+        existing = branches.find { |b| same_owner_list?(b[0], recs) }
+        if existing
+          existing[1].concat(nested_list)
+        else
+          branches << [recs, nested_list.dup]
+        end
+      end
+    end
+    private_class_method :add_assoc_branch
+
+    def self.same_owner_list?(a, b)
+      return true if a.equal?(b)
+      return false unless a.length == b.length
+      i = 0
+      n = a.length
+      while i < n
+        return false unless a[i].equal?(b[i])
+        i += 1
+      end
+      true
+    end
+    private_class_method :same_owner_list?
+
+    def self.collect_loaded_targets(owners, sym)
+      cache_ivar = :"@#{sym}_cache"
+      loaded_m = :"#{sym}_loaded?"
+      seen = {}
+      out = []
+      owners.each do |r|
+        t = if r.instance_variable_defined?(cache_ivar)
+          r.instance_variable_get(cache_ivar)
+        elsif r.respond_to?(loaded_m) && r.public_send(loaded_m)
+          r.public_send(sym)
+        end
+        next if t.nil?
+        items = if t.is_a?(Array)
+          t
+        elsif defined?(ActiveRecord::Relation) && t.is_a?(ActiveRecord::Relation)
+          t.loaded? ? t.records : t.to_a
+        else
+          nil
+        end
+        if items
+          items.each do |item|
+            next if item.nil?
+            oid = item.object_id
+            unless seen.key?(oid)
+              seen[oid] = true
+              out << item
+            end
+          end
+        else
+          oid = t.object_id
+          unless seen.key?(oid)
+            seen[oid] = true
+            out << t
+          end
+        end
+      end
+      out
+    end
+    private_class_method :collect_loaded_targets
+  end
 
   module Associations
     # CRuby reopen of `ActiveRecord::Associations::Preloader` adding support for
@@ -1734,8 +2491,55 @@ module ActiveRecord
       def sum(*args, &block)
         return super(*args, &block) if block
         return super() if args.empty?
-        return _relation.sum(*args) if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
+        if args.length == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String) || (defined?(Arel::Nodes::Node) && args[0].is_a?(Arel::Nodes::Node)))
+          return _relation.sum(*args)
+        end
         super(*args)
+      end
+
+      def pick(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
+        _relation.pick(*cols)
+      end
+
+      def pluck(*cols)
+        if _in_memory_pluck_columns?(cols)
+          return super(*cols)
+        end
+        _relation.pluck(*cols)
+      end
+
+      def _in_memory_pluck_columns?(cols)
+        !cols.empty? &&
+          cols.all? { |c| c.is_a?(Symbol) || (c.is_a?(String) && /\A[a-zA-Z_]\w*\z/.match?(c)) } &&
+          any? { |r| r.respond_to?(:new_record?) && r.new_record? }
+      end
+      private :_in_memory_pluck_columns?
+
+      def excluding(*records)
+        _relation.excluding(*records)
+      end
+
+      def without(*records)
+        _relation.without(*records)
+      end
+
+      def sole
+        _relation.sole
+      end
+
+      def find_sole_by(*args, **kwargs)
+        kwargs.empty? ? _relation.find_sole_by(*args) : _relation.find_sole_by(*args, **kwargs)
+      end
+
+      def maximum(expr)
+        _relation.maximum(expr)
+      end
+
+      def minimum(expr)
+        _relation.minimum(expr)
       end
 
       def take(limit = nil)
@@ -1997,10 +2801,38 @@ module ActiveRecord
       alias_method :rh_shared_reflect_on_association, :reflect_on_association
 
       def reflect_on_association(name)
-        refl = rh_shared_reflect_on_association(name)
-        return nil if refl.nil?
-        refl._target_class_name = _association_class_name(name)
-        refl
+        klass = self
+        while klass && klass != ActiveRecord::Base && klass < ActiveRecord::Base
+          refl = klass.rh_shared_reflect_on_association(name)
+          unless refl.nil?
+            refl._target_class_name = klass._association_class_name(name)
+            return refl
+          end
+          klass = klass.superclass
+        end
+        nil
+      end
+
+      def reflect_on_all_associations(macro = nil)
+        chain = []
+        klass = self
+        while klass && klass != ActiveRecord::Base && klass < ActiveRecord::Base
+          chain << klass
+          klass = klass.superclass
+        end
+        by_name = {}
+        chain.reverse_each do |ancestor|
+          ancestor._association_names.each do |name|
+            refl = ancestor.rh_shared_reflect_on_association(name)
+            next if refl.nil?
+            refl._target_class_name = ancestor._association_class_name(name)
+            by_name[refl.name] = refl
+          end
+        end
+        all = by_name.values
+        return all if macro.nil?
+        want = macro.to_sym
+        all.select { |r| r.macro == want }
       end
     end
   end
@@ -2087,18 +2919,23 @@ module ActiveRecord
       when :integer, :bigint then "integer"
       else type.to_s
       end
-      sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name(col_name)} #{sql_type}"
-      sql << " DEFAULT " << quote_default_for_ddl(default, type) unless default.equal?(NO_DEFAULT)
-      sql << " NOT NULL" if null == false
+      col_def = +"#{quote_column_name(col_name)} #{sql_type}"
+      col_def << " DEFAULT " << quote_default_for_ddl(default, type) unless default.equal?(NO_DEFAULT)
+      col_def << " NOT NULL" if null == false
+      fk_sql = nil
+      fk_to_table = nil
+      fk_pk = nil
+      fk_on_delete = nil
+      fk_on_update = nil
       if foreign_key
         fk_opts = foreign_key.is_a?(Hash) ? foreign_key : {}
-        to_table = fk_opts[:to_table] || fk_opts["to_table"] || ActiveSupport::Inflector.pluralize(ref_name.to_s)
-        pk = fk_opts[:primary_key] || fk_opts["primary_key"] || "id"
-        on_delete = fk_action_sql(fk_opts[:on_delete] || fk_opts["on_delete"])
-        on_update = fk_action_sql(fk_opts[:on_update] || fk_opts["on_update"])
-        sql << " REFERENCES #{quote_table_name(to_table)} (#{quote_column_name(pk)})"
-        sql << " ON DELETE #{on_delete}" if on_delete
-        sql << " ON UPDATE #{on_update}" if on_update
+        fk_to_table = (fk_opts[:to_table] || fk_opts["to_table"] || ActiveSupport::Inflector.pluralize(ref_name.to_s)).to_s
+        fk_pk = (fk_opts[:primary_key] || fk_opts["primary_key"] || "id").to_s
+        fk_on_delete = fk_action_sql(fk_opts[:on_delete] || fk_opts["on_delete"])
+        fk_on_update = fk_action_sql(fk_opts[:on_update] || fk_opts["on_update"])
+        fk_sql = +" REFERENCES #{quote_table_name(fk_to_table)} (#{quote_column_name(fk_pk)})"
+        fk_sql << " ON DELETE #{fk_on_delete}" if fk_on_delete
+        fk_sql << " ON UPDATE #{fk_on_update}" if fk_on_update
         prev_ddl = @__rh_in_ddl_alter
         @__rh_in_ddl_alter = true
         begin
@@ -2107,13 +2944,25 @@ module ActiveRecord
           @__rh_in_ddl_alter = prev_ddl
         end
       end
-      # Not with foreign keys on: SQLite refuses a REFERENCES column with a default on a table that holds rows.
-      fk_off = foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
-      begin
-        execute("PRAGMA foreign_keys = OFF") if fk_off
-        execute(sql)
-      ensure
-        execute("PRAGMA foreign_keys = ON") if fk_off
+      # SQLite refuses `ALTER TABLE ... ADD COLUMN ... DEFAULT <non-NULL> REFERENCES ...`
+      # whenever `PRAGMA foreign_keys = ON`, and `PRAGMA foreign_keys = OFF` is a no-op
+      # inside a transaction. Rebuild the table atomically so non-NULL defaults work
+      # under enabled foreign keys without disabling cascades across migrations.
+      if foreign_key && !default.equal?(NO_DEFAULT) && !default.nil? && select_value("PRAGMA foreign_keys").to_i == 1
+        table_str = table.to_s
+        rebuild_sqlite_table_for_constraint(table_str, preserve_views: true) do |ddl, tmp_table, resolved_table|
+          hdr = ddl.match(/\ACREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(.]+)\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[^\s(]+)\s*\(/i)
+          open_idx = hdr ? (hdr.end(0) - 1) : ddl.index("(")
+          close_idx = open_idx && matching_paren_index(ddl, open_idx)
+          raise ArgumentError, "Cannot parse CREATE TABLE SQL for #{resolved_table}" if close_idx.nil?
+          ref_target = fk_to_table.downcase(:ascii) == resolved_table.downcase(:ascii) ? tmp_table : fk_to_table
+          rebuild_fk = +" REFERENCES #{quote_table_name(ref_target)} (#{quote_column_name(fk_pk)})"
+          rebuild_fk << " ON DELETE #{fk_on_delete}" if fk_on_delete
+          rebuild_fk << " ON UPDATE #{fk_on_update}" if fk_on_update
+          insert_column_before_table_constraints(ddl, open_idx, close_idx, "#{col_def}#{rebuild_fk}")
+        end
+      else
+        execute("ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{col_def}#{fk_sql}")
       end
       if polymorphic
         poly_sql = +"ALTER TABLE #{quote_table_name(table)} ADD COLUMN #{quote_column_name("#{ref_name}_type")} varchar"
@@ -2131,6 +2980,53 @@ module ActiveRecord
     alias_method :add_belongs_to, :add_reference
 
     private
+
+    def insert_column_before_table_constraints(ddl, open_idx, close_idx, col_sql)
+      item_starts = [open_idx + 1]
+      depth = 0
+      in_quote = nil
+      i = open_idx + 1
+      while i < close_idx
+        ch = ddl[i]
+        if in_quote
+          if in_quote == "]"
+            in_quote = nil if ch == "]"
+          elsif ch == in_quote
+            if ddl[i + 1] == in_quote
+              i += 1
+            else
+              in_quote = nil
+            end
+          end
+        elsif ch == "-" && ddl[i + 1] == "-"
+          nl = ddl.index("\n", i + 2)
+          i = nl ? nl : close_idx
+        elsif ch == "/" && ddl[i + 1] == "*"
+          ce = ddl.index("*/", i + 2)
+          i = ce ? (ce + 1) : close_idx
+        elsif ch == "'" || ch == '"' || ch == "`"
+          in_quote = ch
+        elsif ch == "["
+          in_quote = "]"
+        elsif ch == "("
+          depth += 1
+        elsif ch == ")"
+          depth -= 1 if depth > 0
+        elsif ch == "," && depth == 0
+          item_starts << (i + 1)
+        end
+        i += 1
+      end
+      constraint_pos = item_starts.find do |pos|
+        slice = ddl[pos...close_idx].lstrip
+        slice.match?(/\A(?:CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|CHECK\b|FOREIGN\s+KEY\b)/i)
+      end
+      if constraint_pos
+        "#{ddl[0...constraint_pos]} #{col_sql},#{ddl[constraint_pos..]}"
+      else
+        "#{ddl[0...close_idx]}, #{col_sql}#{ddl[close_idx..]}"
+      end
+    end
 
     def fk_action_sql(action)
       return nil if action.nil?
@@ -2164,34 +3060,9 @@ module ActiveRecord
     end
   end
 
-  # Expand `where(assoc: record)` hashes on CRuby when `assoc` is not itself a
-  # schema column, matching Rails' `PredicateBuilder` for polymorphic
-  # (`<assoc>_type` + `<assoc>_id`) and standard `<assoc>_id` associations.
-  module RelationRecordHashConditions
-    def hash_conditions(hash)
-      if hash.is_a?(Hash) && @model.respond_to?(:schema_columns)
-        cols = @model.schema_columns
-        needs_expand = hash.any? do |k, v|
-          !cols.include?(k.to_sym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
-        end
-        if needs_expand
-          merged = {}
-          hash.each do |k, v|
-            ksym = k.to_sym
-            if !cols.include?(ksym) && (v.is_a?(ActiveRecord::Base) || v.nil?) && cols.include?(:"#{k}_id")
-              merged[:"#{k}_type"] = v.nil? ? nil : v.class.base_class.name if cols.include?(:"#{k}_type")
-              merged[:"#{k}_id"] = v.nil? ? nil : v._primary_key_value
-            else
-              merged[k] = v
-            end
-          end
-          return super(merged)
-        end
-      end
-      super
-    end
-  end
-  Relation.prepend(RelationRecordHashConditions)
+  # Note: association-name expansion for `where(assoc: record)` (both standard
+  # `<assoc>_id` and polymorphic `<assoc>_type` + `<assoc>_id`) is handled in a
+  # single pass by `Relation#resolve_belongs_to_conditions` above.
 
   # Cache records loaded through an unrefined root `has_many` association
   # `Relation` onto its persisted owner (`owner._preload_<assoc>(rows)`), and

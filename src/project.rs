@@ -1237,7 +1237,8 @@ fn report_replayed_class_bodies(app: &App, target: BuildTarget) {
 ///   `self.mode ||= :live` through an accessor an app ancestor defines),
 ///   on a target outside the Ruby library emit. Spinel, Roda and
 ///   Futamura ledger such a write as a dropped class-body call
-///   (`emit::ruby::library`); the rest have no class body at all.
+///   (`emit::ruby::library`); the rest have no class body at all;
+/// * `singleton_class.prepend M`, as such a write is.
 ///
 /// Other body statements, `delegate` among them, reach those targets
 /// through their own lowering.
@@ -1265,7 +1266,7 @@ fn report_body_statements(app: &App, target: BuildTarget) {
     let refused = |call: &&crate::expr::Expr| {
         call.decisions & crate::expr::BODY_STATEMENT != 0
             && (matches!(&*call.node, ExprNode::Assign { target: LValue::Var { name, .. }, .. } if name.as_str().starts_with('$'))
-                || (!ruby_library_emit && class_side_write(call)))
+                || (!ruby_library_emit && (class_side_write(call) || crate::ingest::singleton_mixins::mixed_in(call).is_some())))
     };
     for lc in &app.library_classes {
         for call in lc.unknown_calls.iter().filter(refused) {
@@ -1561,7 +1562,7 @@ fn report_datetime_local_reads(app: &App, target: BuildTarget) {
             span,
             Some(crate::ident::Symbol::from(target.as_str())),
             "form builder field",
-            format!("`form.{method}` on a datetime or date column: this target's record doesn't read the column as the text the lowering formats into Rails' value"),
+            format!("`form.{method}` with a date or time to write (a datetime or date column, or its `value:`, `min:` or `max:`): this target's record doesn't read the column as the text the lowering formats into Rails' value"),
         ));
     }
 }
@@ -1760,20 +1761,19 @@ fn report_time_tag_calls(app: &App, target: BuildTarget) {
         return;
     }
     // A template no request reaches keeps its errors as warnings, as analysis
-    // does. By the view's name: a view body's own span can be synthetic (a
-    // Jbuilder template's leading `return if …` guard).
+    // does.
     fn collect(e: &crate::expr::Expr, calls: &crate::det::HashSet<crate::span::Span>, out: &mut crate::det::HashSet<crate::span::Span>) {
         if calls.contains(&e.span) {
             out.insert(e.span);
         }
         e.node.for_each_child(&mut |c| collect(c, calls, out));
     }
-    let calls: crate::det::HashSet<crate::span::Span> = app.time_tag_calls.iter().copied().collect();
+    let calls: crate::det::HashSet<crate::span::Span> = app.time_tag_calls.iter().map(|(span, _)| *span).collect();
     let mut unreachable = crate::det::HashSet::default();
     for v in app.views.iter().filter(|v| app.unreachable_views.contains(&v.name)) {
         collect(&v.body, &calls, &mut unreachable);
     }
-    for span in &app.time_tag_calls {
+    for (span, _) in &app.time_tag_calls {
         let mut d = crate::diagnostic::Diagnostic::unsupported(
             *span,
             Some(crate::ident::Symbol::from(target.as_str())),
@@ -1905,7 +1905,8 @@ fn app_uses_date(app: &App) -> bool {
             || lc.unknown_calls.iter().any(expr_has_date)
     }
     let mut has_date = app.schema.tables.values().any(|table|
-        table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Date));
+        table.columns.iter().any(|c| c.col_type == crate::schema::ColumnType::Date))
+        || app.models.iter().any(crate::lower::typed_store::declares_date);
     crate::lower::for_each_hook_body_ref(app, &mut |e| has_date |= expr_has_date(e));
     for view in &app.views {
         has_date |= expr_has_date(&view.body);
@@ -1986,6 +1987,23 @@ fn inject_date_package_into_boot(boot: &mut String) -> Result<(), String> {
                 .into(),
         )
     }
+}
+
+// Not in every tree: a date-free Spinel app cannot name `Date`.
+fn settle_typed_store_dates(files: &mut Vec<(String, String)>, app: &App) -> Result<(), String> {
+    const FILE: &str = "runtime/typed_store_dates.rb";
+    const ANCHOR: &str = "require_relative \"runtime/typed_store\"\n";
+    const REQUIRE: &str = "require_relative \"runtime/typed_store_dates\"\n";
+    if !app.models.iter().any(crate::lower::typed_store::declares_date) {
+        files.retain(|(path, _)| path != FILE);
+        return Ok(());
+    }
+    let (_, boot) = files.iter_mut().find(|(path, _)| path == "boot.rb").ok_or("boot.rb missing for the typed_store date require")?;
+    if !boot.contains(REQUIRE) {
+        let at = boot.find(ANCHOR).ok_or("boot.rb missing the typed_store require (typed_store_dates anchor)")?;
+        boot.insert_str(at + ANCHOR.len(), REQUIRE);
+    }
+    Ok(())
 }
 
 /// CRuby/JRuby overlay boot replaces Spinel's boot wholesale, wiping
@@ -2699,6 +2717,39 @@ fn report_paperclip(app: &App, target: BuildTarget) {
     }
 }
 
+/// `dependent: :restrict_with_error` halts `before_destroy` via Ruby's `throw(:abort)`,
+/// which strict target runtimes do not support.
+fn report_restrict_with_error(app: &App, target: BuildTarget) {
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
+        return;
+    }
+    for model in &app.models {
+        for (span, assoc) in model.spanned_associations() {
+            let is_restrict_error = matches!(
+                assoc,
+                crate::dialect::Association::HasMany {
+                    dependent: crate::dialect::Dependent::RestrictWithError,
+                    ..
+                } | crate::dialect::Association::HasOne {
+                    dependent: crate::dialect::Dependent::RestrictWithError,
+                    ..
+                }
+            );
+            if is_restrict_error {
+                emit::diagnostics::report_unsupported(
+                    span,
+                    target.as_str(),
+                    "dependent: :restrict_with_error",
+                    format!(
+                        "`dependent: :restrict_with_error` halts `before_destroy` via `throw(:abort)`, which the {} runtime does not support",
+                        target.as_str()
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// A model with a `lock_version` on a target whose runtime does not compare it: its saves would overwrite each other.
 fn report_optimistic_locking(app: &App, target: BuildTarget) {
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
@@ -2983,6 +3034,26 @@ fn report_render_modes(app: &App, target: BuildTarget) {
     for controller in &app.controllers {
         for action in controller.actions() {
             visit(&action.body, target);
+        }
+    }
+}
+
+/// Not lowered elsewhere: only the Ruby family's models have `to_gid_param` (`lower::broadcasts::push_to_gid_param`).
+fn report_record_broadcast_streams(app: &App, target: BuildTarget) {
+    use crate::lower::broadcasts::{broadcasts_to, broadcasts_to_args, BroadcastsToStream};
+    if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel | BuildTarget::Blog) {
+        return;
+    }
+    for model in &app.models {
+        for (expr, args) in model.body.iter().filter_map(broadcasts_to_args) {
+            if matches!(broadcasts_to(model, args), Ok(decl) if matches!(decl.stream, BroadcastsToStream::Record { .. })) {
+                crate::emit::diagnostics::report_unsupported(
+                    expr.span,
+                    target.as_str(),
+                    "broadcasts_to",
+                    "its stream is a record, and this target's models have no `to_gid_param` to name it with",
+                );
+            }
         }
     }
 }
@@ -3939,6 +4010,33 @@ fn report_spinel_unknown_gem_constants(app: &App, target: BuildTarget) {
     });
 }
 
+/// The gems whose rules, not only their API, change between releases, and the release Spinel's port follows.
+const SPINEL_PORTED_RELEASES: &[(&str, &str, &str)] = &[("surfguard", "Surfguard", "0.3.0")];
+
+/// An app that locks another release than the port's runs other rules on Spinel than on Ruby: a warning, at the
+/// first place the app names the gem.
+fn report_spinel_ported_release(app: &App, target: BuildTarget) {
+    let Some(lock) = app.gem_lock.as_ref().filter(|_| matches!(target, BuildTarget::Spinel)) else { return };
+    for (gem, namespace, ported) in SPINEL_PORTED_RELEASES {
+        let Some(locked) = lock.version_of(gem).filter(|locked| locked != ported) else { continue };
+        let mut first = None;
+        for_each_app_constant(app, &mut |span, path| {
+            if first.is_none() && path.split("::").next() == Some(*namespace) {
+                first = Some(span);
+            }
+        });
+        let Some(span) = first else { continue };
+        let mut warning = crate::diagnostic::Diagnostic::unsupported(
+            span,
+            Some(crate::ident::Symbol::from("spinel")),
+            "gem release",
+            format!("the app locks {gem} {locked}; the Spinel tree carries a port of {ported}, whose rules may differ"),
+        );
+        warning.severity = crate::diagnostic::Severity::Warning;
+        crate::emit::diagnostics::push(warning);
+    }
+}
+
 /// Every constant the app's classes name that the app does not define itself:
 /// superclasses, and each `Const` in an emitted body.
 fn for_each_app_constant(app: &App, f: &mut dyn FnMut(crate::span::Span, &str)) {
@@ -4629,6 +4727,7 @@ fn target_files_inner(
     report_i18n_table_sites(app, target);
     report_controller_content_type_writers(app, target);
     report_optimistic_locking(app, target);
+    report_restrict_with_error(app, target);
     report_activerecord_import(app, target);
     report_paperclip(app, target);
     report_aws_s3(app, target);
@@ -4702,9 +4801,16 @@ fn target_files_inner(
             emit::diagnostics::push(diagnostic);
         }
     }
+    // Not in `check`: the CRuby and JRuby trees reopen `Hash`, so the call they are given runs.
+    if !matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Blog | BuildTarget::Roda | BuildTarget::Futamura) {
+        for diagnostic in crate::lower::deep_merge::diagnose(app) {
+            emit::diagnostics::push(diagnostic);
+        }
+    }
     report_json_store(app, target);
     report_attribute_casts(app, target);
     report_render_modes(app, target);
+    report_record_broadcast_streams(app, target);
     report_native_ruby_syntax(app, target);
     report_self_bindings(app, target);
     report_ruby_only_sends(app, target);
@@ -4717,6 +4823,7 @@ fn target_files_inner(
     report_url_helpers_includes(app, target);
     report_partial_binops(app, target);
     report_spinel_unknown_gem_constants(app, target);
+    report_spinel_ported_release(app, target);
     report_spinel_gem_package_settings(app, target);
     report_model_attribute_defaults(app, target);
     report_builtin_aliases(app, target);
@@ -5891,13 +5998,8 @@ end
 /// The ruby family's `runtime/ipaddr.rb`: Ruby's own, plus the ONE
 /// method the port has and the stdlib does not. `runtime/ruby/ipaddr.rb`
 /// keeps the address as an `Array[Integer]` of octets because the strict
-/// targets have no 128-bit `to_i`, and the runtime code written over it
-/// reads that array — `Surfguard.embedded_ipv4` takes the last four for
-/// a NAT64 / SIIT target. On this tree the class under the same require
-/// path is the stdlib's, so without this reopen that call was a
-/// `NoMethodError` for every `64:ff9b::/96` and `::ffff:0:0:0/96`
-/// address: the guard failed CLOSED, but an unfurl of one 500'd where
-/// Rails refuses it (three of campfire's 24 guard tests). `hton` is the
+/// targets have no 128-bit `to_i`, and `octets` is registered for every
+/// target (`analyze::registry::stdlib`). `hton` is the
 /// masked address in network order, which is what the port's `@octets`
 /// holds too.
 const IPADDR_STDLIB: &str = r##"# Ruby's own ipaddr — see `project::IPADDR_STDLIB`.
@@ -6303,6 +6405,13 @@ fn ruby_family_runtime_files(
                         require \"typeid\"\n"
                 .to_string();
         }
+        // `Surfguard`: the gem itself, in the version the app locks.
+        if path == "runtime/surfguard.rb" {
+            *content = "# The surfguard gem — see `project::ruby_family_runtime_files`.\n\
+                        # The port at runtime/ruby/surfguard.rb is spinel's.\n\
+                        require \"surfguard\"\n"
+                .to_string();
+        }
         // `SQLite3::Database`: the sqlite3 gem the CRuby tree's Db shim
         // already loads. JRuby has no sqlite3 gem (its Db shim is JDBC),
         // so there the constant is refused at emit
@@ -6587,6 +6696,14 @@ fn ruby_family_runtime_files(
         walk_dir_into(&migrate_dir, "db/migrate/", &mut files)?;
     }
 
+    // Carry raw `config/routes/*.rb` fragments for the Ruby target so code
+    // that inspects drawn route files via `ActionDispatch::Routing::RouteSet#draw`
+    // (`draw :name` against `Rails.application.routes.draw_paths`) finds them.
+    let routes_dir = fixture.join("config/routes");
+    if routes_dir.is_dir() {
+        walk_dir_into(&routes_dir, "config/routes/", &mut files)?;
+    }
+
     // Gem façades are SPINEL-ONLY: spinel AOT can't link the native
     // gems, so it ships loudly-raising stubs. On the ruby family the
     // real gems (markly / nokogiri / mail) ARE available — main.rb
@@ -6718,6 +6835,7 @@ fn ruby_family_runtime_files(
         &mut files,
     )?;
     apply_database_config_options(&mut files, app);
+    apply_named_routes(&mut files, app);
     apply_seeds_boot_require(&mut files);
     // paper_trail hooks deeply into ActiveRecord internals; ship Roundhouse's
     // pure-Ruby `runtime/gems/paper_trail` package on Ruby/JRuby trees.
@@ -6739,7 +6857,7 @@ fn ruby_family_runtime_files(
     if !app.gem_middlewares.is_empty() {
         let stacked = stack_middlewares(&app.gem_middlewares, &app.gem_middleware_blocks, &app.gem_middleware_args, "app");
         let body = format!(
-            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    Main.run_endpoint(controller, action, env)\n  end\nend\n"
+            "# frozen_string_literal: true\n# The Rack middleware the app's gems put on Rails' stack from their\n# Railties (`App::gem_middlewares`), outermost first.\nmodule GemMiddleware\n  def self.wrap(app)\n    stack = {stacked}\n    # Rails finalizes the routes once the stack is built (a gem's `RouteSet#finalize!`).\n    ActionDispatch::Routing::RouteSet.finalize_app!\n    stack\n  end\n\n  # The test harness's request through the stack (Rails' integration tests run it), the block at its bottom.\n  def self.around(env, &inner)\n    wrap(inner).call(env)\n  end\n\n  # `Controller.action(name)`'s endpoint (runtime/action_controller_endpoint.rb), over the env it is called with.\n  def self.endpoint(controller, action, env)\n    unless defined?(::Main) && ::Main.respond_to?(:run_endpoint)\n      main_rb = File.join(Rails.root.to_s, \"main.rb\")\n      require main_rb if File.file?(main_rb)\n    end\n    ::Main.run_endpoint(controller, action, env)\n  end\nend\n"
         );
         for (path, content) in files.iter_mut() {
             if path == "runtime/gem_middleware.rb" {
@@ -6841,6 +6959,7 @@ fn ruby_family_runtime_files(
     if app_needs_date_package(app) {
         inject_cruby_date_calendar_boot_requires(&mut files)?;
     }
+    settle_typed_store_dates(&mut files, app)?;
     inject_array_column_require(&mut files, app)?;
     inject_active_record_encryption_require(&mut files, app)?;
     // The overlay's json_column carries the store codec over ActiveSupport's own indifferent Hash, and the serialize
@@ -6862,6 +6981,7 @@ fn ruby_family_runtime_files(
     // program (an initializer may be the only caller) and the file
     // programs (a top-level statement may be).
     if flavor == RubyFlavor::CRuby {
+        apply_cruby_lazy_row_autoloads(&mut files, app);
         apply_digest_gem(&mut files);
     }
     // Not CRuby's alone: JRuby bundles net-smtp as a gem too.
@@ -7862,11 +7982,16 @@ fn apply_app_initializers(files: &mut [(String, String)], app: &App, target: Req
     // above it, at its indentation.
     let sites: &[(&str, &str, bool)] = match target {
         // Both lines are in `Main.start`, the body of the server's entry.
-        RequireTarget::Spinel => &[("main.rb", "      SidekiqWorker.cli(argv)", false), ("main.rb", "    Thread.new do", true)],
+        RequireTarget::Spinel => &[
+            ("main.rb", "      SidekiqWorker.cli(argv)", false),
+            ("main.rb", "    Thread.new do", true),
+            ("test/test_helper.rb", "class TestSkipped < Exception", false),
+        ],
         RequireTarget::RubyFamily => &[
             ("main.rb", "  env = {", false),
             ("config.ru", "use ThrusterCache::Middleware", true),
             ("sidekiq.rb", "SidekiqWorker.cli(ARGV)", false),
+            ("test/test_helper.rb", "class TestSkipped < Exception", false),
         ],
     };
     let runner = crate::app::AFTER_INITIALIZE_RUNNER;
@@ -10539,6 +10664,91 @@ fn order_models_before_split_requires(models: Vec<String>, files: &[(String, Str
     order.into_iter().map(|i| slots[i].take().unwrap()).collect()
 }
 
+/// On CRuby, replace eager `require_relative "models/<model>_row"` lines in
+/// `app/models.rb` with lazy `autoload` registrations placed after all real
+/// models have loaded (so nested class/module namespaces already exist).
+/// Synthesized `<Model>Row` classes are only touched by fallback hydration paths
+/// or explicit `from_row` calls, so skipping eager parsing at boot saves both
+/// boot time and ISeq RSS.
+fn apply_cruby_lazy_row_autoloads(files: &mut Vec<(String, String)>, app: &App) {
+    use std::fmt::Write;
+
+    let user_classes: crate::det::HashSet<&str> = app
+        .models
+        .iter()
+        .map(|m| m.name.0.as_str())
+        .chain(app.library_classes.iter().map(|c| c.name.0.as_str()))
+        .collect();
+    let existing_paths: crate::det::HashSet<String> = files.iter().map(|(p, _)| p.clone()).collect();
+
+    let mut row_by_anchor: crate::det::HashMap<String, String> = crate::det::HashMap::default();
+    for model in &app.models {
+        let row_id = crate::lower::model_to_library::row::row_class_id(&model.name);
+        let row_name = row_id.0.as_str();
+        if user_classes.contains(row_name) {
+            continue;
+        }
+        let anchor = crate::emit::ruby::class_paths::class_anchor(row_name);
+        if existing_paths.contains(&format!("{anchor}.rb"))
+            && let Some(rel) = anchor.strip_prefix("app/")
+        {
+            row_by_anchor.insert(rel.to_string(), row_name.to_string());
+        }
+    }
+    if row_by_anchor.is_empty() {
+        return;
+    }
+
+    let Some((_, models_rb)) = files.iter_mut().find(|(p, _)| p == "app/models.rb") else {
+        return;
+    };
+    let mut kept_lines: Vec<String> = Vec::new();
+    let mut deferred: Vec<(String, String)> = Vec::new();
+    let mut insert_at: usize = 0;
+    for line in models_rb.lines() {
+        if let Some(rest) = line.strip_prefix("require_relative \"")
+            && let Some(anchor) = rest.strip_suffix('"')
+            && let Some(row_name) = row_by_anchor.get(anchor)
+        {
+            deferred.push((row_name.clone(), anchor.to_string()));
+            continue;
+        }
+        kept_lines.push(line.to_string());
+        if line.starts_with("require_relative ") {
+            insert_at = kept_lines.len();
+        }
+    }
+    if deferred.is_empty() {
+        return;
+    }
+    let mut autoload_lines: Vec<String> = Vec::with_capacity(deferred.len());
+    for (row_name, anchor) in deferred {
+        let rb_path = format!("{anchor}.rb");
+        let mut line = String::new();
+        if let Some((ns, leaf)) = row_name.rsplit_once("::") {
+            writeln!(
+                line,
+                "if defined?(::{ns}) == \"constant\" && ::{ns}.is_a?(::Module); ::{ns}.autoload(:{leaf}, File.expand_path({rb_path:?}, __dir__)) unless ::{ns}.const_defined?(:{leaf}, false); else require_relative {anchor:?}; end"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                line,
+                "Object.autoload(:{row_name}, File.expand_path({rb_path:?}, __dir__)) unless Object.const_defined?(:{row_name}, false)"
+            )
+            .unwrap();
+        }
+        autoload_lines.push(line.trim_end().to_string());
+    }
+    if insert_at == 0 {
+        insert_at = kept_lines.len();
+    }
+    kept_lines.splice(insert_at..insert_at, autoload_lines);
+    let mut out = kept_lines.join("\n");
+    out.push('\n');
+    *models_rb = out;
+}
+
 fn apply_models_aggregator(files: &mut Vec<(String, String)>, app: &App) {
     use std::fmt::Write;
 
@@ -10914,6 +11124,72 @@ fn apply_controller_paths(files: &mut [(String, String)], flat: &[crate::lower::
     let header = format!("module RouteTable\n  CONTROLLER_PATHS = {{ {} }}.freeze\n\n", rows.join(", "));
     for (path, content) in files.iter_mut() {
         if path == "config/routes.rb" && !content.contains("CONTROLLER_PATHS") {
+            *content = content.replacen("module RouteTable\n", &header, 1);
+        }
+    }
+}
+
+/// Add `RouteTable::NAMED_ROUTES` to `config/routes.rb` for CRuby/JRuby trees.
+/// Maps each named route helper stem (`"projects"`, `"edit_project"`, `"root"`)
+/// to `[verb, path_spec, controller_path, action]` so
+/// `Rails.application.routes.named_routes[:name]` exposes real route metadata.
+fn apply_named_routes(files: &mut [(String, String)], app: &App) {
+    let flat = crate::lower::routes::flatten_routes_for_helpers(app);
+    let mut rows = std::collections::BTreeMap::new();
+    for r in &flat {
+        if !r.named || !r.helpers_enabled || r.as_name.is_empty() {
+            continue;
+        }
+        let class = r.controller.0.as_str();
+        let unmodeled_endpoint = class == crate::ingest::routes::UNMODELED_ENDPOINT_CONTROLLER
+            || class
+                .rsplit_once("::")
+                .is_some_and(|(_, tail)| tail == crate::ingest::routes::UNMODELED_ENDPOINT_CONTROLLER);
+        let base = class.strip_suffix("Controller").unwrap_or(class);
+        let ctrl_path = if unmodeled_endpoint || class == "RoundhouseRedirects" || class.is_empty() {
+            String::new()
+        } else {
+            crate::naming::rails_underscore(base)
+        };
+        let verb = match r.method {
+            crate::dialect::HttpMethod::Get => "GET",
+            crate::dialect::HttpMethod::Post => "POST",
+            crate::dialect::HttpMethod::Put => "PUT",
+            crate::dialect::HttpMethod::Patch => "PATCH",
+            crate::dialect::HttpMethod::Delete => "DELETE",
+            crate::dialect::HttpMethod::Head => "HEAD",
+            crate::dialect::HttpMethod::Options => "OPTIONS",
+            crate::dialect::HttpMethod::Any => "ANY",
+        };
+        let spec = if r.source_path.contains("(.:format)") || r.format_disabled {
+            r.source_path.clone()
+        } else {
+            format!("{}(.:format)", r.source_path)
+        };
+        let action = if unmodeled_endpoint {
+            String::new()
+        } else {
+            r.action.as_str().to_string()
+        };
+        rows.entry(r.as_name.clone()).or_insert((
+            verb,
+            spec,
+            ctrl_path,
+            action,
+        ));
+    }
+    let entries: Vec<String> = rows
+        .iter()
+        .map(|(name, (verb, spec, ctrl, act))| {
+            format!("{name:?} => [{verb:?}, {spec:?}, {ctrl:?}, {act:?}]")
+        })
+        .collect();
+    let header = format!(
+        "module RouteTable\n  NAMED_ROUTES = {{ {} }}.freeze\n\n",
+        entries.join(", ")
+    );
+    for (path, content) in files.iter_mut() {
+        if path == "config/routes.rb" && !content.contains("NAMED_ROUTES") {
             *content = content.replacen("module RouteTable\n", &header, 1);
         }
     }
@@ -11421,6 +11697,8 @@ const RUBY_SPINEL_ONLY_METHODS: &[(&str, &str)] = &[
     // The deprecator's stderr line, beside it in `active_support_ext.rb`.
     ("ActiveSupport", "deprecation_line"),
     ("ActiveSupport", "cast_integer"),
+    ("ActiveSupport", "cast_bigint"),
+    ("ActiveSupport", "cast_db_time"),
     ("ActiveSupport", "cast_float"),
     ("ActiveSupport", "cast_decimal"),
     ("ActiveSupport", "numericality_number"),
@@ -13286,6 +13564,7 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
     } else {
         files.retain(|(p, _)| !DATE_PACKAGE_FILES.contains(&p.as_str()));
     }
+    settle_typed_store_dates(&mut files, app)?;
 
     // Always-on AR JSON entrypoint signatures (date rewrite RBS is gated above).
     {
@@ -13749,10 +14028,8 @@ fn spinel_files(app: &App, fixture: &Path, param_binds: bool, cruby: bool) -> Re
         // `Resolv.stubs(:getaddresses)` lands on the wrong class.
         "resolv",
         // basecamp/surfguard's SSRF address policy, ported over the
-        // IPAddr above. Not swapped for the real gem on the CRuby/JRuby
-        // trees the way ipaddr and zlib are: surfguard is a GIT gem, so
-        // there is no `gem install` to swap TO. One implementation,
-        // every target, ours.
+        // IPAddr above. Swapped for the gem on the CRuby/JRuby trees
+        // below, as typeid is.
         "surfguard",
         // `useragent` 0.16.11 + `platform_agent` 1.0.1, ported. NOT
         // swapped for the real gems on the CRuby/JRuby trees the way
@@ -15071,7 +15348,7 @@ fn apply_runtime_gem_wiring(
     let mut pinned_from_lock = false;
     if let Some((_, gemfile)) = files.iter_mut().find(|(path, _)| path == "Gemfile") {
         for gem in &needed {
-            let pin = *gem == "rubyzip";
+            let pin = matches!(*gem, "rubyzip" | "surfguard");
             let declaration = runtime_gem_declaration(app.gem_lock.as_ref(), gem, pin)?;
             if app.gem_lock.as_ref().is_some_and(|lock| lock.is_from_git(gem)) {
                 ensure_runtime_gem_declaration(gemfile, gem, &declaration);
@@ -19778,6 +20055,29 @@ mod tests {
     }
 
     #[test]
+    fn an_app_that_locks_another_surfguard_than_the_port_is_warned_on_spinel() {
+        let warned = |locked: &str, body: &str, target: BuildTarget| {
+            let lock = format!("GEM\n  remote: https://rubygems.org/\n  specs:\n    surfguard ({locked})\n\nDEPENDENCIES\n  surfguard\n");
+            let tree = [("app/models/guard.rb", body), ("Gemfile.lock", lock.as_str())]
+                .into_iter()
+                .map(|(path, text)| (std::path::PathBuf::from(path), text.as_bytes().to_vec()))
+                .collect();
+            let mut app = crate::ingest::ingest_app_from_tree(tree).unwrap();
+            crate::analyze::Analyzer::new(&app).analyze(&mut app);
+            let ((), diags) = emit::diagnostics::scope(|| report_spinel_ported_release(&app, target));
+            assert!(diags.iter().all(|d| d.severity == crate::diagnostic::Severity::Warning));
+            diags.into_iter().map(|d| d.message).collect::<Vec<_>>()
+        };
+        let guard = "class Guard\n  def self.a(ip) = Surfguard.blocked_address?(ip)\n\n  def self.b(ip) = Surfguard.blocked_address?(ip)\nend\n";
+        let found = warned("0.2.0", guard, BuildTarget::Spinel);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("locks surfguard 0.2.0; the Spinel tree carries a port of 0.3.0"), "{found:#?}");
+        assert!(warned("0.3.0", guard, BuildTarget::Spinel).is_empty());
+        assert!(warned("0.2.0", guard, BuildTarget::Ruby).is_empty());
+        assert!(warned("0.2.0", "class Guard\n  def self.a = 1\nend\n", BuildTarget::Spinel).is_empty());
+    }
+
+    #[test]
     fn bundled_constant_gate_covers_auxiliary_emitted_roots() {
         use crate::app::{SqlFunction, SqlFunctionKind};
         use crate::dialect::{ControllerBodyItem, DirectHelper, Fixture, FixtureValue, Param};
@@ -20238,6 +20538,31 @@ mod tests {
         assert!(jruby_gemfile.contains("gem \"net-ssh\""), "{jruby_gemfile}");
         assert!(jruby_gemfile.contains("gem \"ed25519\""), "{jruby_gemfile}");
         assert!(!jruby_gemfile.contains("gem \"bcrypt_pbkdf\""), "{jruby_gemfile}");
+    }
+
+    /// The ruby family loads surfguard in the version the app locks, from Git or from RubyGems.
+    #[test]
+    fn surfguard_is_declared_as_the_app_locks_it() {
+        let declared = |lock: Option<&str>| {
+            let mut files = vec![
+                ("app/models/guard.rb".to_string(), "class Guard\n  def self.x(ip) = Surfguard.blocked_address?(ip)\nend\n".to_string()),
+                ("Gemfile".to_string(), "source \"https://rubygems.org\"\n".to_string()),
+                ("runtime/gem_facades.rb".to_string(), String::new()),
+            ];
+            let mut app = App::new();
+            app.gem_lock = lock.map(crate::gems::Lockfile::parse);
+            apply_runtime_gem_wiring(&mut files, &app, RubyFlavor::CRuby).unwrap();
+            let gemfile = &files.iter().find(|(p, _)| p == "Gemfile").unwrap().1;
+            gemfile.lines().find(|l| l.contains("surfguard")).unwrap_or("").to_string()
+        };
+        assert_eq!(declared(None), "gem \"surfguard\"");
+        let published = "GEM\n  remote: https://rubygems.org/\n  specs:\n    surfguard (0.3.0)\n\nDEPENDENCIES\n  surfguard\n";
+        assert_eq!(declared(Some(published)), "gem \"surfguard\", \"= 0.3.0\"");
+        let git = "GIT\n  remote: https://github.com/basecamp/surfguard.git\n  revision: 59e278c01a537755f22791429051891949231ead\n  specs:\n    surfguard (0.2.0)\n\nDEPENDENCIES\n  surfguard!\n";
+        assert_eq!(
+            declared(Some(git)),
+            "gem \"surfguard\", git: \"https://github.com/basecamp/surfguard.git\", ref: \"59e278c01a537755f22791429051891949231ead\""
+        );
     }
 
     /// The boot requires `net/ssh` and `ed25519` only for an app that names
