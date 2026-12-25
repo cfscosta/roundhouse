@@ -686,6 +686,24 @@ mod encrypted_session_cookie;
 mod select_pairs_required_app;
 #[path = "emit_and_run/select_pairs_required.rs"]
 mod select_pairs_required;
+#[path = "emit_and_run/super_over_declared_method.rs"]
+mod super_over_declared_method;
+#[path = "support/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index_contract;
+#[path = "emit_and_run/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index;
+#[path = "support/optional_block_param_yield.rs"]
+mod optional_block_param_yield_contract;
+#[path = "emit_and_run/optional_block_param_yield.rs"]
+mod optional_block_param_yield;
+#[path = "support/param_selector_send.rs"]
+mod param_selector_send_contract;
+#[path = "emit_and_run/param_selector_send.rs"]
+mod param_selector_send;
+#[path = "support/validates_computed_constants.rs"]
+mod validates_computed_constants_contract;
+#[path = "emit_and_run/validates_computed_constants.rs"]
+mod validates_computed_constants;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "emit_and_run/each_with_index.rs"]
@@ -24957,3 +24975,27 @@ mod attribute_api_super;
 mod enum_input_type_app;
 #[path = "emit_and_run/enum_input_type.rs"]
 mod enum_input_type;
+#[path = "support/model_same_file_reopen_app.rs"]
+mod model_same_file_reopen_app;
+#[path = "emit_and_run/model_same_file_reopen.rs"]
+mod model_same_file_reopen;
+#[path = "support/singleton_object_app.rs"]
+mod singleton_object_app;
+#[path = "emit_and_run/singleton_object.rs"]
+mod singleton_object;
+#[path = "support/loop_hook_alias_app.rs"]
+mod loop_hook_alias_app;
+#[path = "emit_and_run/loop_hook_alias.rs"]
+mod loop_hook_alias;
+#[path = "support/loop_alias_reader_splat_app.rs"]
+mod loop_alias_reader_splat_app;
+#[path = "emit_and_run/loop_alias_reader_splat.rs"]
+mod loop_alias_reader_splat;
+#[path = "support/model_name_collision_app.rs"]
+mod model_name_collision_app;
+#[path = "emit_and_run/model_name_collision.rs"]
+mod model_name_collision;
+#[path = "support/frozen_directive_app.rs"]
+mod frozen_directive_app;
+#[path = "emit_and_run/frozen_directive.rs"]
+mod frozen_directive;

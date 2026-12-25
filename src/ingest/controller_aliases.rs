@@ -94,9 +94,14 @@ pub(super) fn make_actions(app: &mut App, routed: &HashMap<ClassId, HashSet<Symb
     }
 }
 
-fn reads_method_name(e: &crate::expr::Expr) -> bool {
+pub(super) fn reads_method_name(action: &Action) -> bool {
+    let defaults = action.opt_params.iter().map(|(_, default)| default).chain(action.kw_params.iter().filter_map(|(_, default)| default.as_ref()));
+    defaults.chain([&action.body]).any(reads_name)
+}
+
+fn reads_name(e: &crate::expr::Expr) -> bool {
     let mut found = matches!(&*e.node, ExprNode::Send { recv: None, method, args, .. } if args.is_empty() && method.as_str() == "__method__");
-    e.node.for_each_child(&mut |c| found |= reads_method_name(c));
+    e.node.for_each_child(&mut |c| found |= reads_name(c));
     found
 }
 
@@ -145,7 +150,7 @@ fn promote(controller: &mut Controller, routed: &HashSet<Symbol>, spliced: Vec<(
                 if routed.contains(&to) && !defined.contains(&to) {
                     let by_name = if super::app::calls_super(&copy.body) || super::app::defaults_call_super(&copy) {
                         Some("`super` Ruby looks up")
-                    } else if reads_method_name(&copy.body) {
+                    } else if reads_method_name(&copy) {
                         Some("`__method__` Ruby answers")
                     } else {
                         None

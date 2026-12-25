@@ -369,6 +369,22 @@ mod cable_broadcast_json;
 mod encrypted_session_cookie_contract;
 #[path = "spinel_toolchain/encrypted_session_cookie.rs"]
 mod encrypted_session_cookie;
+#[path = "support/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index_contract;
+#[path = "spinel_toolchain/hash_enumerator_with_index.rs"]
+mod hash_enumerator_with_index;
+#[path = "support/optional_block_param_yield.rs"]
+mod optional_block_param_yield_contract;
+#[path = "spinel_toolchain/optional_block_param_yield.rs"]
+mod optional_block_param_yield;
+#[path = "support/param_selector_send.rs"]
+mod param_selector_send_contract;
+#[path = "spinel_toolchain/param_selector_send.rs"]
+mod param_selector_send;
+#[path = "support/validates_computed_constants.rs"]
+mod validates_computed_constants_contract;
+#[path = "spinel_toolchain/validates_computed_constants.rs"]
+mod validates_computed_constants;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "spinel_toolchain/each_with_index.rs"]
@@ -1579,3 +1595,27 @@ mod attribute_api_super;
 mod enum_input_type_app;
 #[path = "spinel_toolchain/enum_input_type.rs"]
 mod enum_input_type;
+#[path = "support/model_same_file_reopen_app.rs"]
+mod model_same_file_reopen_app;
+#[path = "spinel_toolchain/model_same_file_reopen.rs"]
+mod model_same_file_reopen;
+#[path = "support/singleton_object_app.rs"]
+mod singleton_object_app;
+#[path = "spinel_toolchain/singleton_object.rs"]
+mod singleton_object;
+#[path = "support/loop_hook_alias_app.rs"]
+mod loop_hook_alias_app;
+#[path = "spinel_toolchain/loop_hook_alias.rs"]
+mod loop_hook_alias;
+#[path = "support/loop_alias_reader_splat_app.rs"]
+mod loop_alias_reader_splat_app;
+#[path = "spinel_toolchain/loop_alias_reader_splat.rs"]
+mod loop_alias_reader_splat;
+#[path = "support/model_name_collision_app.rs"]
+mod model_name_collision_app;
+#[path = "spinel_toolchain/model_name_collision.rs"]
+mod model_name_collision;
+#[path = "support/frozen_directive_app.rs"]
+mod frozen_directive_app;
+#[path = "spinel_toolchain/frozen_directive.rs"]
+mod frozen_directive;

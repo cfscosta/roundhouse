@@ -850,7 +850,7 @@ pub fn emit_expr(e: &Expr) -> String {
 /// through to the normal node emit.
 fn try_string_builder(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
-        IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        IrHint::MutableStringLiteral | IrHint::FrozenStringLiteral => None, // emitted as the plain literal
         IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {

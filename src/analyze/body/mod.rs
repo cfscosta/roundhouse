@@ -117,6 +117,7 @@ mod narrowing;
 mod pagy;
 mod association_relation;
 mod send;
+pub(crate) use send::HashEnumerator;
 mod active_storage;
 mod buffered_stdlib;
 pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
@@ -689,6 +690,8 @@ pub struct BodyTyper<'a> {
     lambda_seeds: std::cell::RefCell<Option<lambda_local::Seeds>>,
     /// The block parameter `block_ctx_for` proved a class object (`klass.tap { |k| }`), for the Lambda arm that clears its parameters.
     block_class_param: std::cell::RefCell<Option<Symbol>>,
+    /// What the yield supplies each optional parameter of the block about to be typed, for the Lambda arm, which types their defaults.
+    block_optionals: std::cell::RefCell<Vec<(Symbol, send::OptionalSlot)>>,
     /// How many blocks the expression being typed sits in: a block's `self` may be another object (`Menu.define do
     /// scope … end` is `instance_eval`ed), so a class-body check stops at the first.
     block_depth: std::cell::Cell<usize>,
@@ -987,6 +990,7 @@ impl<'a> BodyTyper<'a> {
             open_classes: None,
             lambda_seeds: std::cell::RefCell::new(None),
             block_class_param: std::cell::RefCell::new(None),
+            block_optionals: Default::default(),
             block_depth: std::cell::Cell::new(0),
             scope_bindings: std::cell::RefCell::new(None),
             block_selector_param: std::cell::RefCell::new(None),
@@ -2853,6 +2857,12 @@ impl<'a> BodyTyper<'a> {
                 ctx.super_method
                     .as_ref()
                     .and_then(|(owner, name, class_side)| self.super_return(owner, name, *class_side))
+                    // Not the entry as stored: a declared method's is its whole signature, `^(Integer) -> Integer`.
+                    .map(|ty| {
+                        let ret = send::unwrap_fn_ret(&ty);
+                        ctx.self_ty.as_ref().map_or(ret.clone(), |own| ret.subst_self(own))
+                    })
+                    .filter(|ty| !ty.is_open())
                     .unwrap_or(Ty::Untyped)
             }
 
@@ -3191,12 +3201,16 @@ impl<'a> BodyTyper<'a> {
                 // earlier extra parameter (`c = b`) rather than an outer local.
                 // A default runs when the block is called, not where it is written.
                 self.block_depth.set(self.block_depth.get() + 1);
+                let supplied = self.block_optionals.take();
                 for param in extra_params.iter_mut() {
-                    let ty = match (&mut param.default, param.keyword && param.rest) {
+                    let mut ty = match (&mut param.default, param.keyword && param.rest) {
                         (_, true) => Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) },
                         (Some(default), false) => self.analyze_expr(default, &inner),
                         (None, false) => Ty::Untyped,
                     };
+                    if !param.keyword && let Some((_, slot)) = supplied.iter().find(|(name, _)| *name == param.name) {
+                        ty = slot.bind(ty);
+                    }
                     if param.name.as_str().is_empty() {
                         continue;
                     }
@@ -4083,6 +4097,9 @@ impl<'a> BodyTyper<'a> {
                     ctx.instance_body.then_some(ctx.self_ty.as_ref()).flatten(),
                 ) {
                     return t;
+                }
+                if block.is_some() && let Some(walk) = send::HashEnumerator::walked_by(recv.as_ref(), method) {
+                    return walk.answer(block_ret.unwrap_or_else(unknown));
                 }
                 if let Some(t) = recv.as_ref().and_then(|recv| send::literal_array_extreme_ty(recv, method, args, block.is_some())) {
                     return t;

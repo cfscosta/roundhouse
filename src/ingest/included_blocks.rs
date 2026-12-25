@@ -226,6 +226,42 @@ fn read(call: Span, owner: &ClassId, sources: &[SourceFile]) -> Option<(DeclBody
             }
             ruby_prism::visit_call_node(self, node);
         }
+        // The block a `class_eval` loop's string writes stands from the loop's second character on (#2420).
+        fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
+            let statements: Vec<ruby_prism::Node<'pr>> = node.body().iter().collect();
+            let looped = statements.iter().find(|stmt| {
+                stmt.location().start_offset() + 1 == self.call.start as usize && stmt.location().end_offset() == self.call.end as usize
+            });
+            if self.found.is_none()
+                && let Some(stmt) = looped
+            {
+                let (owner, path) = (self.owner, self.path);
+                self.found = super::library_class::read_loop_hook(stmt, &statements, path, |block, places| {
+                    let place = |span: Span| if span.is_synthetic() { Some(span) } else { places.at(span) };
+                    let end = self.call.end;
+                    let defs = block
+                        .body()
+                        .map(super::util::flatten_statements)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|stmt| super::visibility::definition(stmt))
+                        // To the loop's end, as the walk of the module places a hook's `def`.
+                        .filter_map(|def| Some(Span { end, ..place(super::util::node_span(&def.as_node(), path))? }))
+                        .collect();
+                    let mut body = walk_decl_body(block.body(), owner, path, DeclBodyMode::Instance).ok()?;
+                    for method in &mut body.methods {
+                        method.name_span = place(method.name_span)?;
+                        places.place(&mut method.body);
+                    }
+                    for expr in body.unknown_calls.iter_mut().chain(&mut body.class_initializers) {
+                        places.place(expr);
+                    }
+                    Some((body, defs))
+                })
+                .flatten();
+            }
+            ruby_prism::visit_statements_node(self, node);
+        }
     }
     let source = sources.get(call.file.0.checked_sub(1)? as usize)?;
     // The block was ingested, and reported on, with its module.
@@ -364,7 +400,10 @@ fn left(stmt: &Expr, class: &ClassId, sources: &[SourceFile]) -> Option<Left> {
     };
     let source = (stmt.span.file.0 as usize).checked_sub(1).and_then(|k| sources.get(k));
     let written = source.and_then(|s| s.text.get(stmt.span.start as usize..stmt.span.end as usize)).unwrap_or_default();
-    let line = written.lines().next().unwrap_or_default().trim().to_string();
+    let line = match in_loop_string(stmt.span) {
+        true => statement_text(sources, stmt.span).unwrap_or_default(),
+        false => written.lines().next().unwrap_or_default().trim().to_string(),
+    };
     Some(Left { span: stmt.span, line, class: class.clone(), include })
 }
 
@@ -984,10 +1023,20 @@ pub(super) fn finish(app: &mut App, carried: &Carried) {
     }
 }
 
-/// The source text of `span`, on one line, as an error names a statement.
+/// A statement of a loop string's block, whose place is one character of the loop: no written one is that short.
+fn in_loop_string(span: Span) -> bool {
+    span.end - span.start == 1
+}
+
+/// The source text of `span`, on one line, as an error names a statement
+/// (the line the loop starts on, for one its string writes).
 fn statement_text(sources: &[SourceFile], span: Span) -> Option<String> {
     let file = sources.get((span.file.0 as usize).checked_sub(1)?)?;
-    let text = file.text.get(span.start as usize..span.end as usize)?;
+    let mut text = file.text.get(span.start as usize..span.end as usize)?;
+    if in_loop_string(span) {
+        let start = file.text[..span.start as usize].rfind('\n').map_or(0, |at| at + 1);
+        text = file.text[start..].lines().next()?;
+    }
     Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 

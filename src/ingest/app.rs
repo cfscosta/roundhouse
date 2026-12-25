@@ -4039,7 +4039,9 @@ end
     super::written_names::resolve(&mut app, &sources, &const_resolver.for_sources(&sources));
     // After the names resolve and before the concern splices copy a module's methods onto its includers: a
     // library body's `Const.class_eval { def … }` defines on `Const` (#2519).
-    super::const_class_eval::lift(&mut app, &sources, &const_resolver.for_sources(&sources));
+    super::const_class_eval::lift(&mut app, &sources, &const_resolver.for_sources(&sources), &mut concern_class_method_spans);
+    // An object a constant holds with methods of its own, before anything reads the constant's value.
+    super::singleton_object::lower(&mut app, &sources);
     // Before the concern splices: what a `ClassMethods` body's call defines is copied onto the includers with the rest.
     for (owner, span) in super::configured_superclass::expand_load_time_definers(&mut app, &sources) {
         if let Some(carrier) = concern_class_method_spans.iter_mut().find(|c| c.owner == owner) {
@@ -8876,7 +8878,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     });
                     let Some(winner) = winner else { continue };
                     let at = winner.name_span;
-                    match own.and_then(|own| Some((bind_super(winner, &name, &mut defined)?, own))) {
+                    match own.filter(|own| !super::controller_aliases::reads_method_name(own)).and_then(|own| Some((bind_super(winner, &name, &mut defined)?, own))) {
                         Some((target, own)) => {
                             own_below.insert(target.clone());
                             methods.push(ControllerBodyItem::Action {
@@ -8889,7 +8891,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                             at,
                             None,
                             "prepend",
-                            format!("the `super` of `{}`, prepended to `{}`, can't be pointed at the controller's own: it forwards anonymous arguments or is written in a parameter's default, or the controller's isn't a `def`", name.as_str(), controller.name.0.as_str()),
+                            format!("the `super` of `{}`, prepended to `{}`, can't be pointed at the controller's own: it forwards anonymous arguments or is written in a parameter's default, or the controller's isn't a `def` or reads `__method__`", name.as_str(), controller.name.0.as_str()),
                         )),
                     }
                 }

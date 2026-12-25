@@ -15,9 +15,9 @@ use super::{
 };
 
 pub(super) fn emit_assign(target: &LValue, value: &Expr) -> String {
-    // Not the `&str` literal: Ruby's `buf = +""` is a buffer the code appends to, which a Rust literal cannot be
+    // Not the `&str` literal: Ruby's `buf = +""` is a buffer the code appends to, which a Rust literal cannot be, and a frozen file's `text = "paid"` is read where a `String` is due (`[text]`)
     let rhs = if matches!(&*value.node, ExprNode::Lit { value: crate::expr::Literal::Str { .. } })
-        && value.hint() == &Some(crate::expr::IrHint::MutableStringLiteral)
+        && matches!(value.hint(), Some(crate::expr::IrHint::MutableStringLiteral | crate::expr::IrHint::FrozenStringLiteral))
     {
         format!("String::from({})", emit_expr(value))
     } else {

@@ -1369,28 +1369,55 @@ fn is_plain_ruby_class(app: &App, lc: &crate::dialect::LibraryClass) -> bool {
 /// and `Article`'s row), whose one file keeps only the last written.
 /// Refused, naming both, rather than renamed. An `Err`, so a caller with
 /// no diagnostic scope (`build_archives`) stops too.
-fn reject_rust_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), String> {
-    if target != BuildTarget::Rust {
-        return Ok(());
-    }
+///
+/// So are two names other targets write to one file (`FooBar`, `Foo_Bar`); the Ruby family writes both into it.
+fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), String> {
+    let rust = target == BuildTarget::Rust;
+    let (dir, ext) = match target {
+        BuildTarget::Rust => ("src/models", "rs"),
+        BuildTarget::Typescript | BuildTarget::TypescriptWorker => ("app/models", "ts"),
+        BuildTarget::Go => ("app/v2", "go"),
+        BuildTarget::Crystal => ("src/models", "cr"),
+        BuildTarget::Roda => ("models", "rb"),
+        BuildTarget::Elixir => ("lib", "ex"),
+        _ => return Ok(()),
+    };
     // (class name, the span to report it at, what declares it), models first.
     let mut names: Vec<(String, crate::span::Span, String)> = app
         .models
         .iter()
         .map(|m| (m.name.0.as_str().to_string(), m.parent_span, "the model".to_string()))
         .collect();
-    for model in app.models.iter().filter(|m| app.schema.tables.contains_key(&m.table.0)) {
-        let row = crate::lower::model_to_library::row::row_class_id(&model.name);
-        names.push((row.0.as_str().to_string(), model.parent_span, format!("`{}`'s row", model.name.0.as_str())));
+    // Roda writes the models alone.
+    if target != BuildTarget::Roda {
+        for model in app.models.iter().filter(|m| app.schema.tables.contains_key(&m.table.0)) {
+            let row = crate::lower::model_to_library::row::row_class_id(&model.name);
+            names.push((row.0.as_str().to_string(), model.parent_span, format!("`{}`'s row", model.name.0.as_str())));
+        }
+        for spec in crate::lower::controller_to_library::params::collect_specs(&app.controllers).iter() {
+            names.push((spec.class_id.0.as_str().to_string(), spec.span, "the params class".to_string()));
+        }
     }
-    for spec in crate::lower::controller_to_library::params::collect_specs(&app.controllers).iter() {
-        names.push((spec.class_id.0.as_str().to_string(), spec.span, "the params class".to_string()));
+    // Only where they are written: elsewhere the class is refused already (`report_unemitted_library_classes`).
+    if matches!(target, BuildTarget::Typescript | BuildTarget::TypescriptWorker) {
+        for lc in &app.library_classes {
+            let name = lc.name.0.as_str();
+            // Not a reopening, nor a class written inside its root's file.
+            if !name.contains("::") && !names.iter().any(|(n, _, _)| n == name) {
+                names.push((name.to_string(), lc.parent_span, "the class".to_string()));
+            }
+        }
     }
     let mut seen: Vec<(String, String, &str, crate::span::Span, &str)> = Vec::new();
     let mut messages: Vec<String> = Vec::new();
     for (name, span, origin) in &names {
-        let stem = crate::emit::rust::rust_model_stem(name);
-        let strukt = crate::emit::rust::rust_struct_name(name).to_string();
+        let stem = match target {
+            BuildTarget::Rust => crate::emit::rust::rust_model_stem(name),
+            BuildTarget::Elixir => name.to_lowercase().replace("::", "_"),
+            _ => crate::naming::snake_case(name),
+        };
+        // Rust alone declares every model in one namespace, by the last segment.
+        let strukt = if rust { crate::emit::rust::rust_struct_name(name).to_string() } else { name.clone() };
         if let Some((_, _, other, other_span, other_origin)) = seen
             .iter()
             .find(|(s, n, o, _, oo)| (*o != name.as_str() || *oo != origin.as_str()) && (*s == stem || *n == strukt))
@@ -1405,7 +1432,11 @@ fn reject_rust_model_name_collisions(app: &App, target: BuildTarget) -> Result<(
                 span,
                 Some(crate::ident::Symbol::from(target.as_str())),
                 "model name",
-                format!("{pair} would both be declared as `src/models/{stem}.rs` or as struct `{strukt}`"),
+                if rust {
+                    format!("{pair} would both be declared as `{dir}/{stem}.{ext}` or as struct `{strukt}`")
+                } else {
+                    format!("{pair} would both be written to `{dir}/{stem}.{ext}`")
+                },
             );
             messages.push(diagnostic.message.clone());
             emit::diagnostics::push(diagnostic);
@@ -3587,6 +3618,7 @@ fn report_ruby_only_sends(app: &App, target: BuildTarget) {
                 (Some(_), "each_cons") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#each_cons"),
                 (Some(_), "lazy") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Array#lazy"),
                 (Some(_), "with_object") if matches!(recv_ty, Some(Ty::Array { .. })) => Some("Enumerator#with_object"),
+                (Some(r), _) if crate::analyze::HashEnumerator::walked_by(Some(r), method).is_some() => Some("Hash enumerator with_index"),
                 (Some(_), "include?") if matches!(recv_ty, Some(Ty::Class { id, .. })
                     if matches!(id.0.as_str(), "Class" | "Module")) => Some("Module#include?"),
                 // The uri library is the ruby family's and spinel's `packages/uri`; no strict runtime carries it.
@@ -4753,7 +4785,7 @@ fn target_files_inner(
     reject_unsupported_forwarded_procs(app, target)?;
     report_unsupported_keys(app, target);
     report_unrun_after_initialize(app, target);
-    reject_rust_model_name_collisions(app, target)?;
+    reject_model_name_collisions(app, target)?;
     report_datetime_local_reads(app, target);
     report_roda_form_fields(app, target);
     report_tzinfo_reads(app, target);

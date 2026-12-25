@@ -21,8 +21,14 @@
 //! where the statement is written) to a class or module the program
 //! declares, becomes one more opening of that class holding the methods,
 //! placed where the statement runs among the class's openings in its file,
-//! so a later definition stands over an earlier one. Anything else stays a
-//! class-body call and is reported as dropped, as before:
+//! so a later definition stands over an earlier one.
+//!
+//! A concern's `ClassMethods` is no class here: ingest folds its methods into
+//! the module around it, as the class methods each includer gets. A
+//! `ClassMethods.class_eval` block's `def`s join them the same way, unless
+//! the module defines one of them again after the statement.
+//!
+//! Anything else stays a class-body call and is reported as dropped, as before:
 //! - a block with any other statement, a `def Other.m`, or parameters;
 //! - a block that touches a class variable: Ruby looks it up from the
 //!   block's lexical scope, where an opening would find the class's;
@@ -44,14 +50,18 @@ use crate::ident::{ClassId, Symbol};
 use crate::span::{SourceFile, Span};
 use crate::ingest::prism_api::PrismLocation;
 
+use super::library_class::ConcernClassMethodSpans;
+
 /// The methods one statement defines, and on which class.
 struct Lifted {
     target: ClassId,
+    /// `target` is the module around a `ClassMethods` the methods join.
+    carrier: bool,
     methods: Vec<MethodDef>,
     statement: Span,
 }
 
-pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolver) {
+pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolver, carriers: &mut [ConcernClassMethodSpans]) {
     let declared: crate::det::HashSet<String> = app
         .library_classes
         .iter()
@@ -65,7 +75,7 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
     let mut lifted: Vec<Lifted> = Vec::new();
     for lc in &app.library_classes {
         for call in &lc.unknown_calls {
-            if let Some(found) = lifted_call(app, sources, resolver, &declared, call) {
+            if let Some(found) = lifted_call(app, sources, resolver, &declared, carriers, call) {
                 lifted.push(found);
             }
         }
@@ -77,7 +87,11 @@ pub(super) fn lift(app: &mut App, sources: &[SourceFile], resolver: &ConstResolv
     for lc in &mut app.library_classes {
         lc.unknown_calls.retain(|call| !taken.contains(&call.span));
     }
-    for Lifted { target, methods, statement } in lifted {
+    for Lifted { target, carrier, methods, statement } in lifted {
+        if carrier && let Some(spans) = carriers.iter_mut().find(|c| c.owner == target && c.has_nested_carrier) {
+            spans.methods.extend(methods.iter().map(|m| m.name_span));
+            app.concern_class_side_spans.extend(methods.iter().map(|m| m.name_span));
+        }
         let is_module = app.library_classes.iter().find(|c| c.name == target).is_some_and(|c| c.is_module);
         let opening = LibraryClass {
             name: target.clone(),
@@ -116,6 +130,7 @@ fn lifted_call(
     sources: &[SourceFile],
     resolver: &ConstResolver,
     declared: &crate::det::HashSet<String>,
+    carriers: &[ConcernClassMethodSpans],
     call: &Expr,
 ) -> Option<Lifted> {
     let ExprNode::Send { recv: Some(recv), method, args, block: Some(block), .. } = &*call.node else { return None };
@@ -134,10 +149,18 @@ fn lifted_call(
     if !params.is_empty() || !extra_params.is_empty() {
         return None;
     }
-    let target = resolver.namespace(recv.span, path)?.clone();
-    if !app.library_classes.iter().any(|c| c.name == target) {
-        return None;
-    }
+    let named = resolver.namespace(recv.span, path)?.clone();
+    let carrier = !app.library_classes.iter().any(|c| c.name == named);
+    let target = if carrier {
+        let owner = ClassId(Symbol::from(named.0.as_str().strip_suffix("::ClassMethods")?));
+        // Its own singleton methods are not the includers'.
+        if singleton || !carriers.iter().any(|c| c.owner == owner && c.has_nested_carrier) || !app.library_classes.iter().any(|c| c.name == owner && c.is_module) {
+            return None;
+        }
+        owner
+    } else {
+        named.clone()
+    };
     let text = source_text(sources, call.span)?;
     let statement = text.get(call.span.start as usize..call.span.end as usize)?;
     if !block_defines_only_on_self(statement) {
@@ -150,19 +173,26 @@ fn lifted_call(
     let mut methods = Vec::new();
     for statement in statements {
         let mut def = statement.nested_def()?.clone();
-        if singleton {
+        if carrier && def.receiver != MethodReceiver::Instance {
+            return None;
+        }
+        if singleton || carrier {
             def.receiver = MethodReceiver::Class;
         }
         def.enclosing_class = Some(target.0.clone());
         methods.push(def);
     }
-    if methods.is_empty() || !methods.iter().all(|m| constants_agree(app, resolver, declared, &target, m)) {
+    if methods.is_empty() || !methods.iter().all(|m| constants_agree(app, resolver, declared, &named, m)) {
         return None;
     }
-    if redefined_later_in_its_opening(app, text, &target, call.span, &methods) {
+    let redefined = match carrier {
+        true => defined_later(app, &target, call.span, &methods).next().is_some(),
+        false => redefined_later_in_its_opening(app, text, &target, call.span, &methods),
+    };
+    if redefined {
         return None;
     }
-    Some(Lifted { target, methods, statement: call.span })
+    Some(Lifted { target, carrier, methods, statement: call.span })
 }
 
 fn source_text(sources: &[SourceFile], span: Span) -> Option<&str> {
@@ -189,24 +219,27 @@ fn block_defines_only_on_self(statement: &str) -> bool {
     })
 }
 
+/// Where `target`'s openings in the statement's file define one of `methods` again after it.
+fn defined_later<'a>(app: &'a App, target: &'a ClassId, statement: Span, methods: &'a [MethodDef]) -> impl Iterator<Item = Span> + 'a {
+    app.library_classes
+        .iter()
+        .filter(move |c| c.name == *target)
+        .flat_map(|c| c.methods.iter())
+        .filter(move |m| {
+            m.name_span.file == statement.file
+                && m.name_span.start > statement.end
+                && methods.iter().any(|l| l.name == m.name && l.receiver == m.receiver)
+        })
+        .map(|m| m.name_span)
+}
+
 /// Whether the statement sits inside an opening of `target` (directly, or
 /// in a class or module that opening encloses) whose body, after the
 /// statement, defines one of `methods` again, with the same name and kind.
 /// Ruby's later `def` wins there; the lifted opening, placed before or
 /// after that whole opening, cannot come between the two.
 fn redefined_later_in_its_opening(app: &App, text: &str, target: &ClassId, statement: Span, methods: &[MethodDef]) -> bool {
-    let later: Vec<Span> = app
-        .library_classes
-        .iter()
-        .filter(|c| c.name == *target)
-        .flat_map(|c| c.methods.iter())
-        .filter(|m| {
-            m.name_span.file == statement.file
-                && m.name_span.start > statement.end
-                && methods.iter().any(|l| l.name == m.name && l.receiver == m.receiver)
-        })
-        .map(|m| m.name_span)
-        .collect();
+    let later: Vec<Span> = defined_later(app, target, statement, methods).collect();
     if later.is_empty() {
         return false;
     }

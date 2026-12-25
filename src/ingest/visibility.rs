@@ -1331,6 +1331,7 @@ impl Visibility {
         struct Declarations {
             invalid: bool,
             reject_defs: bool,
+            block_owns_defs: bool,
             in_block: usize,
         }
         impl<'pr> ruby_prism::Visit<'pr> for Declarations {
@@ -1367,27 +1368,26 @@ impl Visibility {
             fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {
                 // DSL blocks (e.g. has_many extensions) own their defs, not
                 // the enclosing class. Never inspect ordinary def bodies.
-                self.invalid |= self.reject_defs;
+                self.invalid |= self.reject_defs && !(self.block_owns_defs && self.in_block > 0);
             }
             // Not a named marker (`with_options do protected :x= end` sets the class's `x=`): a bare one in a call's block sets the visibility of the block's own `def`s only, which whoever reads that block models or refuses.
             fn visit_block_node(&mut self, node: &ruby_prism::BlockNode<'pr>) {
-                self.in_block += !self.reject_defs as usize;
+                let owned = !self.reject_defs || self.block_owns_defs;
+                self.in_block += owned as usize;
                 ruby_prism::visit_block_node(self, node);
-                self.in_block -= !self.reject_defs as usize;
+                self.in_block -= owned as usize;
             }
         }
         // A def inside a call's block belongs to that block's owner, not
         // to this class: a DSL block (has_many extensions), or the class
         // a constant is assigned from — `ContentKey = Data.define(:digest)
         // do def cache_key … end end` (campfire's FragmentCache),
-        // `Struct.new(…) do … end`.
-        let owns_defs = node.as_call_node().is_some()
-            || node
-                .as_constant_write_node()
-                .is_some_and(|w| w.value().as_call_node().is_some_and(|c| c.block().is_some()));
+        // `Struct.new(…) do … end`. The block can be anywhere in the
+        // constant's value: `Object.new.tap do |o| def o.x … end end.freeze` (#2528).
         let mut declarations = Declarations {
             invalid: false,
-            reject_defs: !owns_defs,
+            reject_defs: node.as_call_node().is_none(),
+            block_owns_defs: node.as_constant_write_node().is_some(),
             in_block: 0,
         };
         ruby_prism::Visit::visit(&mut declarations, node);

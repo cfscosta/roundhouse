@@ -650,13 +650,16 @@ fn inherited_generated_surface_is_not_virtual_storage() {
         ("inherited_comments_cache", true),
         ("__inherited_comments_cache", true),
     ] {
+        // Declared: an abstract class is not on the table its name matches (#1359).
+        let table_name = if table_backed { "  self.table_name = 'message_bases'\n" } else { "" };
+        let base = format!("class MessageBase < ApplicationRecord\n  self.abstract_class = true\n{table_name}  has_many :inherited_comments, class_name: 'Comment', foreign_key: :message_id\nend\n");
         let base_table = if table_backed { "create_table :message_bases do |t|\n    t.string :body\n  end" } else { "" };
         let schema = format!("ActiveRecord::Schema.define do\n  {base_table}\n  create_table :messages do |t|\n    t.string :body\n  end\n  create_table :comments do |t|\n    t.integer :message_id\n  end\nend\n");
         let concern = format!("module DraftState\n  extend ActiveSupport::Concern\n  included do\n    attr_accessor :{name}\n  end\nend\n");
         let files = [
             ("db/schema.rb", schema.as_str()),
             ("app/models/concerns/draft_state.rb", concern.as_str()),
-            ("app/models/message_base.rb", "class MessageBase < ApplicationRecord\n  self.abstract_class = true\n  has_many :inherited_comments, class_name: 'Comment', foreign_key: :message_id\nend\n"),
+            ("app/models/message_base.rb", base.as_str()),
             ("app/models/message.rb", "class Message < MessageBase\n  include DraftState\nend\n"),
             ("app/models/comment.rb", "class Comment < ApplicationRecord\nend\n"),
         ];

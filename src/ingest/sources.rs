@@ -62,6 +62,7 @@ struct Registry {
     root: Option<PathBuf>,
     parsed: HashMap<usize, ParsedSource>,
     type_var_scopes: HashMap<FileId, std::rc::Rc<Vec<TypeVarScope>>>,
+    frozen_literals: HashMap<FileId, bool>,
 }
 
 /// A byte range of a registered file and the RBS type variables it
@@ -269,6 +270,20 @@ pub(super) fn type_var_scopes(
     Some(scopes)
 }
 
+/// Whether `path`'s String literals are frozen, read once per file; `None` for a path never registered.
+pub(super) fn freezes_literals(path: &str) -> Option<bool> {
+    let id = file_id(path);
+    if id == FileId(0) {
+        return None;
+    }
+    if let Some(frozen) = SOURCES.with(|s| s.borrow().frozen_literals.get(&id).copied()) {
+        return Some(frozen);
+    }
+    let frozen = with_text(path, super::expr::freezes_literals)?;
+    SOURCES.with(|s| s.borrow_mut().frozen_literals.insert(id, frozen));
+    Some(frozen)
+}
+
 /// The registered path for a `FileId`; `None` for the synthetic
 /// sentinel or an id from another ingest.
 pub fn path_of(id: FileId) -> Option<String> {
@@ -289,6 +304,7 @@ pub fn drain() -> Vec<SourceFile> {
         reg.by_path.clear();
         reg.root = None;
         reg.parsed.clear();
+        reg.frozen_literals.clear();
         std::mem::take(&mut reg.files)
     })
 }

@@ -68,6 +68,47 @@ pub const FORMS: &str = r##"module Gizmo
 end
 "##;
 
+/// A concern's `ClassMethods`, which ingest folds into the module: the
+/// block's methods are each includer's class methods too, one over the
+/// carrier's own. `Tray` hooks it up by hand.
+pub const CARRIER: &str = r##"module Shelf
+  extend ActiveSupport::Concern
+  STEP = 2
+
+  module ClassMethods
+    def slots
+      "slots"
+    end
+
+    def width
+      "narrow"
+    end
+  end
+
+  ClassMethods.class_eval { def room; "#{slots}-#{STEP}" end }
+  ClassMethods.module_eval { def width; "wide" end }
+end
+"##;
+
+pub const TRAY: &str = r##"module Tray
+  module ClassMethods
+    def slots
+      "tray slots"
+    end
+  end
+
+  def self.included(base)
+    base.extend(ClassMethods)
+  end
+
+  ClassMethods.class_eval { def room; "in #{slots}" end }
+end
+
+class TrayHolder
+  include Tray
+end
+"##;
+
 /// `@@` that is only text in a string touches no class variable: the
 /// block lifts.
 pub const MARKER: &str = r##"module Knob
@@ -79,18 +120,20 @@ end
 "##;
 
 pub const PROBE: &str = r##"class Widget
+  include Shelf
+
   def self.report
     [
       Gadget::Base.new.terminal?, Gadget::Group.new.terminal?, Gadget::Base.new.name_tag,
       Gizmo::Part.new.kind, Gizmo::Part.family, Gizmo::Sub::Piece.new.label, Gizmo::Part.new.label,
-      Knob::Tag.new.marker,
+      Knob::Tag.new.marker, room, width, TrayHolder.room,
     ]
   end
 end
 "##;
 
 pub const ASSERTIONS: &str = r##"got = Widget.report
-raise got.inspect unless got == [true, false, "gadget", "second", "parts", "piece", "part", "@@tag"]
+raise got.inspect unless got == [true, false, "gadget", "second", "parts", "piece", "part", "@@tag", "slots-2", "wide", "in tray slots"]
 puts "const class_eval passed"
 "##;
 
@@ -100,6 +143,8 @@ pub fn lib_app() -> emit_and_run::Overlay {
         .write("lib/gadget.rb", GADGET)
         .write("lib/gizmo.rb", FORMS)
         .write("lib/knob.rb", MARKER)
+        .write("lib/shelf.rb", CARRIER)
+        .write("app/models/tray_holder.rb", TRAY)
         .write("app/models/widget.rb", PROBE)
 }
 
@@ -112,9 +157,11 @@ pub fn gem_app() -> emit_and_run::Overlay {
         .edit("Gemfile.lock", "DEPENDENCIES\n", "DEPENDENCIES\n  gadget\n")
         .edit("Gemfile", "gem \"rails\", \"~> 8.1.4\"\n", "gem \"rails\", \"~> 8.1.4\"\ngem \"gadget\"\n")
         .write(".bundle/config", "---\nBUNDLE_PATH: \"vendor/bundle\"\n")
-        .write(&format!("{GEM_DIR}/lib/gadget.rb"), &format!("{GADGET}\nrequire \"gadget/gizmo\"\nrequire \"gadget/knob\"\n"))
+        .write(&format!("{GEM_DIR}/lib/gadget.rb"), &format!("{GADGET}\nrequire \"gadget/gizmo\"\nrequire \"gadget/knob\"\nrequire \"gadget/shelf\"\n"))
         .write(&format!("{GEM_DIR}/lib/gadget/gizmo.rb"), FORMS)
         .write(&format!("{GEM_DIR}/lib/gadget/knob.rb"), MARKER)
+        .write(&format!("{GEM_DIR}/lib/gadget/shelf.rb"), CARRIER)
+        .write("app/models/tray_holder.rb", TRAY)
         .write("roundhouse.yml", "extensions:\n  - config/roundhouse\n")
         .write("config/roundhouse/gems.yml", "source_gems:\n  - {gem: \"gadget\"}\n")
         .write("app/models/widget.rb", PROBE)
@@ -124,8 +171,9 @@ pub fn gem_app() -> emit_and_run::Overlay {
 /// receiver would answer differently from Ruby: a `class_eval` inside the
 /// receiver's own opening that a later `def` there overrides; a `def` on a
 /// constant whose name merely ends in `self`; a `defined?` of a constant
-/// the block's scope does not see but the receiver's does. The class's own
-/// methods answer, as in Ruby.
+/// the block's scope does not see but the receiver's does; a `ClassMethods`
+/// method the module defines again below; and one on `ClassMethods` itself.
+/// The class's own methods answer, as in Ruby.
 pub const REFUSED: &str = r##"module Dial
   class Face
     def x
@@ -161,18 +209,41 @@ pub const REFUSED: &str = r##"module Dial
   module Panel
     Lever.class_eval { def flagged; defined?(FLAG) ? "yes" : "no" end }
   end
+
+  module Side
+    extend ActiveSupport::Concern
+
+    module ClassMethods
+      def base
+        "base"
+      end
+    end
+
+    ClassMethods.class_eval { def again; "eval" end }
+    ClassMethods.instance_eval { def base; "own" end }
+
+    module ClassMethods
+      def again
+        "below"
+      end
+    end
+  end
+
+  class Sided
+    include Side
+  end
 end
 "##;
 
 pub const REFUSED_PROBE: &str = r##"class Gauge
   def self.report
-    [Dial::Face.new.x, Dial::Target.m, Dial::Lever.new.flagged]
+    [Dial::Face.new.x, Dial::Target.m, Dial::Lever.new.flagged, Dial::Sided.again, Dial::Sided.base]
   end
 end
 "##;
 
 pub const REFUSED_ASSERTIONS: &str = r##"got = Gauge.report
-raise got.inspect unless got == ["late", "target", "no"]
+raise got.inspect unless got == ["late", "target", "no", "below", "base"]
 puts "const class_eval refusals passed"
 "##;
 

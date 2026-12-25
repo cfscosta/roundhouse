@@ -88,9 +88,17 @@ pub(super) fn duration_seconds(node: &Node<'_>) -> Option<i64> {
         return None;
     }
     let receiver = call.receiver()?;
-    let unit: i64 = match constant_id_str(&call.name()) {
-        // `1.week.seconds`: the Duration's own `.seconds` is the same length.
-        "seconds" if receiver.as_call_node().is_some() => return duration_seconds(&receiver),
+    let name = constant_id_str(&call.name());
+    // `1.week.seconds`: the Duration's own `.seconds` is the same length.
+    if name == "seconds" && receiver.as_call_node().is_some() {
+        return duration_seconds(&receiver);
+    }
+    integer_value(&receiver)?.checked_mul(duration_unit(name)?)
+}
+
+/// The seconds in one of ActiveSupport's Duration units.
+pub(super) fn duration_unit(name: &str) -> Option<i64> {
+    Some(match name {
         "second" | "seconds" => 1,
         "minute" | "minutes" => 60,
         "hour" | "hours" => 3_600,
@@ -100,8 +108,7 @@ pub(super) fn duration_seconds(node: &Node<'_>) -> Option<i64> {
         "month" | "months" => 2_629_746,
         "year" | "years" => 31_556_952,
         _ => return None,
-    };
-    integer_value(&receiver)?.checked_mul(unit)
+    })
 }
 
 /// A non-interpolated `/pattern/flags` literal's pattern (prism's

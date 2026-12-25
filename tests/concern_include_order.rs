@@ -1543,14 +1543,35 @@ fn a_self_extend_root_concerns_included_alias_method_copies_its_def() {
     single_case(&[("self_extend_root_hook_host", source)], "  include SelfExtendRootHookHost\n", "label", "self root real");
 }
 
-/// The same `included do` written by a `class_eval` loop's string: Ruby's
-/// `label` is `"loop real"`. The string's hook calls are not read as the
-/// hook's here, so the includer has no `label`, as before (#2349).
+/// The same `included do` written by a `class_eval` loop's string (#2420).
 #[test]
-fn a_loop_strings_included_alias_method_gives_the_includer_nothing() {
+fn a_loop_strings_included_alias_method_reaches_the_includer() {
     let source = "module HookAliasLoopHost\n  extend ActiveSupport::Concern\n\n  def value\n    \"loop real\"\n  end\n\n  %w[x].each { |m| class_eval \"included do\\n  alias_method :label, :value\\nend\" }\nend\n";
-    let controller = emitted_controller(&[("hook_alias_loop_host", source)], "  include HookAliasLoopHost\n", BuildTarget::Ruby);
-    assert!(!controller.contains("def label"), "{controller}");
+    single_case(&[("hook_alias_loop_host", source)], "  include HookAliasLoopHost\n", "label", "loop real");
+}
+
+/// The string's hook defines `other` and then aliases it: the copy is that
+/// def's, and the includer's later `other` leaves it (#2420).
+#[test]
+fn a_loop_strings_included_alias_method_copies_the_hooks_def_above_it() {
+    let source = "module HookAliasLoopDef\n  extend ActiveSupport::Concern\n\n  %w[x].each { |m| class_eval \"included do\\n  def unrelated\\n    1\\n  end\\n  def other\\n    \\\"hook\\\"\\n  end\\n  alias_method :label, :other\\nend\" }\nend\n";
+    single_case(&[("hook_alias_loop_def", source)], "  include HookAliasLoopDef\n\n  def other\n    \"own\"\n  end\n", "label", "hook");
+}
+
+/// The string's hook defines `value` again below the alias, which copied
+/// the first (#2420).
+#[test]
+fn a_loop_strings_included_alias_method_copies_the_def_standing_at_its_line() {
+    let source = "module HookAliasLoopTwice\n  extend ActiveSupport::Concern\n\n  %w[x].each { |m| class_eval \"included do\\n  def value\\n    \\\"early\\\"\\n  end\\n  alias_method :label, :value\\n  def value\\n    \\\"late\\\"\\n  end\\nend\" }\nend\n";
+    single_case(&[("hook_alias_loop_twice", source)], "  include HookAliasLoopTwice\n", "label", "early");
+}
+
+/// A string's `attr_reader` splat of a constant that names only `other`
+/// leaves its alias of `label` standing (#2426).
+#[test]
+fn a_loop_strings_reader_splat_of_another_name_keeps_its_alias() {
+    let source = "module LoopAliasSplat\n  extend ActiveSupport::Concern\n\n  def seed\n    \"seed\"\n  end\n\n  %w[x].each { |m| class_eval \"READERS = [:other]\\ndef label\\n  \\\"before\\\"\\nend\\nalias_method :label, :seed\\nattr_reader *READERS\" }\nend\n";
+    single_case(&[("loop_alias_splat", source)], "  include LoopAliasSplat\n", "label", "seed");
 }
 
 /// A hook's `alias_method` of a method nobody defines: Ruby raises

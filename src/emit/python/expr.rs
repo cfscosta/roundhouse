@@ -393,7 +393,7 @@ fn try_emit_raise_stmt(e: &Expr) -> Option<String> {
 /// tail) and is handled in `emit_expr`.
 fn try_string_builder_stmt(e: &Expr) -> Option<String> {
     match e.hint().as_ref()? {
-        IrHint::MutableStringLiteral => None, // emitted as the plain literal
+        IrHint::MutableStringLiteral | IrHint::FrozenStringLiteral => None, // emitted as the plain literal
         IrHint::StrictLambdaBlock | IrHint::TakesRowApart => None,
         IrHint::StringBuilderInit => {
             if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
@@ -1289,6 +1289,12 @@ pub(super) fn emit_expr(e: &Expr) -> String {
             ) =>
         {
             let names: Vec<&str> = params.iter().map(|p| p.as_str()).collect();
+            let mut assigned = Vec::new();
+            scope_locals(body, &mut assigned);
+            // Python's `:=` in a lambda makes a local of its own, unbound where the lambda read the outer one before.
+            if assigned.iter().any(|n| !names.contains(&n.as_str()) && SCOPE_LOCALS.with(|c| c.borrow().iter().any(|scope| scope.contains(n)))) {
+                return crate::emit::diagnostics::report_unsupported(e.span, "python", "Assign", "a lambda assigns a local of the method around it");
+            }
             if names.is_empty() {
                 format!("lambda: {}", emit_expr(body))
             } else {
