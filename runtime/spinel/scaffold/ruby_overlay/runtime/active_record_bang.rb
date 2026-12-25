@@ -1997,6 +1997,15 @@ if defined?(ActiveSupport)
   # calls do not re-open and re-parse `/usr/share/zoneinfo/...` on every timestamp.
   # Keyed by `[tzdir, iana]` so tests overriding `ENV["TZDIR"]` stay isolated, and
   # only valid `TimeZoneData` instances are cached (invalid names still raise).
+  if ActiveSupport.const_defined?(:TimeZoneData)
+    module ActiveSupportTimeZoneDataFrozenName
+      def initialize(name, *rest)
+        super(name.is_a?(String) && !name.frozen? ? -name.dup : name, *rest)
+      end
+    end
+    ActiveSupport::TimeZoneData.prepend(ActiveSupportTimeZoneDataFrozenName)
+  end
+
   if ActiveSupport.respond_to?(:find_zone!)
     module ActiveSupportFindZoneCache
       ZONE_CACHE = {}
@@ -2009,7 +2018,7 @@ if defined?(ActiveSupport)
         key = "#{dir}\0#{iana}"
         hit = ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] }
         return hit unless hit.nil?
-        data = super(zone)
+        data = super(raw.frozen? ? raw : -raw.dup)
         ZONE_CACHE_MUTEX.synchronize { ZONE_CACHE[key] ||= data }
       end
     end

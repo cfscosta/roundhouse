@@ -295,6 +295,14 @@ class PerfPhase4Test < ActiveSupport::TestCase
       cz.label = "MUTATED"
       refute_same cz, store.read("custom_tz_frozen").zone
       refute_same cz, store.read("custom_tz_mut").zone
+
+      # Mutating caller-owned zone String after in_time_zone/MemoryStore write does not corrupt cached zone
+      mutable_zone = +"America/Chicago"
+      t_mut_zone = ActiveSupport.in_time_zone(Time.utc(2026, 6, 15, 12, 0, 0), mutable_zone)
+      store.write("mut_zone_str", t_mut_zone)
+      mutable_zone.replace("UTC")
+      assert_equal "America/Chicago", t_mut_zone.time_zone.name
+      assert_equal "America/Chicago", store.read("mut_zone_str").time_zone.name
     end
 
     # In-place .utc mutation must not trick present_in_zone into keeping wrong offset
