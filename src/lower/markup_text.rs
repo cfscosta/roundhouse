@@ -162,7 +162,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
         for site in &sites {
             let (owner, method, host) = site.method(app, &resolver);
             let mut body = Body::of(app, &summaries, &none, owner, method, false);
-            body.hosted(host);
+            body.hosted(host, method);
             let kind = body.read_mixed(&mut method.body.clone());
             // A name on both sides of the class: which one a call reaches is not known here.
             next.entry((owner.clone(), method.name.clone())).and_modify(|k| if *k != kind { *k = Kind::Text }).or_insert(kind);
@@ -179,7 +179,7 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
     let whole = |site: Site, markup: bool| {
         let (owner, method, host) = site.method(app, &resolver);
         let mut body = Body::of(app, &summaries, &none, owner, method, markup);
-        body.hosted(host);
+        body.hosted(host, method);
         let mut e = method.body.clone();
         let kind = body.read_mixed(&mut e);
         (kind, e)
@@ -324,7 +324,6 @@ pub(super) fn apply_outside_helpers(app: &mut App, read: &dyn Fn(&App, &LibraryC
 }
 
 /// One helper body (or template), read top to bottom: `vars` is what each local holds at the point reached.
-#[derive(Clone)]
 struct Body<'a> {
     app: &'a App,
     summaries: &'a HashMap<Key, Kind>,
@@ -342,6 +341,8 @@ struct Body<'a> {
     /// Whether the helper answers markup, so each value it returns is made so.
     markup: bool,
     host: Host<'a>,
+    /// Outside a helper, what each local holds wherever it is read (`settle`).
+    settled: Option<HashMap<Symbol, Kind>>,
     /// Which definition a model's method resolves to, for a helper that shows one.
     models: Option<&'a HtmlSafeMarks>,
 }
@@ -482,6 +483,7 @@ impl<'a> Body<'a> {
             returned: Kind::Empty,
             markup: false,
             host: Host::Helper,
+            settled: None,
             models: None,
         }
     }
@@ -531,11 +533,45 @@ impl<'a> Body<'a> {
         tail.join(std::mem::replace(&mut self.returned, Kind::Empty))
     }
 
-    fn hosted(&mut self, host: Host<'a>) {
+    fn hosted(&mut self, host: Host<'a>, method: &MethodDef) {
         self.host = host;
         if !self.framework_call("safe_join") {
             self.joined.clear();
         }
+        self.settle(method);
+    }
+
+    /// Read each local as everything the method ever assigns it, at once. Not by following the flow, as a helper is read:
+    /// here a wrong turn shows what a user typed as markup, where a helper's body was shown whole before.
+    fn settle(&mut self, method: &MethodDef) {
+        let mut writes = Writes::default();
+        writes.collect(&method.body);
+        writes.text.extend(method.params.iter().map(|p| p.name.clone()));
+        writes.text.extend(method.block_param.iter().map(|p| p.name.clone()));
+        let mut held: HashMap<Symbol, Kind> = HashMap::default();
+        // A kind only ever moves away from `Empty`, so this ends.
+        loop {
+            self.settled = Some(held.clone());
+            let mut next: HashMap<Symbol, Kind> = HashMap::default();
+            for (name, value) in &writes.values {
+                let kind = if writes.text.contains(name) { Kind::Text } else { self.kind(value) };
+                let before = next.remove(name).unwrap_or(Kind::Empty);
+                next.insert(name.clone(), before.join(kind));
+            }
+            for name in &writes.added {
+                // `out += text` escapes the text where `out` is markup.
+                if let Some(kind) = next.get_mut(name).filter(|k| **k != Kind::Markup) {
+                    *kind = kind.clone().join(Kind::Text);
+                }
+            }
+            if next == held {
+                break;
+            }
+            held = next;
+        }
+        // `""` that something was written to since is what was written.
+        held.values_mut().filter(|k| **k == Kind::Empty).for_each(|k| *k = Kind::Text);
+        self.settled = Some(held);
     }
 
     /// Whether a bare `name` is Action View's.
@@ -648,7 +684,7 @@ impl<'a> Body<'a> {
                     }
                     let kind = self.kind(value);
                     if let ExprNode::Lambda { body, .. } = &*value.node {
-                        let kind = if self.outside_helpers() && leaves_early(body) { Kind::Text } else { self.kind(body) };
+                        let kind = if self.outside_helpers() { Kind::Text } else { self.kind(body) };
                         self.lambdas.insert(name.clone(), kind);
                     }
                     self.vars.insert(name, kind);
@@ -705,13 +741,12 @@ impl<'a> Body<'a> {
                     if answers_block(method.as_str())
                         && let ExprNode::Lambda { body, .. } = &mut *block.node
                         && matches!(self.kind(body), Kind::Markup | Kind::Mixed)
-                        // What a model's other callers are given stays as it was.
-                        && (!self.outside_helpers() || self.markup)
+                        && !self.outside_helpers()
                     {
                         self.escape(body);
                     }
                     if accumulates.is_some()
-                        && (!self.outside_helpers() || self.markup)
+                        && !self.outside_helpers()
                         && method.as_str() != "each_with_object"
                         && let ExprNode::Lambda { body, .. } = &mut *block.node
                     {
@@ -750,9 +785,8 @@ impl<'a> Body<'a> {
             let (a, b) = (of(a), of(b));
             let joined = a.clone().join(b.clone());
             // The value of a tail branch is the method's: nothing reads the local after it.
-            // Nor in the body a model's other callers keep, whose local may be what they are given.
-            let kept = self.outside_helpers() && !self.markup;
-            if joined == Kind::Mixed && !tail && !kept && (a == Kind::Markup) != (b == Kind::Markup) {
+            // Nor outside a helper, where a local is one thing throughout (`settle`).
+            if joined == Kind::Mixed && !tail && !self.outside_helpers() && (a == Kind::Markup) != (b == Kind::Markup) {
                 let text_side = if a == Kind::Markup { &mut *else_branch } else { &mut *then_branch };
                 if leaves(text_side) {
                     self.vars.insert(name.clone(), if a == Kind::Markup { a } else { b });
@@ -780,6 +814,9 @@ impl<'a> Body<'a> {
     }
 
     fn held(&self, name: &Symbol) -> Kind {
+        if let Some(settled) = &self.settled {
+            return settled.get(name).cloned().unwrap_or(Kind::Text);
+        }
         match self.vars.get(name) {
             Some(kind) => kind.clone(),
             None => match self.params.iter().position(|p| p == name) {
@@ -870,16 +907,9 @@ impl<'a> Body<'a> {
     }
 
     fn kind(&self, e: &Expr) -> Kind {
-        if self.outside_helpers()
-            && let ExprNode::Send { recv: Some(_), method, args, block: Some(block), .. } = &*e.node
-            && let ExprNode::Lambda { params, body, .. } = &*block.node
-            && let Some(at) = accumulator(method.as_str())
-            && args.first().is_some_and(|a| self.kind(a) == Kind::Markup)
-        {
-            // What the block answers is the result, the accumulator only where it is handed back.
-            let mut inner = self.clone();
-            inner.vars.extend(params.get(at).map(|p| (p.clone(), Kind::Markup)));
-            return if method.as_str() == "each_with_object" || !leaves_early(body) && inner.kind(body) == Kind::Markup { Kind::Markup } else { Kind::Text };
+        // Not read into, outside a helper: `next`, `break`, a shadowed name or `fetch`'s own value would each answer past it.
+        if self.outside_helpers() && matches!(&*e.node, ExprNode::Send { block: Some(_), .. }) {
+            return Kind::Text;
         }
         match &*e.node {
             ExprNode::Lit { value: Literal::Nil } => Kind::Empty,
@@ -914,8 +944,6 @@ impl<'a> Body<'a> {
                 }
             }
             ExprNode::Send { recv: Some(_), method, block: Some(block), .. } if answers_block(method.as_str()) => match &*block.node {
-                ExprNode::Lambda { body, .. } if self.outside_helpers() && leaves_early(body) => Kind::Text,
-                ExprNode::Lambda { body, .. } if self.outside_helpers() && self.kind(body) == Kind::Mixed => Kind::Mixed,
                 ExprNode::Lambda { body, .. } if matches!(self.kind(body), Kind::Markup | Kind::Mixed) => Kind::Markup,
                 _ => Kind::Text,
             },
@@ -1314,15 +1342,47 @@ fn joined_locals(e: &Expr, out: &mut HashSet<Symbol>) {
     e.node.for_each_child(&mut |c| joined_locals(c, out));
 }
 
-/// Whether a block or lambda hands a value back before its end, which its last expression does not tell.
-fn leaves_early(e: &Expr) -> bool {
-    let mut found = match &*e.node {
-        ExprNode::Next { value } | ExprNode::Break { value } => value.is_some(),
-        ExprNode::Return { .. } => true,
-        _ => false,
-    };
-    e.node.for_each_child(&mut |c| found = found || leaves_early(c));
-    found
+/// What a method writes to its locals, its blocks included.
+#[derive(Default)]
+struct Writes {
+    values: Vec<(Symbol, Expr)>,
+    /// Appended to by `+=`.
+    added: Vec<Symbol>,
+    /// Given a value not read here (a block's parameter), or changed in place by a method that drops the mark.
+    text: HashSet<Symbol>,
+}
+
+impl Writes {
+    fn collect(&mut self, e: &Expr) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => self.values.push((name.clone(), value.clone())),
+            ExprNode::Let { name, value, .. } => self.values.push((name.clone(), value.clone())),
+            ExprNode::OpAssign { target: LValue::Var { name, .. }, op, value } => match op {
+                OpAssignOp::Add => self.added.push(name.clone()),
+                OpAssignOp::OrOr => self.values.push((name.clone(), value.clone())),
+                _ => {
+                    self.text.insert(name.clone());
+                }
+            },
+            ExprNode::MultiAssign { targets, .. } => self.text.extend(targets.iter().filter_map(|t| match t {
+                LValue::Var { name, .. } => Some(name.clone()),
+                _ => None,
+            })),
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+                self.text.extend(params.iter().chain(rest_param).chain(block_param).chain(block_locals).cloned());
+                self.text.extend(extra_params.iter().map(|p| p.name.clone()));
+            }
+            ExprNode::Send { recv: Some(recv), method, .. }
+                if method.as_str().ends_with('!') || matches!(method.as_str(), "[]=" | "setbyte" | "bytesplice" | "force_encoding") =>
+            {
+                if let ExprNode::Var { name, .. } = &*recv.node {
+                    self.text.insert(name.clone());
+                }
+            }
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| self.collect(c));
+    }
 }
 
 /// Whether a branch ends the method, so nothing after it reads what it left.

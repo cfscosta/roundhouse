@@ -71,6 +71,46 @@ const MODEL: &str = r##"  def m_plus = "<b>x</b>".html_safe + title
   end
   def m_reduce = [title].reduce("".html_safe) { |acc, x| x }
   def m_joined = [title, "z"].inject("".html_safe) { |acc, x| acc + x }
+  def m_choose(flag, value)
+    "".html_safe
+    flag ? value : title
+  end
+  def m_chosen = m_choose(body.present?, "<b>x</b>".html_safe)
+  def m_reassigned = [title].reduce("".html_safe) { |acc, x| acc = x; acc }
+  def m_broken = [title].each_with_object("".html_safe) { |x, memo| break x }
+  def m_shadowed
+    part = "<b>x</b>".html_safe
+    title.then { |part| part }
+  end
+  def m_fetched = { "name" => title }.fetch("name") { "<b>none</b>".html_safe }
+  def m_in_block
+    out = "<b>x</b>".html_safe
+    [1].each { out = title }
+    out
+  end
+  def m_bang_edit
+    out = "<b>x</b>".html_safe
+    out.sub!("x", title)
+    out
+  end
+  def m_plus_equals
+    out = "<b>x</b>".html_safe
+    out += title
+    out
+  end
+  def m_empty_text
+    "".html_safe
+    out = +""
+    out << title
+    out
+  end
+  def m_swapped
+    a = "<b>a</b>".html_safe
+    b = title
+    2.times { a, b = b, a }
+    a, b = b, a
+    a
+  end
 "##;
 
 const PRESENTER: &str = r##"class ArticlePresenter
@@ -309,6 +349,17 @@ const VIEW: &str = r##"[plus]<%= @article.m_plus %>
 [reduce_length]<%= @article.m_reduce.length %>
 [joined_list]<%= @article.m_joined %>
 [accessor]<%= AccessorPresenter.new(@article).badge %>
+[chosen]<%= @article.m_chosen %>
+[reassigned]<%= @article.m_reassigned %>
+[broken]<%= @article.m_broken %>
+[shadowed]<%= @article.m_shadowed %>
+[fetched]<%= @article.m_fetched %>
+[in_block]<%= @article.m_in_block %>
+[bang_edit]<%= @article.m_bang_edit %>
+[plus_equals]<%= @article.m_plus_equals %>
+[empty_text]<%= @article.m_empty_text %>
+[swapped]<%= @article.m_swapped %>
+[reassigned_length]<%= @article.m_reassigned.length %>
 "##;
 
 const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
@@ -382,6 +433,17 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [reduce_length]8
 [joined_list]&lt;u&gt;t&lt;/u&gt;z
 [accessor]&lt;u&gt;t&lt;/u&gt;
+[chosen]&lt;u&gt;t&lt;/u&gt;
+[reassigned]&lt;u&gt;t&lt;/u&gt;
+[broken]&lt;u&gt;t&lt;/u&gt;
+[shadowed]&lt;u&gt;t&lt;/u&gt;
+[fetched]&lt;u&gt;t&lt;/u&gt;
+[in_block]&lt;u&gt;t&lt;/u&gt;
+[bang_edit]&lt;b&gt;&lt;u&gt;t&lt;/u&gt;&lt;/b&gt;
+[plus_equals]<b>x</b>&lt;u&gt;t&lt;/u&gt;
+[empty_text]&lt;u&gt;t&lt;/u&gt;
+[swapped]&lt;u&gt;t&lt;/u&gt;
+[reassigned_length]8
 [plus]<b>x</b>&lt;a
 [shovel]<b>x</b>&lt;a
 [buffer]<i>&lt;a</i>
@@ -453,6 +515,17 @@ const WANT: &str = r##"[plus]<b>x</b>&lt;u&gt;t&lt;/u&gt;
 [reduce_length]2
 [joined_list]&lt;az
 [accessor]&lt;a
+[chosen]&lt;a
+[reassigned]&lt;a
+[broken]&lt;a
+[shadowed]&lt;a
+[fetched]&lt;a
+[in_block]&lt;a
+[bang_edit]&lt;b&gt;&lt;a&lt;/b&gt;
+[plus_equals]<b>x</b>&lt;a
+[empty_text]&lt;a
+[swapped]&lt;a
+[reassigned_length]2
 "##;
 
 pub fn app() -> emit_and_run::Overlay {
