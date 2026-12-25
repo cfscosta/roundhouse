@@ -248,7 +248,7 @@ fn required_files<V: Vfs + ?Sized>(
             for feature in features {
                 let path = lib.join(if feature.ends_with(".rb") { feature.clone() } else { format!("{feature}.rb") });
                 if !vfs.exists(&path) {
-                    return Err(format!("source gem {name:?}: the Gemfile requires {feature:?}, which its lib/ does not hold"));
+                    return Err(format!("source gem {name:?}: required feature {feature:?} is missing from lib/"));
                 }
                 entries.push(path);
             }

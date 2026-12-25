@@ -36,7 +36,7 @@
 //!   - {any_text: ["Widget::Cache."], gem: "widget-cache"}
 //! # Gems whose installed lib/ is compiled with the app, as a PATH gem's is.
 //! source_gems:
-//!   - {gem: "widgets"}
+//!   - {gem: "widgets", require: ["widgets/core"]}
 //! ```
 //!
 //! These facts also select locked gems' RBIs, including infrastructure and
@@ -94,6 +94,9 @@ pub struct Extensions {
     pub attribute_macros: Vec<AttributeMacro>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_gems: Vec<String>,
+    /// Explicit entrypoints for source gems, in require order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_gem_requires: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// A `lock_gated_requires` row.
@@ -198,6 +201,7 @@ struct GemsFile {
 #[serde(deny_unknown_fields)]
 struct SourceGemRow {
     gem: String,
+    require: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +381,21 @@ fn load_gems(
         }
         if loaded.source_gems.contains(&row.gem) {
             return Err(bad(format!("source_gems lists {:?} twice", row.gem)));
+        }
+        if let Some(features) = row.require {
+            if features.is_empty() {
+                return Err(bad(format!("source_gems {:?} needs at least one require path", row.gem)));
+            }
+            for feature in &features {
+                if feature.trim() != feature
+                    || feature.contains(['\\', ':'])
+                    || feature.chars().any(char::is_control)
+                    || feature.split('/').any(|part| matches!(part, "" | "." | ".."))
+                {
+                    return Err(bad(format!("source_gems {:?} requires a path relative to lib/, got {feature:?}", row.gem)));
+                }
+            }
+            loaded.source_gem_requires.insert(row.gem.clone(), features);
         }
         refused.push(Origin { gem: row.gem.clone(), key: "source_gems", file: file.to_string() });
         loaded.source_gems.push(row.gem);
@@ -609,6 +628,19 @@ runtime_gems:
         assert!(err.message.contains("\"kaminari\" is rails_dependent but the compiler stands in for it (a modeled gem)"), "{err}");
         let err = load_one(&[("ext/gems.yml", "rails_dependent:\n  - {gem: actionpack, why: w}\n")]).unwrap_err();
         assert!(err.message.contains("(a framework gem)"), "{err}");
+    }
+
+    #[test]
+    fn source_gem_requires_are_ordered_paths_under_lib() {
+        let text = "source_gems:\n  - {gem: widgets, require: [widgets/core, widgets/api.rb]}\n";
+        let loaded = load_one(&[("ext/gems.yml", text)]).unwrap();
+        assert_eq!(loaded.source_gem_requires["widgets"], ["widgets/core", "widgets/api.rb"]);
+
+        for paths in ["[]", "['']", "[' ']", "[/tmp/a]", "[a/../b]", "[./a]", "['C:\\a']", "[a//b]"] {
+            let text = format!("source_gems:\n  - {{gem: widgets, require: {paths}}}\n");
+            let err = load_one(&[("ext/gems.yml", &text)]).unwrap_err();
+            assert!(err.message.contains("source_gems"), "{paths}: {err}");
+        }
     }
 
     #[test]
