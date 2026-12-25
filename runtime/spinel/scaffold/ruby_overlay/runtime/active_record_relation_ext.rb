@@ -474,6 +474,7 @@ module ActiveRecord
     # columns from joined tables return typed Ruby values (`true`/`false`, etc.)
     # rather than raw `1`/`0` integers.
     QUALIFIED_COLUMN_RE = /\A[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*\z/.freeze
+    PLUCK_DECODE_PROBE = '["__rh_probe__"]'.freeze
 
     alias_method :rh_shared_pluck, :pluck
 
@@ -514,9 +515,9 @@ module ActiveRecord
         projections << (unambiguous ? col_sql : "#{col_sql} AS v#{index}")
       end
       prior = @select_sql
-      begin
+      sql = begin
         @select_sql = projections.join(", ")
-        rows = ActiveRecord.adapter.select_rows(bound_sql)
+        bound_sql
       ensure
         @select_sql = prior
       end
@@ -527,19 +528,107 @@ module ActiveRecord
           _cruby_column_type(target_model, table_name, target_col)
         end
         row_key = unambiguous ? plain_keys[idx] : "v#{idx}"
-        [target_model, target_col, col_type, row_key]
-      end
-      if columns.length == 1
-        target_model, target_col, col_type, first_key = decoders[0]
-        return rows.map { |row| _cruby_decode_plucked_typed(target_model, target_col, col_type, row[first_key]) }
+        custom_decode = if target_model.method(:decode_plucked).owner == ActiveRecord::Base.singleton_class
+          false
+        elsif col_type == :json || col_type == :jsonb ||
+              (target_model.respond_to?(:schema_json_coder_columns) && target_model.schema_json_coder_columns.include?(target_col))
+          true
+        else
+          begin
+            !target_model.decode_plucked(target_col, PLUCK_DECODE_PROBE).equal?(PLUCK_DECODE_PROBE)
+          rescue StandardError
+            true
+          end
+        end
+        raw_pass = !custom_decode && col_type != :boolean && col_type != :datetime && col_type != :date && col_type != :decimal
+        [target_model, target_col, col_type, row_key, raw_pass]
       end
       ncols = columns.length
+      if defined?(SqliteAdapter) && ActiveRecord.adapter == SqliteAdapter && defined?(Db) && Db.respond_to?(:_current_row)
+        stmt = (defined?(SqliteAdapter::DML_QUERY) && sql.match?(SqliteAdapter::DML_QUERY)) ?
+          Db.exec_returning(ActiveRecord::Relation.inline_sql(sql)) :
+          Db.prepare(sql)
+        begin
+          if Db.column_count(stmt) == ncols
+            types = Db.respond_to?(:_stmt_types) ? Db._stmt_types(stmt) : nil
+            is_blob = Array.new(ncols) { |idx| ct = types && types[idx]; !!(ct && ct.to_s.casecmp?("blob")) }
+            out = []
+            if ncols == 1
+              target_model, target_col, col_type, _row_key, raw_pass = decoders[0]
+              blob0 = is_blob[0]
+              if raw_pass
+                while Db.step?(stmt)
+                  raw = Db._current_row(stmt)
+                  v = raw ? raw[0] : Db.column_value(stmt, 0)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  out << v
+                end
+              else
+                while Db.step?(stmt)
+                  raw = Db._current_row(stmt)
+                  v = raw ? raw[0] : Db.column_value(stmt, 0)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !blob0
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  out << _cruby_decode_plucked_typed(target_model, target_col, col_type, v)
+                end
+              end
+            elsif decoders.all? { |d| d[4] }
+              while Db.step?(stmt)
+                raw = Db._current_row(stmt)
+                values = Array.new(ncols)
+                i = 0
+                while i < ncols
+                  v = raw ? raw[i] : Db.column_value(stmt, i)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  values[i] = v
+                  i += 1
+                end
+                out << values
+              end
+            else
+              while Db.step?(stmt)
+                raw = Db._current_row(stmt)
+                values = Array.new(ncols)
+                i = 0
+                while i < ncols
+                  v = raw ? raw[i] : Db.column_value(stmt, i)
+                  if v.is_a?(String) && v.encoding == Encoding::BINARY && !is_blob[i]
+                    utf8 = v.dup.force_encoding(Encoding::UTF_8)
+                    v = utf8 if utf8.valid_encoding?
+                  end
+                  d = decoders[i]
+                  values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
+                  i += 1
+                end
+                out << values
+              end
+            end
+            return out
+          end
+        ensure
+          Db.finalize(stmt)
+        end
+      end
+      rows = ActiveRecord.adapter.select_rows(sql)
+      if ncols == 1
+        target_model, target_col, col_type, first_key, raw_pass = decoders[0]
+        return raw_pass ? rows.map { |row| row[first_key] } : rows.map { |row| _cruby_decode_plucked_typed(target_model, target_col, col_type, row[first_key]) }
+      end
       rows.map do |row|
         values = Array.new(ncols)
         i = 0
         while i < ncols
-          target_model, target_col, col_type, row_key = decoders[i]
-          values[i] = _cruby_decode_plucked_typed(target_model, target_col, col_type, row[row_key])
+          d = decoders[i]
+          v = row[d[3]]
+          values[i] = d[4] ? v : _cruby_decode_plucked_typed(d[0], d[1], d[2], v)
           i += 1
         end
         values
