@@ -369,6 +369,10 @@ mod optional_block_param_yield;
 mod param_selector_send_contract;
 #[path = "spinel_toolchain/param_selector_send.rs"]
 mod param_selector_send;
+#[path = "support/validates_computed_constants.rs"]
+mod validates_computed_constants_contract;
+#[path = "spinel_toolchain/validates_computed_constants.rs"]
+mod validates_computed_constants;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "spinel_toolchain/each_with_index.rs"]

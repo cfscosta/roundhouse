@@ -2560,6 +2560,7 @@ const READ_ONLY_CONST_METHODS: &[&str] = &[
     "drop", "uniq", "compact", "reverse", "flatten", "invert", "transform_values", "transform_keys", "minmax",
     "intersection", "union", "difference", "excluding", "including", "&", "|", "+", "-", "*", "**", "-@", "source", "options",
     "match", "match?", "=~", "===", "==", "!=", "eql?", "hash", "is_a?", "nil?", "present?", "blank?", "exclude?",
+    "to_i", "in_seconds", "in_milliseconds",
     // `Widget.new(…)` builds an instance: it never changes the class the
     // constant holds, and no literal a constant folds responds to it. A
     // mutation through the instance (`Widget.new.kinds << "x"`) is still
@@ -2568,12 +2569,13 @@ const READ_ONLY_CONST_METHODS: &[&str] = &[
 ];
 
 /// Whether `recv.method` leaves the constant `recv` is rooted at as it was:
-/// a [`READ_ONLY_CONST_METHODS`] call, one whose result is a new object
+/// a Duration unit (`DAYS.days`), a [`READ_ONLY_CONST_METHODS`] call, one whose result is a new object
 /// ([`FRESH_RESULT_METHODS`]: `LIMIT / 1.megabyte`, `MODES <=> other`), or
 /// `Data.define(…)`, which builds a new class from Ruby's own `Data`.
 fn reads_without_mutating(recv: &Node<'_>, method: &str) -> bool {
     READ_ONLY_CONST_METHODS.contains(&method)
         || FRESH_RESULT_METHODS.contains(&method)
+        || super::util::duration_unit(method).is_some()
         || (method == "define"
             && (recv.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Data")
                 || recv.as_constant_path_node().is_some_and(|c| {
@@ -4375,7 +4377,7 @@ impl ClassConsts {
             self.lists.insert(name.clone(), list);
         } else if let Some((source, keys)) = self.element_keys_list_of(&value) {
             self.element_key_lists.insert(name.clone(), (source, keys));
-        } else if Self::is_array_literal_node(&value) {
+        } else if Self::is_array_literal_node(&value) || self.maps_a_list(&value) {
             self.runtime_array_names.insert(name.clone());
         }
         if let Some(range) = range {
@@ -4421,12 +4423,7 @@ impl ClassConsts {
             {
                 return self.atom(&call.receiver()?);
             }
-            if INTEGER_OPERATORS.contains(&constant_id_str(&call.name()).as_ref()) {
-                return i64::try_from(self.int_expr(node)?)
-                    .ok()
-                    .map(|value| Literal::Int { value });
-            }
-            return super::util::duration_seconds(node).map(|value| Literal::Int { value });
+            return i64::try_from(self.int_expr(node)?).ok().map(|value| Literal::Int { value });
         }
         if let Some(key) = const_key(node) {
             return self.atoms.get(&key).cloned();
@@ -4469,6 +4466,19 @@ impl ClassConsts {
             end: end_f64(range.right()?)?,
             exclusive: range.is_exclude_end(),
         })
+    }
+
+    /// `LIST.map { … }`, `.freeze`d or not, of a list that folds, by a block that does not: an Array whatever the block answers.
+    fn maps_a_list(&self, node: &Node<'_>) -> bool {
+        let Some(call) = node.as_call_node() else { return false };
+        if call.arguments().is_some() {
+            return false;
+        }
+        match constant_id_str(&call.name()).as_ref() {
+            "freeze" if call.block().is_none() => call.receiver().is_some_and(|r| self.maps_a_list(&r)),
+            "map" | "collect" => call.block().is_some() && call.receiver().is_some_and(|r| self.list(&r).is_some()),
+            _ => false,
+        }
     }
 
     /// Whether `node` evaluates to an explicitly frozen array: a `.freeze`
@@ -4534,6 +4544,9 @@ impl ClassConsts {
                 {
                     return self.hash_flat_values_of(&inner.receiver()?);
                 }
+            }
+            if matches!(method.as_ref(), "map" | "collect") && call.arguments().is_none() {
+                return mapped_literals(&call, self.list(&call.receiver()?)?);
             }
             // `LIST_A + LIST_B` and `LIST_A.concat(LIST_B)` array concatenation.
             if matches!(method.as_ref(), "+" | "concat") && call.block().is_none() {
@@ -4804,6 +4817,9 @@ impl ClassConsts {
                 {
                     return self.load_hash_flat_values_of(&inner.receiver()?);
                 }
+            }
+            if matches!(method.as_ref(), "map" | "collect") && call.arguments().is_none() {
+                return mapped_literals(&call, self.load_list(&call.receiver()?)?);
             }
             if matches!(method.as_ref(), "+" | "concat") && call.block().is_none() {
                 let args: Vec<Node<'_>> = call.arguments()?.arguments().iter().collect();
@@ -5530,6 +5546,10 @@ impl ClassConsts {
             ("-", [rhs]) => lhs.checked_sub(self.int_expr(rhs)?),
             ("*", [rhs]) => lhs.checked_mul(self.int_expr(rhs)?),
             ("**", [rhs]) => lhs.checked_pow(u32::try_from(self.int_expr(rhs)?).ok().filter(|e| *e <= 127)?),
+            // A Duration equals its Integer seconds. Its other units (`in_minutes`) are Floats, which this does not hold.
+            ("to_i" | "in_seconds", []) => Some(lhs),
+            ("in_milliseconds", []) => lhs.checked_mul(1_000),
+            (unit, []) => lhs.checked_mul(super::util::duration_unit(unit)?.into()),
             _ => None,
         }
     }
@@ -5575,6 +5595,48 @@ impl ClassConsts {
         }
         Some(out)
     }
+}
+
+/// `list` through the block of `map`: `&:to_s`, `&:to_sym` and `&:itself`, or `{ |x| x.to_s }`.
+fn mapped_literals(call: &ruby_prism::CallNode<'_>, list: Vec<Literal>) -> Option<Vec<Literal>> {
+    let block = call.block()?;
+    let method = if let Some(passed) = block.as_block_argument_node() {
+        symbol_value(&passed.expression()?)?
+    } else {
+        let block = block.as_block_node()?;
+        let body: Vec<Node<'_>> = block.body()?.as_statements_node()?.body().iter().collect();
+        let [only] = body.as_slice() else { return None };
+        let sent = only.as_call_node().filter(|c| c.arguments().is_none() && c.block().is_none() && !c.is_safe_navigation())?;
+        let read = sent.receiver()?;
+        let params = block.parameters()?;
+        let is_param = if params.as_it_parameters_node().is_some() {
+            read.as_it_local_variable_read_node().is_some()
+        } else {
+            let params = params.as_block_parameters_node()?.parameters()?;
+            let lone = params.requireds().iter().count() == 1
+                && params.optionals().iter().next().is_none()
+                && params.rest().is_none()
+                && params.posts().iter().next().is_none();
+            let param = params.requireds().iter().next()?;
+            lone && constant_id_str(&param.as_required_parameter_node()?.name())
+                == constant_id_str(&read.as_local_variable_read_node()?.name())
+        };
+        if !is_param {
+            return None;
+        }
+        constant_id_str(&sent.name()).to_string()
+    };
+    list.into_iter()
+        .map(|lit| match (method.as_str(), lit) {
+            ("itself", lit) => Some(lit),
+            ("to_s", Literal::Str { value }) => Some(Literal::Str { value }),
+            ("to_s", Literal::Sym { value }) => Some(Literal::Str { value: value.as_str().to_string() }),
+            ("to_s", Literal::Int { value }) => Some(Literal::Str { value: value.to_string() }),
+            ("to_sym", Literal::Sym { value }) => Some(Literal::Sym { value }),
+            ("to_sym", Literal::Str { value }) => Some(Literal::Sym { value: Symbol::from(value.as_str()) }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The bare labels of a `%i[…]` / `%w[…]` array (optionally `.freeze`d).

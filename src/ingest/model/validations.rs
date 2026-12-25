@@ -1712,6 +1712,12 @@ fn parse_comparison(value: &Node<'_>, file: &str, class_consts: &super::ClassCon
                 let bound = read_bound(&child, file).or_else(|| {
                     super::super::expr::ingest_expr(&child, file).ok().filter(|e| matches!(&*e.node, crate::expr::ExprNode::Lit { .. }))
                 });
+                // Not a constant's Symbol, which Rails calls on the record.
+                let bound = bound.or_else(|| {
+                    let value = class_consts.atom(&child)?;
+                    matches!(value, Literal::Int { .. } | Literal::Float { .. } | Literal::Str { .. })
+                        .then(|| crate::expr::Expr::new(crate::span::Span::synthetic(), crate::expr::ExprNode::Lit { value }))
+                });
                 // A repeated option is the last one written, as a Ruby Hash keeps it.
                 match bound {
                     Some(bound) => {

@@ -688,6 +688,10 @@ mod optional_block_param_yield;
 mod param_selector_send_contract;
 #[path = "emit_and_run/param_selector_send.rs"]
 mod param_selector_send;
+#[path = "support/validates_computed_constants.rs"]
+mod validates_computed_constants_contract;
+#[path = "emit_and_run/validates_computed_constants.rs"]
+mod validates_computed_constants;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "emit_and_run/each_with_index.rs"]
