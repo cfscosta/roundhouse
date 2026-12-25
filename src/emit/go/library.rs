@@ -70,6 +70,7 @@ pub fn emit_library_class_with_chains(
     ar_chain: &crate::det::HashSet<String>,
     controller_chain: &crate::det::HashSet<String>,
 ) -> Result<String, String> {
+    super::expr::enter_constant_scope(class.name.0.as_str());
     // Module-singleton shape: a Ruby `module X` whose body is just
     // `class << self; attr_accessor :slot; end` (and/or `def self.foo`
     // methods). All methods are Class receivers; no instances exist.
@@ -116,6 +117,7 @@ pub fn emit_library_class_with_chains(
             .filter(|f| class.nullable_columns.iter().any(|c| c.as_str() == f.ruby_name))
             .map(|f| (f.ruby_name.clone(), f.go_ty.clone()))
             .collect(),
+        class.methods.iter().filter(|m| is_temporal_reader(m)).map(|m| format!("{}_raw", m.name.as_str())).collect(),
     );
     // Q1 — when emitting `ActiveRecordBase` itself, inject a
     // back-pointer `Self Modeler` field for polymorphic dispatch.
@@ -225,12 +227,7 @@ pub fn emit_library_class_with_chains(
         // field, so it emits as a real method
         // (`func (self *Article) CreatedAt() time.Time`); call sites
         // route to it via the temporal fall-through in `emit_send`.
-        let is_temporal_reader = m.kind == AccessorKind::AttributeReader
-            && matches!(
-                m.signature.as_ref(),
-                Some(Ty::Fn(fn_ty)) if fn_ty.ret.contains_time()
-            );
-        if !is_temporal_reader
+        if !is_temporal_reader(m)
             && matches!(
                 m.kind,
                 AccessorKind::AttributeReader | AccessorKind::AttributeWriter
@@ -303,7 +300,25 @@ pub fn emit_library_class_with_chains(
             "func (self *{name}) SchemaColumns() []string {{ return {name}_schema_columns() }}\n"
         ));
     }
+    for (constant, value) in &class.constants {
+        let path = [crate::ident::Symbol::from(class.name.0.as_str()), constant.clone()];
+        if let Some((ident, go_ty)) = super::expr::class_constant(&path) {
+            let value = super::expr::emit_expr(&EmitCtx::none(), value);
+            out.push_str(&if go_ty.is_empty() { format!("\nvar {ident} = {value}\n") } else { format!("\nvar {ident} {go_ty} = {value}\n") });
+        }
+    }
     Ok(out)
+}
+
+fn is_temporal_reader(m: &MethodDef) -> bool {
+    m.kind == AccessorKind::AttributeReader
+        && matches!(m.signature.as_ref(), Some(Ty::Fn(fn_ty)) if fn_ty.ret.contains_time())
+}
+
+fn column_ptr_ty(ty: &Ty) -> String {
+    let go_ty = super::ty::go_ty_ptr(Some(ty));
+    // Not the bare scalar: a datetime's `<col>_raw` accessors are typed String though the column is nullable
+    if matches!(go_ty.as_str(), "string" | "int64" | "float64" | "bool") { format!("*{go_ty}") } else { go_ty }
 }
 
 /// True when the lowerer synthesized per-model `_adapter_*` class
@@ -466,7 +481,7 @@ fn collect_fields(methods: &[MethodDef], nullable_columns: &[Symbol]) -> Vec<Fie
                         continue;
                     }
                     if col_ptr {
-                        super::ty::go_ty_ptr(Some(ret))
+                        column_ptr_ty(ret)
                     } else {
                         go_ty_stub(Some(ret))
                     }
@@ -481,7 +496,7 @@ fn collect_fields(methods: &[MethodDef], nullable_columns: &[Symbol]) -> Vec<Fie
                         .first()
                         .map(|p| {
                             if col_ptr {
-                                super::ty::go_ty_ptr(Some(&p.ty))
+                                column_ptr_ty(&p.ty)
                             } else {
                                 go_ty_stub(Some(&p.ty))
                             }
@@ -593,7 +608,13 @@ fn emit_constructor(
     wire_self_back_pointer: bool,
     self_methods: &std::rc::Rc<crate::det::HashSet<String>>,
 ) -> String {
-    let (params, optional_unpack) = render_constructor_params(init);
+    let mut ctx = EmitCtx::none();
+    ctx.void_method = true;
+    ctx.self_methods = Some(std::rc::Rc::clone(self_methods));
+    for p in &init.params {
+        ctx.declare_param(p.name.as_str());
+    }
+    let (params, optional_unpack) = render_constructor_params(&ctx, init);
     let mut out = format!("func New{class_name}({params}) *{class_name} {{\n");
 
     // Inject the embedded-parent constructor call when present —
@@ -615,7 +636,10 @@ fn emit_constructor(
     // Try the simple-shape detection: every body expr is
     // `Assign { target: Ivar(name), value: Var(name) }`, and the Var
     // name matches the Ivar name. If so, emit `return &Class{Name: name, ...}`.
-    if let Some(literal) = try_field_init_literal(class_name, &init.body, parent_slot.as_deref()) {
+    // Not the literal when a default reads the record: `self` is not there until the literal is built
+    let reads_self = init.params.iter().filter_map(|p| p.default.as_ref()).any(default_reads_self);
+    let literal = if reads_self { None } else { try_field_init_literal(class_name, &init.body, parent_slot.as_deref()) };
+    if let Some(literal) = literal {
         out.push_str(&optional_unpack);
         // Q1 — when the class is in the AR chain, the literal-return
         // shape can't carry the `self.Self = self` wiring directly
@@ -642,12 +666,6 @@ fn emit_constructor(
             .unwrap_or_default();
         out.push_str(&format!("\tself := &{class_name}{{{parent_init}}}\n"));
         out.push_str(&optional_unpack);
-        let mut ctx = EmitCtx::none();
-        ctx.void_method = true;
-        ctx.self_methods = Some(std::rc::Rc::clone(self_methods));
-        for p in &init.params {
-            ctx.declare_param(p.name.as_str());
-        }
         // Ruby `initialize` is void, so `return if other.nil?` (the
         // skip-the-rest idiom) is normal. Lowered to ExprNode::Return
         // with Nil value, naive emit produces `return nil` — but in the
@@ -703,7 +721,7 @@ fn emit_constructor(
 /// last param. So only TRAILING defaulted params fold. A
 /// required-then-optional-then-required shape can't be expressed in
 /// Go and falls back to non-variadic emit (caller must always pass).
-fn render_constructor_params(m: &MethodDef) -> (String, String) {
+fn render_constructor_params(ctx: &EmitCtx, m: &MethodDef) -> (String, String) {
     let sig_tys = signature_param_tys(m);
     let split = trailing_optional_split(&m.params);
     let mut params_out: Vec<String> = Vec::new();
@@ -714,7 +732,7 @@ fn render_constructor_params(m: &MethodDef) -> (String, String) {
     if split == m.params.len() {
         return (params_out.join(", "), String::new());
     }
-    let (variadic, unpack) = fold_optional_tail(m, sig_tys.as_deref(), split);
+    let (variadic, unpack) = fold_optional_tail(ctx, m, sig_tys.as_deref(), split);
     params_out.push(variadic);
     (params_out.join(", "), unpack)
 }
@@ -725,9 +743,9 @@ fn render_constructor_params(m: &MethodDef) -> (String, String) {
 /// param has the same Go type the slice carries it; otherwise it widens
 /// to `interface{}` and each slot is read back with a type assertion
 /// (`Route.new(..., req_format, int_params, seg_constraints, guard)`
-/// mixes `string` and `int64`). An omitted param starts at its literal
-/// Ruby default where one fits (`guard = -1`), not Go's zero value.
-fn fold_optional_tail(m: &MethodDef, sig_tys: Option<&[Ty]>, split: usize) -> (String, String) {
+/// mixes `string` and `int64`). An omitted param starts at its Ruby
+/// default (`guard = -1`), not Go's zero value.
+fn fold_optional_tail(ctx: &EmitCtx, m: &MethodDef, sig_tys: Option<&[Ty]>, split: usize) -> (String, String) {
     let trailing_tys: Vec<String> = (split..m.params.len())
         .map(|i| go_ty_stub(sig_tys.and_then(|tys| tys.get(i))))
         .collect();
@@ -747,7 +765,7 @@ fn fold_optional_tail(m: &MethodDef, sig_tys: Option<&[Ty]>, split: usize) -> (S
         unpack.push_str(&format!("\tvar {opt_name} {opt_go_ty}\n"));
         let opt_sig = sig_tys.and_then(|tys| tys.get(split + j));
         let bind = optional_read(&opt_name, j, &opt_go_ty, &go_ty, nilable_numeric(opt_sig));
-        let omitted = opt.default.as_ref().and_then(|d| go_param_default(d, &opt_go_ty, nilable_numeric(opt_sig)));
+        let omitted = opt.default.as_ref().and_then(|d| omitted_default(ctx, m, opt.name.as_str(), d, &opt_go_ty, nilable_numeric(opt_sig)));
         match omitted {
             Some(default) => unpack.push_str(&format!(
                 "\tif len(_opts) > {j} {{ {bind} }} else {{ {opt_name} = {default} }}\n"
@@ -1150,7 +1168,6 @@ fn emit_method(
     self_methods: &std::rc::Rc<crate::det::HashSet<String>>,
     is_ar_class: bool,
 ) -> String {
-    let (params, optional_unpack) = render_params_with_unpack(m);
     let ret = render_return(m);
     let receiver = match m.receiver {
         MethodReceiver::Instance => format!("(self *{class_name}) "),
@@ -1201,6 +1218,7 @@ fn emit_method(
     for p in &m.params {
         ctx.declare_param(p.name.as_str());
     }
+    let (params, optional_unpack) = render_params_with_unpack(&ctx, m);
     let body = render_body(&ctx, m);
     format!("func {receiver}{class_method_name}({params}){ret} {{\n{optional_unpack}{body}}}\n")
 }
@@ -1302,7 +1320,7 @@ fn first_yield_args(e: &Expr) -> Option<&Vec<Expr>> {
 /// `interface{}` and lose the per-param type — but the call still
 /// resolves. Required-then-optional shapes (e.g. `(a, b=nil, c)`)
 /// are non-foldable in Go and return as-is (no variadic).
-fn render_params_with_unpack(m: &MethodDef) -> (String, String) {
+fn render_params_with_unpack(ctx: &EmitCtx, m: &MethodDef) -> (String, String) {
     let sig_tys = signature_param_tys(m);
     let split = trailing_optional_split(&m.params);
     if split == m.params.len() {
@@ -1317,7 +1335,7 @@ fn render_params_with_unpack(m: &MethodDef) -> (String, String) {
         } else if i == split {
             // Not after the variadic: Go accepts a variadic only as the last parameter
             params_out.extend(yield_block_param(m));
-            let (variadic, tail_unpack) = fold_optional_tail(m, sig_tys.as_deref(), split);
+            let (variadic, tail_unpack) = fold_optional_tail(ctx, m, sig_tys.as_deref(), split);
             params_out.push(variadic);
             unpack = tail_unpack;
             break;
@@ -1326,12 +1344,61 @@ fn render_params_with_unpack(m: &MethodDef) -> (String, String) {
     (params_out.join(", "), unpack)
 }
 
-/// The Go value an omitted optional param starts with: its literal Ruby
-/// default when that literal fits the param's Go type. `None` keeps Go's
-/// zero value: right for `nil` (the types' empty-as-absent convention)
-/// and, for reads, for an empty-hash default such as `{}` or
-/// `EMPTY_HTML_OPTS` (a nil map reads as empty); not yet right for other
-/// non-literal defaults.
+fn omitted_default(ctx: &EmitCtx, m: &MethodDef, name: &str, default: &Expr, go_ty: &str, boxed_as: Option<&str>) -> Option<String> {
+    use crate::expr::{ExprNode, Literal};
+    if let Some(literal) = go_param_default(default, go_ty, boxed_as) {
+        return Some(literal);
+    }
+    let value = match &*default.node {
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. } if method.as_str() == "freeze" && args.is_empty() => r,
+        _ => default,
+    };
+    // Not a value for every default: Go's zero value already reads as nil and as an empty collection
+    let collection = go_ty.starts_with("map[") || go_ty.starts_with("[]");
+    match &*value.node {
+        ExprNode::Lit { value: Literal::Nil } => return None,
+        ExprNode::Hash { entries, .. } if entries.is_empty() && collection => {
+            return writes_into(&m.body, name).then(|| format!("{go_ty}{{}}"));
+        }
+        ExprNode::Array { elements, .. } if elements.is_empty() && collection => return None,
+        ExprNode::Const { path } if collection && path.last().is_some_and(|s| s.as_str() == "EMPTY_HTML_OPTS") => return None,
+        _ => {}
+    }
+    let value_s = super::expr::emit_expr_as_value(ctx, value);
+    if let Some(unboxed) = super::expr::unbox_nullable_column(value, &value_s, go_ty) {
+        return Some(unboxed);
+    }
+    let constant = match &*value.node {
+        ExprNode::Const { path } => super::expr::class_constant(path).map(|(_, ty)| ty).filter(|ty| !ty.is_empty()),
+        _ => None,
+    };
+    if go_ty == "interface{}" || constant.unwrap_or_else(|| go_ty_stub(value.ty.as_ref())) == go_ty {
+        return Some(value_s);
+    }
+    let detail = format!("the default of `{name}` isn't the {go_ty} Go holds the param as");
+    crate::emit::diagnostics::report_unsupported(default.span, "go2", "optional param default", detail);
+    None
+}
+
+fn writes_into(e: &Expr, name: &str) -> bool {
+    use crate::expr::{ExprNode, LValue};
+    let is_local = |r: &Expr| matches!(&*r.node, ExprNode::Var { name: n, .. } if n.as_str() == name);
+    let mut found = match &*e.node {
+        ExprNode::Send { recv: Some(r), method, .. } => method.as_str() == "[]=" && is_local(r),
+        ExprNode::Assign { target: LValue::Index { recv, .. }, .. } | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. } => is_local(recv),
+        _ => false,
+    };
+    e.node.for_each_child(&mut |c| found = found || writes_into(c, name));
+    found
+}
+
+fn default_reads_self(e: &Expr) -> bool {
+    use crate::expr::ExprNode;
+    let mut found = matches!(&*e.node, ExprNode::SelfRef | ExprNode::Ivar { .. } | ExprNode::Send { recv: None, .. });
+    e.node.for_each_child(&mut |c| found = found || default_reads_self(c));
+    found
+}
+
 fn go_param_default(default: &Expr, go_ty: &str, boxed_as: Option<&str>) -> Option<String> {
     use crate::expr::{ExprNode, Literal};
     let ExprNode::Lit { value } = &*default.node else {
@@ -1718,7 +1785,6 @@ fn collect_assigned_ivars(e: &crate::expr::Expr, out: &mut Vec<(String, Ty)>) {
 }
 
 fn emit_module_singleton_method(class_name: &str, m: &MethodDef) -> String {
-    let (params, optional_unpack) = render_params_with_unpack(m);
     let ret = render_return(m);
     let method = sanitize_method_name(m.name.as_str());
     let returns_void = matches!(
@@ -1750,6 +1816,7 @@ fn emit_module_singleton_method(class_name: &str, m: &MethodDef) -> String {
     for p in &m.params {
         ctx.declare_param(p.name.as_str());
     }
+    let (params, optional_unpack) = render_params_with_unpack(&ctx, m);
     let body = render_body(&ctx, m);
     format!("func {class_name}_{method}({params}){ret} {{\n{optional_unpack}{body}}}\n")
 }

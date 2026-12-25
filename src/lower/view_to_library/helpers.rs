@@ -293,9 +293,14 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
             // (`truncate(article.body, length: 100)`) and the runtime
             // helper is monomorphic `(String, …) -> String`. Rails
             // renders nil as the empty string here too.
-            let mut args = vec![lit_str_coerce((*text).clone())];
+            let safe = super::walker::truncate_safe_text(text, ctx);
+            let markup = safe.is_some();
+            let mut args = vec![lit_str_coerce(safe.unwrap_or_else(|| (*text).clone()))];
             if let Some(o) = opts {
                 args.push((*o).clone());
+            }
+            if markup {
+                return Some(view_helpers_call("truncate_safe", args));
             }
             let truncated = view_helpers_call("truncate", args);
             Some(view_helpers_call("html_escape", vec![truncated]))
@@ -395,7 +400,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                             // as it is, and `h` leaves one as it is too; a
                             // `pluralize` or any other String is escaped.
                             match super::walker::safe_buffer_value(&lowered, ctx) {
-                                Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+                                Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "truncate_safe" | "+")) => safe,
                                 Some(safe) => lit_str_coerce(safe),
                                 None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
                             }
@@ -465,6 +470,13 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                         {
                             Some(args[0].clone())
                         }
+                        // The runtime `link_to` escapes its label, as the arm above.
+                        ExprNode::Send { recv: Some(r), method, args, .. }
+                            if method.as_str() == "truncate_safe"
+                                && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
+                        {
+                            Some(view_helpers_call("truncate", args.clone()))
+                        }
                         _ => None,
                     };
                     (lowered, pre_escaped)
@@ -495,7 +507,7 @@ pub(super) fn emit_view_helper_call(kind: &ViewHelperKind<'_>, ctx: &ViewCtx) ->
                 lowered
             } else {
                 match super::walker::safe_buffer_value(&lowered, ctx) {
-                    Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+                    Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "truncate_safe" | "+")) => safe,
                     Some(safe) => lit_str_coerce(safe),
                     None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
                 }
@@ -918,7 +930,7 @@ fn escaped_label(text: &Expr, ctx: &ViewCtx) -> Expr {
     let lowered = rewrite_helpers_in_expr(text, ctx);
     match super::walker::safe_buffer_value(&lowered, ctx) {
         // The view helpers' escape and a `+` of buffers are Strings already.
-        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "+")) => safe,
+        Some(safe) if matches!(&*safe.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "html_escape" | "truncate_safe" | "+")) => safe,
         Some(safe) => lit_str_coerce(safe),
         None => view_helpers_call("html_escape", vec![lit_str_coerce(lowered)]),
     }
@@ -969,6 +981,13 @@ fn attr_option_values(opts: &Expr, ctx: &ViewCtx) -> Expr {
                             && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
                     {
                         args[0].clone()
+                    }
+                    // The runtime escapes the attribute, so the cut text goes in unescaped too.
+                    ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                        if method.as_str() == "truncate_safe"
+                            && matches!(&*r.node, ExprNode::Const { path } if path.iter().map(|p| p.as_str()).eq(["ActionView", "ViewHelpers"])) =>
+                    {
+                        view_helpers_call("truncate", args.clone())
                     }
                     _ => lowered,
                 }

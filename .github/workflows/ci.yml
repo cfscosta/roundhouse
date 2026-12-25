@@ -3133,6 +3133,38 @@ jobs:
             --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
             --report "$RUNNER_TEMP/compare-select/go_toolchain-real_blog_flash_each_yields.json" \
             --select go_toolchain::real_blog_flash_each_yields
+      - name: cargo test --test go_toolchain a_nullable_datetime_column_builds_and_keeps_null
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-a_nullable_datetime_column_builds_and_keeps_null.json" \
+            --select go_toolchain::a_nullable_datetime_column_builds_and_keeps_null
+      - name: cargo test --test go_toolchain a_nullable_column_in_a_case_builds
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-a_nullable_column_in_a_case_builds.json" \
+            --select go_toolchain::a_nullable_column_in_a_case_builds
+      - name: cargo test --test go_toolchain or_keeps_a_zero_or_empty_left
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-or_keeps_a_zero_or_empty_left.json" \
+            --select go_toolchain::or_keeps_a_zero_or_empty_left
+      - name: cargo test --test go_toolchain an_omitted_param_takes_its_computed_default
+        if: ${{ !cancelled() && matrix.target == 'go' }}
+        run: |
+          python3 scripts/ci-unit-tests.py select \
+            --archive "$RUNNER_TEMP/unit-tests/unit-tests.tar.zst" \
+            --inventory "$RUNNER_TEMP/unit-tests/inventory.json" \
+            --report "$RUNNER_TEMP/compare-select/go_toolchain-an_omitted_param_takes_its_computed_default.json" \
+            --select go_toolchain::an_omitted_param_takes_its_computed_default
       - name: cargo test --test emit_and_run render json writer on go
         if: ${{ !cancelled() && matrix.target == 'go' }}
         run: |

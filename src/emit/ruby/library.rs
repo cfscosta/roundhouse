@@ -18535,6 +18535,13 @@ pub(super) fn walk_const_paths(e: &Expr, out: &mut BTreeSet<Vec<String>>) {
     if let ExprNode::Const { path } = &*e.node {
         out.insert(path.iter().map(|s| s.as_str().to_string()).collect());
     }
+    // Not in the runtime file that calls it: every app would then load the i18n runtime, and most never localize.
+    if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+        && matches!(method.as_str(), "localize" | "l")
+        && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers"))
+    {
+        out.insert(vec!["I18n".to_string()]);
+    }
     e.node.for_each_child(&mut |child| walk_const_paths(child, out));
 }
 
