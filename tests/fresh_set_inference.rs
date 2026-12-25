@@ -470,3 +470,40 @@ end
     assert!(!known("Values", "first"));
     assert!(!known("Values", "last"));
 }
+
+#[test]
+fn reader_lists_with_the_same_constant_name_must_not_be_confused() {
+    use roundhouse::{ClassId, Symbol, dialect::MethodReceiver};
+    for (assignment, reference, retains_factory) in [
+        ("NAMES = [:other]", "NAMES", true),
+        ("NAMES = [:other]", "Fields::NAMES", false),
+        ("Holder::NAMES = [:other]", "NAMES", false),
+        ("Holder::NAMES = [:other]", "Fields::NAMES", false),
+        ("Holder::NAMES = [:other]\n  NAMES = [:numbers]", "NAMES", false),
+    ] {
+        let source = format!(r#"
+class Article < ApplicationRecord
+  def numbers = Set.new([1])
+  {assignment}
+  attr_reader(*{reference})
+end
+"#);
+        let app = ingest_app_from_tree(
+            [
+                ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table \"articles\" do |t|\n    t.string \"title\"\n  end\nend\n"),
+                ("app/models/article.rb", source.as_str()),
+                ("app/services/fields.rb", "NAMES = [:numbers]\nclass Fields\n  NAMES = [:numbers]\nend\nclass Holder\nend\n"),
+            ]
+            .into_iter()
+            .map(|(p, s)| (p.into(), s.as_bytes().to_vec()))
+            .collect(),
+        ).unwrap();
+        let analyzer = Analyzer::new(&app);
+        let factories = &analyzer.class_registry()[&ClassId("Article".into())].fresh_set_factories;
+        assert_eq!(
+            factories.contains_key(&(MethodReceiver::Instance, Symbol::from("numbers"))),
+            retains_factory,
+            "{source}"
+        );
+    }
+}

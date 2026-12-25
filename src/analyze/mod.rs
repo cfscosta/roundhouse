@@ -13776,14 +13776,17 @@ fn model_shadows_set_factory(model: &Model, name: &Symbol) -> bool {
                     // list cannot have been reassigned or mutated.
                     if let ExprNode::Splat { value } = &*arg.node {
                         let ExprNode::Const { path } = &*value.node else { return true };
+                        // accessor_names matches only the last segment. Require
+                        // a bare reference and a unique, exact assignment.
+                        if path.len() != 1 { return true; }
                         let mut assignments = model.body.iter().enumerate().filter_map(|(i, item)| {
                             let ModelBodyItem::Unknown { expr, .. } = item else { return None };
                             let ExprNode::Assign { target: LValue::Const { path: target }, .. } = &*expr.node
                                 else { return None };
-                            (target.last() == path.last()).then_some(i)
+                            (target.last() == path.last()).then_some((i, target))
                         });
-                        let Some(start) = assignments.next() else { return true };
-                        if start >= index || assignments.next().is_some()
+                        let Some((start, target)) = assignments.next() else { return true };
+                        if target != path || start >= index || assignments.next().is_some()
                             || model.body[start + 1..index].iter().any(|item| !matches!(item, ModelBodyItem::Method { .. }))
                         {
                             return true;
