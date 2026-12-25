@@ -24940,3 +24940,7 @@ mod model_same_file_reopen;
 mod singleton_object_app;
 #[path = "emit_and_run/singleton_object.rs"]
 mod singleton_object;
+#[path = "support/loop_hook_alias_app.rs"]
+mod loop_hook_alias_app;
+#[path = "emit_and_run/loop_hook_alias.rs"]
+mod loop_hook_alias;

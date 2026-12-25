@@ -6039,12 +6039,14 @@ fn walk_decl_body_hosted<'pr>(
     // The `def`s a `class_eval` string loop makes, after the body's own: Ruby runs the loop where it stands, and a
     // later `def` of the body replaces one of them only by name, which no target here orders by.
     let mut from_eval: Vec<usize> = Vec::new();
+    // The loops whose first element gave the concern its `included` block.
+    let mut hooked_loops: Vec<u32> = Vec::new();
     for ((start, end), source) in evaled {
         // In a body that extends ActiveSupport::Concern the string runs there too, so its `included do` is the
         // concern's hook (#2278): the wrapper extends it as well, and its body is walked with this body's own `def`
         // names (`walk_decl_body_hosted`), so the hoist keeps a colliding hook def in the block, as it does for
         // this body's own `included do`. The wrapper's `extend` is not the string's.
-        let (wrapped, (includes, string_include_spans, string_statements, unknown_calls, methods)) = match &concern_direct_defs {
+        let (wrapped, (includes, string_include_spans, string_statements, mut unknown_calls, mut methods)) = match &concern_direct_defs {
             Some(direct) => {
                 let prefix = "class RoundhouseClassEval\nextend ActiveSupport::Concern\n";
                 let wrapped = format!("{prefix}{source}\nend\n");
@@ -6085,6 +6087,15 @@ fn walk_decl_body_hosted<'pr>(
             .collect();
         let in_hook = |at: Span| hooks.iter().any(|h| h.start <= at.start && at.end <= h.end);
         let at_hook = Span { file: super::sources::file_id(file), start: start + 1, end };
+        // Each element's block has the same source location, so ActiveSupport keeps the first and ignores the rest.
+        if !hooks.is_empty() && hooked_loops.contains(&start) {
+            unknown_calls.retain(|call| !in_hook(call.span));
+            methods.retain(|method| !in_hook(method.name_span));
+        } else if !hooks.is_empty() {
+            hooked_loops.push(start);
+        }
+        let hook_places = LoopHookPlaces::of(&wrapped, at_hook);
+        let in_hook_places = |at: Span| at.file == at_hook.file && at.end == end && at.start > start && at.start < end;
         // Not its methods alone: an `include` or another class-body call the string makes is the body's too.
         // Each has the loop's span, as it runs there: a name the string spells (`include Leaf`, the host's nested
         // `Leaf`) is looked up in the loop, and an `extend` it makes runs after the includes written ahead of the
@@ -6204,7 +6215,12 @@ fn walk_decl_body_hosted<'pr>(
         });
         out.unknown_calls.extend(unknown_calls.iter().map(|call| {
             let mut call = call.clone();
-            call.span = if in_hook(call.span) { at_hook } else { at_loop };
+            if in_hook(call.span) {
+                call.node.for_each_child_mut(&mut |child| hook_places.place(child));
+                call.span = at_hook;
+            } else {
+                call.span = at_loop;
+            }
             mark_constants(&mut call);
             call
         }));
@@ -6222,7 +6238,14 @@ fn walk_decl_body_hosted<'pr>(
                 method.receiver = MethodReceiver::Class;
             }
             // At the loop: the carrier spans (`ingest_concern_class_method_spans`) name it, as they do the body's `def`s.
-            method.name_span = if in_hook(method.name_span) { at_hook } else { at_loop };
+            // A hook's instance `def`s each at its own statement's place: the hook's `alias_method` copies the one above it (#2420).
+            method.name_span = match in_hook(written) {
+                true if method.receiver == MethodReceiver::Instance => {
+                    Span { end, ..hook_places.at(written).unwrap_or(at_hook) }
+                }
+                true => at_hook,
+                false => at_loop,
+            };
             match out.methods.iter().position(|m| m.name == method.name && m.receiver == method.receiver) {
                 // This string's `alias_method` ran last among its own statements that define the name: its copy
                 // stands (#2410). One written after it (a `def`, a second `attr_reader` the walk folded) replaces it.
@@ -6231,6 +6254,12 @@ fn walk_decl_body_hosted<'pr>(
                         && aliased_here.iter().any(|&(copied, alias_at)| {
                             copied == at && !definers.iter().any(|(name, def_at)| name.as_deref().is_none_or(|name| name == method.name.as_str()) && *def_at > alias_at)
                         }) => {}
+                // A hook's `def` of a name the hook defined above stands beside it, as a body's own `included do` keeps
+                // both: an `alias_method` between the two copies the first.
+                Some(at) if in_hook(written) && in_hook_places(out.methods[at].name_span) => {
+                    from_eval.push(out.methods.len());
+                    out.methods.push(method);
+                }
                 // A later string's `def` replaces an earlier string's, as Ruby runs them in order.
                 Some(at) if from_eval.contains(&at) => out.methods[at] = method,
                 Some(_) => {}
@@ -6266,6 +6295,86 @@ fn unroll_class_eval_loops<'pr>(statements: Vec<ruby_prism::Node<'pr>>) -> (Vec<
         }
     }
     (kept, evaled)
+}
+
+/// Where each statement of a loop string's `included do` stands in the file (#2420). The string's own offsets are
+/// not the file's, so the statements take one place each inside the loop's span, from its second character on: in
+/// order, apart, and none the loop's own.
+pub(super) struct LoopHookPlaces {
+    /// The statements' offsets in the parsed text.
+    statements: Vec<(u32, u32)>,
+    hook: Span,
+}
+
+impl LoopHookPlaces {
+    /// `text` is the string, wrapped in a class or bare; `hook` the loop's span from its second character on.
+    fn of(text: &str, hook: Span) -> Self {
+        let statements = super::prism::scope(|| {
+            let parsed = super::prism::parse_silent(text.as_bytes());
+            let root = parsed.node();
+            let wrapper = root.as_program_node().and_then(|p| p.statements().body().iter().find_map(|s| s.as_class_node()));
+            let block = match wrapper.filter(|_| text.starts_with("class RoundhouseClassEval\n")) {
+                Some(class) => class.body().and_then(|body| included_block(&body)),
+                None => included_block(&root),
+            };
+            block
+                .and_then(|block| block.body())
+                .map(flatten_statements)
+                .unwrap_or_default()
+                .iter()
+                .map(|stmt| (stmt.location().start_offset() as u32, stmt.location().end_offset() as u32))
+                .collect()
+        })
+        .0;
+        LoopHookPlaces { statements, hook }
+    }
+
+    /// The place of the statement that holds `written`; none for more statements than the loop has characters.
+    pub(super) fn at(&self, written: Span) -> Option<Span> {
+        let index = self.statements.iter().position(|(start, end)| *start <= written.start && written.end <= *end)?;
+        let start = self.hook.start + index as u32;
+        (start + 1 < self.hook.end).then_some(Span { start, end: start + 1, ..self.hook })
+    }
+
+    pub(super) fn place(&self, e: &mut Expr) {
+        if !e.span.is_synthetic() {
+            e.span = self.at(e.span).unwrap_or(self.hook);
+        }
+        e.node.for_each_child_mut(&mut |child| self.place(child));
+    }
+}
+
+/// The first `included do` written at the top of `body`.
+fn included_block<'pr>(body: &ruby_prism::Node<'pr>) -> Option<ruby_prism::BlockNode<'pr>> {
+    let statements = match body.as_program_node() {
+        Some(program) => program.statements().body().iter().collect(),
+        None => body.as_statements_node()?.body().iter().collect::<Vec<_>>(),
+    };
+    statements.iter().find_map(|stmt| {
+        let call = stmt.as_call_node().filter(|c| c.receiver().is_none() && constant_id_str(&c.name()) == "included")?;
+        call.block()?.as_block_node()
+    })
+}
+
+/// Reads the `included do` a concern body's `class_eval` loop writes, where `stmt` is such a loop: `f` has the
+/// block's node and its statements' places. The first element's only: ActiveSupport ignores the later ones.
+pub(super) fn read_loop_hook<R>(
+    stmt: &ruby_prism::Node<'_>,
+    siblings: &[ruby_prism::Node<'_>],
+    file: &str,
+    f: impl FnOnce(&ruby_prism::BlockNode<'_>, &LoopHookPlaces) -> R,
+) -> Option<R> {
+    if constant_id_str(&stmt.as_call_node()?.name()) != "each" {
+        return None;
+    }
+    let source = class_eval_loop_sources(stmt, &class_attribute_lists(siblings))?.into_iter().find(|source| string_writes_included_hook(source))?;
+    let at = super::util::node_span(stmt, file);
+    let places = LoopHookPlaces::of(&source, Span { start: at.start + 1, ..at });
+    super::prism::scope(|| {
+        let parsed = super::prism::parse_silent(source.as_bytes());
+        included_block(&parsed.node()).map(|block| f(&block, &places))
+    })
+    .0
 }
 
 /// The offsets of the statements a wrapped `class_eval` string runs at its own top level, in the wrapped text: a
@@ -9737,8 +9846,32 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         let mut hook_definers: Vec<(Option<Symbol>, Span)> = Vec::new();
         // The `included do` statements no includer model is given.
         let mut dropped: Vec<Span> = Vec::new();
-        for stmt in flatten_statements(body) {
+        let body_statements = flatten_statements(body);
+        for stmt in &body_statements {
             let Some(call) = stmt.as_call_node() else { continue };
+            // The `included do` a `class_eval` loop's string writes is the concern's too (#2420). Its `def`s and
+            // includes reach the includers from the decl walk; a model is not given the rest.
+            if is_concern {
+                read_loop_hook(stmt, &body_statements, file, |block, places| {
+                    let Some(block_body) = block.body() else { return };
+                    let direct = flatten_statements(block_body);
+                    let at = |span: Span| places.at(span).unwrap_or(places.hook);
+                    hook_definers.extend(hook_statement_definers(&direct, file).into_iter().map(|(name, span)| (name, at(span))));
+                    for inner in &direct {
+                        let Some(call) = inner.as_call_node().filter(|c| c.receiver().is_none()) else { continue };
+                        if matches!(&*constant_id_str(&call.name()), "include" | "extend") || super::visibility::marker(&call) {
+                            continue;
+                        }
+                        dropped.push(at(super::util::node_span(inner, file)));
+                        if let Ok(mut expr) = super::expr::ingest_expr(inner, file)
+                            && is_literal_alias_method(&expr)
+                        {
+                            places.place(&mut expr);
+                            hook_aliases.push(expr);
+                        }
+                    }
+                });
+            }
             if call.receiver().is_some() {
                 continue;
             }
