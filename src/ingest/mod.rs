@@ -102,6 +102,7 @@ pub(crate) mod sitemap_config;
 mod render_layout_choice;
 mod container_specialize;
 mod controller_class_methods;
+mod controller_aliases;
 pub(crate) mod helper_method_scope;
 mod controller_delegates;
 mod active_model_super;

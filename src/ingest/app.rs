@@ -4271,6 +4271,10 @@ end
     drop_modelled_included_hooks(&mut app);
     let splice_resolver = const_resolver.for_sources(&app.sources);
     splice_concerns_into_controllers(&mut app, &splice_resolver);
+    if app.controllers.iter().any(|c| crate::lower::controller_to_library::alias_methods(c).next().is_some()) {
+        let routed = routed_actions_with_descendants(&app);
+        super::controller_aliases::make_actions(&mut app, &routed);
+    }
     // After the splice: each controller's copy of a concern's body names that controller's model.
     super::controller_name_constants::fold(&mut app);
     // After the splice: a concern's filter list, named by its constant, reads as the list.
@@ -8874,9 +8878,17 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
         let mut rebound: crate::det::HashMap<Symbol, (Symbol, usize)> = crate::det::HashMap::default();
         // An alias that is itself dropped carries the def on under its own name (`alias temp label`, then `alias saved temp` once `label` is the hook's), until its own replacement.
         let mut replaced_defs: crate::det::HashMap<Symbol, (Action, usize)> = crate::det::HashMap::default();
+        // Not where the alias stands: it is as public as the def was when it ran (#2651).
+        let mut visibility = super::controller_aliases::Visibility::default();
+        let mut visibility_known = true;
+        let mut after_marker = false;
+        let mut public_copies: Vec<ControllerBodyItem> = Vec::new();
+        let mut moved: crate::det::HashSet<usize> = crate::det::HashSet::default();
         for (index, item) in controller.body.iter_mut().enumerate() {
             rebound.retain(|_, (_, replaced_at)| *replaced_at > index);
             replaced_defs.retain(|_, (_, replaced_at)| *replaced_at > index);
+            visibility_known = visibility_known && visibility.run(item).is_some();
+            after_marker |= matches!(item, ControllerBodyItem::PrivateMarker { .. });
             match item {
                 ControllerBodyItem::Unknown { expr, leading_comments, leading_blank_line } => {
                     let Some((to, written_from)) = alias_symbols(expr) else { continue };
@@ -8894,13 +8906,20 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     replaced_defs.remove(&to);
                     if let Some((def, _)) = captured {
                         let mut copy = def;
+                        let public = visibility_known && visibility.is_public(&to);
                         copy.name = to;
                         copy.name_span = crate::span::Span::synthetic();
-                        *item = ControllerBodyItem::Action {
+                        let copy = ControllerBodyItem::Action {
                             action: copy,
                             leading_comments: std::mem::take(leading_comments),
                             leading_blank_line: *leading_blank_line,
                         };
+                        if public && after_marker {
+                            moved.insert(index);
+                            public_copies.push(copy);
+                        } else {
+                            *item = copy;
+                        }
                         continue;
                     }
                     if let crate::expr::ExprNode::Send { args, .. } = &mut *expr.node {
@@ -8941,8 +8960,9 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
             }
             if matches!(item, ControllerBodyItem::PrivateMarker { .. }) {
                 body.extend(actions.take().into_iter().flatten());
+                body.append(&mut public_copies);
             }
-            if superseded.contains_key(&index) {
+            if superseded.contains_key(&index) || moved.contains(&index) {
                 continue;
             }
             if let Some(names) = replaced_readers.get(&index) {

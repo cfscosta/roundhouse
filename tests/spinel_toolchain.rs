@@ -1529,3 +1529,8 @@ mod tag_argument_order;
 mod helper_method_scope_app;
 #[path = "spinel_toolchain/helper_method_scope.rs"]
 mod helper_method_scope;
+
+#[path = "support/alias_after_private_app.rs"]
+mod alias_after_private_app;
+#[path = "spinel_toolchain/alias_after_private.rs"]
+mod alias_after_private;
