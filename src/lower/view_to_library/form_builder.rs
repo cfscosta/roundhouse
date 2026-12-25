@@ -1744,7 +1744,9 @@ fn push_dynamic_option(
         // `raw(...)` attr values are html_safe by contract (lobsters'
         // `"data-title" => raw(html)`) — splice unescaped.
         if let Some(inner) = raw_call_arg(v) {
-            parts.push(InterpPart::Expr { expr: to_s(inner.clone()) });
+            parts.push(InterpPart::Expr { expr: quoted(to_s(inner.clone())) });
+        } else if is_truncate_safe(v) {
+            parts.push(InterpPart::Expr { expr: quoted(v.clone()) });
         } else if is_escape_call(v) {
             // `ERB::Util.html_escape(html)` / `h(html)` answers a safe buffer, which Rails' `tag_option` writes as is.
             parts.push(InterpPart::Expr { expr: to_s(v.clone()) });
@@ -1758,6 +1760,16 @@ fn push_dynamic_option(
     parts.push(InterpPart::Text { value: ">".to_string() });
     parts.push(InterpPart::Expr { expr: view_helpers_call("html_escape", vec![text]) });
     parts.push(InterpPart::Text { value: "</option>".to_string() });
+}
+
+/// Not left as it is: Rails' `tag_option` encodes a `"` in an html-safe value too, or it would close the attribute.
+fn quoted(value: Expr) -> Expr {
+    send(Some(value), "gsub", vec![lit_str("\"".to_string()), lit_str("&quot;".to_string())], None, true)
+}
+
+fn is_truncate_safe(e: &Expr) -> bool {
+    matches!(&*e.node, ExprNode::Send { recv: Some(r), method, .. } if method.as_str() == "truncate_safe"
+        && matches!(&*r.node, ExprNode::Const { path } if path.last().is_some_and(|s| s.as_str() == "ViewHelpers")))
 }
 
 fn is_escape_call(e: &Expr) -> bool {
