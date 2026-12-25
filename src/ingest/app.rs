@@ -4418,7 +4418,9 @@ end
     // A component's template is compiled just above, after the pass that lowers a view's `time_tag`.
     super::time_tag::lower_time_tags(&mut app);
     // After the concern splice, which carries an `included do`'s declarations into each includer; before analysis,
-    // which types the accessors and the alias's methods as the model's own.
+    // which types the accessors and the alias's methods as the model's own. The inherited ones before the alias, which
+    // reads the column past an accessor the model has.
+    super::inherited_accessors::expand(&mut app);
     super::store_accessor::expand(&mut app);
     super::alias_attribute::expand(&mut app);
     // Before analysis too, so `check` types the recount the emit writes (`Origin.reset_counters(id, :stories)`), rather than reporting a method the lowering answers.

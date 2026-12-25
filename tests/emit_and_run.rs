@@ -24907,3 +24907,7 @@ mod prepended_own_def;
 mod numericality_read_bounds_app;
 #[path = "emit_and_run/numericality_read_bounds.rs"]
 mod numericality_read_bounds;
+#[path = "support/inherited_column_reader_app.rs"]
+mod inherited_column_reader_app;
+#[path = "emit_and_run/inherited_column_reader.rs"]
+mod inherited_column_reader;
