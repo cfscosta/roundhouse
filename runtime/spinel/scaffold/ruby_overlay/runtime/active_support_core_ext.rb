@@ -378,8 +378,16 @@ class String
   end
 
   # AS specializes String#blank? to treat whitespace-only as blank.
+  # Fast-path non-empty ASCII-compatible strings whose first byte is printable
+  # ASCII (33..126), bypassing the regexp engine on the common non-blank case.
   def blank?
-    empty? || match?(/\A[[:space:]]*\z/)
+    return true if empty?
+    enc = encoding
+    if enc == Encoding::UTF_8 || enc == Encoding::US_ASCII || enc == Encoding::ASCII_8BIT
+      b = getbyte(0)
+      return false if b >= 33 && b <= 126 && valid_encoding?
+    end
+    match?(/\A[[:space:]]*\z/)
   rescue Encoding::CompatibilityError
     # A UTF-16 or UTF-32 String takes no ASCII pattern.
     match?(Regexp.new("\\A[[:space:]]*\\z".encode(encoding), Regexp::FIXEDENCODING))

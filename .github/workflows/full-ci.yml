@@ -54,6 +54,37 @@ jobs:
       full: true
       publish: ${{ needs.preflight.outputs.publish == 'true' }}
 
+  # The Spinel lanes are advisory here, so a test that starts to fail on the
+  # pinned compiler leaves the run green. This job says so in an issue: the
+  # tests, what the compiler said, and the merges since the run before.
+  spinel-pinned:
+    needs: [preflight, validation]
+    if: ${{ !cancelled() && github.repository == 'roundhouse-rb/roundhouse' }}
+    # Not the run's to fail on: an issue that could not be listed or written says nothing about what was validated.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        # Not required: a run whose Spinel lanes left no record leaves the issue as it is.
+        continue-on-error: true
+        with:
+          pattern: spinel-timings-*
+          path: spinel-timings
+      - name: Say what fails on the pinned Spinel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ github.sha }}
+          # Not from a branch: a run started by hand elsewhere is a dry run.
+          WRITE: ${{ github.ref == 'refs/heads/main' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: scripts/ci-spinel-pinned.sh
+
   # No Pages/OIDC permissions are available to the reusable validator or any
   # PR. Extra-target failures must not hide useful broken-emit repro archives.
   deploy:

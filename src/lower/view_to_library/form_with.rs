@@ -1918,17 +1918,18 @@ fn record_model_name(model: &Expr, ctx: &ViewCtx, fallback: &str) -> String {
             }
         }
     }
+    // A view's own local (`<% comment = article.comments.first %>`) is in no ivar map: its type names the model too.
+    let typed = match model.ty.as_ref().map(|t| t.peel_nilable()) {
+        Some(crate::ty::Ty::Class { id, .. }) => ctx.model_param_keys.get(id.0.as_str()).cloned(),
+        _ => None,
+    };
     let name = match &*model.node {
         ExprNode::Var { name, .. } | ExprNode::Ivar { name } => name.as_str(),
         ExprNode::Send { recv: None, method, args, block: None, .. } if args.is_empty() => {
             method.as_str()
         }
-        _ => return fallback.to_string(),
-    };
-    // A view's own local (`<% comment = article.comments.first %>`) is in no ivar map: its type names the model too.
-    let typed = match model.ty.as_ref().map(|t| t.peel_nilable()) {
-        Some(crate::ty::Ty::Class { id, .. }) => ctx.model_param_keys.get(id.0.as_str()).cloned(),
-        _ => None,
+        // `model: @owner.things.first`: a wrong name here posts the fields under another model's.
+        _ => return typed.unwrap_or_else(|| fallback.to_string()),
     };
     ctx.ivar_models
         .get(name)
@@ -2367,11 +2368,23 @@ pub(super) fn rewrite_form_object_reads(
                 );
             }
             if method.as_str() == "object_name" && !model_name.is_empty() {
-                return Expr::new(
-                    e.span,
-                    ExprNode::Lit { value: Literal::Str { value: model_name.to_string() } },
-                );
+                let name = Expr::new(e.span, ExprNode::Lit { value: Literal::Str { value: model_name.to_string() } });
+                if !super::form_builder::named_when_run(model_name) {
+                    return name;
+                }
+                // Not the literal: written into the page as one, it would go unescaped with what is put in it.
+                return Expr {
+                    ty: Some(crate::ty::Ty::Str),
+                    ..Expr::new(e.span, ExprNode::Send { recv: Some(name), method: Symbol::from("to_s"), args: Vec::new(), block: None, parenthesized: false })
+                };
             }
+        }
+        // Not past a block that names its own builder the same: `f.fields_for … do |f|` reads the nested one.
+        if let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*e.node
+            && (params.iter().chain(rest_param).chain(block_param).chain(block_locals).any(|p| p.as_str() == form_param)
+                || extra_params.iter().any(|p| p.name.as_str() == form_param))
+        {
+            return e.clone();
         }
         let mut out = e.clone();
         out.node.for_each_child_mut(&mut |c| {

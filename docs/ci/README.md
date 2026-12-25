@@ -231,19 +231,52 @@ both hold:
   two have no second run).
 
 A test that fails on both revisions does not hold the pin: the failure is
-Roundhouse's, or one Spinel already had. Otherwise the pin stays, the run
+Roundhouse's, or one Spinel already had. The report quotes what each
+revision said where the shard's log has it: the compiler's refusal, or the
+first `FAIL` line of a program that was built and failed its tests. Where
+the two sentences differ, the candidate may stop somewhere new before the
+failure both share. That does not hold the pin either, but a roll that
+moves it then writes the pair to the issue "A failure the Spinel pin shares
+changed what it says", which stays open until someone closes it.
+
+Otherwise the pin stays, the run
 is red, and the issue "Spinel roll is blocked" is rewritten with the tests
 and a link to the Spinel commits in between. The roll that moves the pin
 closes it, and its commit message records the compile work on both revisions.
 
 The roll does not judge the Campfire Spinel lanes, `spinel-smoke` or
 `sidekiq-live`, so a roll can turn those red. It does not search the range
-for the commit either: the issue names the range and the tests.
+for the commit either, but it keeps the range short. From the pin to the
+candidate grows with every roll that holds, so under "Where each failure
+starts" the issue names, for each failure, the candidate of the roll that
+first saw it and of the roll before, with the Spinel commits between the
+two. A sentence that changes later gets a range of its own. The issue's
+body carries this from one roll to the next (its last line, a comment), so
+closing the issue by hand starts the ranges again from the pin.
 
 A PR that needs a newer Spinel edits `.github/spinel-revision` itself and
 takes `ci:spinel` or `ci:gems`, so its own run is the check. A PR that
 changes the roll (`spinel-roll.yml`, `scripts/ci-spinel-roll*`) runs it as
 a dry run: nothing is pushed and no issue is touched.
+
+### A failure on the pinned Spinel
+
+The Spinel lanes are advisory on main and in Full validation: a failure
+there does not turn the run red. With the compiler pinned, the merges
+between two runs are the first place to look for a test that starts to
+fail (not the only one: each run also takes the packages and the runner
+image of its day), so the last job of Full validation (`spinel-pinned`,
+`scripts/ci-spinel-pinned.sh`) writes the issue "Spinel lanes fail on the
+pinned revision": each failing test, what the compiler said in the shard's
+log, the commit of the run before and of this one, and the pull requests
+merged between the two. It rewrites the one issue while anything fails,
+keeps a test the limit stopped or whose shard left no record, and closes
+the issue when every test that ran passes. Where the pin moved inside a
+range the issue says so, since the change may then be Spinel's. A run
+whose commit is older than the one the issue was last written for (a run
+started again by hand) leaves the issue as it is. Nothing else runs for
+it, and neither a failing test nor a failure of the job itself changes the
+run's conclusion.
 
 ### Spinel binaries kept between runs
 

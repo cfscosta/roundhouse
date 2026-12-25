@@ -117,6 +117,10 @@ mod class_param_or_assign_app;
 mod class_param_or_assign;
 #[path = "spinel_toolchain/addressable.rs"]
 mod addressable;
+#[path = "support/surfguard_app.rs"]
+mod surfguard_app;
+#[path = "spinel_toolchain/surfguard_policy.rs"]
+mod surfguard_policy;
 #[path = "spinel_toolchain/conditional_definitions.rs"]
 mod conditional_definitions;
 #[path = "support/column_attribute_default_app.rs"]
@@ -599,6 +603,10 @@ mod gem_nested_once;
 mod relation_extremes_app;
 #[path = "spinel_toolchain/relation_extremes.rs"]
 mod relation_extremes;
+#[path = "support/fields_for_partial_app.rs"]
+mod fields_for_partial_app;
+#[path = "spinel_toolchain/fields_for_partial.rs"]
+mod fields_for_partial;
 #[path = "support/param_collections_app.rs"]
 mod param_collections_app;
 #[path = "spinel_toolchain/param_collections.rs"]
