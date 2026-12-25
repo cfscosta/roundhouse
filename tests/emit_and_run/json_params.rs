@@ -16,6 +16,7 @@ def post_json(body, query = "")
     "CONTENT_LENGTH" => body.bytesize.to_s, "HTTP_ACCEPT" => "text/plain"
   }
   status, body = Main.dispatch_core(env, StringIO.new(body))
+  yield env.fetch("roundhouse.request") if block_given?
   [status, body]
 end
 "##,
@@ -32,6 +33,12 @@ status, _ = post_json('{"_method":"DELETE"}')
 raise "JSON changed the verb" unless status == 200
 status, _ = post_json('{}', '_method=delete')
 raise "query changed the verb" unless status == 200
+
+post_json('{"only_body":"yes","flag":"body"}', 'flag&items[][id]=1&items[][id]=2') do |request|
+  query = { "flag" => nil, "items" => [{ "id" => "1" }, { "id" => "2" }] }
+  raise "wrong query parameters" unless request.query_parameters == query
+  raise "wrong merged parameters" unless request.params.slice("flag", "items") == query && request.params["only_body"] == "yes"
+end
 "#);
     script.push_str(&format!(
         "status, _ = post_json({:?})\nraise \"malformed JSON: expected 400 as Rails answers, got #{{status}}\" unless status == 400\nputs \"json params as Rails\"\n",

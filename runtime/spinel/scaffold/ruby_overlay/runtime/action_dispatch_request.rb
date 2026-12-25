@@ -891,9 +891,8 @@ module ActionDispatch
     # Query-string params only (Rails' GET-vs-POST split); lobsters'
     # search/time-series pages rebuild URLs from these.
     def query_parameters
-      out = {}
-      CgiIo.parse_form_into(query_string, out) unless query_string.empty?
-      out
+      # Use the dispatch grammar without including body or route parameters.
+      ParamBuilder.from_query_string(query_string) || {}
     end
 
     # Rails' `ActionDispatch::Http::Cache::Request#if_none_match_etags`:
