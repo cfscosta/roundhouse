@@ -287,13 +287,15 @@ class DirectHydrationPreloadBatchTest < ActiveSupport::TestCase
 
       # Tableless subclass inheriting preload_associations does not recurse in PreloaderBatch fallback
       special_cls = Class.new(Link)
-      special_rec = special_cls.instantiate({ "id" => links[0].id, "from_node_id" => links[0].from_node_id, "to_node_id" => links[0].to_node_id, "kind" => "special" })
+      special_rec = special_cls.new(from_node_id: links[0].from_node_id, to_node_id: links[0].to_node_id, kind: "special")
+      assert_instance_of special_cls, special_rec
       special_cls.preload_associations([special_rec], [{ from_node: :parent }])
       assert_equal "N1", special_rec.from_node.title
       assert_equal "ParentA", special_rec.from_node.parent.name
 
       mixed_base = Link.find(links[0].id)
-      mixed_sub = special_cls.instantiate({ "id" => links[1].id, "from_node_id" => links[1].from_node_id, "to_node_id" => links[1].to_node_id, "kind" => "special2" })
+      mixed_sub = special_cls.new(from_node_id: links[1].from_node_id, to_node_id: links[1].to_node_id, kind: "special2")
+      assert_instance_of special_cls, mixed_sub
       Link.preload_associations([mixed_base, mixed_sub], [{ from_node: :parent, to_node: :parent }])
       assert_equal "ParentA", mixed_base.from_node.parent.name
       assert_equal "ParentB", mixed_sub.from_node.parent.name
