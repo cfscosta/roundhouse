@@ -310,6 +310,18 @@ class PerfPhase4Test < ActiveSupport::TestCase
     mut.utc
     re_sp = ActiveSupport.present_in_zone(mut, sp)
     assert_equal(-10800, re_sp.utc_offset)
+
+    # Default Etc/UTC zone name survives set_default_zone + GC (stored as retained String)
+    prev_default = ActiveSupport.default_zone
+    begin
+      ActiveSupport.set_default_zone("Etc/UTC")
+      t_def = ActiveSupport.present_db(Time.utc(2026, 6, 15, 12, 0, 0))
+      ActiveSupport.set_default_zone("UTC")
+      3.times { GC.start }
+      assert_equal "Etc/UTC", t_def.time_zone.name
+    ensure
+      ActiveSupport.set_default_zone(prev_default.name) if prev_default
+    end
   end
 
   test "RouteHelpers optional __rh_extra avoids empty Hash allocation while preserving kwargs and optional routes" do

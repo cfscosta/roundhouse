@@ -1006,3 +1006,452 @@ fn a_namespaced_models_fixture_loads() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && stdout.contains("--- PASS: TestTheNamespacedFixtureLoads"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
 }
+
+fn assert_probe_passes(app: emit_and_run::Overlay, name: &str, probe: &str) {
+    let (emitted, errors) = app.emit(roundhouse::project::BuildTarget::Go);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(emitted.join("app/v2/probe_test.go"), probe).expect("write probe");
+    assert_go_passes(name, &emitted);
+    let output = Command::new("go")
+        .args(["test", "-count=1", "-v", "./app/v2/"])
+        .current_dir(&*emitted)
+        .output()
+        .expect("run go test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains(&format!("--- PASS: {name}")), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+#[ignore]
+fn a_nullable_datetime_column_builds_and_keeps_null() {
+    let app = emit_and_run::real_blog()
+        .edit("db/schema.rb", "    t.string \"title\"\n", "    t.string \"title\"\n    t.datetime \"published_at\"\n")
+        .edit("test/fixtures/articles.yml", "one:\n", "one:\n  published_at: 2024-05-15 21:14:56\n")
+        .edit("app/views/articles/_article.json.jbuilder", ":body,", ":body, :published_at,")
+        .edit("app/views/articles/_form.html.erb", "  <div class=\"inline\">", "  <%= form.datetime_local_field :published_at %>\n  <div class=\"inline\">")
+        .edit(
+            "app/views/articles/show.html.erb",
+            "<div id=\"comments\"",
+            "<p>AT[<%= @article.published_at %>]<%= @article.published_state %>/<%= @article.published_flag %></p>\n<div id=\"comments\"",
+        )
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            r#"  validates :title, presence: true
+
+  def published_state
+    published_at.nil? ? "draft" : "live"
+  end
+
+  def published_flag
+    if published_at
+      "yes"
+    else
+      "no"
+    end
+  end
+
+  def unpublish
+    self.published_at = nil
+    save
+  end
+"#,
+        )
+        .write(
+            "test/models/article_published_test.rb",
+            r#"require "test_helper"
+
+class ArticlePublishedTest < ActiveSupport::TestCase
+  test "reads the datetime a fixture stores" do
+    article = articles(:one)
+    assert_not_nil article.published_at
+    published = article.published_at
+    assert_not_nil published
+    assert_equal "live", article.published_state
+  end
+
+  test "keeps an unset datetime nil" do
+    article = articles(:two)
+    assert_nil article.published_at
+    published = article.published_at
+    assert_nil published
+    assert_equal "draft", article.published_state
+  end
+end
+"#,
+        );
+    assert_probe_passes(app, "TestNullableDatetime", r#"package v2
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNullableDatetime(t *testing.T) {
+	setupTest()
+	stored := func(a *Article) string {
+		stmt := Db_prepare(fmt.Sprintf("SELECT published_at FROM articles WHERE id = %d", a.ID))
+		defer Db_finalize(stmt)
+		Db_step_pred(stmt)
+		if text := Db_column_text_opt(stmt, 0); text != nil {
+			return *text
+		}
+		return "NULL"
+	}
+	create := func(attrs map[string]interface{}) *Article {
+		attrs["title"] = "T"
+		attrs["body"] = "Valid body content here."
+		a := NewArticle(attrs)
+		if !a.Save() {
+			t.Fatal("not saved")
+		}
+		return a
+	}
+	check := func(got, want string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	unset := create(map[string]interface{}{})
+	check(stored(unset), "NULL")
+	for value, want := range map[string]string{
+		"2024-05-15 21:14:56": "2024-05-15 21:14:56 UTC",
+		"2024-05-15T21:14":    "2024-05-15 21:14:00 UTC",
+		"2024-05-15":          "2024-05-15 00:00:00 UTC",
+		"":                    "",
+		"nope":                "",
+	} {
+		a := create(map[string]interface{}{"published_at": value})
+		check(RhTimeToS(Article_find(a.ID).PublishedAt()), want)
+		if want == "" {
+			check(stored(a), "NULL")
+		}
+	}
+	a := create(map[string]interface{}{"published_at": time.Date(2024, 5, 15, 21, 14, 56, 0, time.UTC)})
+	show := func(a *Article) string {
+		html := ViewsArticles_show(a)
+		return html[strings.Index(html, "AT["):strings.Index(html, "</p>\n<div id=\"comments\"")]
+	}
+	check(show(a), "AT[2024-05-15 21:14:56 UTC]live/yes")
+	check(show(unset), "AT[]draft/no")
+	if json := ViewsArticles_article_json(a); !strings.Contains(json, `"published_at":"2024-05-15T21:14:56.000Z"`) {
+		t.Error(json)
+	}
+	if json := ViewsArticles_article_json(unset); !strings.Contains(json, `"published_at":null`) {
+		t.Error(json)
+	}
+	if v := unset.SerializableHash()["published_at"]; v != nil {
+		t.Errorf("%v", v)
+	}
+	a.Update(map[string]interface{}{"published_at": nil})
+	check(stored(a), "NULL")
+	a.Update(map[string]interface{}{"published_at": "2024-01-02 03:04:05"})
+	check(RhTimeToS(Article_find(a.ID).PublishedAt()), "2024-01-02 03:04:05 UTC")
+	a.Unpublish()
+	check(stored(a), "NULL")
+}
+"#);
+}
+
+#[test]
+#[ignore]
+fn a_nullable_column_in_a_case_builds() {
+    let app = emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "  create_table \"articles\"",
+            "  create_table \"users\", force: :cascade do |t|\n    t.string \"name\"\n    t.string \"type\"\n    t.integer \"age\"\n    t.float \"score\"\n  end\n\n  create_table \"articles\"",
+        )
+        .write("app/models/admin.rb", "class Admin < User\nend\n")
+        .write(
+            "app/models/user.rb",
+            r#"class User < ApplicationRecord
+  def short_name?
+    name.nil? || name.length < 3
+  end
+
+  def role
+    case name
+    when "root" then "R"
+    when "" then "E"
+    else "O"
+    end
+  end
+
+  def ager
+    case age
+    when 0 then "zero"
+    when 7 then "seven"
+    else "other"
+    end
+  end
+
+  def scored
+    case score
+    when 0 then "none"
+    when 1.5 then "some"
+    else "more"
+    end
+  end
+
+  def kind
+    case type
+    when nil then "none"
+    when "Admin" then "adm"
+    else "?"
+    end
+  end
+end
+"#,
+        );
+    assert_probe_passes(app, "TestNullableCase", r#"package v2
+
+import "testing"
+
+func TestNullableCase(t *testing.T) {
+	setupTest()
+	for _, c := range []struct {
+		attrs map[string]interface{}
+		want  string
+		short bool
+	}{
+		{map[string]interface{}{}, "user O other none", true},
+		{map[string]interface{}{"type": "Admin", "name": "Al"}, "admin O other adm", true},
+		{map[string]interface{}{"name": "", "age": int64(0)}, "user E zero none", true},
+		{map[string]interface{}{"name": "root", "age": int64(7)}, "user R seven none", false},
+	} {
+		u := NewUser(c.attrs)
+		got := u.DomPrefix() + " " + u.Role() + " " + u.Ager() + " " + u.Kind()
+		if got != c.want || u.ShortNamePred() != c.short {
+			t.Errorf("%v: got %q %v, want %q %v", c.attrs, got, u.ShortNamePred(), c.want, c.short)
+		}
+	}
+	for score, want := range map[float64]string{0: "none", 1.5: "some", 2: "more"} {
+		if got := NewUser(map[string]interface{}{"score": score}).Scored(); got != want {
+			t.Errorf("score %v: got %q, want %q", score, got, want)
+		}
+	}
+}
+"#);
+}
+
+#[test]
+#[ignore]
+fn or_keeps_a_zero_or_empty_left() {
+    let app = emit_and_run::real_blog()
+        .edit(
+            "db/schema.rb",
+            "  create_table \"articles\"",
+            "  create_table \"notes\", force: :cascade do |t|\n    t.string \"name\", null: false\n    t.string \"nick\"\n    t.integer \"qty\", null: false, default: 0\n    t.boolean \"on\"\n  end\n\n  create_table \"articles\"",
+        )
+        .write(
+            "app/models/note.rb",
+            r##"class Note < ApplicationRecord
+  def bump
+    @bumped = "ran"
+    "fb"
+  end
+
+  def zero_or
+    x = name.length - name.length
+    x || 42
+  end
+
+  def kept_runs_nothing
+    x = name.length
+    y = x || bump.length
+    "#{y}#{@bumped}"
+  end
+
+  def empty_or
+    x = name[0, 0].to_s
+    x || "fallback"
+  end
+
+  def past_end_or
+    name[9] || "z"
+  end
+
+  def float_or
+    x = 0.0
+    x || 1.5
+  end
+
+  def qty_or
+    qty || 9
+  end
+
+  def unread_fallback
+    other = 5
+    qty || other
+  end
+
+  def nick_or
+    nick || bump
+  end
+
+  def on_or
+    on || "off"
+  end
+
+  def hash_or
+    h = { "a" => 0, "b" => 2 }
+    "#{h["a"] || 42} #{h["z"] || 42}"
+  end
+
+  def text_or
+    h = { "a" => "", "b" => "x" }
+    "[#{h["a"] || "none"}] [#{h["z"] || "none"}]"
+  end
+
+  def flag_or
+    h = { "a" => false, "b" => true }
+    h["a"] || true
+  end
+
+  def array_or
+    a = [0, 5]
+    "#{a[0] || 42} #{a[9] || 42} #{a[-1] || 42}"
+  end
+
+  def maybe_or
+    x = name.length > 2 ? 0 : nil
+    x || 42
+  end
+end
+"##,
+        );
+    assert_probe_passes(app, "TestOrKeepsZero", r#"package v2
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestOrKeepsZero(t *testing.T) {
+	check := func(name string, got, want interface{}) {
+		if got != want {
+			t.Errorf("%s: got %#v, want %#v", name, got, want)
+		}
+	}
+	n := &Note{Name: "Hi"}
+	check("zero", n.ZeroOr(), int64(0))
+	check("empty", n.EmptyOr(), "")
+	check("past the end", n.PastEndOr(), "z")
+	check("float", n.FloatOr(), 0.0)
+	check("qty", n.QtyOr(), int64(0))
+	check("unread", n.UnreadFallback(), int64(0))
+	check("on", n.OnOr(), "off")
+	check("hash", n.HashOr(), "0 42")
+	check("text", n.TextOr(), "[] [none]")
+	check("flag", n.FlagOr(), true)
+	check("array", n.ArrayOr(), "0 42 5")
+	check("maybe nil", n.MaybeOr(), int64(42))
+	check("maybe 0", (&Note{Name: "Hiya"}).MaybeOr(), int64(0))
+	n.KeptRunsNothing()
+	check("kept", fmt.Sprint(n.Bumped), fmt.Sprint((&Note{}).Bumped))
+	n.Nick = OptString("")
+	check("nick", n.NickOr(), "")
+	check("kept", fmt.Sprint(n.Bumped), fmt.Sprint((&Note{}).Bumped))
+	n.Nick = nil
+	check("no nick", n.NickOr(), "fb")
+	check("ran", fmt.Sprint(n.Bumped), "ran")
+}
+"#);
+}
+
+#[test]
+fn or_on_a_string_that_may_be_nil_is_reported() {
+    let reports = |body: &str| {
+        let model = format!("class Note < ApplicationRecord\n  def label\n    {body}\n  end\nend\n");
+        let schema = "ActiveRecord::Schema.define do\n  create_table \"notes\" do |t|\n    t.string \"name\", null: false\n  end\nend\n";
+        let tree = [("db/schema.rb", schema), ("app/models/note.rb", &model)].map(|(p, s)| (p.into(), s.as_bytes().to_vec()));
+        let mut app = roundhouse::ingest::ingest_app_from_tree(tree.into_iter().collect()).expect("ingest");
+        roundhouse::session::analyze_and_lower(&mut app);
+        let (_, diagnostics) = roundhouse::emit::diagnostics::scope(|| go::emit(&app));
+        diagnostics.iter().filter(|d| d.message.contains("`||` on a String")).count()
+    };
+    assert_eq!(reports("x = name.length > 2 ? \"\" : nil\n    x || \"none\""), 1);
+    assert_eq!(reports("name || \"none\""), 0);
+}
+
+#[test]
+#[ignore]
+fn an_omitted_param_takes_its_computed_default() {
+    let app = emit_and_run::real_blog()
+        .edit(
+            "app/views/articles/index.html.erb",
+            "<% content_for :title, \"Articles\" %>\n",
+            "<% content_for :title, \"Articles\" %>\n<% @articles.each do |a| %><p>C:<%= a.tagline_c %>;<%= a.tagline_c(\"z\") %>;<%= a.reads_const %>;<%= a.lim %>;<%= a.titled %>;<%= a.meth %>;<%= a.pair %>;<%= a.pair(\"q\") %>;<%= a.kw %>;<%= a.long %>;<%= a.rate %>;<%= Article.cm %></p><% end %>\n",
+        )
+        .edit(
+            "app/models/article.rb",
+            "  validates :title, presence: true\n",
+            r##"  PREFIX = "c"
+  LIMIT = 5
+  RATE = 1.5
+  LONG = "#{PREFIX}x".freeze
+
+  validates :title, presence: true
+
+  def tagline_c(prefix = PREFIX)
+    "#{prefix}-t"
+  end
+
+  def reads_const
+    "#{PREFIX}-#{LIMIT}"
+  end
+
+  def lim(n = LIMIT)
+    "#{n}"
+  end
+
+  def titled(t = title)
+    "#{t}!"
+  end
+
+  def meth(t = tagline_c)
+    "#{t}?"
+  end
+
+  def pair(a = PREFIX, b = "#{a}!")
+    "#{a}#{b}"
+  end
+
+  def kw(prefix: PREFIX, n: LIMIT)
+    "#{prefix}#{n}"
+  end
+
+  def long(t = LONG)
+    "#{t}"
+  end
+
+  def rate(t = RATE)
+    "#{t}"
+  end
+
+  def self.cm(p = PREFIX)
+    "#{p}="
+  end
+"##,
+        );
+    assert_probe_passes(app, "TestComputedDefaults", r#"package v2
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestComputedDefaults(t *testing.T) {
+	setupTest()
+	a := NewArticle(map[string]interface{}{"title": "T", "body": "Valid body content here."})
+	want := "C:c-t;z-t;c-5;5;T!;c-t?;cc!;qq!;c5;cx;1.5;c="
+	if html := ViewsArticles_index([]*Article{a}); !strings.Contains(html, "<p>"+want+"</p>") {
+		t.Errorf("no %q in %s", want, html)
+	}
+}
+"#);
+}

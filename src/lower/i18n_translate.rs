@@ -725,6 +725,14 @@ pub(crate) fn value_answer(catalog: &Catalog, recv: Option<&Expr>, method: &str,
                 }
             }
         }
+        Opaque::Hashes(_) => (
+            full,
+            "translate_hashes",
+            array(Ty::Hash {
+                key: std::sync::Arc::new(Ty::Sym),
+                value: std::sync::Arc::new(Ty::Untyped),
+            }),
+        ),
         Opaque::Int(_) => (full, "translate_integer", Ty::Int),
         Opaque::Float(_) => (full, "translate_float", Ty::Float),
         Opaque::Bool(_) => (full, "translate_boolean", Ty::Bool),

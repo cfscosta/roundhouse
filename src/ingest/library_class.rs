@@ -1059,26 +1059,93 @@ fn ingest_library_classes_impl(
 /// reports. So does one below any code the file's class bodies run after
 /// the factory: the write moves up to the factory, and that code could tell
 /// (`Sel.const_defined?(:LEVELS)`).
+pub(super) fn is_rails_root_path(value: &Expr) -> bool {
+    match &*value.node {
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "freeze" && args.is_empty() =>
+        {
+            is_rails_root_path(recv)
+        }
+        // `Rails.root` / `Rails.root.join("config/examples")`: pure runtime
+        // Pathname construction with no user-code side effects between writes.
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "root"
+                && args.is_empty()
+                && matches!(
+                    &*recv.node,
+                    ExprNode::Const { path }
+                        if path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).eq(["Rails"])
+                ) =>
+        {
+            true
+        }
+        ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+            if method.as_str() == "join"
+                && !args.is_empty()
+                && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Str { .. } })) =>
+        {
+            is_rails_root_path(recv)
+        }
+        _ => false,
+    }
+}
+
 fn mark_data_factory_constants(openings: &mut [LibraryClass], classes: &[LibraryClass], factories: &[LibraryClass]) {
     let runs = |statement: &Expr| match &*statement.node {
         ExprNode::Assign { value, .. } => !data_literal(value),
         _ => !data_literal(statement),
     };
+    let file_defines_rails = classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+        c.name.0.as_str() == "Rails" || c.name.0.as_str().ends_with("::Rails")
+    });
+    let file_defines_name = |target: &str| {
+        classes.iter().chain(factories).chain(openings.iter()).any(|c| {
+            let cname = c.name.0.as_str();
+            cname == target || cname.ends_with(&format!("::{target}"))
+        })
+    };
+    const SAFE_STDLIB_INCLUDES: &[&str] = &[
+        "Enumerable",
+        "Comparable",
+        "Kernel",
+        "Forwardable",
+        "Singleton",
+        "MonitorMixin",
+        "Observable",
+    ];
     let running: Vec<u32> = classes.iter().chain(factories).chain(openings.iter())
         .flat_map(|class| {
-            class.constants.iter().map(|(_, value)| value)
+            let mut spans: Vec<u32> = class.constants.iter().map(|(_, value)| value)
                 .chain(&class.class_ivar_initializers)
                 .chain(&class.unknown_calls)
                 .filter(|statement| runs(statement))
                 .map(|statement| statement.span.start)
                 .chain(class.conditional_definitions.iter().map(|definitions| definitions.span.start))
+                .collect();
+            if class.includes.len() == class.include_spans.len() {
+                for (inc, span) in class.includes.iter().zip(&class.include_spans) {
+                    let raw = inc.0.as_str();
+                    let rooted = raw.starts_with("::");
+                    let name = raw.trim_start_matches("::");
+                    let resolves_to_stdlib = SAFE_STDLIB_INCLUDES.contains(&name)
+                        && !file_defines_name(name)
+                        && (rooted || !class.name.0.as_str().contains("::"));
+                    if !resolves_to_stdlib {
+                        spans.push(span.start);
+                    }
+                }
+            } else {
+                spans.extend(class.include_spans.iter().map(|span| span.start));
+            }
+            spans
         })
         .collect();
     for opening in openings {
         let [(_, value)] = opening.constants.as_slice() else { continue };
         let Some(origin) = classes.iter().find(|class| class.name == opening.name).and_then(|class| class.origin.as_ref()) else { continue };
         let crate::dialect::LibraryClassOrigin::DataFactory { declaration_span } = origin else { continue };
-        if data_literal(value)
+        let allowed_value = data_literal(value) || (!file_defines_rails && is_rails_root_path(value));
+        if allowed_value
             && value.span.start >= declaration_span.end
             && !running.iter().any(|at| (declaration_span.end..value.span.start).contains(at))
         {
@@ -3781,6 +3848,9 @@ impl DeclBody {
                     || (method.as_str() == "autoload" && matches!(args.as_slice(), [name] if matches!(&*name.node, ExprNode::Lit { value: Literal::Sym { .. } })))
                     || (matches!(method.as_str(), "private_constant" | "public_constant" | "private_class_method" | "public_class_method")
                         && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
+                    || (matches!(method.as_str(), "private" | "protected" | "public")
+                        && !args.is_empty()
+                        && args.iter().all(|a| matches!(&*a.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })))
                     // `class_attribute :filename, instance_reader: false` (active_hash's `ActiveFile::Base`): names and
                     // literal options declare accessors and read no class variable; a `default:` is read where it stands.
                     || (method.as_str() == "class_attribute"
@@ -4758,7 +4828,10 @@ fn walk_decl_body_hosted<'pr>(
                 module_function_active = false;
                 bare_visibility_marker = true;
             }
-            if visibility.names_inherited(&statement) {
+            if visibility.names_inherited(&statement)
+                || (!mode.is_class_side()
+                    && visibility::is_direct_named_visibility_marker(&statement))
+            {
                 out.unknown_calls.push(ingest_expr(&statement, file)?);
             }
             continue;
@@ -9611,7 +9684,8 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         // concern wins over an includer's own, and an includer-only one
         // is a NameError there): the module body's constants, under the
         // class-body folding rules.
-        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file);
+        let concern_consts = super::model::ClassConsts::collect(&flatten_statements(module.body().unwrap()), file)
+            .for_deferred_hook();
         let block_visibility = super::visibility::Visibility::resolve(Some(&body), file, Some(&id)).ok();
         let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
         let mut items: Vec<ModelBodyItem> = Vec::new();
@@ -9833,6 +9907,44 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
                     && is_direct
                     && inner.as_singleton_class_node().is_some_and(|sc| sc.expression().as_self_node().is_some() && only_defs(sc.body()))
                 {
+                    continue;
+                }
+                // Direct named visibility marker (`private :assoc=, :assoc_ids=`)
+                // naming a generated or inherited method: carry it to every
+                // includer with `INHERITED_VISIBILITY` so model lowering and
+                // private-call analysis enforce it on the includer.
+                if is_concern
+                    && is_direct
+                    && !prepended
+                    && super::visibility::is_direct_named_visibility_marker(&inner)
+                {
+                    let unresolved: Vec<&str> = block_visibility
+                        .as_ref()
+                        .map(|v| v.included_inherited_names(&inner))
+                        .unwrap_or_default();
+                    if !unresolved.is_empty()
+                        && let Ok(mut expr) = super::expr::ingest_expr(&inner, file)
+                    {
+                        if let crate::expr::ExprNode::Send { args, .. } = &mut *expr.node {
+                            args.retain(|arg| match &*arg.node {
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Sym { value },
+                                } => unresolved.contains(&value.as_str()),
+                                crate::expr::ExprNode::Lit {
+                                    value: crate::expr::Literal::Str { value },
+                                } => unresolved.contains(&value.as_str()),
+                                _ => false,
+                            });
+                        }
+                        expr.decisions |= crate::expr::INHERITED_VISIBILITY;
+                        items.push(ModelBodyItem::Unknown {
+                            expr,
+                            leading_comments: Vec::new(),
+                            leading_blank_line: false,
+                        });
+                    } else {
+                        unclaimed = true;
+                    }
                     continue;
                 }
                 // What a model's own body reads beyond one call per item

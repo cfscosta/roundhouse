@@ -46,11 +46,12 @@ use crate::schema::{Column, ColumnType, Schema, Table};
 use crate::span::Span;
 use crate::ty::{FnTy, Row, Ty};
 
-use self::associations::{push_association_methods, push_dependent_destroy, ThroughJoins};
+use self::associations::{push_association_methods, ThroughJoins};
 pub(crate) use self::associations::{ThroughWriterJoin, fk_sentinel, through_writer_join};
 pub(crate) use self::associations::model_defines_instance_method;
 pub(crate) use self::markers::attribute_api_decls;
 pub(crate) use self::markers::block_callback_shape;
+pub(crate) use self::markers::body_item_accessor_methods_at;
 pub(crate) use self::markers::{lifecycle_hooks, model_chain_defines_hook};
 
 /// Push a synthesized instance method unless the model body defines the
@@ -960,43 +961,49 @@ pub(crate) fn lower_models_inner_with_ruby_values(
             //   the owner proxy metadata.
             let has_many_proxy = if has_many_relation
                 && method.receiver == crate::dialect::MethodReceiver::Instance
-                && method.name_span.is_synthetic()
             {
                 let alias_orig = model_aliases(model, schema, &|n| {
                     model.associations().any(|a| a.name() == n)
                 })
                 .into_iter()
-                .find(|al| !al.redefined_later && al.new == method.name)
+                .rfind(|al| !al.redefined_later && al.new == method.name)
+                .filter(|al| method.name_span.is_synthetic() || method.name_span == al.span)
                 .and_then(|al| match al.source {
                     Some(AliasSource::Synthesized { name, .. }) => Some(name),
                     _ => None,
                 });
-                let lookup_name = alias_orig.as_ref().unwrap_or(&method.name);
-                model.associations().find_map(|a| {
-                    if let crate::dialect::Association::HasMany {
-                        name,
-                        target,
-                        foreign_key,
-                        as_interface,
-                        scope,
-                        through: None,
-                        ..
-                    } = a
-                        && name == lookup_name
-                    {
-                        let unscope_fk = crate::lower::default_scope::reader_replaces_scope(models, a);
-                        Some((
-                            name.clone(),
-                            target.clone(),
-                            foreign_key.clone(),
-                            a.owner_key(),
-                            as_interface.clone(),
-                            scope.is_some(),
-                            unscope_fk,
-                        ))
-                    } else {
-                        None
-                    }
+                let lookup_name = if method.name_span.is_synthetic() {
+                    Some(alias_orig.as_ref().unwrap_or(&method.name))
+                } else {
+                    alias_orig.as_ref()
+                };
+                lookup_name.and_then(|lookup_name| {
+                    model.associations().find_map(|a| {
+                        if let crate::dialect::Association::HasMany {
+                            name,
+                            target,
+                            foreign_key,
+                            as_interface,
+                            scope,
+                            through: None,
+                            ..
+                        } = a
+                            && name == lookup_name
+                        {
+                            let unscope_fk = crate::lower::default_scope::reader_replaces_scope(models, a);
+                            Some((
+                                name.clone(),
+                                target.clone(),
+                                foreign_key.clone(),
+                                a.owner_key(),
+                                as_interface.clone(),
+                                scope.is_some(),
+                                unscope_fk,
+                            ))
+                        } else {
+                            None
+                        }
+                    })
                 })
             } else {
                 None
@@ -1388,7 +1395,9 @@ pub fn lower_model_to_library_class(model: &Model, schema: &Schema) -> LibraryCl
 /// Canonical class envelope for both production lowering and ownership
 /// observation. Typing and method selection remain the caller's job.
 fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>) -> LibraryClass {
-    apply_inherited_visibility(model, &mut methods);
+    let unmatched_visibility = apply_inherited_visibility(model, &mut methods);
+    let mut unknown_calls = replayed_class_body(model);
+    unknown_calls.extend(unmatched_visibility);
     LibraryClass {
         name: model.name.clone(),
         is_module: false,
@@ -1403,7 +1412,10 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
         include_statements: Vec::new(),
         ran: crate::class_body::of_model(model),
         methods,
-        nullable_columns: nullable_column_names(table),
+        // Not the reader's name: a nullable datetime is held in its `<col>_raw` text, and the reader answers a Time
+        nullable_columns: table.map_or_else(Vec::new, |t| {
+            t.columns.iter().filter(|c| c.nullable && !c.primary_key).map(schema::col_storage_name).collect()
+        }),
         unopened_name_segments: Vec::new(),
         origin: None,
         constants: {
@@ -1414,7 +1426,7 @@ fn model_class(model: &Model, mut methods: Vec<MethodDef>, table: Option<&Table>
             constants
         },
         conditional_definitions: Vec::new(),
-        unknown_calls: replayed_class_body(model),
+        unknown_calls,
         class_ivar_initializers: collect_class_attr_initializers(model),
     }
 }
@@ -1448,20 +1460,156 @@ fn collect_class_attr_initializers(model: &Model) -> Vec<Expr> {
     out
 }
 
-/// `private :comments` on a method the lowering synthesizes; a name it does not synthesize (a gem's) has no method here to mark.
-fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) {
-    for (class_side, name, visibility) in inherited_visibility(model) {
-        let side = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
-        for m in methods.iter_mut().filter(|m| m.name.as_str() == name && m.receiver == side) {
-            m.visibility = visibility;
+/// `private :comments` on a method the lowering synthesizes or inherits from
+/// an ancestor/concern. Methods redefined later in `model.body` keep their own
+/// visibility; ancestor-only targets that have no local `MethodDef` in
+/// `methods` are returned as narrowed `INHERITED_VISIBILITY` calls so the
+/// emitted subclass still applies them locally without altering the ancestor.
+fn apply_inherited_visibility(model: &Model, methods: &mut [MethodDef]) -> Vec<Expr> {
+    let mut unmatched_calls: Vec<Expr> = Vec::new();
+    let mut last_include_span: Option<crate::span::Span> = None;
+    for (idx, item) in model.body.iter().enumerate() {
+        let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        if let ExprNode::Send { recv: None, method, block: None, .. } = &*expr.node
+            && method.as_str() == "include"
+            && !expr.span.is_synthetic()
+            && expr.span.file == model.span.file
+        {
+            last_include_span = Some(expr.span);
+        }
+        if expr.decisions & crate::expr::INHERITED_VISIBILITY == 0 {
+            continue;
+        }
+        let ExprNode::Send { method: marker, args, .. } = &*expr.node else { continue };
+        let visibility = match marker.as_str() {
+            "public" | "public_class_method" => crate::dialect::MethodVisibility::Public,
+            "protected" => crate::dialect::MethodVisibility::Protected,
+            _ => crate::dialect::MethodVisibility::Private,
+        };
+        let side = if marker.as_str().ends_with("_class_method") {
+            MethodReceiver::Class
+        } else {
+            MethodReceiver::Instance
+        };
+        let mut unmatched_args: Vec<Expr> = Vec::new();
+        for arg in args {
+            let name = match &*arg.node {
+                ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                _ => continue,
+            };
+            if side == MethodReceiver::Instance {
+                for copy in aliases_copying(model, idx, name) {
+                    for m in methods.iter_mut().filter(|m| m.receiver == side && m.name.as_str() == copy) {
+                        m.visibility = visibility;
+                    }
+                }
+                // Not left to the spans below: the accessor may be emitted under the earlier `def`'s.
+                if (idx + 1..model.body.len()).any(|i| markers::body_item_accessor_methods_at(model, i).iter().any(|n| n == name)) {
+                    continue;
+                }
+            }
+            let later_methods: Vec<crate::span::Span> = model.body[idx + 1..]
+                .iter()
+                .enumerate()
+                .filter_map(|(rel_idx, later)| match later {
+                    crate::dialect::ModelBodyItem::Method { method, .. }
+                        if method.receiver == side && method.name.as_str() == name =>
+                    {
+                        Some(method.name_span)
+                    }
+                    crate::dialect::ModelBodyItem::Alias { new, span, .. }
+                        if side == MethodReceiver::Instance && new.as_str() == name =>
+                    {
+                        Some(*span)
+                    }
+                    _ if side == MethodReceiver::Instance
+                        && markers::body_item_accessor_methods_at(model, idx + 1 + rel_idx)
+                            .iter()
+                            .any(|n| n == name) =>
+                    {
+                        Some(crate::span::Span::synthetic())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let has_later_synthetic = later_methods.iter().any(|s| s.is_synthetic());
+            let mut matched = false;
+            for m in methods.iter_mut().filter(|m| m.name.as_str() == name && m.receiver == side) {
+                if (m.name_span.is_synthetic() && has_later_synthetic)
+                    || (!m.name_span.is_synthetic() && later_methods.contains(&m.name_span))
+                {
+                    continue;
+                }
+                m.visibility = visibility;
+                matched = true;
+            }
+            if !matched && later_methods.is_empty() {
+                unmatched_args.push(arg.clone());
+            }
+        }
+        if !unmatched_args.is_empty() {
+            let mut carried = expr.clone();
+            if carried.span.is_synthetic() || carried.span.file != model.span.file {
+                if let Some(inc_span) = last_include_span {
+                    carried.span = inc_span;
+                }
+            }
+            if let ExprNode::Send { args: ref mut carried_args, .. } = *carried.node {
+                *carried_args = unmatched_args;
+            }
+            carried.decisions |= crate::expr::INHERITED_VISIBILITY;
+            unmatched_calls.push(carried);
         }
     }
+    unmatched_calls
 }
 
-/// `(class side, name, visibility)` per name a model's `private :x` gives a method its body does not define.
+/// The names an `alias` after `model.body[marker]` copies `name` to, chained
+/// ones included. Ruby copies the visibility in effect at the alias, so not one
+/// after `name` was defined again, nor one that is itself defined again later.
+fn aliases_copying<'a>(model: &'a Model, marker: usize, name: &'a str) -> Vec<&'a str> {
+    let mut held = vec![name];
+    for (idx, item) in model.body.iter().enumerate().skip(marker + 1) {
+        match item {
+            crate::dialect::ModelBodyItem::Alias { new, old, .. } => {
+                let copies = held.contains(&old.as_str());
+                held.retain(|n| *n != new.as_str());
+                if copies {
+                    held.push(new.as_str());
+                }
+            }
+            crate::dialect::ModelBodyItem::Method { method, .. } if method.receiver == MethodReceiver::Instance => {
+                // Not only `Alias` items: `alias_method` of a `def` in this body is a copy of it already, with its body's span.
+                let copies = !method.body.span.is_synthetic()
+                    && model.body[..idx].iter().any(|earlier| {
+                        matches!(earlier, crate::dialect::ModelBodyItem::Method { method: source, .. }
+                            if source.receiver == MethodReceiver::Instance
+                                && source.name != method.name
+                                && source.body.span == method.body.span
+                                && held.contains(&source.name.as_str()))
+                    });
+                held.retain(|n| *n != method.name.as_str());
+                if copies {
+                    held.push(method.name.as_str());
+                }
+            }
+            _ => {
+                let declared = markers::body_item_accessor_methods_at(model, idx);
+                held.retain(|n| !declared.iter().any(|d| d == n));
+            }
+        }
+    }
+    held.retain(|n| *n != name);
+    held
+}
+
+/// `(class side, name, visibility)` per name a model's `private :x` gives a
+/// method its body does not define (excluding markers superseded by a later
+/// `def` of the same name in `model.body`).
 pub(crate) fn inherited_visibility(model: &Model) -> Vec<(bool, &str, crate::dialect::MethodVisibility)> {
     let mut out = Vec::new();
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let crate::dialect::ModelBodyItem::Unknown { expr, .. } = item else { continue };
         if expr.decisions & crate::expr::INHERITED_VISIBILITY == 0 {
             continue;
@@ -1473,13 +1621,34 @@ pub(crate) fn inherited_visibility(model: &Model) -> Vec<(bool, &str, crate::dia
             _ => crate::dialect::MethodVisibility::Private,
         };
         let class_side = marker.as_str().ends_with("_class_method");
+        let side = if class_side { MethodReceiver::Class } else { MethodReceiver::Instance };
         for arg in args {
             let name = match &*arg.node {
                 ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
                 ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
                 _ => continue,
             };
-            out.push((class_side, name, visibility));
+            let redefined_later = model.body[idx + 1..].iter().enumerate().any(|(rel_idx, later)| {
+                matches!(
+                    later,
+                    crate::dialect::ModelBodyItem::Method { method, .. }
+                        if method.receiver == side && method.name.as_str() == name
+                ) || matches!(
+                    later,
+                    crate::dialect::ModelBodyItem::Scope { scope, .. }
+                        if side == MethodReceiver::Class && scope.name.as_str() == name
+                ) || matches!(
+                    later,
+                    crate::dialect::ModelBodyItem::Alias { new, .. }
+                        if side == MethodReceiver::Instance && new.as_str() == name
+                ) || (side == MethodReceiver::Instance
+                    && markers::body_item_accessor_methods_at(model, idx + 1 + rel_idx)
+                        .iter()
+                        .any(|n| n == name))
+            });
+            if !redefined_later {
+                out.push((class_side, name, visibility));
+            }
         }
     }
     out
@@ -1909,7 +2078,7 @@ fn writable_field_set_for_table(
             writable.insert(name.clone());
         }
     }
-    for item in &model.body {
+    for (idx, item) in model.body.iter().enumerate() {
         let ModelBodyItem::Unknown { expr, .. } = item else { continue };
         let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
             continue;
@@ -1917,7 +2086,7 @@ fn writable_field_set_for_table(
         if !matches!(method.as_str(), "attr_accessor" | "attr_writer") {
             continue;
         }
-        writable.extend(self::markers::accessor_names(model, args));
+        writable.extend(self::markers::accessor_names_at(model, args, idx));
     }
     for (_store, attrs) in crate::lower::typed_store::typed_store_decls(&model.body) {
         for attr in attrs {
@@ -2239,7 +2408,6 @@ fn build_methods_with_finder_inputs(
         .unwrap_or_else(|| Symbol::from("id"));
     push_validate_method(&mut methods, model, errors_readers, runtime_relation, &primary_key, schema.tables.get(&model.table.0), schema);
     push_association_methods(&mut methods, model, models, &through_joins, runtime_relation, schema.tables.get(&model.table.0));
-    push_dependent_destroy(&mut methods, model, &through_joins);
     push_unknown_marker_methods(&mut methods, model);
     push_attr_accessor_methods(&mut methods, model);
     // AFTER the accessors: the constructor assigns exactly what they
@@ -2326,7 +2494,7 @@ fn build_methods_with_finder_inputs(
     // runtime. After the user methods, so a model's own
     // `generate_token_for` wins.
     crate::lower::generates_token_for::push_token_for_methods(&mut methods, model);
-    push_callback_methods(&mut methods, model, partial_stems, runtime_relation);
+    push_callback_methods(&mut methods, model, partial_stems, &through_joins, runtime_relation);
 
     // File-grain catch-all (mirrors view_to_library's
     // build_library_class): whatever the synthesizers left span-less —
@@ -2583,7 +2751,8 @@ fn resolve_model_aliases(
             AliasSource::Inherited(name) => inherited_forwarder(model, &name).expect("model_aliases asked `inherited_forwarder`"),
         };
         copy.name = alias.new.clone();
-        copy.name_span = Span::synthetic();
+        copy.name_span = alias.span;
+        copy.visibility = alias.visibility;
         // Snapshot semantics cut both ways: `model_aliases` tracks what
         // `old` meant AT THE ALIAS LINE, and the same body-order
         // reasoning applies to `new` on the way out. Ruby's class body
@@ -2633,6 +2802,8 @@ pub(crate) struct ModelAlias<'m> {
     /// A hand-written `def new` follows the alias line: that last
     /// definition stays, and the copy does not replace it.
     pub redefined_later: bool,
+    /// Effective visibility of `old` at the alias statement.
+    pub visibility: crate::dialect::MethodVisibility,
 }
 
 /// Why a model's `alias new old` is refused.
@@ -2711,6 +2882,11 @@ pub(crate) fn model_aliases<'m>(
     // on, until a later hand-written redefinition — tracked by the arm
     // below — changes it again).
     let mut live: HashMap<Symbol, AliasSource<'m>> = HashMap::default();
+    // Effective instance-method visibility at the current position in
+    // `model.body`, updated by defs, synthesized accessors/associations,
+    // aliases, and `INHERITED_VISIBILITY` markers so `alias new old` copies
+    // the visibility `old` has AT the alias line rather than its final one.
+    let mut live_visibility: HashMap<Symbol, crate::dialect::MethodVisibility> = HashMap::default();
     // The `new` names of aliases refused for what they replace, whose
     // earlier definition the model keeps.
     let mut refused: HashSet<Symbol> = HashSet::default();
@@ -2722,19 +2898,46 @@ pub(crate) fn model_aliases<'m>(
                 // A `def` defines the name again, whatever alias was refused for it above.
                 refused.remove(&method.name);
                 live.insert(method.name.clone(), AliasSource::Method(method));
+                live_visibility.insert(method.name.clone(), method.visibility);
             }
             ModelBodyItem::Association { assoc, .. } => {
                 let name = assoc.name();
                 if synthesized(name) {
                     live.insert(name.clone(), AliasSource::Synthesized { name: name.clone(), item });
                 }
+                live_visibility.insert(name.clone(), crate::dialect::MethodVisibility::Public);
+            }
+            ModelBodyItem::Unknown { expr, .. }
+                if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0 =>
+            {
+                if let ExprNode::Send { method: marker, args, .. } = &*expr.node
+                    && !marker.as_str().ends_with("_class_method")
+                {
+                    let vis = match marker.as_str() {
+                        "public" => crate::dialect::MethodVisibility::Public,
+                        "protected" => crate::dialect::MethodVisibility::Protected,
+                        _ => crate::dialect::MethodVisibility::Private,
+                    };
+                    for arg in args {
+                        let name = match &*arg.node {
+                            ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                            ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                            _ => continue,
+                        };
+                        live_visibility.insert(Symbol::from(name), vis);
+                    }
+                }
             }
             ModelBodyItem::Unknown { expr, .. } => {
                 let attribute = attribute_api_arg_name(expr).filter(|_| eager_attributes);
                 for name in attr_accessor_arg_names(expr).into_iter().chain(attribute) {
                     if synthesized(&name) {
-                        live.insert(name.clone(), AliasSource::Synthesized { name, item });
+                        live.insert(name.clone(), AliasSource::Synthesized { name: name.clone(), item });
                     }
+                    live_visibility.insert(name, crate::dialect::MethodVisibility::Public);
+                }
+                for name in markers::body_item_accessor_methods_at(model, idx) {
+                    live_visibility.insert(Symbol::from(name.as_str()), crate::dialect::MethodVisibility::Public);
                 }
             }
             ModelBodyItem::Alias { new, old, span, .. } => {
@@ -2773,6 +2976,13 @@ pub(crate) fn model_aliases<'m>(
                 } else {
                     inherited_forwarder(model, old).map(|_| AliasSource::Inherited(old.clone()))
                 };
+                let visibility = live_visibility
+                    .get(old)
+                    .copied()
+                    .unwrap_or_else(|| match &source {
+                        Some(AliasSource::Method(m)) => m.visibility,
+                        _ => crate::dialect::MethodVisibility::Public,
+                    });
                 let refusal = if replaces_association {
                     Some(AliasRefusal::ReplacesAssociation)
                 } else if refused.contains(old) {
@@ -2784,13 +2994,14 @@ pub(crate) fn model_aliases<'m>(
                     Some(source) => {
                         refused.remove(new);
                         live.insert(new.clone(), source.clone());
+                        live_visibility.insert(new.clone(), visibility);
                     }
                     None if refusal != Some(AliasRefusal::Unresolved) => {
                         refused.insert(new.clone());
                     }
                     None => {}
                 }
-                out.push(ModelAlias { new: new.clone(), old: old.clone(), span: *span, source, refusal, redefined_later });
+                out.push(ModelAlias { new: new.clone(), old: old.clone(), span: *span, source, refusal, redefined_later, visibility });
             }
             _ => {}
         }
@@ -3009,7 +3220,35 @@ pub(crate) fn push_scope_methods(
     use crate::expr::{Expr, ExprNode, LValue};
     use crate::ty::Ty;
     let rel_param = Symbol::from("__rel");
+    let mut last_include_span: Option<crate::span::Span> = None;
+    let mut class_markers_at_include: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
     for item in &model.body {
+        if let ModelBodyItem::Unknown { expr, .. } = item {
+            if let ExprNode::Send { recv: None, method, block: None, .. } = &*expr.node
+                && method.as_str() == "include"
+                && !expr.span.is_synthetic()
+                && expr.span.file == model.span.file
+            {
+                last_include_span = Some(expr.span);
+                class_markers_at_include.clear();
+            } else if expr.decisions & crate::expr::INHERITED_VISIBILITY != 0
+                && let ExprNode::Send { method, args, .. } = &*expr.node
+                && method.as_str().ends_with("_class_method")
+            {
+                for arg in args {
+                    match &*arg.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => {
+                            class_markers_at_include.insert(value.clone());
+                        }
+                        ExprNode::Lit { value: Literal::Str { value } } => {
+                            class_markers_at_include.insert(Symbol::from(value.as_str()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
         let ModelBodyItem::Scope { scope, .. } = item else { continue };
         let mut params = scope.params.clone();
         // `__rel` is an optional POSITIONAL param — it must precede any
@@ -3110,11 +3349,26 @@ pub(crate) fn push_scope_methods(
             },
         );
 
+        let name_span = if !scope.body.span.is_synthetic() && scope.body.span.file == model.span.file {
+            scope.body.span
+        } else if let Some(inc_span) = last_include_span {
+            // If a concern's class-method visibility marker already ran under
+            // the same `include` statement before this concern-spliced scope,
+            // anchor the scope at `inc_span.end` so emission places it after
+            // the marker (`inc_span.start`), keeping the new scope public.
+            if class_markers_at_include.contains(&scope.name) && inc_span.end > inc_span.start {
+                crate::span::Span { file: inc_span.file, start: inc_span.end, end: inc_span.end }
+            } else {
+                inc_span
+            }
+        } else {
+            scope.body.span
+        };
         methods.push(MethodDef {
             visibility: crate::dialect::MethodVisibility::Public,
             unsupported_formals: None,
             has_anonymous_block: false,
-            name_span: crate::span::Span::synthetic(),
+            name_span,
             name: scope.name.clone(),
             receiver: MethodReceiver::Class,
             params,

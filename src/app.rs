@@ -562,9 +562,10 @@ pub struct App {
     pub spliced_class_methods: crate::det::HashSet<Symbol>,
     /// The `time_tag` calls `ingest::time_tag` rewrote to the `tag.time`
     /// builder, by span: `project::report_time_tag_calls` refuses them on the
-    /// targets whose `iso8601` of a record's time differs from Rails'.
+    /// targets whose `iso8601` of a record's time differs from Rails'. Each
+    /// with its literal `format:`, which `lower::time_tag_text` reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub time_tag_calls: Vec<crate::span::Span>,
+    pub time_tag_calls: Vec<(crate::span::Span, Option<crate::expr::Literal>)>,
     /// Partial → local name → type, harvested by the analyzer from the
     /// RENDER SITES that pass each local (`render partial: "form",
     /// locals: { new_message: @new_message }` with `@new_message` typed

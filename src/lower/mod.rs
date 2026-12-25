@@ -247,6 +247,7 @@ pub mod plain_text_attr;
 pub mod capture_inline;
 pub mod partial_qualify;
 pub mod time_current;
+pub mod time_tag_text;
 pub mod transaction_ground;
 pub mod update_kwargs;
 pub(crate) mod typed_store;
@@ -376,6 +377,8 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // Deletes provably-dead `false && …` tails before any pass can
     // ledger residue for (or rewrite inside) code that cannot run.
     ("bool_fold", &[]),
+    // Before `time_calendar`, which renames the `iso8601` this reads the time from.
+    ("time_tag_text", &["bool_fold"]),
     ("association_new", &["bool_fold"]),
     // Before every `errors` rewrite, which match an `errors` send as the receiver.
     ("errors_safe_nav", &["bool_fold"]),
@@ -931,6 +934,8 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("spliced_concern_bodies");
     bool_fold::apply_bool_fold_lowering(app);
     ran!("bool_fold");
+    time_tag_text::apply_time_tag_text_lowering(app);
+    ran!("time_tag_text");
     association_new::apply_association_new_lowering(app);
     ran!("association_new");
     errors_safe_nav::apply_errors_safe_nav_lowering(app);
@@ -961,7 +966,15 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     crate::timings::phase("post-analyze: fused send rewrites", || {
         fused::apply_fused_independent_rewrites(app, target);
     });
-    save_without_validation::apply_bare_model_saves(app);
+    save_without_validation::apply_bare_model_saves_for(
+        app,
+        matches!(
+            target,
+            crate::build_target::BuildTarget::Ruby
+                | crate::build_target::BuildTarget::Jruby
+                | crate::build_target::BuildTarget::Spinel
+        ),
+    );
     defined_ivar_read::apply_defined_ivar_read_lowering(app);
     ran!("pathname_ctor");
     ran!("array_ordinal");
