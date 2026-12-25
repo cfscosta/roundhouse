@@ -19754,40 +19754,6 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
     }
 
     let custom_instantiate = super::record_reads::models_with_custom_instantiate(lcs, &app.library_classes);
-    // Precompute transitive included-concern instance methods per model so
-    // `preload_methods_source` mirrors `GeneratedAttributeMethods` placement
-    // (avoiding `r.<fk>` when an included concern or prepend could shadow the
-    // synthesized foreign-key reader).
-    let mut concern_methods_by_class: crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>> =
-        crate::det::HashMap::default();
-    for lc in lcs.iter() {
-        if lc.includes.is_empty() {
-            continue;
-        }
-        let mut methods: crate::det::HashSet<Symbol> = crate::det::HashSet::default();
-        let mut seen: crate::det::HashSet<ClassId> = crate::det::HashSet::default();
-        let mut queue: Vec<ClassId> = lc.includes.clone();
-        while let Some(inc_id) = queue.pop() {
-            if !seen.insert(inc_id.clone()) {
-                continue;
-            }
-            let found = lcs
-                .iter()
-                .chain(app.library_classes.iter())
-                .find(|c| c.name == inc_id);
-            if let Some(mod_lc) = found {
-                for m in &mod_lc.methods {
-                    if m.receiver == MethodReceiver::Instance {
-                        methods.insert(m.name.clone());
-                    }
-                }
-                for next_inc in &mod_lc.includes {
-                    queue.push(next_inc.clone());
-                }
-            }
-        }
-        concern_methods_by_class.insert(lc.name.clone(), methods);
-    }
 
     for lc in lcs.iter_mut() {
         let Some(model) = app.models.iter().find(|m| m.name == lc.name) else { continue };
@@ -19811,13 +19777,7 @@ pub(crate) fn apply_preload_lowering(lcs: &mut [LibraryClass], app: &App) {
             );
         }
 
-        let has_prepend = !crate::analyze::model_prepends(model).is_empty()
-            || app.module_mixins.iter().any(|mixin| {
-                mixin.kind == crate::app::MixinKind::Prepend && mixin.target.as_str() == model.name.0.as_str()
-            });
-        let empty_concerns = crate::det::HashSet::default();
-        let concern_methods = concern_methods_by_class.get(&lc.name).unwrap_or(&empty_concerns);
-        let src = preload_methods_source(lc, model, app, concern_methods, has_prepend, &custom_instantiate);
+        let src = preload_methods_source(lc, model, app, &custom_instantiate);
         let methods = crate::runtime_src::parse_methods(&src).unwrap_or_else(|e| {
             panic!("apply_preload_lowering: generated source failed to parse: {e}\n{src}")
         });
@@ -20878,31 +20838,13 @@ fn preload_methods_source(
     lc: &LibraryClass,
     model: &crate::dialect::Model,
     app: &App,
-    concern_methods: &crate::det::HashSet<Symbol>,
-    has_prepend: bool,
     custom_instantiate: &crate::det::HashSet<ClassId>,
 ) -> String {
     let targets = preload_targets(lc, model, app);
     let mut src = String::new();
-    let fk_read = |fk: &str| -> String {
-        let fk_sym = Symbol::from(fk);
-        let has_synth_reader = lc.methods.iter().any(|m| {
-            m.receiver == MethodReceiver::Instance
-                && m.name == fk_sym
-                && m.name_span.is_synthetic()
-                && m.params.is_empty()
-        });
-        let has_custom_reader = lc.methods.iter().any(|m| {
-            m.receiver == MethodReceiver::Instance
-                && m.name == fk_sym
-                && !m.name_span.is_synthetic()
-        });
-        if has_synth_reader && !has_custom_reader && !has_prepend && !concern_methods.contains(&fk_sym) {
-            format!("r.{fk}")
-        } else {
-            format!("r[:{fk}]")
-        }
-    };
+    // Always read stored foreign keys via `r[:<fk>]` so runtime-defined or
+    // overridden reader methods cannot divert preload key collection or seating.
+    let fk_read = |fk: &str| -> String { format!("r[:{fk}]") };
 
     // Batch loaders + belongs_to cache setters.
     for (name, kind) in &targets {

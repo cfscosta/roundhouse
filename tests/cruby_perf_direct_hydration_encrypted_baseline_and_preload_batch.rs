@@ -284,6 +284,26 @@ class DirectHydrationPreloadBatchTest < ActiveSupport::TestCase
       raw_env = '{"p":"invalid","h":{"iv":"AAAA","at":"BBBB"}}'
       bad_json_baseline = RoundhouseJsonColumn.raw_encrypted_json_baseline(raw_env, false, false, :load)
       assert_equal raw_env, bad_json_baseline.decode
+
+      # Tableless subclass inheriting preload_associations does not recurse in PreloaderBatch fallback
+      special_cls = Class.new(Link)
+      special_rec = special_cls.instantiate({ "id" => links[0].id, "from_node_id" => links[0].from_node_id, "to_node_id" => links[0].to_node_id, "kind" => "special" })
+      special_cls.preload_associations([special_rec], [{ from_node: :parent }])
+      assert_equal "N1", special_rec.from_node.title
+      assert_equal "ParentA", special_rec.from_node.parent.name
+
+      mixed_base = Link.find(links[0].id)
+      mixed_sub = special_cls.instantiate({ "id" => links[1].id, "from_node_id" => links[1].from_node_id, "to_node_id" => links[1].to_node_id, "kind" => "special2" })
+      Link.preload_associations([mixed_base, mixed_sub], [{ from_node: :parent, to_node: :parent }])
+      assert_equal "ParentA", mixed_base.from_node.parent.name
+      assert_equal "ParentB", mixed_sub.from_node.parent.name
+
+      # Runtime-overridden foreign-key reader does not divert belongs_to preload key lookup
+      overridden = Link.find(links[0].id)
+      overridden.define_singleton_method(:from_node_id) { 0 }
+      Link.preload_associations([overridden], [{ from_node: :parent, to_node: :parent }])
+      assert_equal "N1", overridden.from_node.title
+      assert_equal "N2", overridden.to_node.title
     ensure
       ActiveSupport::Notifications.unsubscribe(sub)
       ActiveRecord::Encryption.define_singleton_method(:decrypt_column, orig_decrypt)
