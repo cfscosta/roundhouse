@@ -420,6 +420,48 @@ class Time
   end
 end
 
+# Preserve explicit non-UTC zones stored in `ActiveSupport::RH_TIME_ZONES`
+# across `Time#dup`, `Time#clone`, and `Marshal.dump`/`Marshal.load` without
+# attaching `FL_EXIVAR` instance variables to `Time` instances.
+module RoundhouseTimeZoneLifecycle
+  def initialize_copy(orig)
+    super
+    if ActiveSupport.const_defined?(:RH_TIME_ZONES) && !(zone = ActiveSupport::RH_TIME_ZONES[orig]).nil?
+      ActiveSupport::RH_TIME_ZONES[self] = zone
+    end
+  end
+
+  private
+
+  def _dump(limit = -1)
+    dumped = super
+    return dumped unless ActiveSupport.const_defined?(:RH_TIME_ZONES)
+    zone = ActiveSupport::RH_TIME_ZONES[self]
+    return dumped if zone.nil?
+    tagged = dumped.dup
+    tagged.instance_variable_set(:@__rh_z, zone.is_a?(String) ? zone : zone.name)
+    tagged
+  end
+end
+
+module RoundhouseTimeZoneLoad
+  def _load(str)
+    if str.instance_variable_defined?(:@__rh_z)
+      zname = str.instance_variable_get(:@__rh_z)
+      base = str.dup
+      base.remove_instance_variable(:@__rh_z)
+      t = super(base)
+      ActiveSupport::RH_TIME_ZONES[t] = zname if ActiveSupport.const_defined?(:RH_TIME_ZONES)
+      t
+    else
+      super
+    end
+  end
+end
+
+::Time.prepend(RoundhouseTimeZoneLifecycle)
+::Time.singleton_class.prepend(RoundhouseTimeZoneLoad)
+
 class Date
   class << self
     unless method_defined?(:current)

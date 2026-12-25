@@ -137,6 +137,34 @@ class PerfPhase4Test < ActiveSupport::TestCase
       assert_equal g.id, loaded_g.id
       assert_equal "MarshalGroup", loaded_g.name
       assert_operator marshal_loads, :>=, 1
+
+      # Built-in objects with custom ivars are excluded from both fast paths (go through Marshal)
+      before_ivar_loads = marshal_loads
+      ivar_arr = []
+      ivar_arr.instance_variable_set(:@meta, ["v1"])
+      ivar_arr.freeze
+      store.write("ivar_frozen_key", ivar_arr)
+      ivar_hit = store.read("ivar_frozen_key")
+      assert_operator marshal_loads, :>, before_ivar_loads
+      refute_same ivar_arr, ivar_hit
+      ivar_hit.instance_variable_get(:@meta) << "mut"
+      assert_equal ["v1"], ivar_arr.instance_variable_get(:@meta)
+
+      # Shared-reference DAGs (including 30-deep DAGs) stay O(N) and preserve intra-graph identity
+      dag = []
+      30.times { dag = [dag, dag] }
+      store.write("dag_key", dag)
+      dag_hit = store.read("dag_key")
+      assert_same dag_hit[0], dag_hit[1]
+      refute_same dag, dag_hit
+
+      shared = [1]
+      store.write("shared_key", [shared, shared])
+      s_hit = store.read("shared_key")
+      assert_same s_hit[0], s_hit[1]
+      s_hit[0] << 2
+      assert_equal [1, 2], s_hit[1]
+      assert_equal [1], shared
     ensure
       Marshal.define_singleton_method(:load, orig_load)
     end
@@ -172,7 +200,7 @@ class PerfPhase4Test < ActiveSupport::TestCase
     assert_equal "v1", partial[:c1]
     assert_raises(ActiveModel::MissingAttributeError) { partial[:c9] }
 
-    # Inline has_many CollectionProxy fast-path preserves dup owner isolation
+    # Inline has_many CollectionProxy fast-path preserves dup owner isolation and assoc name check
     loaded_g = Group.includes(:wide_items).find(g.id)
     proxy1 = loaded_g.wide_items
     proxy2 = loaded_g.wide_items
@@ -193,12 +221,18 @@ class PerfPhase4Test < ActiveSupport::TestCase
     assert_equal [w.id], WideItem.where(group: g, c2: "v2").pluck(:id)
     assert_equal [w.id], WideItem.where.not(c1: "other").where(group: g).pluck(:id)
 
-    # Per-class AssociationProxy slot cache returns frozen slots across calls
+    # Per-class AssociationProxy slot cache returns frozen slots and invalidates on inherited method changes
     p_a = loaded_g.association(:wide_items)
     p_b = loaded_g.association(:wide_items)
     assert p_a.loaded?
     assert p_b.loaded?
     assert_same Group._rh_assoc_proxy_slots(:wide_items), Group._rh_assoc_proxy_slots(:wide_items)
+
+    base_cls = Class.new(ActiveRecord::Base)
+    sub_cls = Class.new(base_cls)
+    assert_equal [:@notes_loaded, :@notes_cache, "notes"], sub_cls._rh_assoc_proxy_slots(:notes)
+    base_cls.define_method(:rich_text_notes_loaded?) { false }
+    assert_equal [:@__rich_text_notes_loaded, :@__rich_text_notes, "rich_text_notes"], sub_cls._rh_assoc_proxy_slots(:notes)
   end
 
   test "present_db and time_in_zone_of avoid FL_EXIVAR ivars on Time while preserving non-UTC zones" do
@@ -218,9 +252,34 @@ class PerfPhase4Test < ActiveSupport::TestCase
     assert_equal 0, bod.hour
     assert_equal(-10800, bod.utc_offset)
 
+    # Requested zone name preserved on TimeZone#local, and Etc/UTC -> UTC clears registry entry
+    tokyo_local = ActiveSupport::TimeZone.lookup("Tokyo").local(2026, 1, 1)
+    assert_equal "Tokyo", tokyo_local.time_zone.name
+    etc_utc = Time.utc(2026, 6, 15, 12, 0, 0).in_time_zone("Etc/UTC")
+    assert_equal "Etc/UTC", etc_utc.time_zone.name
+    plain_utc = etc_utc.in_time_zone("UTC")
+    assert_equal "UTC", plain_utc.time_zone.name
+    assert_equal "Etc/UTC", etc_utc.time_zone.name
+
+    # Explicit non-UTC zone survives dup, clone, MemoryStore, and Marshal across DST boundary
+    ny_pre_dst = ActiveSupport::TimeZone.lookup("America/New_York").local(2026, 3, 7, 12, 0, 0)
+    ActiveSupport.use_zone("UTC") do
+      [ny_pre_dst.dup, ny_pre_dst.clone, Marshal.load(Marshal.dump(ny_pre_dst))].each do |copied|
+        assert_empty copied.instance_variables
+        assert_equal "America/New_York", copied.time_zone.name
+        next_day = ActiveSupport.days_since(copied, 1)
+        assert_equal 12, next_day.hour
+        assert_equal(-14400, next_day.utc_offset)
+      end
+      store = Rails::MemoryStore.new
+      store.write("ny_nested", { when_at: ny_pre_dst, rec: Group.new(name: "TZ") })
+      roundtripped = store.read("ny_nested")[:when_at]
+      assert_equal "America/New_York", roundtripped.time_zone.name
+      assert_equal(-14400, ActiveSupport.days_since(roundtripped, 1).utc_offset)
+    end
+
     # In-place .utc mutation must not trick present_in_zone into keeping wrong offset
     mut = t_sp.dup
-    ActiveSupport::RH_TIME_ZONES[mut] = sp
     mut.utc
     re_sp = ActiveSupport.present_in_zone(mut, sp)
     assert_equal(-10800, re_sp.utc_offset)
@@ -231,7 +290,10 @@ class PerfPhase4Test < ActiveSupport::TestCase
     assert_equal "/groups", RouteHelpers.groups_path(**{})
     assert_equal "/groups?page=2&q=abc", RouteHelpers.groups_path(page: 2, q: "abc")
     assert_equal "/groups/42", RouteHelpers.group_path(42)
+    assert_equal "/groups/42", RouteHelpers.group_path(id: 42)
+    assert_equal "/groups/42?tab=info", RouteHelpers.group_path(id: 42, tab: "info")
     assert_equal "/groups/42?tab=info#top", RouteHelpers.group_path(42, tab: "info", anchor: "top")
+    assert_raises(ActionController::UrlGenerationError) { RouteHelpers.group_path }
     assert_raises(ArgumentError) { RouteHelpers.group_path(42, "stray-positional") }
 
     # Route with optional positional param keeps **__rh_extra so keyword args never bind to :span

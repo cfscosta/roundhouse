@@ -43,6 +43,11 @@ module ActiveRecord
     end
 
     def self._rh_assoc_proxy_slots(name)
+      epoch = ActiveRecord::Base._rh_assoc_slots_epoch
+      if @_rh_assoc_slots_epoch != epoch
+        @_rh_assoc_slots_epoch = epoch
+        @_rh_assoc_slots = {}
+      end
       cache = (@_rh_assoc_slots ||= {})
       slots = cache[name]
       return slots unless slots.nil?
@@ -2042,9 +2047,18 @@ if defined?(ActiveSupport)
 
     def self.present_in_zone(t, zone)
       if ActiveSupport::JSON.utc_zone_name?(zone.name)
-        res = t.utc? ? (t.frozen? ? t.dup : t) : t.getutc
-        RH_TIME_ZONES[res] = zone if zone.name != "UTC"
-        return res
+        existing = RH_TIME_ZONES[t]
+        if zone.name == "UTC"
+          return t if t.utc? && !t.frozen? && existing.nil?
+          res = t.getutc
+          RH_TIME_ZONES.delete(res) unless existing.nil?
+          return res
+        else
+          return t if t.utc? && !t.frozen? && existing.equal?(zone)
+          res = t.getutc
+          RH_TIME_ZONES[res] = zone
+          return res
+        end
       end
       existing = RH_TIME_ZONES[t]
       return (t.frozen? ? t.dup : t) if existing.equal?(zone) && t.utc_offset == zone.offset_at(t.to_i)
@@ -2058,9 +2072,18 @@ if defined?(ActiveSupport)
       zone = current_zone
       return t.getlocal if zone.nil?
       if ActiveSupport::JSON.utc_zone_name?(zone.name)
-        res = t.utc? ? (t.frozen? ? t.dup : t) : t.getutc
-        RH_TIME_ZONES[res] = zone if zone.name != "UTC"
-        return res
+        existing = RH_TIME_ZONES[t]
+        if zone.name == "UTC"
+          return t if t.utc? && !t.frozen? && existing.nil?
+          res = t.getutc
+          RH_TIME_ZONES.delete(res) unless existing.nil?
+          return res
+        else
+          return t if t.utc? && !t.frozen? && existing.equal?(zone)
+          res = t.getutc
+          RH_TIME_ZONES[res] = zone
+          return res
+        end
       end
       existing = RH_TIME_ZONES[t]
       return (t.frozen? ? t.dup : t) if existing.equal?(zone) && t.utc_offset == zone.offset_at(t.to_i)
@@ -2070,17 +2093,32 @@ if defined?(ActiveSupport)
     end
 
     def self.in_time_zone(t, zone)
+      req_name = if zone.nil?
+        nil
+      elsif zone.respond_to?(:offset_at)
+        zone.name
+      else
+        zone.respond_to?(:name) ? zone.name : zone.to_s
+      end
       resolved = if zone.nil?
         current_zone
       elsif zone.respond_to?(:offset_at)
         zone
       else
-        find_zone!(zone.respond_to?(:name) ? zone.name : zone.to_s)
+        find_zone!(req_name)
       end
       if t.is_a?(Date) && !t.is_a?(Time)
         return resolved ? local_time_in_zone(resolved, t.year, t.month, t.day, 0, 0, 0, 0) : Time.local(t.year, t.month, t.day, 0, 0, 0)
       end
-      resolved.nil? ? t.getlocal : present_in_zone(t, resolved)
+      return t.getlocal if resolved.nil?
+      if req_name == "UTC" && ActiveSupport::JSON.utc_zone_name?(resolved.name)
+        existing = RH_TIME_ZONES[t]
+        return t if t.utc? && !t.frozen? && existing.nil?
+        res = t.getutc
+        RH_TIME_ZONES.delete(res) unless existing.nil?
+        return res
+      end
+      present_in_zone(t, resolved)
     end
 
     def self.time_in_zone_of(t, y, mo, d, h, mi, s, nsec)
@@ -2214,9 +2252,9 @@ if defined?(ActiveSupport)
     module ActiveSupportTimeZoneLocalTag
       def local(*args)
         res = super
-        data = instance_variable_get(:@data)
-        if res.is_a?(Time) && data && !ActiveSupport::JSON.utc_zone_name?(data.name)
-          ActiveSupport::RH_TIME_ZONES[res] = data
+        zname = instance_variable_defined?(:@name) ? instance_variable_get(:@name) : nil
+        if res.is_a?(Time) && zname && zname != "UTC"
+          ActiveSupport::RH_TIME_ZONES[res] = zname
         end
         res
       end
@@ -2436,10 +2474,24 @@ module ActiveRecord
   class Base
     @cruby_subclasses = []
     @__rh_prepend_epoch = 0
+    @__rh_assoc_slots_epoch = 0
 
     class << self
+      def _rh_assoc_slots_epoch
+        ActiveRecord::Base.instance_variable_get(:@__rh_assoc_slots_epoch)
+      end
+
+      def _rh_bump_assoc_slots_epoch!
+        ActiveRecord::Base.instance_variable_set(:@__rh_assoc_slots_epoch, _rh_assoc_slots_epoch + 1)
+      end
+
       def method_added(method_name)
-        @_rh_assoc_slots = nil if instance_variable_defined?(:@_rh_assoc_slots)
+        _rh_bump_assoc_slots_epoch!
+        super
+      end
+
+      def include(*mods)
+        _rh_bump_assoc_slots_epoch!
         super
       end
 
@@ -2449,6 +2501,7 @@ module ActiveRecord
 
       def prepend(*mods)
         ActiveRecord::Base.instance_variable_set(:@__rh_prepend_epoch, _rh_prepend_epoch + 1)
+        _rh_bump_assoc_slots_epoch!
         super
       end
 

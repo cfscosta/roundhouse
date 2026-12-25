@@ -1200,6 +1200,28 @@ fn wrap_has_many_returns(
             parenthesized: true,
         },
     );
+    let name_matches = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: Some(cache_ivar.clone()),
+                    method: Symbol::from("_assoc_name"),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            )),
+            method: Symbol::from("=="),
+            args: vec![Expr::new(
+                Span::synthetic(),
+                ExprNode::Lit { value: crate::expr::Literal::Sym { value: assoc_name.clone() } },
+            )],
+            block: None,
+            parenthesized: false,
+        },
+    );
     let fast_guard = Expr::new(
         Span::synthetic(),
         ExprNode::If {
@@ -1212,7 +1234,14 @@ fn wrap_has_many_returns(
                         Span::synthetic(),
                         ExprNode::If {
                             cond: owner_matches,
-                            then_branch: Expr::new(Span::synthetic(), ExprNode::Return { value: cache_ivar }),
+                            then_branch: Expr::new(
+                                Span::synthetic(),
+                                ExprNode::If {
+                                    cond: name_matches,
+                                    then_branch: Expr::new(Span::synthetic(), ExprNode::Return { value: cache_ivar }),
+                                    else_branch: nil_lit(),
+                                },
+                            ),
                             else_branch: nil_lit(),
                         },
                     ),

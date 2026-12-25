@@ -310,16 +310,20 @@ module Rails
       encoded
     end
 
+    FAST_PATH_MAX_NODES = 20_000
+
     # Entry = [encoded_value, expires_at_or_nil].
     # - Plain String: frozen String copy (shared zero-copy by `read_str`, dup'd by `read`).
     # - ImmutableBox: deeply frozen/primitive value returned zero-copy.
-    # - CopyBox: acyclic plain Ruby graph copied on write and on read.
-    # - 1-elem Array: Marshal'd payload for records and custom classes.
+    # - CopyBox: acyclic plain Ruby graph copied on write and on read (preserving
+    #   shared-reference identity within each copied graph).
+    # - 1-elem Array: Marshal'd payload for records, custom classes, ivar-bearing
+    #   objects, cycles, and oversized graphs.
     def encode(value)
-      return value.dup.freeze if value.instance_of?(String)
-      return ImmutableBox.new(value) if deeply_immutable?(value, 0)
-      if plain_copyable?(value, 0, nil)
-        return CopyBox.new(deep_copy_plain(value))
+      return value.dup.freeze if value.instance_of?(String) && value.instance_variables.empty?
+      return ImmutableBox.new(value) if deeply_immutable?(value, 0, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
+      if plain_copyable?(value, 0, {}.compare_by_identity, {}.compare_by_identity, [FAST_PATH_MAX_NODES])
+        return CopyBox.new(deep_copy_plain(value, {}.compare_by_identity))
       end
       [Marshal.dump(value)]
     end
@@ -328,7 +332,7 @@ module Rails
       if encoded.is_a?(ImmutableBox)
         encoded.value
       elsif encoded.is_a?(CopyBox)
-        deep_copy_plain(encoded.value)
+        deep_copy_plain(encoded.value, {}.compare_by_identity)
       elsif encoded.is_a?(Array)
         Marshal.load(encoded[0])
       else
@@ -336,108 +340,122 @@ module Rails
       end
     end
 
-    def deeply_immutable?(val, depth)
+    def deeply_immutable?(val, depth, seen, budget)
       return true if val.nil? || val.equal?(true) || val.equal?(false) ||
                      val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+      return true if seen.key?(val)
       return false if depth >= FAST_PATH_MAX_DEPTH
       return false unless val.frozen?
+      budget[0] -= 1
+      return false if budget[0] < 0
       if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+        return false unless val.instance_variables.empty?
+        seen[val] = true
         return true
       end
       if val.instance_of?(Array)
+        return false unless val.instance_variables.empty?
+        seen[val] = true
         i = 0
         n = val.length
         while i < n
-          return false unless deeply_immutable?(val[i], depth + 1)
+          return false unless deeply_immutable?(val[i], depth + 1, seen, budget)
           i += 1
         end
         return true
       end
       if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil?
-        return false unless deeply_immutable?(val.default, depth + 1)
+        return false if val.compare_by_identity? || !val.default_proc.nil? || !val.instance_variables.empty?
+        seen[val] = true
+        return false unless deeply_immutable?(val.default, depth + 1, seen, budget)
         val.each do |k, v|
-          return false unless deeply_immutable?(k, depth + 1) && deeply_immutable?(v, depth + 1)
+          return false unless deeply_immutable?(k, depth + 1, seen, budget) && deeply_immutable?(v, depth + 1, seen, budget)
         end
         return true
       end
       if defined?(::Data) && val.is_a?(::Data)
+        return false unless val.instance_variables.empty?
+        seen[val] = true
         val.to_h.each_value do |v|
-          return false unless deeply_immutable?(v, depth + 1)
+          return false unless deeply_immutable?(v, depth + 1, seen, budget)
         end
         return true
       end
       false
     end
 
-    def plain_copyable?(val, depth, ancestors)
+    def plain_copyable?(val, depth, visiting, verified, budget)
       return true if val.nil? || val.equal?(true) || val.equal?(false) ||
-                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol) ||
-                     val.instance_of?(String) || val.instance_of?(Time) ||
-                     (defined?(Date) && val.instance_of?(Date))
+                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
+      if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+        return val.instance_variables.empty?
+      end
       return false if depth >= FAST_PATH_MAX_DEPTH
+      return false if visiting.key?(val)
+      return true if verified.key?(val)
+      budget[0] -= 1
+      return false if budget[0] < 0
       if val.instance_of?(Array)
-        anc = ancestors || []
-        return false if anc.any? { |a| a.equal?(val) }
-        anc.push(val)
+        return false unless val.instance_variables.empty?
+        visiting[val] = true
         i = 0
         n = val.length
         while i < n
-          unless plain_copyable?(val[i], depth + 1, anc)
-            anc.pop
+          unless plain_copyable?(val[i], depth + 1, visiting, verified, budget)
+            visiting.delete(val)
             return false
           end
           i += 1
         end
-        anc.pop
+        visiting.delete(val)
+        verified[val] = true
         return true
       end
       if val.instance_of?(Hash)
-        return false if val.compare_by_identity? || !val.default_proc.nil?
-        anc = ancestors || []
-        return false if anc.any? { |a| a.equal?(val) }
-        anc.push(val)
-        unless plain_copyable?(val.default, depth + 1, anc)
-          anc.pop
+        return false if val.compare_by_identity? || !val.default_proc.nil? || !val.instance_variables.empty?
+        visiting[val] = true
+        unless plain_copyable?(val.default, depth + 1, visiting, verified, budget)
+          visiting.delete(val)
           return false
         end
         val.each do |k, v|
-          unless plain_copyable?(k, depth + 1, anc) && plain_copyable?(v, depth + 1, anc)
-            anc.pop
+          unless plain_copyable?(k, depth + 1, visiting, verified, budget) &&
+                 plain_copyable?(v, depth + 1, visiting, verified, budget)
+            visiting.delete(val)
             return false
           end
         end
-        anc.pop
+        visiting.delete(val)
+        verified[val] = true
         return true
       end
       false
     end
 
-    def deep_copy_plain(val)
+    def deep_copy_plain(val, memo)
       return val if val.nil? || val.equal?(true) || val.equal?(false) ||
                     val.instance_of?(Integer) || val.instance_of?(Float) || val.instance_of?(Symbol)
-      if val.instance_of?(String)
-        return val.frozen? ? val : val.dup
-      end
-      if val.instance_of?(Time)
-        return val.frozen? ? val : val.dup
-      end
-      if defined?(Date) && val.instance_of?(Date)
-        return val.frozen? ? val : val.dup
+      return memo[val] if memo.key?(val)
+      if val.instance_of?(String) || val.instance_of?(Time) || (defined?(Date) && val.instance_of?(Date))
+        copy = val.frozen? ? val : val.dup
+        memo[val] = copy
+        return copy
       end
       if val.instance_of?(Array)
         out = Array.new(val.length)
+        memo[val] = out
         i = 0
         n = val.length
         while i < n
-          out[i] = deep_copy_plain(val[i])
+          out[i] = deep_copy_plain(val[i], memo)
           i += 1
         end
         return val.frozen? ? out.freeze : out
       end
       if val.instance_of?(Hash)
-        out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default))
-        val.each { |k, v| out[deep_copy_plain(k)] = deep_copy_plain(v) }
+        out = val.default.nil? ? {} : Hash.new(deep_copy_plain(val.default, memo))
+        memo[val] = out
+        val.each { |k, v| out[deep_copy_plain(k, memo)] = deep_copy_plain(v, memo) }
         return val.frozen? ? out.freeze : out
       end
       val

@@ -744,12 +744,14 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
             Some(Ty::Fn(fn_ty)) => fn_ty.params.iter().map(|p| (*p.ty).clone()).collect(),
             _ => Vec::new(),
         };
-        let has_extra = f.params.iter().any(|p| p.keyword && p.rest && p.name.as_str() == "__rh_extra");
+        let has_kw_extra = f.params.iter().any(|p| p.keyword && p.rest && p.name.as_str() == "__rh_extra");
+        let has_pos_extra = f.params.iter().any(|p| !p.keyword && !p.rest && p.name.as_str() == "__rh_extra");
+        let has_extra = has_kw_extra || has_pos_extra;
         let positional_segs: Vec<(usize, Symbol, Ty, bool)> = f
             .params
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.keyword && !p.rest)
+            .filter(|(_, p)| !p.keyword && !p.rest && p.name.as_str() != "__rh_extra")
             .map(|(i, p)| {
                 let is_required = p.default.is_none();
                 (i, p.name.clone(), param_tys.get(i).cloned().unwrap_or(Ty::Untyped), is_required)
@@ -789,11 +791,92 @@ pub fn guard_required_segments(funcs: &mut [LibraryFunction], app: &App, cruby: 
             }
             let extra_sym = Symbol::from("__rh_extra");
             let hash_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
+            let hash_const = Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Hash")] });
+            if has_pos_extra {
+                // When `__rh_extra = nil` is positional and preceding segments
+                // default to `nil`, Ruby packs keyword-only or trailing-keyword
+                // calls (e.g. `group_path(id: 42)` or `board_card_path("s", id: 42)`)
+                // into the first omitted positional segment as a Hash. Lift that
+                // Hash into `__rh_extra` (duping so caller Hashes stay unmutated)
+                // and reset the segment to `nil` before keyword extraction below.
+                for (_, name, pty, _) in &positional_segs {
+                    let extra_is_nil = send(read(&extra_sym, &hash_ty), "nil?", vec![], Ty::Bool);
+                    let seg_is_hash = send(read(name, pty), "is_a?", vec![hash_const.clone()], Ty::Bool);
+                    let lift_cond = with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: extra_is_nil,
+                                right: seg_is_hash,
+                            },
+                        ),
+                        Ty::Bool,
+                    );
+                    let dup_seg = send(read(name, pty), "dup", vec![], hash_ty.clone());
+                    let assign_extra = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: extra_sym.clone() },
+                            value: dup_seg,
+                        },
+                    );
+                    let clear_seg = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: name.clone() },
+                            value: nil_lit(),
+                        },
+                    );
+                    stmts.push(with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::If {
+                                cond: lift_cond,
+                                then_branch: Expr::new(span, ExprNode::Seq { exprs: vec![assign_extra, clear_seg] }),
+                                else_branch: nil_lit(),
+                            },
+                        ),
+                        Ty::Nil,
+                    ));
+                }
+            }
             for ((_, name, pty, _), orig_default) in positional_segs.iter().zip(orig_defaults) {
                 let sym_key = lit_sym(name.clone());
                 let is_nil = send(read(name, pty), "nil?", vec![], Ty::Bool);
-                let has_key = send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool);
-                let extracted = send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped);
+                let has_key = if has_pos_extra {
+                    let extra_is_hash = send(read(&extra_sym, &hash_ty), "is_a?", vec![hash_const.clone()], Ty::Bool);
+                    let raw_has_key = send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool);
+                    with_ty(
+                        Expr::new(
+                            span,
+                            ExprNode::BoolOp {
+                                op: crate::expr::BoolOpKind::And,
+                                surface: crate::expr::BoolOpSurface::Symbol,
+                                left: extra_is_hash,
+                                right: raw_has_key,
+                            },
+                        ),
+                        Ty::Bool,
+                    )
+                } else {
+                    send(read(&extra_sym, &hash_ty), "key?", vec![sym_key.clone()], Ty::Bool)
+                };
+                let extracted = if has_pos_extra {
+                    // Dup before delete so a Hash passed directly as the last positional arg is never mutated.
+                    let dup_extra = Expr::new(
+                        span,
+                        ExprNode::Assign {
+                            target: crate::expr::LValue::Var { id: VarId(0), name: extra_sym.clone() },
+                            value: send(read(&extra_sym, &hash_ty), "dup", vec![], hash_ty.clone()),
+                        },
+                    );
+                    let del = send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped);
+                    Expr::new(span, ExprNode::Seq { exprs: vec![dup_extra, del] })
+                } else {
+                    send(read(&extra_sym, &hash_ty), "delete", vec![sym_key], Ty::Untyped)
+                };
                 let non_nil_default = orig_default
                     .filter(|d| !matches!(&*d.node, ExprNode::Lit { value: Literal::Nil }));
                 let stmt = if let Some(default_expr) = non_nil_default {
@@ -2822,16 +2905,67 @@ fn append_cruby_extra_query(
             value: path,
         },
     );
-    let skip_cond = Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(extra_var.clone()),
-            method: Symbol::from(if all_required_positional { "nil?" } else { "empty?" }),
-            args: vec![],
-            block: None,
-            parenthesized: false,
-        },
-    );
+    let skip_cond = if all_required_positional {
+        let is_nil = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("nil?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let is_hash = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("is_a?"),
+                args: vec![Expr::new(span, ExprNode::Const { path: vec![Symbol::from("Hash")] })],
+                block: None,
+                parenthesized: true,
+            },
+        );
+        let is_empty = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("empty?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let empty_hash = Expr::new(
+            span,
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::And,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left: is_hash,
+                right: is_empty,
+            },
+        );
+        Expr::new(
+            span,
+            ExprNode::BoolOp {
+                op: crate::expr::BoolOpKind::Or,
+                surface: crate::expr::BoolOpSurface::Symbol,
+                left: is_nil,
+                right: empty_hash,
+            },
+        )
+    } else {
+        Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(extra_var.clone()),
+                method: Symbol::from("empty?"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        )
+    };
     let append_call = with_ty(
         Expr::new(
             span,
