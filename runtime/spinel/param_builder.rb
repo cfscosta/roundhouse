@@ -1,11 +1,10 @@
 # frozen_string_literal: true
-# Rails' request-parameter builder, for the spinel lane: a query string
-# or urlencoded body into the nested params a controller reads.
+# The CGI and Spinel HTTP servers use this Rails request-parameter
+# builder for query strings and URL-encoded bodies.
 #
 # A port of actionpack's `ActionDispatch::QueryParser.each_pair` (split
 # and decode) and `ActionDispatch::ParamBuilder#store_nested_param`
-# (nest), at the revision campfire pins. The ruby family runs Rack and
-# never reaches this file.
+# (nest), at the revision campfire pins.
 #
 # WHY A PORT, and not the flat parse it replaces. tep parsed a body into
 # a String->String hash, so a repeated key kept its last value, and
@@ -17,10 +16,10 @@
 # arrays (`a[][b]`), several resources in one request, a key with no
 # `=` as nil.
 #
-# THE ORACLE is Rails itself: tests/fixtures/params_vectors.json holds
+# THE ORACLE is Rails itself: tests/params_vectors/params_vectors.json holds
 # 2,755 query strings and what `ParamBuilder.from_query_string` makes of
 # them (null where Rails raises, which it answers with a 400), generated
-# by tests/fixtures/params_vectors.rb — borrowed from once-campfire-rust,
+# by tests/params_vectors/params_vectors.rb — borrowed from once-campfire-rust,
 # and byte-identical when regenerated with our oracle's bundle.
 # tests/spinel_param_builder.rs holds this file to it under CRuby and
 # compiled by spinel.
@@ -40,7 +39,9 @@ module ParamBuilder
   # value, kept apart in `present` so the arrays stay String-typed.
   # Appends to the three arrays; false when a %-escape is malformed.
   def self.split(s, keys, values, present)
-    parts = s.split("&")
+    # Literal and percent-escaped bytes can appear in the same component.
+    # Split and decode as bytes, then validate the completed UTF-8 string.
+    parts = s.b.split("&")
     i = 0
     while i < parts.length
       part = parts[i]
@@ -74,7 +75,7 @@ module ParamBuilder
   # `URI.decode_www_form_component`: `+` is a space, `%XX` a byte, and a
   # `%` not followed by two hex digits is an error (nil), as Ruby raises.
   def self.decode(s)
-    out = +""
+    out = "".b
     i = 0
     n = s.length
     while i < n
@@ -206,6 +207,8 @@ module ParamBuilder
     elsif after.start_with?("[]")
       child = ParamBuilder.hash_in_array_key(after)
       child = after[2, after.length - 2].to_s if child.nil?
+      # The path lookup splits the child with a regexp before store recurses.
+      raise ParamBuilder::Invalid unless child.valid_encoding?
       params[k] = [] if params[k].nil?
       list = params[k]
       raise ParamBuilder::Invalid unless list.is_a?(Array)

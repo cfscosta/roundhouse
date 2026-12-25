@@ -121,19 +121,15 @@ module Main
 
     # Not parsed again for an endpoint the request reaches: the body has been read, and the endpoint's params are its.
     request = env["roundhouse.parsed_request"] ||= CgiIo.parse_request(env, stdin)
+    # Never run route constraints on partial parameters. Until we match
+    # an allowed action, Futamura must let host Rails handle the request.
+    if request[:bad_request]
+      env["roundhouse.declined"] = true unless env["roundhouse.actions"].nil?
+      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
+    end
+
     # Not beside the controller below: a request constraint reads the session before its route is chosen.
     Main.restore_session(env, request[:cookies] || {})
-    # Browser forms can only GET/POST; a hidden `_method` field carries
-    # the real verb (PATCH/DELETE) — the same override Rails' middleware
-    # stack performs. Done here, after the body parse, so every serving
-    # shape (CGI, Rack, spinel's sphttp) honors it; Rack::MethodOverride
-    # can't be used because it consumes the non-rewindable rack.input.
-    if request[:method] == "POST"
-      override = request[:params]["_method"].to_s.upcase
-      if override == "PUT" || override == "PATCH" || override == "DELETE"
-        request[:method] = override
-      end
-    end
     # Not the parsed request alone, whose verb parse_request may have overridden already: the controller's request reads
     # the env's, as after Rack::MethodOverride.
     if env["REQUEST_METHOD"] == "POST" && request[:method] != "POST"
@@ -249,13 +245,6 @@ module Main
       request_format = :js if query_format == "js"
     end
 
-    # A JSON body that does not parse: Rails' params parser raises
-    # ParseError and the request is answered 400 before any action runs
-    # (the spinel twin: `Main.request_params` returning nil).
-    if request[:bad_request]
-      return [400, "<h1>400 Bad Request</h1>", "text/html; charset=utf-8", nil, {}, {}, {}, {}, {}]
-    end
-
     env["roundhouse.path_params"] ||= matched.path_params
     controller = endpoint.nil? ? Main.instantiate_controller(matched.controller) : endpoint[0]
     merged = matched.path_params.dup
@@ -368,6 +357,9 @@ module Main
     ActionController::Current.controller = controller
     controller.assign_action_name(matched.action)
 
+    # A hosted action consumes inbound flash even when a rescue below
+    # returns early. Normal completion replaces this with the next flash.
+    env["roundhouse.flash.out"] = {} if host_flash && !host_flash.empty?
     begin
       # Not the class name built per request: only a start_processing / process_action listener reads it.
       processing = ActiveSupport::Notifications.process_listening? ? ActiveSupport::Notifications.start_processing(controller.class.name, matched.action.to_s) : 0.0
