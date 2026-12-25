@@ -1017,6 +1017,7 @@ module ActiveRecord
         end
         __cruby_clear_local_column_metadata
       end
+      ActiveRecord::Base._cruby_invalidate_table_cache! if ActiveRecord::Base.respond_to?(:_cruby_invalidate_table_cache!)
       @__dynamic_table_name
     end
 

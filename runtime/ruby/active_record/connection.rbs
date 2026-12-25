@@ -323,6 +323,8 @@ module ActiveRecord
     def self._written_sql: (String | Symbol column, untyped value) -> String
     def self._written_text_sql: (Symbol column, String text) -> String
     def save: (?validate: bool, ?context: Symbol?) -> bool
+    def create_or_update: () -> bool
+    def _perform_create_or_update: () -> bool
     def error_full_messages_for: (String attribute) -> Array[String]
     @validation_context: Symbol?
     def validation_context: () -> Symbol?
@@ -333,7 +335,9 @@ module ActiveRecord
     def destroy: () -> (Base | false)
     def destroy!: () -> Base
     def save_after_validation: () -> bool
+    def save_after_validation!: () -> Base
     def _halted_by_abort: () { () -> untyped } -> bool
+    def _restrict_dependent_destroy_error: (String _assoc_name, String kind, String human_record) -> nil
     def touch: () -> bool
     def touch_written: () -> bool
     def _note_touched: () -> nil

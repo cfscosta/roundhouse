@@ -600,6 +600,16 @@ module ActionView
     # unchanged from before.
     def self.truncate(s, length: 30, omission: "...", separator: nil)
       return s if s.length <= length
+      truncate_cut(s, length, omission, separator)
+    end
+
+    def self.truncate_safe(s, length: 30, omission: "...", separator: nil)
+      return s if s.length <= length
+      html_escape(truncate_cut(s, length, omission, separator))
+    end
+
+    # Positional: Go and Rust don't bind keywords in a call one runtime method makes to another.
+    def self.truncate_cut(s, length, omission, separator)
       cutoff = length - omission.length
       return omission if cutoff <= 0
       unless separator.nil?
@@ -1211,6 +1221,10 @@ module ActionView
     # then the pipeline unless the path is absolute, with a `?…`/`#…` tail
     # kept at the end. String ops only: no portable Regexp.
     def self.stylesheet_href(source)
+      asset_href(source, ".css")
+    end
+
+    def self.asset_href(source, ext)
       return "" if blank_source?(source)
       return source if asset_url?(source)
       cut = first_char_index(source, "?")
@@ -1224,7 +1238,7 @@ module ActionView
       cut = source.length if cut < 0 || cut == source.length - 1
       path = source[0, cut]
       tail = source[cut, source.length - cut]
-      path = path + ".css" unless css_extname?(path)
+      path = path + ext unless asset_extname?(path, ext)
       path = digested_asset_path(path) unless path.start_with?("/")
       path + tail
     end
@@ -1259,9 +1273,9 @@ module ActionView
       s.length
     end
 
-    # `File.extname(path) == ".css"`: the last segment ends in `.css` after
+    # `File.extname(path) == ext`: the last segment ends in `ext` after
     # a name (`.css` alone has no extname).
-    def self.css_extname?(path)
+    def self.asset_extname?(path, ext)
       slash = -1
       i = 0
       while i < path.length
@@ -1269,7 +1283,7 @@ module ActionView
         i += 1
       end
       base = path[slash + 1, path.length - slash - 1]
-      base.length > 4 && base.end_with?(".css")
+      base.length > ext.length && base.end_with?(ext)
     end
 
     # The index of the first `ch` in `s`, or -1.
@@ -1282,15 +1296,11 @@ module ActionView
       -1
     end
 
-    # `<script src>` include for a JS source. The source resolves through
-    # the same emitted asset table as `image_path`.
-    # Absolute paths and URLs pass verbatim. Rails takes a Symbol source
+    # `<script src>` include for a JS source, its path as
+    # `stylesheet_href`'s with `.js`. Rails takes a Symbol source
     # too, and a value can hold one, so the source becomes a String here.
     def self.javascript_include_tag(source, opts = EMPTY_HTML_OPTS)
-      source_s = source.to_s
-      name = source_s.include?(".") ? source_s : "#{source_s}.js"
-      src = name.start_with?("/") || name.include?("://") ? name : digested_asset_path(name)
-      attrs = render_attrs({ src: src }.merge(opts.to_h))
+      attrs = render_attrs({ src: asset_href(source.to_s, ".js") }.merge(opts.to_h))
       "<script#{attrs}></script>"
     end
 

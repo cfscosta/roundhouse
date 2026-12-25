@@ -271,7 +271,10 @@ fn targets(
                     let replace = match dependent {
                         Dependent::Destroy => Replace::Destroy,
                         Dependent::Delete => Replace::Delete,
-                        Dependent::None | Dependent::Nullify | Dependent::Restrict => Replace::Nullify,
+                        Dependent::None
+                        | Dependent::Nullify
+                        | Dependent::RestrictWithException
+                        | Dependent::RestrictWithError => Replace::Nullify,
                         Dependent::DestroyAsync | Dependent::DeleteAll => return None,
                     };
                     (Kind::HasOne, target, foreign_key, as_interface, replace)

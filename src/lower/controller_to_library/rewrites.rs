@@ -5203,13 +5203,13 @@ pub(crate) const JSON_RESPONSE_TYPE: &str = "application/json; charset=utf-8";
 /// lowering can write down EXACTLY; the caller reports it as an error.
 ///
 /// Supported: `turbo_stream.<append|prepend|replace|update|before|after>
-/// (target, partial: "p"[, locals: {…}])` and `turbo_stream.remove(
-/// target)`, with a String/Symbol target or a `dom_id(…)` /
-/// `helpers.dom_id(…)` call, singly or as an Array literal. Everything
-/// else needs turbo-rails behavior the runtime does not carry: the
-/// `*_all` actions (`targets=`), option attributes (`method: :morph`),
-/// block and positional-content forms, `refresh`/custom actions, and
-/// values built by app code (`responder.render(view_context)`).
+/// (target, partial: "p"[, locals: {…}][, method: :morph | :replace])` and
+/// `turbo_stream.remove(target)`, with a String/Symbol target or a
+/// `dom_id(…)` / `helpers.dom_id(…)` call, singly or as an Array literal.
+/// Everything else needs turbo-rails behavior the runtime does not carry:
+/// the `*_all` actions (`targets=`), arbitrary custom attributes, block and
+/// positional-content forms, `refresh`/custom actions, and values built by
+/// app code (`responder.render(view_context)`).
 fn turbo_stream_render_body(
     value: &Expr,
     module_name: Option<&str>,
@@ -5282,6 +5282,7 @@ fn turbo_stream_render_body(
             return Err("the target is not a String (literal or interpolated), a Symbol, or a `dom_id(…)` call");
         }
     };
+    let mut turbo_method: Option<&str> = None;
     let html = if action == "remove" {
         if args.len() != 1 {
             return Err("`remove` takes only a target");
@@ -5317,9 +5318,20 @@ fn turbo_stream_render_body(
                         locals.push((value.clone(), lv.clone()));
                     }
                 }
+                "method" if matches!(action, "replace" | "update") => {
+                    let val = match &*v.node {
+                        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str(),
+                        ExprNode::Lit { value: Literal::Str { value } } => value.as_str(),
+                        _ => return Err("`method:` must be a literal `:morph` or `:replace`"),
+                    };
+                    if matches!(val, "morph" | "replace") {
+                        turbo_method = Some(val);
+                    } else {
+                        return Err("`method:` must be `:morph` or `:replace`");
+                    }
+                }
                 _ => {
-                    return Err("only `partial:` and `locals:` are lowered (`method: :morph` and \
-                                other attributes need a turbo-stream attribute writer)");
+                    return Err("only `partial:`, `locals:`, and `method:` (`:morph` / `:replace` on replace/update) are lowered");
                 }
             }
         }
@@ -5367,16 +5379,33 @@ fn turbo_stream_render_body(
                                 reachable from this controller)"),
         }
     };
-    Ok(Expr::new(
-        span,
-        ExprNode::Send {
-            recv: Some(const_path(&["Broadcasts"], span)),
-            method: Symbol::from("turbo_stream_fragment"),
-            args: vec![
+    let (fn_name, mut call_args) = if let Some(m) = turbo_method {
+        (
+            "turbo_stream_fragment_with",
+            vec![
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
+                target,
+                html,
+                Expr::new(span, ExprNode::Lit { value: Literal::Str { value: format!(" method=\"{m}\"") } }),
+            ],
+        )
+    } else {
+        (
+            "turbo_stream_fragment",
+            vec![
                 Expr::new(span, ExprNode::Lit { value: Literal::Str { value: action.to_string() } }),
                 target,
                 html,
             ],
+        )
+    };
+    let _ = &mut call_args;
+    Ok(Expr::new(
+        span,
+        ExprNode::Send {
+            recv: Some(const_path(&["Broadcasts"], span)),
+            method: Symbol::from(fn_name),
+            args: call_args,
             block: None,
             parenthesized: true,
         },
@@ -5485,12 +5514,13 @@ fn rewrite_expect(
 ) -> Expr {
     if args.len() == 1 {
         let arg = &args[0];
-        // Single-symbol ID form (`params.expect(:id)`, `params.expect(:article_id)`) → @params[:sym].to_i.
-        // On CRuby/JRuby (where `Hash#expect` is in the overlay), non-ID scalars (`params.expect(:board)`)
-        // stay `@params.expect(:sym)` so they preserve String values and raise ParameterMissing when absent.
-        // Spinel and strict targets keep the legacy `.to_i` lowering for every single-symbol expect.
+        // On CRuby/JRuby (where `Hash#expect` is in the overlay), single-symbol scalar
+        // `params.expect(:sym)` (including `:id` / `:*_id`) stays `@params.expect(:sym)`
+        // so non-integer IDs (ISO dates, domains, slugs) keep their String values and
+        // absent keys raise ActionController::ParameterMissing. Spinel and strict targets
+        // keep the legacy `.to_i` lowering for single-symbol expect.
         if let ExprNode::Lit { value: Literal::Sym { value } } = &*arg.node
-            && (!preserve_scalar_expect || value.as_str() == "id" || value.as_str().ends_with("_id"))
+            && !preserve_scalar_expect
         {
             return params_index_to_i(value, span);
         }

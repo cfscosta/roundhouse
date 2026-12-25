@@ -681,7 +681,57 @@ impl<'a> Merge<'a> {
         } else if callable.takes(self.app, call) {
             self.taken.push(call.span);
             // Not by `==`, which leaves the span out: a block may write one statement twice.
-            if !self.class().unknown_calls.iter().any(|c| c.span == call.span && c == call) {
+            // Also skip when `library_concern_items` already carried this named visibility
+            // directive onto `self.class()` as an `INHERITED_VISIBILITY` marker (whose span
+            // was remapped to the `include` site `self.block.at`) and/or applied it directly
+            // to methods on `self.class()`.
+            let already_carried_visibility = matches!(
+                &*call.node,
+                ExprNode::Send { recv: None, method, args, block: None, .. }
+                    if matches!(
+                        method.as_str(),
+                        "private" | "protected" | "public" | "private_class_method" | "public_class_method"
+                    ) && !args.is_empty()
+                    && {
+                        let side = if method.as_str().ends_with("_class_method") {
+                            MethodReceiver::Class
+                        } else {
+                            MethodReceiver::Instance
+                        };
+                        let carried_args: Vec<&Expr> = self
+                            .class()
+                            .unknown_calls
+                            .iter()
+                            .filter(|c| {
+                                c.decisions & crate::expr::INHERITED_VISIBILITY != 0
+                                    && (c.span == call.span
+                                        || (!self.block.at.is_synthetic() && c.span == self.block.at))
+                            })
+                            .filter_map(|c| match &*c.node {
+                                ExprNode::Send { recv: None, method: m, args: a, block: None, .. }
+                                    if m == method =>
+                                {
+                                    Some(a.iter())
+                                }
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect();
+                        !carried_args.is_empty()
+                            && args.iter().all(|arg| {
+                                carried_args.iter().any(|c| *c == arg)
+                                    || symbol(arg).is_some_and(|s| {
+                                        self.class()
+                                            .methods
+                                            .iter()
+                                            .any(|m| m.receiver == side && m.name == *s)
+                                    })
+                            })
+                    }
+            );
+            if !already_carried_visibility
+                && !self.class().unknown_calls.iter().any(|c| c.span == call.span && c == call)
+            {
                 self.class_mut().unknown_calls.push(call.clone());
             }
         }
