@@ -36,6 +36,14 @@ File.binwrite(other_path, "replacement")
 second.close!
 raise "unlink then close" unless second.closed? && File.exist?(other_path)
 File.delete(other_path)
+missing = ActionDispatch::Http::UploadedTempfile.new("body", "missing.txt")
+missing_path = missing.path
+File.delete(missing_path)
+missing.close!
+File.binwrite(missing_path, "replacement")
+missing.unlink
+raise "missing then replaced" unless File.exist?(missing_path)
+File.delete(missing_path)
 puts "PASS"
 "##;
 
@@ -66,6 +74,34 @@ fn repeated_multipart_files_keep_order_and_binary_bytes() {
 #[ignore = "requires the Spinel toolchain"]
 fn repeated_file_parts_run_with_emitted_rbs() {
     app().run_spinel_with_rbs(CONTRACT).assert_passes();
+}
+
+#[test]
+fn failed_tempfile_removal_is_visible_and_retryable() {
+    app().run_ruby(r##"require_relative "runtime/multipart"
+require "tmpdir"
+Dir.mktmpdir do |dir|
+  # A non-directory component makes exist? answer false even as root.
+  uploads = File.join(dir, "uploads")
+  saved = File.join(dir, "saved")
+  Dir.mkdir(uploads)
+  ENV["TMPDIR"] = uploads
+  file = ActionDispatch::Http::UploadedTempfile.new("body", "file.txt")
+  File.rename(uploads, saved)
+  File.write(uploads, "blocked")
+  begin
+    file.close!
+    raise "close! hid a failed removal"
+  rescue Errno::ENOTDIR
+    raise "stream still open" unless file.closed?
+  end
+  File.delete(uploads)
+  File.rename(saved, uploads)
+  raise "missing original" unless File.binread(file.path) == "body"
+  file.close!
+  raise "cleanup did not retry" if File.exist?(file.path)
+end
+"##).assert_passes();
 }
 
 #[test]

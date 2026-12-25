@@ -122,10 +122,12 @@ module ActionDispatch
         # The path remains readable for callers, but after removal it
         # can belong to another file. Never delete that replacement.
         return nil if @unlinked
-        File.delete(@path) if File.exist?(@path)
+        begin
+          File.delete(@path)
+        rescue Errno::ENOENT
+          # Already gone. Other failures must reach the caller for retry.
+        end
         @unlinked = true
-        nil
-      rescue StandardError
         nil
       end
     end
