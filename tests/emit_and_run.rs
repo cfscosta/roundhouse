@@ -24792,6 +24792,8 @@ gem_reader!(a_rooted_name_is_the_view_context_beside_a_shadow, memoized_reader::
 mod handed_values;
 #[path = "emit_and_run/written_forms.rs"]
 mod written_forms;
+#[path = "emit_and_run/view_constant_duration.rs"]
+mod view_constant_duration;
 /// `class ::GemPresenter::Base` is that class, whatever module it is written in.
 gem_reader!(an_absolute_owner_is_declared_from_inside_another_module, memoized_reader::ABSOLUTE_OWNER);
 
