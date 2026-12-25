@@ -115,6 +115,25 @@ impl<'e> HashEnumerator<'e> {
     }
 }
 
+/// What a yield supplies one optional parameter of its block.
+#[derive(Clone, Debug)]
+pub(super) enum OptionalSlot {
+    /// A value on every yield: the default is never used.
+    Given(Ty),
+    /// A value, or nothing, which leaves the default.
+    Maybe(Ty),
+}
+
+impl OptionalSlot {
+    pub(super) fn bind(&self, default: Ty) -> Ty {
+        match self {
+            OptionalSlot::Given(ty) | OptionalSlot::Maybe(ty) if ty.is_open() => default,
+            OptionalSlot::Given(ty) => ty.clone(),
+            OptionalSlot::Maybe(ty) => union_of(ty.clone(), default),
+        }
+    }
+}
+
 impl<'a> BodyTyper<'a> {
     /// `record[:column]` / `read_attribute(:column)` (and their writer
     /// twins) are schema-indexed APIs.  The generic ActiveRecord catalog
@@ -800,10 +819,13 @@ impl<'a> BodyTyper<'a> {
         let mut new_ctx = outer.clone();
         // Required parameters come first, so the extra ones (optional,
         // keyword, keyword rest) leave their positions alone; the Lambda
-        // arm binds the extras themselves from their defaults.
-        let ExprNode::Lambda { params, rest_param, block_param, block_locals, .. } = &*block.node else {
+        // arm binds the extras themselves from their defaults, and an
+        // optional one from what `block_optionals` says the yield supplies.
+        self.block_optionals.take();
+        let ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } = &*block.node else {
             return new_ctx;
         };
+        let optionals: Vec<&Symbol> = extra_params.iter().filter(|p| !p.keyword && !p.rest).map(|p| &p.name).collect();
         for name in params
             .iter()
             .chain(rest_param.iter())
@@ -969,6 +991,8 @@ impl<'a> BodyTyper<'a> {
             for name in params {
                 new_ctx.local_bindings.insert(name.clone(), Ty::Untyped);
             }
+            *self.block_optionals.borrow_mut() =
+                optionals.into_iter().map(|name| (name.clone(), OptionalSlot::Given(Ty::Untyped))).collect();
             return new_ctx;
         }
         // A Hash yields ONE `[key, value]` Array to these methods, which a
@@ -981,16 +1005,26 @@ impl<'a> BodyTyper<'a> {
         // where an enumerator yields it, and that is typed as its list.
         let of_enumerator = matches!(recv.map(|r| &*r.node), Some(ExprNode::Send { method, block: None, .. })
             if matches!(method.as_str(), "each_with_index" | "with_index" | "each_value" | "each_key"));
-        let splats = block.hint() == &Some(crate::expr::IrHint::TakesRowApart) && !of_enumerator
-            || matches!(&*block.node, ExprNode::Lambda { rest_param, extra_params, .. }
-                if rest_param.is_some() || extra_params.iter().any(|p| !p.keyword && !p.rest));
-        if let ([name], false) = (params.as_slice(), splats) {
+        // A lambda passed as a block (`&->(row, unused = nil) { … }`,
+        // `&lambda { |row, unused = nil| … }`) keeps its arity and does
+        // not splat: `row` is the whole Array there (CRuby 4.0.7).
+        let strict_lambda = matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
+        // `|row = 0|` takes the Array whole, as `|row|` does.
+        let positionals = params.len() + optionals.len();
+        let splats = !strict_lambda
+            && (positionals >= 2
+                || rest_param.is_some()
+                || block.hint() == &Some(crate::expr::IrHint::TakesRowApart) && !of_enumerator);
+        let lone = params.first().or(optionals.first().copied()).filter(|_| !splats && params.len() < 2);
+        if let Some(name) = lone {
             if let Some(Ty::Hash { key, value }) = recv_ty.map(super::narrowing::remove_nil) {
                 if HASH_PAIR_METHODS.contains(&method.as_str()) {
-                    new_ctx.local_bindings.insert(
-                        name.clone(),
-                        Ty::Tuple { elems: vec![(*key).clone(), (*value).clone()].into() },
-                    );
+                    let pair = Ty::Tuple { elems: vec![(*key).clone(), (*value).clone()].into() };
+                    if params.is_empty() {
+                        self.block_optionals.borrow_mut().push((name.clone(), OptionalSlot::Given(pair)));
+                    } else {
+                        new_ctx.local_bindings.insert(name.clone(), pair);
+                    }
                     return new_ctx;
                 }
             }
@@ -1008,76 +1042,97 @@ impl<'a> BodyTyper<'a> {
         // never the first to the whole Array. Binding it whole typed
         // `field` as an Array, and a method that received it was signed
         // `Array[...]` for what is a String at run time.
-        // A lambda passed as a block (`&->(row, unused = nil) { … }`,
-        // `&lambda { |row, unused = nil| … }`) keeps its arity and does
-        // not splat: `row` is the whole Array there (CRuby 4.0.7).
-        let strict_lambda = matches!(block.hint(), Some(crate::expr::IrHint::StrictLambdaBlock));
-        if !strict_lambda && param_tys.len() == 1 && (params.len() >= 2 || (params.len() == 1 && splats)) {
+        let mut slots: Vec<OptionalSlot> = param_tys.iter().skip(params.len()).cloned().map(OptionalSlot::Given).collect();
+        if param_tys.len() == 1 && splats && positionals >= 1 {
             let single = &param_tys[0];
             let unwrapped = super::narrowing::remove_nil(single);
             let nilable = &unwrapped != single;
             let with_nil = |ty: Ty| if nilable { union_of(ty, Ty::Nil) } else { ty };
+            // A nil yielded for the row leaves an optional parameter its default.
+            let optional = |ty: Ty| if nilable { OptionalSlot::Maybe(ty) } else { OptionalSlot::Given(ty) };
             match unwrapped {
                 Ty::Tuple { elems } => {
+                    slots = elems.iter().skip(params.len()).cloned().map(optional).collect();
                     param_tys = (0..params.len())
                         .map(|i| with_nil(elems.get(i).cloned().unwrap_or(Ty::Nil)))
                         .collect();
                 }
                 Ty::Array { elem } => {
-                    param_tys = if let Some(slots) = Self::literal_array_row_slot_tys(recv, params.len()) {
-                        slots.into_iter().map(with_nil).collect()
-                    } else {
-                        vec![with_nil((*elem).clone()); params.len()]
+                    // Not a slice's rows: it yields the list's elements, not each one's.
+                    let rows = if matches!(method.as_str(), "each_slice" | "each_cons") { None } else { Self::literal_array_rows(recv) };
+                    slots = (params.len()..positionals)
+                        .map(|i| match &rows {
+                            Some(rows) => Self::literal_row_slot(rows, i),
+                            None => OptionalSlot::Maybe((*elem).clone()),
+                        })
+                        .collect();
+                    param_tys = match rows.and_then(|rows| Self::literal_row_slot_tys(&rows, params.len())) {
+                        Some(tys) => tys.into_iter().map(with_nil).collect(),
+                        None => vec![with_nil((*elem).clone()); params.len()],
                     };
                 }
+                // Not the default's: what one of these holds past its first element is unknown.
+                Ty::Untyped => slots = vec![OptionalSlot::Given(Ty::Untyped); optionals.len()],
+                Ty::Union { variants }
+                    if variants.iter().any(|v| matches!(v, Ty::Tuple { .. } | Ty::Array { .. } | Ty::Untyped)) =>
+                {
+                    slots = vec![OptionalSlot::Given(Ty::Untyped); optionals.len()];
+                }
+                // Anything else is no row: the first positional takes it.
                 _ => {}
             }
         }
+        *self.block_optionals.borrow_mut() = optionals.into_iter().cloned().zip(slots).collect();
         for (name, ty) in params.iter().zip(param_tys.iter()) {
             new_ctx.local_bindings.insert(name.clone(), ty.clone());
         }
         new_ctx
     }
 
-    /// When the receiver of a multi-parameter block is a literal Array of literal
-    /// Arrays (possibly mixed with `nil` entries), compute exact per-position
-    /// parameter types — including `Ty::Nil` for any slot absent from a shorter row
-    /// (e.g. `[[1]].map { |a, b| b }` binds `b` to `Nil`, not `Int`).
-    fn literal_array_row_slot_tys(recv: Option<&Expr>, slot_count: usize) -> Option<Vec<Ty>> {
-    let ExprNode::Array { elements, .. } = &*recv?.node else {
-        return None;
-    };
-    if elements.is_empty() {
-        return None;
-    }
-    let mut rows: Vec<&[Expr]> = Vec::with_capacity(elements.len());
-    for elem in elements {
-        match &*elem.node {
-            ExprNode::Array { elements: inner, .. } => {
-                if inner.iter().any(|item| matches!(&*item.node, ExprNode::Splat { .. })) {
-                    return None;
+    /// The rows of a literal Array of literal Arrays (possibly mixed with
+    /// `nil` entries), whose positions are known exactly.
+    fn literal_array_rows(recv: Option<&Expr>) -> Option<Vec<&[Expr]>> {
+        let ExprNode::Array { elements, .. } = &*recv?.node else {
+            return None;
+        };
+        if elements.is_empty() {
+            return None;
+        }
+        elements
+            .iter()
+            .map(|elem| match &*elem.node {
+                ExprNode::Array { elements: inner, .. }
+                    if !inner.iter().any(|item| matches!(&*item.node, ExprNode::Splat { .. })) =>
+                {
+                    Some(inner.as_slice())
                 }
-                rows.push(inner.as_slice());
-            }
-            ExprNode::Lit { value: crate::expr::Literal::Nil } => {
-                rows.push(&[]);
-            }
-            _ => return None,
-        }
+                ExprNode::Lit { value: crate::expr::Literal::Nil } => Some(&[][..]),
+                _ => None,
+            })
+            .collect()
     }
-    let mut out = Vec::with_capacity(slot_count);
-    for idx in 0..slot_count {
-        let mut slot_tys = Vec::with_capacity(rows.len());
-        for row in &rows {
-            match row.get(idx) {
-                Some(expr) => slot_tys.push(expr.ty.clone()?),
-                None => slot_tys.push(Ty::Nil),
-            }
-        }
-        out.push(union_many(slot_tys));
+
+    /// Exact per-position parameter types — including `Ty::Nil` for any slot
+    /// absent from a shorter row (e.g. `[[1]].map { |a, b| b }` binds `b` to
+    /// `Nil`, not `Int`).
+    fn literal_row_slot_tys(rows: &[&[Expr]], slot_count: usize) -> Option<Vec<Ty>> {
+        (0..slot_count)
+            .map(|idx| {
+                rows.iter()
+                    .map(|row| row.get(idx).map_or(Some(Ty::Nil), |expr| expr.ty.clone()))
+                    .collect::<Option<Vec<_>>>()
+                    .map(union_many)
+            })
+            .collect()
     }
-    Some(out)
-}
+
+    /// An optional parameter's slot: a row too short for it leaves the default.
+    fn literal_row_slot(rows: &[&[Expr]], idx: usize) -> OptionalSlot {
+        let given: Vec<Ty> = rows.iter().filter_map(|row| row.get(idx)?.ty.clone()).collect();
+        let every_row = given.len() == rows.len();
+        let ty = union_many(given);
+        if every_row { OptionalSlot::Given(ty) } else { OptionalSlot::Maybe(ty) }
+    }
 
     /// Form options can still carry source keyword provenance during inference.
     /// Borrow their value without projecting or consuming the call argument.
@@ -1283,6 +1338,7 @@ impl<'a> BodyTyper<'a> {
                 | "group_by" | "partition" | "sum" | "filter_map" | "to_h" => {
                     Some(vec![(**key).clone(), (**value).clone()])
                 }
+                "each_with_index" => Some(vec![Ty::Tuple { elems: vec![(**key).clone(), (**value).clone()].into() }, Ty::Int]),
                 // `transform_values { |v| ... }` — block receives just the value.
                 "transform_values" => Some(vec![(**value).clone()]),
                 // `transform_keys { |k| ... }` — block receives just the key.

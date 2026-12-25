@@ -361,6 +361,10 @@ mod encrypted_session_cookie;
 mod hash_enumerator_with_index_contract;
 #[path = "spinel_toolchain/hash_enumerator_with_index.rs"]
 mod hash_enumerator_with_index;
+#[path = "support/optional_block_param_yield.rs"]
+mod optional_block_param_yield_contract;
+#[path = "spinel_toolchain/optional_block_param_yield.rs"]
+mod optional_block_param_yield;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "spinel_toolchain/each_with_index.rs"]

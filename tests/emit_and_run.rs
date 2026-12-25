@@ -680,6 +680,10 @@ mod super_over_declared_method;
 mod hash_enumerator_with_index_contract;
 #[path = "emit_and_run/hash_enumerator_with_index.rs"]
 mod hash_enumerator_with_index;
+#[path = "support/optional_block_param_yield.rs"]
+mod optional_block_param_yield_contract;
+#[path = "emit_and_run/optional_block_param_yield.rs"]
+mod optional_block_param_yield;
 #[path = "support/each_with_index.rs"]
 mod each_with_index_contract;
 #[path = "emit_and_run/each_with_index.rs"]
