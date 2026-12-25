@@ -9,14 +9,23 @@ pub fn apply_where_range_split(app: &mut App, target: crate::build_target::Build
     use crate::build_target::BuildTarget;
     let ruby_family = matches!(target, BuildTarget::Spinel | BuildTarget::Ruby | BuildTarget::Jruby);
     let mut diags = Vec::new();
+    let dates: DateColumns = app
+        .models
+        .iter()
+        .map(|m| (m.name.clone(), m.attributes.fields.iter().filter(|(_, ty)| only(Some(ty), |t| matches!(t, Ty::Date))).map(|(name, _)| name.clone()).collect()))
+        .collect();
     super::for_each_hook_body(app, &mut |body| {
+        split_mixed_bounds(body, &dates);
         rewrite(body);
+        ledger_mixed_ranges(body, &mut diags);
         if !ruby_family {
             ledger_stray_time_ranges(body, false, &mut diags);
         }
     });
     for view in &mut app.views {
+        split_mixed_bounds(&mut view.body, &dates);
         rewrite(&mut view.body);
+        ledger_mixed_ranges(&view.body, &mut diags);
         if !ruby_family {
             ledger_stray_time_ranges(&mut view.body, false, &mut diags);
         }
@@ -132,6 +141,92 @@ fn rewrite(expr: &mut Expr) {
         chain = next;
     }
     *rel = chain;
+}
+
+type DateColumns = crate::det::HashMap<ClassId, crate::det::HashSet<Symbol>>;
+
+fn only(ty: Option<&Ty>, wanted: fn(&Ty) -> bool) -> bool {
+    match ty {
+        Some(Ty::Union { variants }) => variants.iter().any(wanted) && variants.iter().all(|v| wanted(v) || matches!(v, Ty::Nil)),
+        Some(ty) => wanted(ty),
+        None => false,
+    }
+}
+
+/// A Time given to a date column, as the Date Rails casts it to.
+fn cast_to_date(value: &mut Expr) {
+    if let ExprNode::Range { begin, end, .. } = &mut *value.node {
+        begin.iter_mut().chain(end).for_each(cast_to_date);
+    } else if matches!(value.ty, Some(Ty::Time)) {
+        let time = std::mem::replace(value, Expr::new(value.span, ExprNode::Seq { exprs: Vec::new() }));
+        *value = Expr::new(time.span, ExprNode::Send { recv: Some(time), method: Symbol::from("to_date"), args: Vec::new(), block: None, parenthesized: false });
+        value.ty = Some(Ty::Date);
+    }
+}
+
+/// Whether `e` is a Range from a Time to a Date, or the other way. Rails builds one, as its times compare with a date;
+/// Ruby's do not, and raise.
+fn has_mixed_bounds(e: &Expr) -> bool {
+    let ExprNode::Range { begin: Some(begin), end: Some(end), .. } = &*e.node else { return false };
+    let time = |e: &Expr| only(e.ty.as_ref(), |t| matches!(t, Ty::Time));
+    let date = |e: &Expr| only(e.ty.as_ref(), |t| matches!(t, Ty::Date));
+    time(begin) && date(end) || date(begin) && time(end)
+}
+
+/// `where(at: time..date)` as `where(at: time..).where(at: ..date)`, the two conditions the one Range stands for.
+fn split_mixed_bounds(expr: &mut Expr, dates: &DateColumns) {
+    expr.node.for_each_child_mut(&mut |child| split_mixed_bounds(child, dates));
+    let relation = match &*expr.node {
+        ExprNode::Send { recv, method, block: None, .. } if matches!(method.as_str(), "where" | "find_by" | "find_by!") => {
+            let of = |ty: Option<&Ty>| match ty {
+                Some(Ty::Array { elem }) => model_of(Some(elem)),
+                ty => model_of(ty),
+            };
+            recv.as_ref().and_then(|r| of(r.ty.as_ref())).or_else(|| of(expr.ty.as_ref()))
+        }
+        _ => None,
+    };
+    let Some(model) = relation else { return };
+    let ExprNode::Send { recv, args, .. } = &mut *expr.node else { return };
+    let [arg] = &mut args[..] else { return };
+    let ExprNode::Hash { entries, kwargs } = &mut *arg.node else { return };
+    for (key, value) in entries {
+        if let ExprNode::Lit { value: crate::expr::Literal::Sym { value: column } } = &*key.node
+            && dates.get(&model).is_some_and(|columns| columns.contains(column))
+        {
+            cast_to_date(value);
+        }
+        if !has_mixed_bounds(value) {
+            continue;
+        }
+        let ExprNode::Range { begin, exclusive, .. } = &mut *value.node else { continue };
+        let from = begin.take();
+        let open = Expr::new(value.span, ExprNode::Range { begin: from, end: None, exclusive: *exclusive });
+        let hash = Expr::new(value.span, ExprNode::Hash { entries: vec![(key.clone(), open)], kwargs: *kwargs });
+        let mut chain = Expr::new(
+            value.span,
+            ExprNode::Send { recv: recv.take(), method: Symbol::from("where"), args: vec![hash], block: None, parenthesized: true },
+        );
+        chain.ty = Some(Ty::Relation { of: model.clone() });
+        *recv = Some(chain);
+    }
+}
+
+fn ledger_mixed_ranges(expr: &Expr, diags: &mut Vec<Diagnostic>) {
+    if has_mixed_bounds(expr) {
+        let mut diagnostic = super::residue_diagnostic(
+            "where_range_split",
+            "mixed_range",
+            expr.span,
+            "a_range_between_a_time_and_a_date",
+            "a Range between a Time and a Date raises here, where Rails' times compare with a date; only the value of a \
+             `where` or `find_by` condition is lowered"
+                .to_string(),
+        );
+        diagnostic.severity = crate::diagnostic::Severity::Error;
+        diags.push(diagnostic);
+    }
+    expr.node.for_each_child(&mut |child| ledger_mixed_ranges(child, diags));
 }
 
 fn is_range(e: &Expr) -> bool {

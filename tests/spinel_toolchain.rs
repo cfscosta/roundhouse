@@ -177,6 +177,10 @@ mod format_variant_to_param;
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
 mod extension_gem_package_app;
+#[path = "support/date_ago_app.rs"]
+mod date_ago_app;
+#[path = "spinel_toolchain/date_ago.rs"]
+mod date_ago;
 #[path = "support/find_or_create_scopes_app.rs"]
 mod find_or_create_scopes_app;
 #[path = "spinel_toolchain/find_or_create_scopes.rs"]
