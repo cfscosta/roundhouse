@@ -119,6 +119,7 @@ mod association_relation;
 mod send;
 mod active_storage;
 mod buffered_stdlib;
+pub(super) mod fresh_set;
 pub(crate) use send::{ENUMERABLE_METHODS, PARAM_VALUE, is_param_value};
 pub(crate) use send::{creates_rows, indexed_pluck, string_answers};
 #[cfg(test)]
@@ -336,6 +337,13 @@ pub struct ClassInfo {
     /// Instance methods a model, library class or controller defines in
     /// source, known before the first harvest registers their returns.
     pub source_instance_methods: crate::det::HashSet<Symbol>,
+    /// Retained instance prepends can override even the owner's methods.
+    /// An unresolved argument leaves the supplied names unknown.
+    pub instance_prepends: Vec<Option<ClassId>>,
+    /// Fresh Set factories and their direct, independently mapped arrays.
+    pub fresh_set_factories: HashMap<(crate::dialect::MethodReceiver, Symbol), Option<Ty>>,
+    /// Required list parameter of a direct membership-only helper.
+    pub membership_parameters: HashMap<(crate::dialect::MethodReceiver, Symbol), fresh_set::MembershipParameter>,
     /// The `private` / `protected` ones among `source_instance_methods`:
     /// what `respond_to?` (public only, by default) answers `false` for
     /// although the class defines it (`lower::respond_to`).
@@ -1248,7 +1256,13 @@ impl<'a> BodyTyper<'a> {
     /// Class.new(Base)` is the same `||=` as one with a statement before it.
     pub fn analyze_method_body(&self, body: &mut Expr, ctx: &Ctx) -> Ty {
         if !matches!(&*body.node, ExprNode::OpAssign { target: LValue::Var { .. }, op: crate::expr::OpAssignOp::OrOr, .. }) {
-            return self.analyze_expr(body, ctx);
+            let ty = self.analyze_expr(body, ctx);
+            // Keep the evidence at the method boundary, out of mutable storage.
+            if let Some(set) = self.fresh_set_type(body, ctx) {
+                body.ty = Some(set.clone());
+                return set;
+            }
+            return ty;
         }
         let span = body.span;
         let stmt = std::mem::replace(body, Expr::new(span, ExprNode::Lit { value: Literal::Nil }));
@@ -1270,7 +1284,7 @@ impl<'a> BodyTyper<'a> {
         // The outermost call types a whole body: count the locals it binds.
         let root = self.inquirers.is_some() && self.scope_bindings.borrow().is_none();
         if root {
-            *self.scope_bindings.borrow_mut() = Some(active_storage::ScopeBindings::of(expr));
+            *self.scope_bindings.borrow_mut() = Some(active_storage::ScopeBindings::of(expr, self));
         }
         if let ExprNode::If { cond, else_branch, .. } = &*expr.node
             && self.superclass_never_responds(cond, ctx)
@@ -2911,7 +2925,7 @@ impl<'a> BodyTyper<'a> {
                 if arms.is_empty() { unknown() } else { union_many(arms) }
             }
 
-            ExprNode::Hash { entries, .. } => {
+            ExprNode::Hash { entries, kwargs } => {
                 // Empty literals can carry a pre-stamped expected type
                 // (set by `Assign`'s `propagate_expected_to_empty_container`
                 // when the LHS is an Ivar/Var with a declared Hash type).
@@ -2925,9 +2939,17 @@ impl<'a> BodyTyper<'a> {
                 }
                 let mut key_ty: Option<Ty> = None;
                 let mut value_ty: Option<Ty> = None;
+                // Keyword arguments and **packets also store their values here.
                 for (k, v) in entries.iter_mut() {
-                    let kt = self.analyze_expr(k, ctx);
-                    let vt = self.analyze_expr(v, ctx);
+                    let kt = self.stored_value_type(k, ctx);
+                    // Preserve a direct keyword expression for named call-site
+                    // inference. The packet itself can still escape as a Hash.
+                    let vt = if *kwargs {
+                        let ty = self.analyze_expr(v, ctx);
+                        fresh_set::stored_set_array(self.classes, v, &ty, false).unwrap_or(ty)
+                    } else {
+                        self.stored_value_type(v, ctx)
+                    };
                     let kt = super::Analyzer::class_object_expr_ty(k).unwrap_or(kt);
                     let vt = super::Analyzer::class_object_expr_ty(v).unwrap_or(vt);
                     key_ty = Some(match key_ty.take() {
@@ -2957,7 +2979,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 let mut elem_ty: Option<Ty> = None;
                 for e in elements.iter_mut() {
-                    let et = self.analyze_expr(e, ctx);
+                    let et = self.stored_value_type(e, ctx);
                     // A stored value keeps its class-object alternatives;
                     // the flat nominal type is only for receiver lookup.
                     let et = super::Analyzer::class_object_expr_ty(e).unwrap_or(et);
@@ -3398,10 +3420,24 @@ impl<'a> BodyTyper<'a> {
                     });
                 }
 
-                let recv_ty = match recv.as_mut() {
+                let mut recv_ty = match recv.as_mut() {
                     Some(r) => Some(self.analyze_receiver(r, ctx)),
                     None => ctx.self_ty.clone(),
                 };
+                if args.is_empty() && block.is_none()
+                    && let Some(r) = recv.as_mut()
+                    && let Some(mapped) = self.mapped_array_read(r, ctx)
+                    && self.scalar_array_read(method)
+                {
+                    r.ty = Some(mapped.clone());
+                    recv_ty = Some(mapped);
+                } else if let (Some(r), Some(ty)) = (recv.as_mut(), recv_ty.as_ref())
+                    && let Some(open) = fresh_set::stored_set_array(self.classes, r, ty, false)
+                    && !self.reads_array(ty, method, args, block.as_ref())
+                {
+                    r.ty = Some(open.clone());
+                    recv_ty = Some(open);
+                }
                 // An untyped `object.errors` whose block imports what it yields (see `imported_errors`).
                 let recv_ty = match recv.as_mut() {
                     Some(r) => match self.imported_errors_ty(r, recv_ty.as_ref(), method, block.as_ref(), ctx) {
@@ -3549,10 +3585,15 @@ impl<'a> BodyTyper<'a> {
                 // Rails' Set, typed only as `presence_in`'s list, which `lower::presence_in` answers whole
                 // (`I18n.available_presence`): read anywhere else, the Set has no runtime and stays a failed dispatch.
                 if method.as_str() == "presence_in" && block.is_none() && recv.is_some()
-                    && let [set] = args.as_mut_slice()
-                    && crate::lower::presence_in::is_available_locales_set(set)
+                    && let [list] = args.as_mut_slice()
                 {
-                    set.ty = Some(Ty::Class { id: ClassId(Symbol::from("Set")), args: vec![].into() });
+                    if crate::lower::presence_in::is_available_locales_set(list) {
+                        list.ty = Some(Ty::Class { id: ClassId(Symbol::from("Set")), args: vec![].into() });
+                    } else if let Some(mapped) = self.mapped_array_read(list, ctx)
+                        && self.reads_membership()
+                    {
+                        list.ty = Some(mapped);
+                    }
                 }
                 if let Some(params) = self.relation_params {
                     for (i, a) in args.iter_mut().enumerate() {
@@ -3744,6 +3785,14 @@ impl<'a> BodyTyper<'a> {
                 // Not an app's own `filter_map`, which may answer the false.
                 let owner_ty = if recv.is_some() { recv_ty.as_ref() } else { ctx.self_ty.as_ref() };
                 let block_ret = match block.as_ref().map(|b| &*b.node) {
+                    // A forwarded proc with no known result can transform
+                    // every item. Only a definitely absent block enumerates.
+                    Some(_) if matches!(method.as_str(), "flat_map" | "collect_concat")
+                        && block_ret.is_none()
+                        && !matches!(block.as_ref().and_then(|b| b.ty.as_ref()), Some(Ty::Nil)) =>
+                    {
+                        Some(Ty::Untyped)
+                    }
                     Some(ExprNode::Lambda { body, .. })
                         if method.as_str() == "filter_map"
                             && !self.owns_operator(owner_ty, method, class_object_receiver) =>
@@ -4166,6 +4215,13 @@ impl<'a> BodyTyper<'a> {
                     && let Some(answer) = crate::lower::core_ext_calls::array_answer(r, method, args, block.is_some())
                 {
                     dispatched = answer;
+                }
+                if method.as_str() == "to_a" && args.is_empty() && block.is_none()
+                    && matches!(&dispatched, Ty::Array { elem } if matches!(**elem, Ty::Untyped))
+                    && let Some(receiver) = recv.as_ref()
+                    && let Some(item) = self.fresh_set_element(receiver, ctx)
+                {
+                    dispatched = Ty::Array { elem: item.into() };
                 }
                 if let Some(rel) = self.coerced_operator(recv_ty.as_ref(), method, args) {
                     dispatched = rel;
@@ -4929,7 +4985,7 @@ impl<'a> BodyTyper<'a> {
             // Sibling arms see possible earlier bindings joined with
             // their old value (nil for a newly introduced local).
             ExprNode::CaseMatch { scrutinee, arms, else_body } => {
-                let scrutinee_ty = self.analyze_expr(scrutinee, ctx);
+                let scrutinee_ty = self.stored_value_type(scrutinee, ctx);
                 let mut branch_tys = Vec::new();
                 let mut fallthrough = ctx.clone();
                 for arm in arms.iter_mut() {
@@ -4958,7 +5014,7 @@ impl<'a> BodyTyper<'a> {
             // The predicate returns Bool; user deconstruction/pin methods
             // can still raise. Bindings escape, including partial matches.
             ExprNode::MatchPredicate { value, pattern } => {
-                self.analyze_expr(value, ctx);
+                self.stored_value_type(value, ctx);
                 self.analyze_match_pattern_constants(pattern, ctx);
                 Ty::Bool
             }
@@ -4969,7 +5025,7 @@ impl<'a> BodyTyper<'a> {
             // the `Seq` walk below, which special-cases this the same
             // way it special-cases `Assign`.
             ExprNode::MatchRequired { value, pattern } => {
-                self.analyze_expr(value, ctx);
+                self.stored_value_type(value, ctx);
                 self.analyze_match_pattern_constants(pattern, ctx);
                 Ty::Nil
             }
@@ -5710,7 +5766,13 @@ impl<'a> BodyTyper<'a> {
                         propagate_expected_to_empty_container(value, &expected);
                     }
                 }
-                let value_ty = self.analyze_expr(value, ctx);
+                let read_only_map = matches!(target, LValue::Var { name, .. }
+                    if self.scope_bindings.borrow().as_ref().is_some_and(|scope| scope.read_only_maps.contains(name)));
+                let value_ty = if read_only_map {
+                    self.analyze_expr(value, ctx)
+                } else {
+                    self.stored_value_type(value, ctx)
+                };
                 if let LValue::Attr { recv, .. } = target {
                     self.analyze_receiver(recv, ctx);
                 }
@@ -5728,7 +5790,7 @@ impl<'a> BodyTyper<'a> {
                 // the target is already non-Option) is a follow-on;
                 // for now the analyzer treats the result as the value
                 // expression's type, which matches naive desugar.
-                let value_ty = self.analyze_expr(value, ctx);
+                let value_ty = self.stored_value_type(value, ctx);
                 // `@x ||= {}` answers `@x` whenever it is set, so it is the
                 // slot's container, as `x || {}` is (the BoolOp arm): a
                 // memoizing reader `def _kinds = @kinds ||= {}` reads the
@@ -5802,7 +5864,7 @@ impl<'a> BodyTyper<'a> {
             ExprNode::ForwardKeywordsWithPairs { entries } => {
                 for (key, value) in entries.iter_mut() {
                     self.analyze_expr(key, ctx);
-                    self.analyze_expr(value, ctx);
+                    self.stored_value_type(value, ctx);
                 }
                 Ty::Untyped
             }
@@ -5818,7 +5880,14 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::MultiAssign { targets, value } => {
-                self.analyze_expr(value, ctx);
+                // A destructured nested array (e.g. partition) exposes its
+                // mutable elements. Scalar targets do not alias the array.
+                let ty = self.analyze_expr(value, ctx);
+                if matches!(&ty, Ty::Array { elem } if matches!(**elem, Ty::Array { .. }))
+                    && let Some(open) = fresh_set::stored_set_array(self.classes, value, &ty, false)
+                {
+                    value.ty = Some(Ty::Array { elem: open.into() });
+                }
                 for target in targets.iter_mut() {
                     if let LValue::Attr { recv, .. } = target {
                         self.analyze_receiver(recv, ctx);

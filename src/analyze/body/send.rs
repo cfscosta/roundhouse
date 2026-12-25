@@ -4596,10 +4596,10 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         }
         "filter_map" => Ty::Array { elem: std::sync::Arc::new(non_nil_elem(&transformed_elem())) },
         "index_with" => Ty::Hash { key: std::sync::Arc::new(elem.clone()), value: std::sync::Arc::new(transformed_elem()) },
-        // `flat_map` expects the block to return an Array, flattens by one.
-        "flat_map" | "collect_concat" => match block_ret {
-            Some(Ty::Array { elem: inner }) => Ty::Array { elem: inner.clone() },
-            _ => Ty::Array { elem: std::sync::Arc::new(elem.clone()) },
+        // Ruby splices arrays one level and appends scalar results as-is.
+        // With no block the enumerator yields the original items, even arrays.
+        "flat_map" | "collect_concat" => Ty::Array {
+            elem: block_ret.map_or_else(|| elem.clone(), |ret| flatten_levels(ret, 1)).into(),
         },
         // `partition { … }` → `[matching, rest]`: two same-element
         // Arrays, so an Array of Array-of-elem. Rails' own
@@ -4707,7 +4707,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
             _ => Ty::Untyped,
         },
         "exclude?" | "intersect?" => Ty::Bool,
-        // `Set` isn't parameterized, so the element type can't be carried.
+        // Only fresh results can retain their element type (see fresh_set).
         "to_set" => Ty::Class { id: ClassId(Symbol::from("Set")), args: vec![].into() },
         // `ids.lazy.filter_map { … }.first` stops at the first hit; the
         // lazy filters are registered on Enumerator::Lazy (stdlib.rs).
@@ -5784,7 +5784,7 @@ fn flatten_elem(t: &Ty) -> Ty {
     match t {
         Ty::Array { elem } => flatten_elem(elem),
         Ty::Relation { of } => Ty::Class { id: of.clone(), args: vec![].into() },
-        Ty::Union { variants } => variants
+        Ty::Union { variants } | Ty::Tuple { elems: variants } => variants
             .iter()
             .map(flatten_elem)
             .fold(Ty::Bottom, union_of),
@@ -5855,6 +5855,9 @@ fn flatten_levels(t: &Ty, n: usize) -> Ty {
     }
     match t {
         Ty::Array { elem } => flatten_levels(elem, n - 1),
+        // A heterogeneous array returned across a method boundary is
+        // represented by its slots. Splicing it consumes one level.
+        Ty::Tuple { elems } => elems.iter().map(|v| flatten_levels(v, n - 1)).fold(Ty::Bottom, union_of),
         Ty::Relation { of } => Ty::Class { id: of.clone(), args: vec![].into() },
         Ty::Union { variants } => variants
             .iter()
@@ -5867,7 +5870,7 @@ fn flatten_levels(t: &Ty, n: usize) -> Ty {
 /// Whether flattening an element of type `t` one level changes it.
 fn splices(t: &Ty) -> bool {
     match t {
-        Ty::Array { .. } | Ty::Relation { .. } => true,
+        Ty::Array { .. } | Ty::Tuple { .. } | Ty::Relation { .. } => true,
         Ty::Union { variants } => variants.iter().any(splices),
         _ => false,
     }

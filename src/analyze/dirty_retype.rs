@@ -15,6 +15,9 @@ use crate::ty::Ty;
 pub(super) struct InferenceSig {
     pub instance: HashMap<ClassId, HashMap<Symbol, Ty>>,
     pub class_methods: HashMap<ClassId, HashMap<Symbol, Ty>>,
+    // Only sibling methods can use the element evidence. Its change
+    // requires retyping the owner even when the ordinary return stays Set.
+    pub set_factories: HashMap<ClassId, HashMap<(crate::dialect::MethodReceiver, Symbol), Option<Ty>>>,
     pub params: HashMap<super::ParamKey, Vec<Ty>>,
 }
 
@@ -69,6 +72,9 @@ pub(super) fn dirty_classes_for_retype(
     let mut dirty: HashSet<ClassId> = HashSet::default();
     let mut moved_by_class: HashMap<ClassId, BTreeSet<Symbol>> = HashMap::default();
     for (id, cls) in classes {
+        if !cls.fresh_set_factories.is_empty() && prev.set_factories.get(id) != Some(&cls.fresh_set_factories) {
+            dirty.insert(id.clone());
+        }
         let mut names = moved_method_names(&cls.instance_methods, prev.instance.get(id));
         names.extend(moved_method_names(&cls.class_methods, prev.class_methods.get(id)));
         match prev_block_value.get(id) {
@@ -246,7 +252,7 @@ mod tests {
         let now: HashMap<super::super::ParamKey, Vec<Ty>> = [(key.clone(), vec![Ty::Int])].into_iter().collect();
         let before: HashMap<super::super::ParamKey, Vec<Ty>> = [(key, vec![Ty::Str])].into_iter().collect();
         let hints = DirtyHints {
-            sig: InferenceSig { instance: HashMap::default(), class_methods: HashMap::default(), params: before },
+            sig: InferenceSig { instance: HashMap::default(), class_methods: HashMap::default(), set_factories: HashMap::default(), params: before },
             block_value: HashMap::default(),
         };
         dirty_classes_for_retype(app, &classes, &now, &HashMap::default(), &hints)

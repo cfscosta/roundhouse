@@ -1505,6 +1505,7 @@ impl Analyzer {
             .chain(app.library_classes.iter()
                 .flat_map(|class| class.methods.iter().map(move |method| (&class.name, method))))
         {
+            classes.entry(id.clone()).or_default().record_set_method(method);
             if method.receiver == crate::dialect::MethodReceiver::Class {
                 classes.entry(id.clone()).or_default().source_class_methods.insert(method.name.clone());
                 // A source finder delegate owns even an unresolved return.
@@ -1545,6 +1546,22 @@ impl Analyzer {
             {
                 classes.entry(id.clone()).or_default().declares_constructor = true;
                 classes.entry(id.clone()).or_default().constructor_calls_super = expr_calls_super(&method.body);
+            }
+        }
+        // A generated reader or alias can replace a factory without a
+        // MethodDef, including when a parent calls it on a subclass.
+        if classes.values().any(|info| !info.fresh_set_factories.is_empty()) {
+            for model in &app.models {
+                let mut owner = &model.name;
+                let mut seen = HashSet::default();
+                while seen.insert(owner) {
+                    let Some(info) = classes.get_mut(owner) else { break };
+                    info.fresh_set_factories.retain(|(side, name), _| {
+                        *side == MethodReceiver::Class || !model_shadows_set_factory(model, name)
+                    });
+                    let Some(parent) = model_parents.get(owner).copied().flatten() else { break };
+                    owner = parent;
+                }
             }
         }
         use crate::dialect::ControllerBodyItem;
@@ -1670,7 +1687,7 @@ impl Analyzer {
 
         Self {
             materialized_associations: crate::lower::assoc_pluck::materialized_assoc_names(app),
-            module_self_types: Self::module_self_types(&classes, app, &const_resolver),
+            module_self_types: Self::module_self_types(&mut classes, app, &const_resolver),
             classes,
             upload_array_fields: None,
             inferred_params: HashMap::default(),
@@ -5831,8 +5848,7 @@ impl Analyzer {
         }
     }
 
-    fn module_self_types(classes: &HashMap<ClassId, ClassInfo>, app: &App, resolver: &ConstResolver) -> HashMap<ClassId, (ClassId, Ty)> {
-        let mut includes: HashMap<_, _> = classes.iter().map(|(id, c)| (id, c.includes.clone())).collect();
+    fn module_self_types(classes: &mut HashMap<ClassId, ClassInfo>, app: &App, resolver: &ConstResolver) -> HashMap<ClassId, (ClassId, Ty)> {
         // Library prepends are retained calls; membership shares the instance lookup side.
         let bodies = app.library_classes.iter().map(|c| (&c.name, c.unknown_calls.iter().collect::<Vec<_>>()))
             .chain(app.models.iter().map(|m| (&m.name, m.body.iter().filter_map(|item| match item { ModelBodyItem::Unknown { expr, .. } => Some(expr), _ => None }).collect())));
@@ -5841,19 +5857,22 @@ impl Analyzer {
                 if let ExprNode::Send { recv, method, args, .. } = &*call.node {
                     if method.as_str() != "prepend" || !recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) { continue; }
                     for arg in args {
-                        if let ExprNode::Const { path } = &*arg.node {
+                        let module = if let ExprNode::Const { path } = &*arg.node {
                             // Not by its span alone: a top-level mixin's opening writes the module rooted, at a span no reference is indexed at.
                             let rooted = (path.first().is_some_and(|p| p.as_str().is_empty()) && arg.decisions & crate::expr::GENERATED_CONST_REF != 0)
                                 .then(|| ClassId(Symbol::from(path.iter().map(|p| p.as_str()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("::"))))
                                 .filter(|id| classes.contains_key(id));
-                            if let Some(id) = resolver.namespace(arg.span, path).cloned().or(rooted) { includes.entry(owner).or_default().push(id); }
+                            resolver.namespace(arg.span, path).cloned().or(rooted)
+                        } else { None };
+                        if let Some(info) = classes.get_mut(owner) {
+                            info.instance_prepends.push(module);
                         }
                     }
                 }
             }
         }
         let mut hosts: HashMap<ClassId, Vec<Ty>> = HashMap::default();
-        for (host, info) in classes {
+        for (host, info) in classes.iter() {
             for class_side in [false, true] {
                 if !class_side && info.is_module { continue; }
                 let value = Ty::Class { id: host.clone(), args: vec![].into() };
@@ -5865,8 +5884,11 @@ impl Analyzer {
                     let Some(class) = classes.get(id) else { continue };
                     if !side && class.is_module && id != host { hosts.entry(id.clone()).or_default().push(value.clone()); }
                     pending.extend(class.parent.iter().map(|p| (p, side)));
-                    let mixins = if side { &class.class_method_extensions } else { &includes[id] };
+                    let mixins = if side { &class.class_method_extensions } else { &class.includes };
                     pending.extend(mixins.iter().map(|m| (m, false)));
+                    if !side {
+                        pending.extend(class.instance_prepends.iter().flatten().map(|m| (m, false)));
+                    }
                 }
             }
         }
@@ -6165,6 +6187,8 @@ impl Analyzer {
         InferenceSig {
             instance,
             class_methods,
+            set_factories: self.classes.iter().filter(|(_, c)| !c.fresh_set_factories.is_empty())
+                .map(|(id, c)| (id.clone(), c.fresh_set_factories.clone())).collect(),
             params: self.inferred_params.clone(),
         }
     }
@@ -6195,6 +6219,7 @@ impl Analyzer {
         let classes: Vec<(&ClassId, &ClassInfo)> = self.classes.iter().collect();
         crate::par::map_chunked(&classes, |(id, cls)| {
             prev.instance.get(*id) == Some(&cls.instance_methods) && prev.class_methods.get(*id) == Some(&cls.class_methods)
+                && (cls.fresh_set_factories.is_empty() || prev.set_factories.get(*id) == Some(&cls.fresh_set_factories))
         })
         .into_iter()
         .all(|same| same)
@@ -6339,6 +6364,7 @@ impl Analyzer {
             model.scopes().map(|s| s.name.clone()).collect();
         for method in model.methods() {
             let ret = self.method_return_ty(class_id, method);
+            self.harvest_set_factory(class_id, method);
             let target = match method.receiver {
                 crate::dialect::MethodReceiver::Instance => {
                     &mut self.classes.entry(class_id.clone()).or_default().instance_methods
@@ -6494,6 +6520,7 @@ impl Analyzer {
         for (lc, rets) in app.library_classes.iter().zip(returns) {
             let class_id = &lc.name;
             for (method, ret) in lc.methods.iter().zip(rets) {
+                self.harvest_set_factory(class_id, method);
                 let target = match method.receiver {
                     crate::dialect::MethodReceiver::Instance => {
                         &mut self.classes.entry(class_id.clone()).or_default().instance_methods
@@ -7071,8 +7098,16 @@ impl Analyzer {
         if let Some(Ty::Fn(fn_ty)) = &method.signature {
             return Some((*fn_ty.ret).clone());
         }
-        tuple_return_ty(&method.body)
-            .or_else(|| effective_return_ty_with(&method.body, Self::class_object_return_ty))
+        let ty = tuple_return_ty(&method.body)
+            .or_else(|| effective_return_ty_with(&method.body, Self::class_object_return_ty))?;
+        if let Ty::Class { id, args } = &ty
+            && id.0.as_str() == "Set" && !args.is_empty()
+            && body::fresh_set::refines_set(&method.body)
+        {
+            return Some(Ty::Class { id: id.clone(), args: vec![].into() });
+        }
+        // A caller can store the returned array, including through another helper.
+        body::fresh_set::stored_set_array(&self.classes, &method.body, &ty, true).or(Some(ty))
     }
 
     /// A return value that is a class constant is the CLASS, not an
@@ -8479,6 +8514,16 @@ impl Analyzer {
                         Some(with) => t.subst_self(with),
                         None => t,
                     };
+                    use body::fresh_set::MembershipParameter;
+                    // Both positional and named arguments can escape through
+                    // their parameter unless the callee only reads the list.
+                    let argument_type = |a: &Expr, slot| {
+                        let ty = a.ty.clone().unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
+                        let ty = body::fresh_set::stored_set_array(&self.classes, a, &ty, false)
+                            .filter(|_| !self.reads_mapped_argument(expr, self_class, class_body, slot, a))
+                            .unwrap_or(ty);
+                        at_caller(class_object_arg_ty(a, ty))
+                    };
                     let arg_tys: Vec<Ty> = args
                         .iter()
                         .enumerate()
@@ -8486,8 +8531,7 @@ impl Analyzer {
                             if at >= spread {
                                 return Ty::Untyped;
                             }
-                            let t = a.ty.clone().unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
-                            let t = at_caller(class_object_arg_ty(a, t));
+                            let t = argument_type(a, MembershipParameter::Position(at));
                             // Template call sites are evidence of what
                             // callers pass; an `Untyped` arg there
                             // (`errors_for f.object`) means the CALLER's
@@ -8521,11 +8565,7 @@ impl Analyzer {
                             for (k, v) in entries {
                                 match &*k.node {
                                     ExprNode::Lit { value: Literal::Sym { value } } => {
-                                        let t = v
-                                            .ty
-                                            .clone()
-                                            .map(|t| at_caller(class_object_arg_ty(v, t)))
-                                            .unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
+                                        let t = argument_type(v, MembershipParameter::Keyword(value.clone()));
                                         let t = if via_helper_index && matches!(t, Ty::Untyped) {
                                             Ty::Var { var: crate::ident::TyVar(0) }
                                         } else {
@@ -13725,6 +13765,57 @@ fn register_plain_text_attr(
         methods.entry(Symbol::from(format!("{a}?"))).or_insert(Ty::Bool);
         methods.entry(Symbol::from(format!("{a}="))).or_insert(Ty::Untyped);
     }
+}
+
+// Only declarations in the same body have a known order. A later def
+// wins over a reader, but cannot restore a proof lost to competing defs.
+fn model_shadows_set_factory(model: &Model, name: &Symbol) -> bool {
+    use crate::lower::model_to_library::markers::accessor_names;
+    for (index, item) in model.body.iter().enumerate().rev() {
+        match item {
+            ModelBodyItem::Method { method, .. }
+                if method.receiver == MethodReceiver::Instance && method.name == *name => return false,
+            ModelBodyItem::Alias { new, .. } if new == name => return true,
+            ModelBodyItem::Unknown { expr, .. } => {
+                let ExprNode::Send { recv, method, args, .. } = &*expr.node else { continue };
+                if recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef))
+                    || !matches!(method.as_str(), "attr_reader" | "attr_accessor")
+                {
+                    continue;
+                }
+                for arg in args {
+                    if let ExprNode::Lit { value: Literal::Str { value } } = &*arg.node {
+                        if value == name.as_str() { return true; }
+                        continue;
+                    }
+                    // Only trust the shared literal expansion when the
+                    // list cannot have been reassigned or mutated.
+                    if let ExprNode::Splat { value } = &*arg.node {
+                        let ExprNode::Const { path } = &*value.node else { return true };
+                        // accessor_names matches only the last segment. Require
+                        // a bare reference and a unique, exact assignment.
+                        if path.len() != 1 { return true; }
+                        let mut assignments = model.body.iter().enumerate().filter_map(|(i, item)| {
+                            let ModelBodyItem::Unknown { expr, .. } = item else { return None };
+                            let ExprNode::Assign { target: LValue::Const { path: target }, .. } = &*expr.node
+                                else { return None };
+                            (target.last() == path.last()).then_some((i, target))
+                        });
+                        let Some((start, target)) = assignments.next() else { return true };
+                        if target != path || start >= index || assignments.next().is_some()
+                            || model.body[start + 1..index].iter().any(|item| !matches!(item, ModelBodyItem::Method { .. }))
+                        {
+                            return true;
+                        }
+                    }
+                    let names = accessor_names(model, std::slice::from_ref(arg));
+                    if names.is_empty() || names.contains(name) { return true; }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn register_attr_accessors(body: &[ModelBodyItem], methods: &mut HashMap<Symbol, Ty>) {
