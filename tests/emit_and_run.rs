@@ -744,6 +744,10 @@ mod routing_redirect_host;
 mod time_find_zone;
 #[path = "emit_and_run/time_zone_missing_zonefile.rs"]
 mod time_zone_missing_zonefile;
+#[path = "support/fields_for_partial_app.rs"]
+mod fields_for_partial_app;
+#[path = "emit_and_run/fields_for_partial.rs"]
+mod fields_for_partial;
 #[path = "emit_and_run/param_collections.rs"]
 mod param_collections;
 #[path = "support/param_collections_app.rs"]
@@ -17410,6 +17414,10 @@ mod preload_scope_order_app;
 mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
+#[path = "support/model_markup_app.rs"]
+mod model_markup_app;
+#[path = "emit_and_run/model_markup.rs"]
+mod model_markup;
 #[path = "support/data_attribute_app.rs"]
 mod data_attribute_app;
 #[path = "emit_and_run/data_attribute_values.rs"]
@@ -22036,6 +22044,11 @@ mod module_protocol_receivers;
 mod module_protocol_block_self;
 #[path = "emit_and_run/ipaddr_include.rs"]
 mod ipaddr_include;
+
+#[path = "support/surfguard_app.rs"]
+mod surfguard_app;
+#[path = "emit_and_run/surfguard_policy.rs"]
+mod surfguard_policy;
 #[path = "emit_and_run/pp_require.rs"]
 mod pp_require;
 #[path = "emit_and_run/weakref_observable.rs"]
@@ -22116,6 +22129,9 @@ mod string_prepend;
 mod parameterized_mailer;
 #[path = "emit_and_run/change_table_migrations.rs"]
 mod change_table_migrations;
+
+#[path = "emit_and_run/rebuild_with_old_violations.rs"]
+mod rebuild_with_old_violations;
 #[path = "emit_and_run/model_delegate_to_reader.rs"]
 mod model_delegate_to_reader;
 #[path = "emit_and_run/private_calls.rs"]

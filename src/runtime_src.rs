@@ -482,6 +482,38 @@ pub fn parse_methods_with_rbs(
     )
 }
 
+/// The signature of each side, for a name a class defines on both (`Policy.iana_special_use` and
+/// `#iana_special_use`): `parse_app_signatures` keeps one type for it. `key` names an RBS class as `defined` does.
+fn two_sided_signatures<'a>(
+    rbs_src: &str,
+    defined: impl Iterator<Item = (&'a str, &'a MethodDef)>,
+    key: fn(&str) -> &str,
+) -> Result<crate::det::HashMap<(String, Symbol, MethodReceiver), Ty>, String> {
+    let mut sides: crate::det::HashMap<(String, Symbol), Vec<MethodReceiver>> = crate::det::HashMap::default();
+    for (class, m) in defined {
+        let seen = sides.entry((class.to_string(), m.name.clone())).or_default();
+        if !seen.contains(&m.receiver) {
+            seen.push(m.receiver);
+        }
+    }
+    sides.retain(|_, seen| seen.len() == 2);
+    let mut out = crate::det::HashMap::default();
+    if sides.is_empty() {
+        return Ok(out);
+    }
+    for side in [MethodReceiver::Class, MethodReceiver::Instance] {
+        for (class, sigs) in crate::rbs::parse_signatures_on(rbs_src, Some(side))? {
+            for (name, ty) in sigs {
+                let class = key(class.0.as_str()).to_string();
+                if sides.contains_key(&(class.clone(), name.clone())) {
+                    out.insert((class, name, side), ty);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Class-shape variant of `parse_methods_with_rbs`: ingest a whole
 /// `.rb` file into per-class `LibraryClass` records (preserving parent,
 /// includes, and is_module), attach the per-class RBS signatures from
@@ -547,6 +579,12 @@ pub fn parse_library_with_rbs(
         .map(|(owner, own)| (owner, constants.with_own(own)))
         .collect();
 
+    let mut two_sided = two_sided_signatures(
+        rbs_src,
+        library_classes.iter().flat_map(|lc| lc.methods.iter().map(|m| (lc.name.0.as_str(), m))),
+        |class| class,
+    )?;
+
     // Step 1: attach RBS signatures to each method, with arity check.
     // After this loop every method has its `signature` populated.
     for lc in &mut library_classes {
@@ -555,6 +593,7 @@ pub fn parse_library_with_rbs(
             .get(&class_name)
             .cloned()
             .unwrap_or_default();
+        class_sigs.retain(|name, _| !two_sided.contains_key(&(class_name.clone(), name.clone(), MethodReceiver::Class)));
 
         for m in &mut lc.methods {
             if m.params.iter().any(|p| p.forwarding) {
@@ -564,7 +603,7 @@ pub fn parse_library_with_rbs(
             for default in m.params.iter_mut().filter_map(|p| p.default.as_mut()) {
                 project_runtime_keywords(default);
             }
-            let sig = class_sigs.remove(&m.name).ok_or_else(|| {
+            let sig = two_sided.remove(&(class_name.clone(), m.name.clone(), m.receiver)).or_else(|| class_sigs.remove(&m.name)).ok_or_else(|| {
                 format!(
                     "class `{}` method `{}` has no matching RBS signature",
                     class_name, m.name
@@ -933,6 +972,17 @@ pub fn parse_methods_with_rbs_in_ctx(
     let mut flat_matched_names: crate::det::HashSet<Symbol> =
         crate::det::HashSet::default();
 
+    let mut two_sided = two_sided_signatures(
+        rbs_src,
+        methods.iter().filter_map(|m| Some((m.enclosing_class.as_ref()?.as_str(), m))),
+        |class| class.rsplit("::").next().unwrap_or(class),
+    )?;
+    for (class, name, _) in two_sided.keys() {
+        if let Some(sigs) = sig_by_class.get_mut(class) {
+            sigs.remove(name);
+        }
+    }
+
     for m in &mut methods {
         let ty = if let Some(enclosing) = &m.enclosing_class {
             let class_key = enclosing.as_str();
@@ -942,7 +992,7 @@ pub fn parse_methods_with_rbs_in_ctx(
                     class_key, m.name
                 )
             })?;
-            class_sigs.remove(&m.name).ok_or_else(|| {
+            two_sided.remove(&(class_key.to_string(), m.name.clone(), m.receiver)).or_else(|| class_sigs.remove(&m.name)).ok_or_else(|| {
                 format!(
                     "class `{}` method `{}` has no matching RBS signature",
                     class_key, m.name
@@ -2057,6 +2107,27 @@ mod tests {
             err.contains("foo") && err.contains("no matching RBS"),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn a_name_on_both_sides_of_a_class_takes_each_side_s_signature() {
+        let ruby = b"class Policy\n  def self.strict\n    new\n  end\n\n  def strict(on)\n    on\n  end\nend\n";
+        let rbs = "class Policy\n  def self.strict: () -> Policy\n  def strict: (bool on) -> bool\nend\n";
+        let classes = parse_library_with_rbs(ruby, rbs, "policy.rb").expect("both signatures match");
+        let returned = |receiver: MethodReceiver| {
+            let m = classes[0].methods.iter().find(|m| m.receiver == receiver).expect("defined");
+            match m.signature.as_ref() {
+                Some(Ty::Fn(f)) => (*f.ret).clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(matches!(returned(MethodReceiver::Class), Ty::Class { .. }));
+        assert_eq!(returned(MethodReceiver::Instance), Ty::Bool);
+        let flat = parse_methods_with_rbs(std::str::from_utf8(ruby).unwrap(), rbs).expect("both signatures match");
+        assert_eq!(flat.iter().map(|m| m.params.len()).collect::<Vec<_>>(), [0, 1]);
+        let one_side = "class Policy\n  def self.strict: () -> Policy\nend\n";
+        let err = parse_library_with_rbs(ruby, one_side, "policy.rb").unwrap_err();
+        assert!(err.contains("method `strict` has no matching RBS signature"), "{err}");
     }
 
     #[test]

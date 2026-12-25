@@ -97,6 +97,12 @@ pub(super) fn apply(
         install_index_ivar_table(lc);
         compact_mass_attribute_writer(lc);
         dedup_update_methods(lc);
+        // Narrow unloaded-column guards and short-circuit nil temporal readers
+        // AFTER `install_index_ivar_table` inspects the original `[]` arms.
+        for method in &mut lc.methods {
+            inline_unloaded_column_guard(&mut method.body);
+            short_circuit_nil_temporal_reader(&mut method.body);
+        }
     }
 }
 
@@ -1419,11 +1425,21 @@ fn install_direct_hydration(lc: &mut LibraryClass, plan: DirectHydrationPlan) {
     }
     lc.methods.extend(inst_methods);
 
-    // 3. Class methods: `from_stmt(stmt)`, owner/runtime-guard metadata, + optional `_rh_hydrate_specs` / flags
+    // 3. Class methods: `from_stmt(stmt)`, owner/runtime-guard metadata, bulk `_hydrate_all(sql)`, + optional `_rh_hydrate_specs` / flags
     let owner_path = lc.name.0.as_str();
     let mut cls_src = format!(
         "def self.from_stmt(stmt)\n  row = ::Db._current_row(stmt)\n  return _from_stmt_fallback(stmt) if row.nil? || _rh_direct_hydration_blocked?\n  allocate._hydrate_from_row(row)\nend\ndef self._rh_direct_hydration_owner\n  {owner_path}\nend\n",
     );
+    if let Some(orig_hydrate_all) = lc.methods.iter_mut().find(|m| {
+        m.receiver == MethodReceiver::Class
+            && m.name.as_str() == "_hydrate_all"
+            && m.name_span.is_synthetic()
+    }) {
+        orig_hydrate_all.name = Symbol::from("_hydrate_all_fallback");
+        cls_src.push_str(
+            "def self._hydrate_all(sql)\n  return _hydrate_all_fallback(sql) if _rh_direct_hydration_blocked? || !(defined?(::SqliteAdapter) && ::ActiveRecord.adapter == ::SqliteAdapter && ::Db.respond_to?(:_fetch_rows))\n  rows = ::Db._fetch_rows(sql)\n  n = rows.length\n  return [] if n == 0\n  out = ::Array.new(n)\n  i = 0\n  while i < n\n    out[i] = allocate._hydrate_from_row(rows[i])\n    i += 1\n  end\n  out\nend\n",
+        );
+    }
     if let Some(specs) = plan.specs {
         cls_src.push_str("def self._rh_hydrate_specs\n  @_rh_hydrate_specs ||= {\n");
         for (col_name, kind_sym, target_sym) in specs {
@@ -1905,4 +1921,95 @@ fn dedup_update_methods(lc: &mut LibraryClass) {
         ExprNode::Seq { exprs: vec![helper_call, save_bang_call, self_ref_tail] },
     );
     lc.methods.push(helper);
+}
+
+/// On CRuby, narrow synthesized `if @__unloaded_columns; _missing_attribute(:col); end`
+/// (and `_note_loaded(:col)`) guards to `if @__unloaded_columns && @__unloaded_columns.include?(:col)`
+/// so loaded columns on partial `select(...)` rows skip the method call entirely
+/// (and hit O(1) `Hash#include?` when `@__unloaded_columns` is a frozen Hash).
+fn inline_unloaded_column_guard(expr: &mut Expr) {
+    let col_sym = if let ExprNode::If { cond, then_branch, else_branch } = &*expr.node
+        && matches!(&*cond.node, ExprNode::Ivar { name } if name.as_str() == "__unloaded_columns")
+        && matches!(&*else_branch.node, ExprNode::Lit { value: Literal::Nil })
+        && let ExprNode::Send { recv: None, method, args, block: None, .. } = &*then_branch.node
+        && matches!(method.as_str(), "_missing_attribute" | "_note_loaded")
+        && args.len() == 1
+        && let ExprNode::Lit { value: Literal::Sym { value } } = &*args[0].node
+    {
+        Some(value.clone())
+    } else {
+        None
+    };
+    if let Some(col) = col_sym {
+        let s = Span::synthetic();
+        if let ExprNode::If { cond, .. } = expr.node.as_mut() {
+            let check = Expr::new(
+                s,
+                ExprNode::Send {
+                    recv: Some(Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") })),
+                    method: Symbol::from("include?"),
+                    args: vec![Expr::new(s, ExprNode::Lit { value: Literal::Sym { value: col } })],
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            *cond = Expr::new(
+                s,
+                ExprNode::BoolOp {
+                    op: crate::expr::BoolOpKind::And,
+                    surface: crate::expr::BoolOpSurface::Symbol,
+                    left: Expr::new(s, ExprNode::Ivar { name: Symbol::from("__unloaded_columns") }),
+                    right: check,
+                },
+            );
+        }
+        return;
+    }
+    expr.node.for_each_child_mut(&mut inline_unloaded_column_guard);
+}
+
+/// On CRuby, short-circuit `ActiveSupport.present_db(@__t_<col> ||= ActiveSupport.parse_db_time(@<col>_raw))`
+/// when `@<col>_raw.nil?`, avoiding both `parse_db_time(nil)` and `present_db(nil)` on NULL timestamps
+/// while preserving any preceding `_missing_attribute` guard.
+fn short_circuit_nil_temporal_reader(expr: &mut Expr) {
+    let raw_ivar = if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*expr.node
+        && method.as_str() == "present_db"
+        && args.len() == 1
+        && matches!(&*r.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+        && let ExprNode::OpAssign { target: LValue::Ivar { name: memo_iv }, op: crate::expr::OpAssignOp::OrOr, value } = &*args[0].node
+        && memo_iv.as_str().starts_with("__t_")
+        && let ExprNode::Send { recv: Some(pr), method: pm, args: pargs, block: None, .. } = &*value.node
+        && pm.as_str() == "parse_db_time"
+        && pargs.len() == 1
+        && matches!(&*pr.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "ActiveSupport")
+        && let ExprNode::Ivar { name: raw_iv } = &*pargs[0].node
+    {
+        Some(raw_iv.clone())
+    } else {
+        None
+    };
+    if let Some(raw_iv) = raw_ivar {
+        let s = Span::synthetic();
+        let orig = expr.clone();
+        let nil_check = Expr::new(
+            s,
+            ExprNode::Send {
+                recv: Some(Expr::new(s, ExprNode::Ivar { name: raw_iv })),
+                method: Symbol::from("nil?"),
+                args: Vec::new(),
+                block: None,
+                parenthesized: false,
+            },
+        );
+        *expr = Expr::new(
+            s,
+            ExprNode::If {
+                cond: nil_check,
+                then_branch: Expr::new(s, ExprNode::Lit { value: Literal::Nil }),
+                else_branch: orig,
+            },
+        );
+        return;
+    }
+    expr.node.for_each_child_mut(&mut short_circuit_nil_temporal_reader);
 }

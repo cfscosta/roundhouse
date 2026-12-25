@@ -281,7 +281,10 @@ module ActionView
     # See the .rb for what it deliberately does not do.
     def self.form_with: (?Hash[Symbol, untyped] opts) -> String
     def self.sanitize_id_byte: (Integer b) -> String
+    def self.object_name_byte: (Integer b) -> String
     def self.sanitize_to_id: (String name) -> String
+    def self.object_name_part: (String name) -> String
+    def self.object_name_id: (String name) -> String
     def self.temporal_attr: (String name, String kind, untyped value) -> String
     def self.temporal_bound_attr: (String name, String kind, String? value) -> String
     def self.temporal_bound_text: (String kind, String value) -> String
