@@ -46,6 +46,9 @@ class UniqueValues
   def as_text(value) = value.presence_in(Set.new([1]).to_a.flat_map { |n| n.to_s })
   def mapped_words = Set.new([1]).to_a.map { |n| n.to_s }
   def mapped_member(value) = value.presence_in(mapped_words)
+  def sampled(value) = value.presence_in(Set.new([1]).to_a.map { |n| n.to_s }.sample(1))
+  def keyword_text(value) = pick(value, items: Set.new([1]).to_a.map { |n| n.to_s })
+  def pick(value, items:) = value.presence_in(items)
   def direct_text(value) = include_item(value, Set.new([1]).to_a.map { |n| n.to_s })
   def include_item(value, items) = value.presence_in(items)
   def self.direct_text(value) = include_item(value, Set.new([1]).to_a.map { |n| n.to_s })
@@ -163,6 +166,8 @@ raise unless values.difference("a") == "a" && values.difference("b").nil?
 raise unless values.intersection("a") == "a" && values.intersection("b").nil?
 raise unless values.as_text("1") == "1" && values.as_text("2").nil?
 raise unless values.mapped_member("1") == "1" && values.mapped_member("2").nil?
+raise unless values.sampled("1") == "1" && values.sampled("2").nil?
+raise unless values.keyword_text("1") == "1" && values.keyword_text("2").nil?
 raise unless values.direct_text("1") == "1" && values.direct_text("2").nil?
 raise unless UniqueValues.direct_text("1") == "1" && UniqueValues.direct_text("2").nil?
 raise unless values.stored_text("1") == "1" && values.stored_text("2").nil?
@@ -258,11 +263,33 @@ end
 }
 
 #[test]
+fn a_mixin_can_change_set_construction() {
+    for (mixin, definition) in [
+        ("prepend", r#"def initialize(items) = super(["other"])"#),
+        ("extend", r#"def new(items) = super(["other"])"#),
+    ] {
+        let source = format!(r#"
+module Replacement
+  {definition}
+end
+class Set
+  {mixin} Replacement
+end
+class Values
+  def list = Set.new([1]).to_a
+end
+"#);
+        assert_eq!(inferred(&source, "list"), Ty::Array { elem: Ty::Untyped.into() }, "{mixin}");
+    }
+}
+
+#[test]
 fn descendant_mixins_can_override_inherited_factories() {
     for (receiver, mixin) in [
         ("", "include Replacement"),
         ("", "prepend Replacement"),
         ("", "prepend Wrapper"),
+        ("", "include Outer"),
         ("self.", "extend Replacement"),
         ("self.", "include Installer"),
     ] {
@@ -272,6 +299,9 @@ module Replacement
 end
 module Wrapper
   prepend Replacement
+end
+module Outer
+  include Wrapper
 end
 module Installer
   def self.included(base) = base.extend(Replacement)
@@ -453,6 +483,20 @@ end
 }
 
 #[test]
+fn destructured_partition_arrays_can_be_aliased() {
+    assert_presence_in_unsupported(r#"
+class Values
+  def member(value)
+    items, rest = Set.new(["a"]).to_a.partition { |s| true }
+    other = items
+    other << 7
+    value.presence_in(items)
+  end
+end
+"#);
+}
+
+#[test]
 fn a_callee_can_alias_an_array_passed_directly_from_a_set() {
     for (argument, parameter) in [
         ("names.to_a", "items"),
@@ -465,6 +509,7 @@ fn a_callee_can_alias_an_array_passed_directly_from_a_set() {
         ("[*names.to_a]", "items"),
         (r#"(value ? names.to_a : ["a"]).dup"#, "items"),
         ("items: names.to_a", "items:"),
+        ("items: Set.new([1]).to_a.map { |n| n.to_s }", "items:"),
         ("**{items: [:a].to_set.to_a}", "items:"),
     ] {
         assert_presence_in_unsupported(&format!(

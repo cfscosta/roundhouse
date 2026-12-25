@@ -8503,6 +8503,16 @@ impl Analyzer {
                         Some(with) => t.subst_self(with),
                         None => t,
                     };
+                    use body::fresh_set::MembershipParameter;
+                    // Both positional and named arguments can escape through
+                    // their parameter unless the callee only reads the list.
+                    let argument_type = |a: &Expr, slot| {
+                        let ty = a.ty.clone().unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
+                        let ty = body::fresh_set::stored_set_array(&self.classes, a, &ty, false)
+                            .filter(|_| !self.reads_mapped_argument(expr, self_class, class_body, slot, a))
+                            .unwrap_or(ty);
+                        at_caller(class_object_arg_ty(a, ty))
+                    };
                     let arg_tys: Vec<Ty> = args
                         .iter()
                         .enumerate()
@@ -8510,13 +8520,7 @@ impl Analyzer {
                             if at >= spread {
                                 return Ty::Untyped;
                             }
-                            let t = a.ty.clone().unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
-                            // The callee can alias a parameter. Widen only its evidence,
-                            // preserving the expression type for immediate reads.
-                            let t = body::fresh_set::stored_set_array(&self.classes, a, &t, false)
-                                .filter(|_| !self.reads_mapped_argument(expr, self_class, class_body, at))
-                                .unwrap_or(t);
-                            let t = at_caller(class_object_arg_ty(a, t));
+                            let t = argument_type(a, MembershipParameter::Position(at));
                             // Template call sites are evidence of what
                             // callers pass; an `Untyped` arg there
                             // (`errors_for f.object`) means the CALLER's
@@ -8550,11 +8554,7 @@ impl Analyzer {
                             for (k, v) in entries {
                                 match &*k.node {
                                     ExprNode::Lit { value: Literal::Sym { value } } => {
-                                        let t = v
-                                            .ty
-                                            .clone()
-                                            .map(|t| at_caller(class_object_arg_ty(v, t)))
-                                            .unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
+                                        let t = argument_type(v, MembershipParameter::Keyword(value.clone()));
                                         let t = if via_helper_index && matches!(t, Ty::Untyped) {
                                             Ty::Var { var: crate::ident::TyVar(0) }
                                         } else {

@@ -342,8 +342,8 @@ pub struct ClassInfo {
     pub instance_prepends: Vec<Option<ClassId>>,
     /// Fresh Set factories and their direct, independently mapped arrays.
     pub fresh_set_factories: HashMap<(crate::dialect::MethodReceiver, Symbol), Option<Ty>>,
-    /// Required positional list slot of a direct membership-only helper.
-    pub membership_parameters: HashMap<(crate::dialect::MethodReceiver, Symbol), usize>,
+    /// Required list parameter of a direct membership-only helper.
+    pub membership_parameters: HashMap<(crate::dialect::MethodReceiver, Symbol), fresh_set::MembershipParameter>,
     /// The `private` / `protected` ones among `source_instance_methods`:
     /// what `respond_to?` (public only, by default) answers `false` for
     /// although the class defines it (`lower::respond_to`).
@@ -2925,7 +2925,7 @@ impl<'a> BodyTyper<'a> {
                 if arms.is_empty() { unknown() } else { union_many(arms) }
             }
 
-            ExprNode::Hash { entries, .. } => {
+            ExprNode::Hash { entries, kwargs } => {
                 // Empty literals can carry a pre-stamped expected type
                 // (set by `Assign`'s `propagate_expected_to_empty_container`
                 // when the LHS is an Ivar/Var with a declared Hash type).
@@ -2942,7 +2942,14 @@ impl<'a> BodyTyper<'a> {
                 // Keyword arguments and **packets also store their values here.
                 for (k, v) in entries.iter_mut() {
                     let kt = self.stored_value_type(k, ctx);
-                    let vt = self.stored_value_type(v, ctx);
+                    // Preserve a direct keyword expression for named call-site
+                    // inference. The packet itself can still escape as a Hash.
+                    let vt = if *kwargs {
+                        let ty = self.analyze_expr(v, ctx);
+                        fresh_set::stored_set_array(self.classes, v, &ty, false).unwrap_or(ty)
+                    } else {
+                        self.stored_value_type(v, ctx)
+                    };
                     let kt = super::Analyzer::class_object_expr_ty(k).unwrap_or(kt);
                     let vt = super::Analyzer::class_object_expr_ty(v).unwrap_or(vt);
                     key_ty = Some(match key_ty.take() {
@@ -5873,7 +5880,14 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::MultiAssign { targets, value } => {
-                self.analyze_expr(value, ctx);
+                // A destructured nested array (e.g. partition) exposes its
+                // mutable elements. Scalar targets do not alias the array.
+                let ty = self.analyze_expr(value, ctx);
+                if matches!(&ty, Ty::Array { elem } if matches!(**elem, Ty::Array { .. }))
+                    && let Some(open) = fresh_set::stored_set_array(self.classes, value, &ty, false)
+                {
+                    value.ty = Some(Ty::Array { elem: open.into() });
+                }
                 for target in targets.iter_mut() {
                     if let LValue::Attr { recv, .. } = target {
                         self.analyze_receiver(recv, ctx);

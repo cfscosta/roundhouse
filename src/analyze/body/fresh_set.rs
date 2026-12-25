@@ -2,6 +2,7 @@
 //! element type alone cannot prove freshness after a Set has been stored.
 use super::{BodyTyper, ClassId, ClassInfo, Ctx, Expr, ExprNode, HashMap, Symbol, Ty};
 use crate::dialect::{MethodDef, MethodReceiver};
+use crate::ty::ParamKind;
 
 fn literal_source(expr: &Expr) -> Option<&Expr> {
     let ExprNode::Send {
@@ -53,9 +54,15 @@ fn mapped_set_operation(value: &Expr) -> Option<&Symbol> {
         .then_some(operation)
 }
 
-// A whole-body membership check on two distinct positional parameters
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MembershipParameter {
+    Position(usize),
+    Keyword(Symbol),
+}
+
+// A whole-body membership check on two distinct required parameters
 // neither stores the list nor hands it to any other caller.
-fn membership_parameter(def: &MethodDef) -> Option<usize> {
+fn membership_parameter(def: &MethodDef) -> Option<MembershipParameter> {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*def.body.node else {
         return None;
     };
@@ -65,12 +72,16 @@ fn membership_parameter(def: &MethodDef) -> Option<usize> {
     };
     if method.as_str() != "presence_in" || value == items || def.params.len() != 2
         || def.signature.is_some() || def.unsupported_formals.is_some()
-        || !def.params.iter().all(|p| p.ty_kind() == crate::ty::ParamKind::Required)
-        || !def.params.iter().any(|p| &p.name == value)
+        || !def.params.iter().any(|p| &p.name == value && p.ty_kind() == ParamKind::Required)
     {
         return None;
     }
-    def.params.iter().position(|p| &p.name == items)
+    let index = def.params.iter().position(|p| &p.name == items)?;
+    match def.params[index].ty_kind() {
+        ParamKind::Required => Some(MembershipParameter::Position(index)),
+        ParamKind::Keyword { required: true } => Some(MembershipParameter::Keyword(items.clone())),
+        _ => None,
+    }
 }
 
 impl ClassInfo {
@@ -99,7 +110,8 @@ impl super::super::Analyzer {
     // Only the direct map at this call site supplies evidence. Other
     // arguments still widen and join through normal parameter inference.
     pub(in crate::analyze) fn reads_mapped_argument(
-        &self, call: &Expr, owner: Option<&ClassId>, class_side: bool, slot: usize,
+        &self, call: &Expr, owner: Option<&ClassId>, class_side: bool,
+        slot: MembershipParameter, argument: &Expr,
     ) -> bool {
         let Some(id) = owner else { return false };
         let ExprNode::Send { recv, method, args, block: None, .. } = &*call.node else { return false };
@@ -113,7 +125,7 @@ impl super::super::Analyzer {
         {
             return false;
         }
-        let Some(operation) = mapped_set_operation(&args[slot]) else { return false };
+        let Some(operation) = mapped_set_operation(argument) else { return false };
         let typer = BodyTyper::new(&self.classes);
         typer.reads_membership()
             && !typer.chain_defines(&ClassId("Array".into()), operation)
@@ -322,7 +334,7 @@ impl BodyTyper<'_> {
         if (args.is_empty() && block.is_none())
             || super::ENUMERABLE_METHODS.contains(&method.as_str())
             || matches!(method.as_str(), "each" | "last" | "[]" | "at" | "slice" | "fetch")
-            || (args.len() == 1 && block.is_none() && matches!(method.as_str(), "-" | "&" | "flatten"))
+            || (args.len() == 1 && block.is_none() && matches!(method.as_str(), "-" | "&" | "flatten" | "sample"))
         {
             return true;
         }
@@ -365,7 +377,13 @@ impl BodyTyper<'_> {
         if id.0.as_str() != "Set"
             || !params.is_empty()
             || self.classes.get(id).is_some_and(|class| {
+                // Reopening Set can replace initialize or new through a mixin
+                // without adding a single method to Set's own tables.
                 !class.source_instance_methods.is_empty() || !class.source_class_methods.is_empty()
+                    || !class.instance_prepends.is_empty() || !class.includes.is_empty()
+                    || class.unresolved_include || !class.class_method_extensions.is_empty()
+                    || !class.hook_extensions.is_empty() || class.unknown_class_side_hook
+                    || !class.class_side_hook_methods.is_empty()
             })
         {
             return None;
@@ -411,9 +429,24 @@ impl BodyTyper<'_> {
     // contain the methods its mixins and their hooks install.
     fn overridden_below(&self, id: &ClassId, side: MethodReceiver, method: &Symbol) -> bool {
         let supplies = |module: &ClassId| {
-            self.classes.get(module).is_none_or(|m| m.unresolved_include || !m.instance_prepends.is_empty())
-                || self.declares_instance_method(module, method)
-                || self.lookup_in_module(module, method).is_some()
+            // Includes can themselves include modules with prepends. Follow
+            // the entire graph even before their methods have been folded.
+            let mut pending = vec![module.clone()];
+            let mut seen = crate::det::HashSet::default();
+            while let Some(id) = pending.pop() {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Some(m) = self.classes.get(&id) else { return true };
+                if m.unresolved_include || m.instance_prepends.iter().any(Option::is_none)
+                    || m.source_instance_methods.contains(method)
+                    || m.instance_methods.contains_key(method) || m.class_methods.contains_key(method)
+                {
+                    return true;
+                }
+                pending.extend(m.includes.iter().chain(m.instance_prepends.iter().flatten()).cloned());
+            }
+            false
         };
         let prepended = |info: &ClassInfo| {
             info.instance_prepends.iter().any(|module| module.as_ref().is_none_or(supplies))
