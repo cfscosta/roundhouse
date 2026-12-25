@@ -23,6 +23,7 @@ type Locals = BTreeMap<Symbol, Source>;
 pub(super) struct ParamsSources {
     reads: HashMap<(Span, Symbol), Option<Source>>,
     helpers: BTreeMap<Symbol, ClassId>,
+    written: crate::det::HashSet<Symbol>,
 }
 
 impl ParamsSources {
@@ -31,7 +32,8 @@ impl ParamsSources {
         helpers: BTreeMap<Symbol, ClassId>,
         specs: &ParamsSpecs,
     ) -> Self {
-        let mut sources = Self { reads: HashMap::default(), helpers };
+        let mut sources = Self { reads: HashMap::default(), helpers, written: Default::default() };
+        collect_writes(body, &mut sources.written);
         sources.visit(body, &mut Locals::new(), specs);
         sources
     }
@@ -74,8 +76,23 @@ impl ParamsSources {
             ExprNode::Hash { .. } => true,
             ExprNode::Var { name, .. } => {
                 self.reads.get(&(expr.span, name.clone())) == Some(&Some(Source::Hash))
+                    // Not the type of a local the body assigns: a later pass of a loop may hold another value.
+                    // Nor a String-keyed type, which a params object handed to a parameter has.
+                    || (!self.written.contains(name)
+                        && matches!(expr.ty.as_ref(), Some(crate::ty::Ty::Hash { key, .. }) if **key != crate::ty::Ty::Str))
             }
             _ => matches!(expr.ty.as_ref(), Some(crate::ty::Ty::Hash { .. })),
+        }
+    }
+
+    // Not any Hash-typed call: the owner is read after this argument, which must run no code.
+    pub(super) fn is_plain_hash(&self, expr: &Expr) -> bool {
+        match &*expr.node {
+            ExprNode::Var { .. } | ExprNode::Const { .. } => self.is_hash(expr),
+            ExprNode::Send { recv: Some(recv), method, args, block: None, .. } if method.as_str() == "merge" => {
+                self.is_plain_hash(recv) && matches!(args.as_slice(), [other] if self.is_plain_hash(other))
+            }
+            _ => false,
         }
     }
 
@@ -259,6 +276,20 @@ impl ParamsSources {
             }
         }
     }
+}
+
+fn collect_writes(expr: &Expr, out: &mut crate::det::HashSet<Symbol>) {
+    let mut write = |target: &LValue| {
+        if let LValue::Var { name, .. } = target {
+            out.insert(name.clone());
+        }
+    };
+    match &*expr.node {
+        ExprNode::Assign { target, .. } | ExprNode::OpAssign { target, .. } => write(target),
+        ExprNode::MultiAssign { targets, .. } => targets.iter().for_each(write),
+        _ => {}
+    }
+    expr.node.for_each_child(&mut |child| collect_writes(child, out));
 }
 
 fn intersect(locals: &mut Locals, other: &Locals) {

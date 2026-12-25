@@ -107,6 +107,10 @@ mod params_inherited_json;
 mod params_splat_lists_app;
 #[path = "spinel_toolchain/params_splat_lists.rs"]
 mod params_splat_lists;
+#[path = "support/controller_build_hash_var_app.rs"]
+mod controller_build_hash_var_app;
+#[path = "spinel_toolchain/controller_build_hash_var.rs"]
+mod controller_build_hash_var;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "spinel_toolchain/class_param_or_assign.rs"]

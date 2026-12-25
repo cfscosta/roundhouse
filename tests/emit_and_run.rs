@@ -339,6 +339,10 @@ mod params_inherited_json;
 mod params_splat_lists_app;
 #[path = "emit_and_run/params_splat_lists.rs"]
 mod params_splat_lists;
+#[path = "support/controller_build_hash_var_app.rs"]
+mod controller_build_hash_var_app;
+#[path = "emit_and_run/controller_build_hash_var.rs"]
+mod controller_build_hash_var;
 #[path = "support/class_param_or_assign.rs"]
 mod class_param_or_assign_app;
 #[path = "emit_and_run/class_param_or_assign.rs"]

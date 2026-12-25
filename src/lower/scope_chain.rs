@@ -7265,6 +7265,14 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                             ExprNode::Hash { entries, kwargs: true },
                                         )])
                                     }
+                                    // Not the arm below, which keeps a caller's `<belongs_to>:` over the key.
+                                    ExprNode::Send { recv: Some(attributes), method: m, args: margs, block: None, .. }
+                                        if ctx.controller_body
+                                            && m.as_str() == "merge"
+                                            && matches!(margs.as_slice(), [none] if matches!(&*none.node, ExprNode::Hash { entries, kwargs: true } if entries.is_empty())) =>
+                                    {
+                                        Some(vec![merge_last(span, except_keys(span, attributes.clone(), &dropped), preset.clone())])
+                                    }
                                     // `<anything>.merge(k: v)` — the
                                     // foreign key joins the LITERAL the
                                     // merge already carries. The value
@@ -7320,8 +7328,9 @@ fn rewrite_send(expr: &mut Expr, ctx: &Ctx, locals: &mut Locals) -> Option<Class
                                     // is not one value. A controller body is
                                     // left to the controller lowering, which
                                     // owns its association builds (see
-                                    // `Registries::controller_body`); a value
-                                    // build there that it declines stays
+                                    // `Registries::controller_body`), but for
+                                    // a value it proved a Hash (above); a
+                                    // value build there that it declines stays
                                     // unhandled (KNOWN GAP).
                                     ExprNode::Array { .. }
                                     | ExprNode::Splat { .. }

@@ -2907,7 +2907,7 @@ pub(super) fn rewrite_assoc_through_parent_typed(
     let names = std::cell::RefCell::new(names);
     let mut expression_assigns = HashSet::default();
     collect_expression_assigns(expr, true, &mut expression_assigns);
-    map_expr(expr, &|e| {
+    let mut expanded = map_expr(expr, &|e| {
         let ExprNode::Assign { target, value } = &*e.node else {
             return None;
         };
@@ -3152,7 +3152,37 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 )
             }
         })
-    })
+    });
+    copy_proven_attributes(&mut expanded, &sources, assocs);
+    expanded
+}
+
+// Not expanded here: the scope lowering merges the owner wherever the call stands, and knows a proved Hash by its `merge`.
+fn copy_proven_attributes(e: &mut Expr, sources: &super::params_sources::ParamsSources, assocs: &AssocRegistry) {
+    e.node.for_each_child_mut(&mut |c| copy_proven_attributes(c, sources, assocs));
+    let ExprNode::Send { recv: Some(read), method, args, .. } = &mut *e.node else { return };
+    if !matches!(method.as_str(), "build" | "create" | "create!") {
+        return;
+    }
+    let ExprNode::Send { recv: Some(owner), method: assoc, args: none, block: None, .. } = &*read.node else { return };
+    let [attributes] = args.as_mut_slice() else { return };
+    if !none.is_empty()
+        || !sources.is_plain_hash(attributes)
+        || !matches!(assocs.build_target(owner, assoc, method, false), AssocBuildTarget::Declared { .. })
+    {
+        return;
+    }
+    let span = attributes.span;
+    let ty = attributes.ty.clone();
+    let nothing = Expr::new(span, ExprNode::Hash { entries: vec![], kwargs: true });
+    *attributes = Expr::new(span, ExprNode::Send {
+        recv: Some(attributes.clone()),
+        method: Symbol::from("merge"),
+        args: vec![nothing],
+        block: None,
+        parenthesized: true,
+    });
+    attributes.ty = ty;
 }
 
 /// True-when-Some: `arg` evaluates to a params object. Returns the spec,
