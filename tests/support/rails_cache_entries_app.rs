@@ -55,7 +55,7 @@ article = Article.create!(title: "A cached record", body: "Long enough a body")
 other = Article.create!(title: "Another record", body: "Long enough a body")
 raise "two records" unless [Rails.cache.fetch(article) { "a" }, Rails.cache.fetch(other) { "b" }] == ["a", "b"]
 raise "same version" unless Rails.cache.fetch(Article.find(article.id)) { "c" } == "a"
-article.update!(updated_at: 1.hour.from_now)
+article.update!(updated_at: Time.now + 3600)
 raise "new version" unless Rails.cache.fetch(Article.find(article.id)) { "c" } == "c"
 "##;
 

@@ -159,14 +159,14 @@ threads = n_threads.times.map do |t|
 end
 threads.each(&:join)
 raise errs.pop unless errs.empty?
-total = 4.times.sum { |i| store.read_str("rate-#{i}").to_i }
+total = 4.times.sum { |i| store.read("rate-#{i}").to_i }
 expected = n_threads * rounds
 raise "increment lost: #{total} != #{expected}" unless total == expected
 
 # Clear wipes every shard.
 store.clear
 raise "clear left str" unless store.read_str("views/rooms/show/messages/0-ts").nil?
-raise "clear left rate" unless store.read_str("rate-0").nil?
+raise "clear left rate" unless store.read("rate-0").nil?
 
 puts "ALL OK"
 "##;
@@ -187,6 +187,7 @@ fn spinel_fragment_cache_write_unless_exist_distinguishes_explicit_expiry() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = r##"
 require_relative "runtime/ruby/rails"
+require_relative "runtime/spinel/active_support_cache"
 require_relative "runtime/spinel/fragment_cache"
 
 cache = Rails::Cache.new
