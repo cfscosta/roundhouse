@@ -779,29 +779,19 @@ fn emit_cond(e: &Expr) -> String {
 // Not a name an app may give a local of its own.
 const ASSIGNED: &str = "_rh_assigned_value";
 
-fn walrus_names(e: &Expr, out: &mut Vec<String>) {
-    match &*e.node {
-        ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
-            out.push(name.as_str().to_string());
-            walrus_names(value, out);
-        }
-        ExprNode::Assign { .. } => {
-            out.push(ASSIGNED.to_string());
-            e.node.for_each_child(&mut |c| walrus_names(c, out));
-        }
-        ExprNode::Lambda { .. } => {}
-        node => node.for_each_child(&mut |c| walrus_names(c, out)),
-    }
+/// Into the blocks too: Python refuses a `:=` in a lambda or a comprehension there as well.
+fn holds_assignment(e: &Expr) -> bool {
+    let mut found = matches!(&*e.node, ExprNode::Assign { .. });
+    e.node.for_each_child(&mut |c| found |= holds_assignment(c));
+    found
 }
 
 /// Python takes no `:=` in a comprehension's iterable, nor one over its loop variable.
 fn walrus_breaks_comprehension(recv: &Expr, params: &[crate::ident::Symbol], body: &Expr) -> bool {
-    let mut names = Vec::new();
-    walrus_names(recv, &mut names);
-    if !names.is_empty() {
+    if holds_assignment(recv) {
         return true;
     }
-    // Not `walrus_names`: a block inside may be a comprehension of its own, whose `:=` binds past it.
+    let mut names = Vec::new();
     fn assigned(e: &Expr, out: &mut Vec<String>) {
         if let ExprNode::Assign { target: LValue::Var { name, .. }, .. } = &*e.node {
             out.push(super::shared::py_ident(name.as_str()));
@@ -1135,12 +1125,13 @@ pub(super) fn emit_expr(e: &Expr) -> String {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
             format!("({} := {})", super::shared::py_ident(name.as_str()), emit_expr(value))
         }
+        // Not a double-quoted name: Python 3.11 ends an f-string around it there.
         // Not a walrus: Python's binds a bare name only. `setattr` answers None, so the `or` answers the value.
         ExprNode::Assign { target: LValue::Ivar { name }, value } => {
-            format!("(setattr({}, {:?}, ({ASSIGNED} := {})) or {ASSIGNED})", SELF_REF.with(|c| c.get()), name.as_str(), emit_expr(value))
+            format!("(setattr({}, '{}', ({ASSIGNED} := {})) or {ASSIGNED})", SELF_REF.with(|c| c.get()), name.as_str(), emit_expr(value))
         }
         ExprNode::Assign { target: LValue::Attr { recv, name }, value } => {
-            format!("(setattr({}, {:?}, ({ASSIGNED} := {})) or {ASSIGNED})", emit_expr(recv), name.as_str(), emit_expr(value))
+            format!("(setattr({}, '{}', ({ASSIGNED} := {})) or {ASSIGNED})", emit_expr(recv), name.as_str(), emit_expr(value))
         }
         ExprNode::Assign { target: LValue::Index { recv, index }, value } => {
             format!("({}.__setitem__({}, ({ASSIGNED} := {})), {ASSIGNED})[1]", emit_expr(recv), emit_expr(index), emit_expr(value))

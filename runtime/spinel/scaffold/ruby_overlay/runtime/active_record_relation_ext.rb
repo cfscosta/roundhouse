@@ -1919,7 +1919,9 @@ module ActiveRecord
   # `IN (...)` batch per `(model, association)` and shares `bt_group` batches
   # across Hash branches with identical owners.
   module PreloaderBatch
-    def self.run(root_model, root_records, root_specs)
+    # `query` is the relation the root records come from, which an eager
+    # load among their specs asks for its rows.
+    def self.run(root_model, root_records, root_specs, query = nil)
       return nil if root_records.nil? || root_records.empty? || root_specs.nil? || root_specs.empty?
       frontier = [[root_model, root_records, root_specs]]
       until frontier.empty?
@@ -1954,7 +1956,7 @@ module ActiveRecord
           end
           if targets.nil?
             entries.each do |entry|
-              model.preload_associations(entry[1], entry[2]) if model.respond_to?(:preload_associations)
+              model.preload_associations(entry[1], entry[2], query) if model.respond_to?(:preload_associations)
             end
             next
           end
@@ -1975,7 +1977,7 @@ module ActiveRecord
           # Apply eager filters before ordinary batches so filtered caches are
           # retained and reused when collecting nested targets below.
           eager_calls.each do |call|
-            model._eager_dispatch(call[2], call[0], call[1]) if model.respond_to?(:_eager_dispatch)
+            model._eager_dispatch(call[2], call[0], call[1], query) if !query.nil? && model.respond_to?(:_eager_dispatch)
           end
 
           # Execute multi-association belongs_to groups sharing identical owners in one SQL query.
@@ -2035,6 +2037,7 @@ module ActiveRecord
           end
         end
         frontier = next_frontier
+        query = nil
       end
       nil
     end
@@ -2592,6 +2595,15 @@ module ActiveRecord
         rec
       end
 
+      # Not left to the relation: it saves the record without this list, which would be empty for the next call and make another.
+      def first_or_create(attributes = nil, &block)
+        first || _stored_first || create(attributes || {}, &block)
+      end
+
+      def first_or_create!(attributes = nil, &block)
+        first || _stored_first || create!(attributes || {}, &block)
+      end
+
       def <<(*records)
         flat = records.flatten
         begin
@@ -2739,6 +2751,13 @@ module ActiveRecord
       end
 
       private
+
+      # Not only this list's rows: Rails asks the table when the list was not loaded, and here each one is read as it is made.
+      def _stored_first
+        relation = _relation.spawn
+        relation.unload_records
+        relation.first
+      end
 
       def _reset_owner_cache!
         return if @_assoc_owner.nil? || @_assoc_name.nil?
@@ -3376,7 +3395,7 @@ module ActiveRecord
         end
       end
       if @includes.length > 0 && !@skip_preloading && records.length > 0
-        @model.preload_associations(records, @includes.dup)
+        @model.preload_associations(records, @includes.dup, self)
       end
       records.each { |record| record.readonly! } if @readonly
       owner = @inverse_owner

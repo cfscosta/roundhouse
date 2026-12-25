@@ -8891,7 +8891,7 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                             at,
                             None,
                             "prepend",
-                            format!("the `super` of `{}`, prepended to `{}`, can't be pointed at the controller's own: it forwards anonymous arguments, or the controller's isn't a `def`", name.as_str(), controller.name.0.as_str()),
+                            format!("the `super` of `{}`, prepended to `{}`, can't be pointed at the controller's own: it forwards anonymous arguments or is written in a parameter's default, or the controller's isn't a `def`", name.as_str(), controller.name.0.as_str()),
                         )),
                     }
                 }
@@ -8945,7 +8945,19 @@ fn splice_concerns_into_controllers(app: &mut App, resolver: &crate::analyze::Co
                     else {
                         continue;
                     };
-                    let Some(target) = bind_super(winner, &method.name, &mut defined) else { continue };
+                    let at = winner.name_span;
+                    let anonymous = winner.anonymous_formal.is_some();
+                    let Some(target) = bind_super(winner, &method.name, &mut defined) else {
+                        if !anonymous {
+                            super::prism::push(crate::diagnostic::Diagnostic::unsupported(
+                                at,
+                                None,
+                                "include",
+                                format!("the `super` in a parameter's default of `{}` can't be pointed at the included `{}`'s", method.name.as_str(), module.0.as_str()),
+                            ));
+                        }
+                        continue;
+                    };
                     renamed = crate::dialect::MethodDef { name: target, ..(*method).clone() };
                     &renamed
                 };
@@ -9400,7 +9412,11 @@ fn redirect_class_super(
 /// Each `super` of a spliced method, as the call to the shadowed definition kept under `target`; a bare one passes
 /// the method's own arguments, as Ruby's does.
 fn redirect_super(e: &mut crate::expr::Expr, target: &crate::ident::Symbol, forwarded: &[crate::expr::Expr], block: Option<&crate::expr::Expr>) {
-    if let crate::expr::ExprNode::Super { args, block: written } = &*e.node {
+    if let crate::expr::ExprNode::Super { args, block: written } = &mut *e.node {
+        // `super(super())`: what is written in it may hold another.
+        for part in args.iter_mut().flatten().chain(written.iter_mut()) {
+            redirect_super(part, target, forwarded, block);
+        }
         let args = args.clone().unwrap_or_else(|| forwarded.to_vec());
         // The method's own block, which a `super` that writes none hands on as Ruby's does.
         let block = written.clone().or_else(|| block.cloned());

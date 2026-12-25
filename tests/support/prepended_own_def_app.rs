@@ -40,10 +40,10 @@ pub fn app() -> emit_and_run::Overlay {
             "app/controllers/shop/deep_controller.rb",
             "module Shop\n  class DeepController < ApplicationController\n    prepend PrependDeep\n\n    def show\n      render plain: label(\"1\", k: \"2\", z: \"3\")\n    end\n\n    private\n\n    def label(x = \"d\", k: \"q\", **o) = \"#{x}#{k}#{o[:z]}\"\n  end\nend\n",
         )
-        .write("app/controllers/concerns/prepend_block.rb", "module PrependBlock\n  def label = super { \"block\" }\n  def long_label = \"long(\" + super + \")\"\nend\n")
+        .write("app/controllers/concerns/prepend_block.rb", "module PrependBlock\n  def label = super { \"block\" }\n  def long_label = \"long(\" + super + \")\"\n  def twice(x = nil) = super(super())\nend\n")
         .write(
             "app/controllers/blocks_controller.rb",
-            "class BlocksController < ApplicationController\n  prepend PrependBlock\n\n  def show\n    render plain: label + long_label\n  end\n\n  private\n\n  def label = \"own \" + yield\n  def long_label = \"own\"\nend\n",
+            "class BlocksController < ApplicationController\n  prepend PrependBlock\n\n  def show\n    render plain: label + long_label + twice\n  end\n\n  private\n\n  def label = \"own \" + yield\n  def long_label = \"own\"\n  def twice(x = \"base\") = \"own:#{x}\"\nend\n",
         )
         .write(
             "app/controllers/readers_controller.rb",
@@ -57,7 +57,7 @@ class WidgetsControllerTest < ActionDispatch::IntegrationTest
   test "a prepended method wins" do
     { "/widgets/show" => "prepended|own", "/stacks/show" => "b(a(own))", "/acts/show" => "mod,own",
       "/deep/show" => "d12(123)", "/readers/show" => "prepended", "/kids/show" => "kid(b(a(own)))",
-      "/blocks/show" => "own blocklong(own)" }.each do |path, body|
+      "/blocks/show" => "own blocklong(own)own:own:base" }.each do |path, body|
       get path
       assert_response :success
       assert_equal body, response.body.delete("\n")
