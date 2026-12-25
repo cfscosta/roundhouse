@@ -413,12 +413,12 @@ end
     assert_eq!(stamp("due_on.to_fs", vec![("db/schema.rb", schema), rooted]), "due_on.to_fs");
 }
 
-/// A `typed_store` attribute declared `date` is typed as a Time, so its
-/// bare `to_fs` stays as written rather than taking the Time table's
-/// `:default` (ActiveSupport 8.1.4.1 gives a Date `"2026-01-02"` with
-/// `Time::DATE_FORMATS[:default] = "%Y"`). One declared `time` still does.
+/// A `typed_store` attribute declared `date` is a Date, so its `to_fs`
+/// does not take the Time table's `:default` (ActiveSupport 8.1.4.1 gives
+/// a Date `"2026-01-02"` with `Time::DATE_FORMATS[:default] = "%Y"`). One
+/// declared `time` still does.
 #[test]
-fn a_typed_store_dates_bare_to_fs_is_kept_as_written() {
+fn a_typed_store_dates_to_fs_is_a_dates() {
     let schema = "\
 ActiveRecord::Schema[7.1].define(version: 1) do
   create_table \"things\", force: :cascade do |t|
@@ -436,7 +436,7 @@ end
     let time = model("starts_at.to_fs");
     let on_date = stamp("", vec![("db/schema.rb", schema), ("app/models/thing.rb", &date), init]);
     let on_time = stamp("", vec![("db/schema.rb", schema), ("app/models/thing.rb", &time), init]);
-    assert!(on_date.ends_with("starts_on.to_fs"), "{on_date}");
+    assert!(on_date.ends_with("starts_on.strftime(\"%Y-%m-%d\")"), "{on_date}");
     assert!(on_time.ends_with("starts_at.strftime(\"%Y\")"), "{on_time}");
 }
 

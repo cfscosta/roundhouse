@@ -1,5 +1,5 @@
 # frozen_string_literal: true
-# CRuby-only spellings of five shared ViewHelpers hot paths.
+# CRuby-only spellings of shared ViewHelpers hot paths.
 #
 # The shared bodies are written in the one shape every target emitter
 # lowers (see the comments on `boolean_attr?` and `needs_url_escape?`
@@ -8,6 +8,7 @@
 # per attribute, 32 scans per URL value, and a new String per attribute
 # appended; every sidebar room link goes through them all. Same output.
 require "cgi/escape"
+require "date"
 
 module ActionView
   module ViewHelpers
@@ -995,40 +996,31 @@ module ActionView
 end
 
 module ActiveSupport
-  if respond_to?(:present_in_zone)
-    class << self
-      alias_method :_rh_shared_present_in_zone, :present_in_zone
-
-      def present_in_zone(t, zone)
-        out = _rh_shared_present_in_zone(t, zone)
-        unless out.frozen? || (out.instance_variable_defined?(:@__rh_time_zone_name) && out.instance_variable_get(:@__rh_time_zone_name) == zone.name)
-          out.instance_variable_set(:@__rh_time_zone_name, zone.name)
-        end
-        out
-      end
-    end
-  end
-
   if const_defined?(:TimeZone)
     module TimeZoneLocalNameTag
       def local(*args)
         out = super
-        out.instance_variable_set(:@__rh_time_zone_name, @name) if out.is_a?(Time) && !out.frozen? && @name
+        if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
+          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+        end
         out
       end
     end
 
     class TimeZone
       # Rails' `ActiveSupport::TimeZone#local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)`:
-      # resolves a civil wall-clock tuple in this zone and tags the resulting
-      # `Time` with `@__rh_time_zone_name` so `t.time_zone` round-trips.
+      # resolves a civil wall-clock tuple in this zone and records the zone in
+      # `ActiveSupport::RH_TIME_ZONES` so `t.time_zone` round-trips without
+      # mutating `Time` ivars (`FL_EXIVAR`).
       def local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0, usec = 0)
         whole_sec = sec.to_i
         nsec = (((sec - whole_sec) * 1_000_000_000) + (usec.to_f * 1_000)).round
         out = ActiveSupport.use_zone(@name) do
           ActiveSupport.local_time(year, month, day, hour, min, whole_sec, nsec)
         end
-        out.instance_variable_set(:@__rh_time_zone_name, @name) unless out.frozen?
+        if out.is_a?(Time) && @name && @name != "UTC" && ActiveSupport.const_defined?(:RH_TIME_ZONES)
+          ActiveSupport::RH_TIME_ZONES[out] = ActiveSupport.respond_to?(:retain_time_zone_name) ? ActiveSupport.retain_time_zone_name(@name) : @name
+        end
         out
       end unless method_defined?(:local)
     end
@@ -1148,6 +1140,13 @@ module ActionView
       else
         key.to_s
       end
+    end
+
+    # Rails' own reader, where the shared body raises for a form it does not read.
+    def self.temporal_bound_text(_kind, value)
+      DateTime.parse(value).strftime("%Y-%m-%d %H:%M:%S.%L")
+    rescue StandardError
+      ""
     end
   end
 end

@@ -208,11 +208,11 @@ fn emit_url_expr(expr: &Expr, app: &App) -> String {
     };
     let helper_name = format!("{}_path", helper.helper_base);
     let mut args = helper.args.as_slice();
-    let mut query: Option<&[(Expr, Expr)]> = None;
+    let mut query: &[(Expr, Expr)] = &[];
     if let Some((UrlArg::Raw(last), rest)) = args.split_last()
         && let ExprNode::Hash { entries, .. } = &*last.node
     {
-        query = Some(entries);
+        query = entries;
         args = rest;
     }
     let mut args_s: Vec<String> = args
@@ -223,9 +223,7 @@ fn emit_url_expr(expr: &Expr, app: &App) -> String {
             UrlArg::Raw(e) => emit_ctrl_test_expr(e, app),
         })
         .collect();
-    if let Some(entries) = query {
-        args_s.extend(query_args(&helper_name, entries, app));
-    }
+    args_s.extend(query_args(&helper_name, query, app));
     format!("route_helpers::{helper_name}({})", args_s.join(", "))
 }
 
@@ -249,7 +247,7 @@ fn query_args(helper_name: &str, entries: &[(Expr, Expr)], app: &App) -> Vec<Str
         let lowered;
         let funcs = c.borrow();
         let funcs: &[crate::dialect::LibraryFunction] = if funcs.is_empty() {
-            lowered = crate::lower::lower_routes_to_library_functions(app);
+            lowered = crate::lower::lower_rust_route_helpers(app);
             &lowered
         } else {
             &funcs
@@ -272,7 +270,10 @@ fn query_args(helper_name: &str, entries: &[(Expr, Expr)], app: &App) -> Vec<Str
                 Some(v) if matches!(p.ty.peel_nilable(), crate::ty::Ty::Str) => {
                     format!("Some(({}).to_string())", emit_ctrl_test_expr(v, app))
                 }
-                Some(v) => format!("Some({})", emit_ctrl_test_expr(v, app)),
+                Some(v) => {
+                    let literal = super::expr::value_container_literal(v, p.ty.peel_nilable(), &|e| emit_ctrl_test_expr(e, app));
+                    format!("Some({})", literal.unwrap_or_else(|| emit_ctrl_test_expr(v, app)))
+                }
             }
         })
         .collect()

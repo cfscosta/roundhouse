@@ -33,21 +33,9 @@ const KNOWN_RUBY: &[Known] = &[
     ),
     // View helpers called as a model can, through ActionController::Base.helpers, which the
     // emitted Ruby answers with runtime/ruby/action_view (#2712).
-    known("s:h.tag.span(s)#*", "the runtime's `tag` needs the tag name (`ActionView::ViewHelpers.tag`): no tag builder, ArgumentError"),
     known("s:h.concat(s)#*", "the runtime's concat raises outside a view's buffer, by design (`ActionView::ViewHelpers.concat`)"),
-    known(
-        "s:h.simple_format(s)#*",
-        "the runtime's simple_format takes the wrapper tag as its second positional argument (`ActionView::ViewHelpers.simple_format`), \
-         which only the view lowering passes: ArgumentError",
-    ),
-    known("s:h.render(s)#*", "the runtime's ActionView::ViewHelpers has no render (it is lowered in views and controllers): NoMethodError"),
-    // The same three under `rescue`: the cell answers what the emitted Ruby raised where Rails answers HTML.
-    known("s:h.render-rescued(s)#*", "ActionView::ViewHelpers has no render: the cell answers \"raised NoMethodError\""),
+    // The same under `rescue`: the cell answers what the emitted Ruby raised where Rails answers HTML.
     known("s:h.concat-rescued(s)#*", "the runtime's concat raises outside a view's buffer: the cell answers \"raised RuntimeError\""),
-    known(
-        "s:h.simple_format-rescued(s)#*",
-        "the runtime's simple_format wants the wrapper tag as its second argument: the cell answers \"raised ArgumentError\"",
-    ),
 ];
 
 const KNOWN_TYPESCRIPT: &[Known] = &[

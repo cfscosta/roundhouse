@@ -737,7 +737,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
             &params_lc.origin
         {
             for f in fields {
-                params_ivars.insert(f.clone(), Ty::Str);
+                params_ivars.insert(self::params::slot_name(f), Ty::Str);
                 // The companion presence slot each value slot carries.
                 params_ivars.insert(self::params::provided_field(f), Ty::Bool);
             }

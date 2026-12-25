@@ -164,7 +164,11 @@ pub(super) fn try_recv_typed_method(
                 let narrowed_object = matches!(&*r.node, ExprNode::Var { name, .. }
                     if matches!(super::super::var_decl_ty(name.as_str()), Some(crate::ty::Ty::Untyped)));
                 let key = emit_expr(&args[0]);
-                let key = if narrowed_object { format!("&*{key}") } else { key };
+                // Nor a block's own parameter: a key the map handed out is an owned String.
+                let block_param = matches!(&*args[0].node, ExprNode::Var { name, .. }
+                    if super::super::var_decl_ty(name.as_str()).is_none())
+                    && matches!(args[0].ty, Some(crate::ty::Ty::Str | crate::ty::Ty::Sym));
+                let key = if narrowed_object || block_param { format!("&*{key}") } else { key };
                 return Some(format!(
                     "{}.get({key}).cloned().unwrap_or(serde_json::Value::Null)",
                     emit_expr(r),
