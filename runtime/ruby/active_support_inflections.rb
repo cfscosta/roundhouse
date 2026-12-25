@@ -91,18 +91,28 @@ module ActiveSupport
 
   def self.titleize(text)
     raise NoMethodError, "undefined method 'titleize' for nil" if text.nil?
-    s = humanize(underscore(text))
+    titleize_words(humanize(underscore(text)))
+  end
+
+  # Rails' `/\b(?<!\w['’`()])\p{Lower}/`: the letter after "david'" starts no word.
+  def self.titleize_words(s)
     out = +""
     n = s.length
     i = 0
     while i < n
       c = s[i].to_s
       prev = i > 0 ? s[i - 1].to_s : ""
-      word_prev = (prev >= "a" && prev <= "z") || (prev >= "A" && prev <= "Z") || (prev >= "0" && prev <= "9") || prev == "_"
-      out << (c >= "a" && c <= "z" && !word_prev ? c.upcase : c)
+      inside = word_char?(prev) || (i > 1 && "'’`()".include?(prev) && word_char?(s[i - 2].to_s))
+      out << (inside || !word_char?(c) ? c : c.upcase)
       i = i + 1
     end
     out
+  end
+
+  # Past ASCII, by block: Latin-1's signs and U+2000 to U+303F are punctuation and symbols, the rest nearly all letters.
+  def self.word_char?(c)
+    return true if (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_"
+    c > "\u00bf" && !(c >= "\u2000" && c <= "\u303f")
   end
 
   # The String methods over the Inflector bodies below. A nil receiver

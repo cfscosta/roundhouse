@@ -21,11 +21,14 @@ module Inflector
 
   def self.parameterize_with(str, separator, preserve_case)
     base = str.ascii_only? ? str : ActiveSupport::Inflector.transliterate(str)
-    base = base.downcase unless preserve_case
-    base = base.gsub(/[^a-zA-Z0-9\-_]+/, separator)
-    return base if separator.empty?
-    base = base.gsub(separator + separator, separator) while base.include?(separator + separator)
-    base.delete_prefix(separator).delete_suffix(separator)
+    # A block's answer goes in as it is; `gsub(pattern, separator)` reads `\\&` in a separator as the match.
+    base = base.gsub(/[^a-zA-Z0-9\-_]+/) { |_run| separator }
+    unless separator.empty?
+      # Rails' pattern, whose `{2,}` repeats a longer separator's last character alone.
+      base = base.gsub(Regexp.new(Regexp.escape(separator) + "{2,}")) { |_run| separator }
+      base = base.delete_prefix(separator).delete_suffix(separator)
+    end
+    preserve_case ? base : base.downcase
   end
 
   def self.humanize_with(str, capitalize, keep_id_suffix)
@@ -36,8 +39,7 @@ module Inflector
   end
 
   def self.titleize_with(str, keep_id_suffix)
-    kept = keep_id_suffix && ActiveSupport.underscore(str).end_with?("_id")
-    kept ? ActiveSupport.titleize(str) + " Id" : ActiveSupport.titleize(str)
+    ActiveSupport.titleize_words(humanize_with(ActiveSupport.underscore(str), true, keep_id_suffix))
   end
 
   def self.remove_matches(text, pattern)

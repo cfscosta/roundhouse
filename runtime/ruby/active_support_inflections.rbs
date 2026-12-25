@@ -9,6 +9,8 @@ module ActiveSupport
   def self.singularize: (String text) -> String
   def self.humanize: (String? text) -> String
   def self.titleize: (String? text) -> String
+  def self.titleize_words: (String s) -> String
+  def self.word_char?: (String c) -> bool
   # String methods over the Inflector bodies; nil raises as in Rails.
   def self.camelize: (String? text) -> String
   def self.camelcase: (String? text) -> String

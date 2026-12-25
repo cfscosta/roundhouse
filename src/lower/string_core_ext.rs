@@ -329,14 +329,24 @@ pub(crate) fn rewrite_fused_node(expr: &mut Expr) -> bool {
 /// aliases on String for calls that retain the original method name.
 pub(crate) const STRING_ALIASES: &[(&str, &str)] = &[("starts_with?", "start_with?"), ("ends_with?", "end_with?")];
 
+fn only_reads(e: &Expr) -> bool {
+    let mut children = true;
+    e.node.for_each_child(&mut |child| children &= only_reads(child));
+    children
+        && matches!(
+            &*e.node,
+            ExprNode::Lit { .. } | ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Const { .. } | ExprNode::SelfRef
+                | ExprNode::Hash { .. } | ExprNode::Array { .. }
+        )
+}
+
 /// `given.with_defaults(b: 2)` as `{ b: 2 }.merge(given)`, which is what Rails does and Spinel has.
 fn rewrite_with_defaults(expr: &mut Expr) -> bool {
     let ExprNode::Send { recv: Some(receiver), method, args, block: None, .. } = &mut *expr.node else { return false };
     let [defaults] = args.as_mut_slice() else { return false };
     let is_hash = |e: &Expr| matches!(e.ty, Some(Ty::Hash { .. }));
-    // Not where the receiver runs code: the defaults would run before it.
-    let read = |e: &Expr| matches!(&*e.node, ExprNode::Var { .. } | ExprNode::Ivar { .. } | ExprNode::Hash { .. });
-    if method.as_str() != "with_defaults" || !is_hash(receiver) || !is_hash(defaults) || !read(receiver) {
+    // Not where either runs code: the defaults now come first.
+    if method.as_str() != "with_defaults" || !is_hash(receiver) || !is_hash(defaults) || !only_reads(receiver) || !only_reads(defaults) {
         return false;
     }
     *method = Symbol::from("merge");
@@ -381,7 +391,8 @@ fn rewrite_with_keywords(expr: &mut Expr) -> bool {
     }
     let mut values: Vec<Expr> = Vec::new();
     for (name, default) in options {
-        let written = entries.iter().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *name));
+        // The last of two, as Ruby reads them.
+        let written = entries.iter().rev().find(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == *name));
         let value = match written {
             Some((_, value)) => value.clone(),
             None => Expr::new(span, ExprNode::Lit { value: default.clone() }),
@@ -799,8 +810,8 @@ mod tests {
             "model method grounds parameterize:\n{model}"
         );
         assert!(
-            model.contains("\"Hello World\".parameterize"),
-            "a scope is outside the model-body walk:\n{model}"
+            !model.contains("\"Hello World\".parameterize"),
+            "a scope grounds parameterize:\n{model}"
         );
         let view = file("app/views/stories/show.rb");
         assert!(
