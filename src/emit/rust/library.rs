@@ -173,11 +173,15 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // case: pure value-transformation, no instance state. The
     // companion call-site rewrite in `expr.rs::emit_send` routes
     // `self.method(args)` for these methods to `Self::method(args)`.
+    let class_params = class.class_params();
     let static_method_names: crate::det::HashSet<String> = class
         .methods
         .iter()
         .filter(|m| {
-            matches!(m.receiver, MethodReceiver::Instance)
+            // The instance supplies the type arguments even for a
+            // method that only calls an owner-independent class helper.
+            class_params.is_none()
+                && matches!(m.receiver, MethodReceiver::Instance)
                 && m.name.as_str() != "initialize"
                 && !method_reads_self(&m.body)
                 // Abstract-stub bodies (just `raise NotImplementedError`)
@@ -247,7 +251,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // derive will fail at compile time and we'll need a per-class
     // override.
     writeln!(out, "#[derive(Clone, Default)]").unwrap();
-    let names = class.class_params().map(|b| b.names.iter().map(|n| n.as_str()).collect::<Vec<_>>())
+    let names = class_params.map(|b| b.names.iter().map(|n| n.as_str()).collect::<Vec<_>>())
         .unwrap_or_default();
     let (params, bounds) = if names.is_empty() {
         (String::new(), String::new())
@@ -304,6 +308,10 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     let ivar_type_map: crate::det::HashMap<String, Ty> =
         ivars.iter().cloned().collect();
     let class_method_param_tys = collect_class_method_param_tys(&class.methods);
+    // Ruby has one class object regardless of the instance's type
+    // arguments. Calling Parcel.twice(7) supplies no T for Parcel<T>.
+    // Collect only class methods that do not name a class parameter.
+    let mut unbound = String::new();
     let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
         for m in &class.methods {
             if !first {
@@ -321,6 +329,14 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
                     let mutates = mutating_methods.contains(m.name.as_str());
                     emit_instance_method(m, mutates, is_static, marker.as_deref(), &ivars)?
                 }
+            };
+            let out = if !names.is_empty()
+                && matches!(m.receiver, MethodReceiver::Class)
+                && m.signature.as_ref().is_some_and(|ty| ty.class_binder(&class.name).is_none())
+            {
+                &mut unbound
+            } else {
+                &mut out
             };
             for line in body.lines() {
                 if line.is_empty() {
@@ -357,6 +373,12 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         writeln!(out, "    }}").unwrap();
     }
     out.push_str("}\n");
+    if !unbound.is_empty() {
+        // A single concrete impl lets Rust resolve Parcel::twice
+        // without any placeholder type arguments in application code.
+        let args = vec!["()"; names.len()].join(", ");
+        writeln!(out, "impl {name}<{args}> {{\n{unbound}}}").unwrap();
+    }
     Ok(out)
 }
 
