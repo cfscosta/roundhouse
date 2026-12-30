@@ -12,6 +12,7 @@
 //! absorbed by unions so a raising branch doesn't widen the type.
 
 mod generics;
+pub(crate) use generics::constructor_storage;
 
 /// Ruby tuple reads distinguish a known miss from a runtime choice.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -32,3 +32,15 @@ pub mod sub;
 pub mod truth;
 
 pub mod utf8_chr;
+
+/// Keep conventional T, K, V binders. Longer RBS names can shadow a
+/// target type or trait (Long, Clone, String). Ruby constants cannot
+/// begin with underscores, so the generated names stay distinct.
+pub(crate) fn class_param_name(binder: &crate::ty::ClassParams, index: usize) -> String {
+    let name = binder.names[index].as_str();
+    if name.len() == 1 && binder.owner.0.as_str().rsplit("::").next() != Some(name) {
+        name.to_owned()
+    } else {
+        format!("__RhParam{index}")
+    }
+}

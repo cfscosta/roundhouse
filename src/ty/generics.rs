@@ -2,9 +2,26 @@
 //! the type, including through nested containers and the method registry.
 
 use super::{ClassParams, Ty};
-use crate::dialect::{LibraryClass, MethodReceiver};
+use crate::dialect::{LibraryClass, MethodDef, MethodReceiver};
 use crate::ident::ClassId;
 use std::sync::Arc;
+
+/// A returned constructor can infer a narrower binding than its RBS
+/// result. Typed emitters need the conversion at construction, before the value
+/// is enclosed in the invariant struct.
+pub(crate) fn constructor_storage<'a>(actual: &'a Ty, ret: Option<&'a Ty>) -> &'a Ty {
+    if let Ty::Class { id, args } = actual
+        && let Some(result @ Ty::Class { id: dest, args: slots }) = ret.map(Ty::peel_nilable)
+        && id == dest && args.len() == slots.len()
+        && args.iter().zip(slots).all(|(a, b)| {
+            a == b || matches!(b, Ty::Untyped)
+                || (b != b.peel_nilable() && (matches!(a, Ty::Nil) || a == b.peel_nilable()))
+        })
+    {
+        return result;
+    }
+    actual
+}
 
 impl crate::dialect::MethodDef {
     pub(crate) fn accepts_rbs_parameters(&self, sig: &Ty) -> bool {
@@ -71,6 +88,36 @@ impl crate::dialect::MethodDef {
 }
 
 impl LibraryClass {
+    /// The emitters look up parameter lists by name. Keep the instance
+    /// entry for a typed value receiver even when a singleton method has
+    /// the same name. Only colliding pairs need a separate lookup key.
+    pub(crate) fn parameter_keys<'a>(
+        methods: impl Iterator<Item = &'a MethodDef> + Clone,
+    ) -> impl Iterator<Item = (&'a MethodDef, std::borrow::Cow<'a, str>)> {
+        use std::borrow::Cow;
+        let mut instances = crate::det::HashSet::default();
+        if methods
+            .clone()
+            .any(|m| m.signature.as_ref().is_some_and(Ty::contains_class_param))
+        {
+            instances.extend(
+                methods
+                    .clone()
+                    .filter(|m| m.receiver == MethodReceiver::Instance)
+                    .map(|m| m.name.clone()),
+            );
+        }
+        methods.map(move |m| {
+            let name = m.name.as_str();
+            let key = if m.receiver == MethodReceiver::Class && instances.contains(&m.name) {
+                Cow::Owned(format!("self.{name}"))
+            } else {
+                Cow::Borrowed(name)
+            };
+            (m, key)
+        })
+    }
+
     pub fn class_params(&self) -> Option<&Arc<ClassParams>> {
         self.methods()
             .find_map(|m| m.signature.as_ref()?.class_binder(&self.name))
@@ -275,6 +322,14 @@ impl Ty {
         exprs.split_last()
     }
 
+    /// The targets erase a union of tuples to Value / Any?. Only
+    /// reconstruct tuple storage if every variant has the right arity.
+    pub(crate) fn accepts_tuple_union(&self, arg: &crate::Expr) -> bool {
+        matches!((self.peel_nilable(), &arg.ty),
+            (Ty::Tuple { elems }, Some(Ty::Union { variants }))
+            if variants.iter().all(|v| matches!(v, Ty::Tuple { elems: fields } if fields.len() == elems.len())))
+    }
+
     pub(crate) fn tuple_index(&self, index: &crate::Expr) -> Option<(super::TupleIndex, &[Ty])> {
         use super::TupleIndex;
         use crate::expr::{ExprNode, Literal};
@@ -363,6 +418,28 @@ impl Ty {
             }
             _ => {}
         }
+    }
+
+    /// The literal fixes T but the pattern still supplies the container
+    /// shape. For Array[T?] and [1], storage is Array[Integer?].
+    pub(crate) fn argument_storage_type(&self, arg: &crate::Expr) -> Option<Ty> {
+        arg.ty.as_ref()?;
+        let Ty::TypeParam { binder, .. } =
+            self.find_type(&|t| matches!(t, Ty::TypeParam { .. }))?
+        else {
+            return None;
+        };
+        let mut slots = vec![None; binder.names.len()];
+        self.bind_expr_argument(&binder.owner, arg, &mut slots);
+        Some(
+            self.subst_self(&Ty::Class {
+                id: binder.owner.clone(),
+                args: slots
+                    .into_iter()
+                    .map(|t| t.unwrap_or(Ty::Untyped))
+                    .collect(),
+            }),
+        )
     }
 
     /// Substituting Integer? for T in Array[T?] gives Array[Integer?].
