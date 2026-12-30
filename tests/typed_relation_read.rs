@@ -8,6 +8,7 @@ use roundhouse::{
     ty::ParamKind,
 };
 
+const READS: &str = include_str!("../runtime/contracts/active_record.rbs");
 const ROOT: &str = "runtime/ruby/active_record";
 
 fn opening(stem: &str) -> LibraryClass {
@@ -48,7 +49,6 @@ fn relation_reopenings_preserve_the_origin_and_order_of_definitions() {
         relation.methods().filter(|m| m.name.as_str() == "first_row").map(|m| &m.body).collect();
     assert_eq!(definitions, [&first, &replacement]);
 }
-const READS: &str = include_str!("../runtime/contracts/active_record.rbs");
 
 // Check the public signatures against the original, independently parsed
 // sidecar. A second declaration must not silently change a call's inputs.
@@ -105,4 +105,66 @@ fn the_read_contract_matches_ruby_and_rejects_signature_drift() {
     assert_eq!(check_reads(&changed).unwrap_err(), "arguments of where");
     let required = READS.replace("-> M?", "-> M");
     assert_eq!(check_reads(&required).unwrap_err(), "result of first");
+}
+
+// Append a caller with untyped results. Only the actual runtime signatures
+// can supply a model type to the body typer.
+fn read_types(contract: &str, article: &str, comment: &str) -> Vec<String> {
+    let mut source = read_to_string(&format!("{ROOT}/relation.rb")).unwrap();
+    source.push_str(
+        r#"
+class Feed
+  def matching(rows); rows.where(active: true); end
+  def visible(rows); rows.where.not(hidden: true); end
+  def latest(rows); rows.where(active: true).where.not(hidden: true).first; end
+  def replies(rows); rows.where(article_id: 1).to_a; end
+end
+"#,
+    );
+    let rbs = read_to_string(&format!("{ROOT}/relation.rbs")).unwrap();
+    let signatures = format!(
+        r#"{rbs}
+{contract}
+class Feed
+  def matching: (ActiveRecord::Relation{article} rows) -> untyped
+  def visible: (ActiveRecord::Relation{article} rows) -> untyped
+  def latest: (ActiveRecord::Relation{article} rows) -> untyped
+  def replies: (ActiveRecord::Relation{comment} rows) -> untyped
+end
+"#
+    );
+    let classes = parse_library_with_rbs(source.as_bytes(), &signatures, "feed.rb").unwrap();
+    let find = |name| classes.iter().find(|c| c.name.0.as_str() == name).unwrap();
+    let relation = find("ActiveRecord::Relation");
+    if !contract.is_empty() {
+        let binder = relation.class_params().unwrap();
+        assert_eq!(binder.upper_bounds.len(), 1);
+        assert_eq!(binder.upper_bounds[0].as_ref().unwrap().0.as_str(), "ActiveRecord::Base");
+    }
+    let feed = find("Feed");
+    ["matching", "visible", "latest", "replies"]
+        .iter()
+        .map(|name| print_ty(method(feed, name).body.ty.as_ref().unwrap()))
+        .collect()
+}
+
+#[test]
+fn applied_reads_keep_the_model_through_filters() {
+    assert_eq!(
+        read_types(READS, "[Article]", "[Comment]"),
+        ["ActiveRecord::Relation[Article]", "ActiveRecord::Relation[Article]", "Article?", "Array[Comment]"]
+    );
+}
+
+#[test]
+fn raw_runtime_reads_still_return_base() {
+    assert_eq!(
+        read_types("", "", ""),
+        [
+            "ActiveRecord::Relation",
+            "ActiveRecord::Relation",
+            "ActiveRecord::Base?",
+            "Array[ActiveRecord::Base]",
+        ]
+    );
 }
