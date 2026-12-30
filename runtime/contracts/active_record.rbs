@@ -1,0 +1,10 @@
+# Public reads on a relation with a known model. Load after the Ruby
+# sidecar only for a typed library. Raw callers keep Base as their row.
+module ActiveRecord
+  class Relation[M < Base]
+    def where: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
+    def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
+    def to_a: () -> Array[M]
+    def first: () -> M?
+  end
+end

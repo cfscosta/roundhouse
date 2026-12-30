@@ -1,8 +1,11 @@
 //! Exercise the Ruby library reader before query lowering or target selection.
 use roundhouse::{
-    dialect::{LibraryClass, MethodDef, MethodReceiver},
+    Ty,
+    dialect::{LibraryClass, MethodDef, MethodReceiver, MethodVisibility},
+    rbs::{parse_signatures_on, print_ty},
     runtime_files::read_to_string,
     runtime_src::parse_library_with_rbs,
+    ty::ParamKind,
 };
 
 const ROOT: &str = "runtime/ruby/active_record";
@@ -19,7 +22,9 @@ fn opening(stem: &str) -> LibraryClass {
 }
 
 fn method<'a>(class: &'a LibraryClass, name: &str) -> &'a MethodDef {
-    class.methods().rev()
+    class
+        .methods()
+        .rev()
         .find(|m| m.receiver == MethodReceiver::Instance && m.name.as_str() == name)
         .unwrap_or_else(|| panic!("missing {}#{name}", class.name.0.as_str()))
 }
@@ -39,8 +44,65 @@ fn relation_reopenings_preserve_the_origin_and_order_of_definitions() {
     let replacement = method(&composite, "first_row").body.clone();
     assert_ne!(replacement, first);
     relation.ran.extend(composite.ran.into_statements());
-    let definitions: Vec<_> = relation.methods()
-        .filter(|m| m.name.as_str() == "first_row")
-        .map(|m| &m.body).collect();
+    let definitions: Vec<_> =
+        relation.methods().filter(|m| m.name.as_str() == "first_row").map(|m| &m.body).collect();
     assert_eq!(definitions, [&first, &replacement]);
+}
+const READS: &str = include_str!("../runtime/contracts/active_record.rbs");
+
+// Check the public signatures against the original, independently parsed
+// sidecar. A second declaration must not silently change a call's inputs.
+fn check_reads(exports: &str) -> Result<(), String> {
+    let class = opening("relation");
+    let table = parse_signatures_on(exports, Some(MethodReceiver::Instance))?;
+    let methods = table.get(&class.name).ok_or("missing Relation")?;
+    let reads = ["where", "not", "first", "to_a"];
+    assert_eq!(methods.len(), reads.len());
+    for name in reads {
+        let m = method(&class, name);
+        let Some(Ty::Fn(original)) = m.signature.as_ref() else { panic!("{name}") };
+        let Some(Ty::Fn(sig)) = methods.get(&m.name) else { return Err(format!("missing {name}")) };
+        let ruby: Vec<_> = m
+            .params
+            .iter()
+            .map(|p| {
+                assert!(!p.keyword);
+                if p.rest {
+                    ParamKind::Rest
+                } else if p.default.is_some() {
+                    ParamKind::Optional
+                } else {
+                    ParamKind::Required
+                }
+            })
+            .collect();
+        if m.visibility != MethodVisibility::Public
+            || sig.params != original.params
+            || sig.block != original.block
+            || m.block_param.is_some()
+            || !sig.params.iter().map(|p| &p.kind).eq(&ruby)
+        {
+            return Err(format!("arguments of {name}"));
+        }
+        let (raw, applied) = match name {
+            "first" => ("ActiveRecord::Base?", "M?"),
+            "to_a" => ("Array[ActiveRecord::Base]", "Array[M]"),
+            _ => ("ActiveRecord::Relation", "ActiveRecord::Relation[M]"),
+        };
+        if print_ty(&original.ret) != raw || print_ty(&sig.ret) != applied {
+            return Err(format!("result of {name}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_read_contract_matches_ruby_and_rejects_signature_drift() {
+    check_reads(READS).unwrap();
+    let wrong = READS.replace("def first: ()", "def first: (Integer n)");
+    assert_eq!(check_reads(&wrong).unwrap_err(), "arguments of first");
+    let changed = READS.replace("*untyped args", "*Integer args");
+    assert_eq!(check_reads(&changed).unwrap_err(), "arguments of where");
+    let required = READS.replace("-> M?", "-> M");
+    assert_eq!(check_reads(&required).unwrap_err(), "result of first");
 }
