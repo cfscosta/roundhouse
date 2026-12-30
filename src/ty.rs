@@ -11,6 +11,16 @@
 //! strict targets reject at emit — and `Bottom` is raise/never,
 //! absorbed by unions so a raising branch doesn't widen the type.
 
+mod generics;
+
+/// Ruby tuple reads distinguish a known miss from a runtime choice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TupleIndex {
+    Field(usize),
+    Missing,
+    Dynamic,
+}
+
 use indexmap::IndexMap;
 use crate::shared::Shared;
 use std::sync::Arc;
@@ -18,6 +28,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::effect::EffectSet;
 use crate::ident::{ClassId, Symbol, TyVar};
+
+/// The ordered binder of an RBS class. Carry it on variable references so
+/// signatures keep their lexical owner across registry copies and lowering.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ClassParams {
+    pub owner: ClassId,
+    pub names: Vec<Symbol>,
+}
 
 /// The types that inhabit Roundhouse values.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +119,9 @@ pub enum Ty {
     /// silent fallback would hide it.
     SelfInstance,
 
+    /// A rigid class parameter, distinct from an unsolved inference variable.
+    TypeParam { binder: Arc<ClassParams>, index: usize },
+
     Class { id: ClassId, args: Shared<Vec<Ty>> },
 
     /// A callable's signature, boxed: it is the largest payload and a
@@ -160,6 +181,15 @@ impl Ty {
     pub fn subst_self(&self, with: &Ty) -> Ty {
         match self {
             Ty::SelfInstance => with.clone(),
+            Ty::TypeParam { binder, index } => {
+                if let Ty::Class { id, args } = with
+                    && id == &binder.owner
+                {
+                    // A raw receiver has no type argument to expose to its caller.
+                    return args.get(*index).cloned().unwrap_or(Ty::Untyped);
+                }
+                self.clone()
+            }
             Ty::Array { elem } => Ty::Array { elem: std::sync::Arc::new(elem.subst_self(with)) },
             Ty::Hash { key, value } => Ty::Hash {
                 key: std::sync::Arc::new(key.subst_self(with)),
@@ -510,6 +540,7 @@ impl Ty {
         use std::hash::Hash;
         ty_tag(self).hash(h);
         match self {
+            Ty::TypeParam { binder, index } => (binder, index).hash(h),
             Ty::Relation { of } => of.hash(h),
             Ty::Array { elem } => elem.hash_eq(h),
             Ty::Hash { key, value } => {
@@ -630,6 +661,7 @@ fn ty_tag(ty: &Ty) -> u8 {
         Ty::Record { .. } => 11,
         Ty::Union { .. } => 12,
         Ty::SelfInstance => 13,
+        Ty::TypeParam { .. } => 20,
         Ty::Class { .. } => 14,
         Ty::Fn(_) => 15,
         Ty::Var { .. } => 16,
@@ -642,6 +674,7 @@ fn ty_tag(ty: &Ty) -> u8 {
 fn cmp_ty(a: &Ty, b: &Ty) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     ty_tag(a).cmp(&ty_tag(b)).then_with(|| match (a, b) {
+        (Ty::TypeParam { binder: x, index: i }, Ty::TypeParam { binder: y, index: j }) => (x, i).cmp(&(y, j)),
         (Ty::Relation { of: x }, Ty::Relation { of: y }) => x.cmp(y),
         (Ty::Array { elem: x }, Ty::Array { elem: y }) => cmp_ty(x, y),
         (Ty::Hash { key: kx, value: vx }, Ty::Hash { key: ky, value: vy }) => {

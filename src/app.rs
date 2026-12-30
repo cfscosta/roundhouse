@@ -327,6 +327,9 @@ pub struct App {
     /// Empty when the app ships no `sig/` directory.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub rbs_signatures: HashMap<ClassId, HashMap<Symbol, Ty>>,
+    /// Declared instance storage for supported generic classes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rbs_generic_ivars: crate::rbs::IvarTable,
     /// How the `sig/` sidecars and inline signatures behind
     /// `rbs_signatures` spelled each class name (`crate::rbs::Spellings`).
     /// Provenance only: the Ruby RBS writer reads it to keep a declared
@@ -1862,6 +1865,7 @@ impl App {
             vite_manifest: None,
             stylesheets: Vec::new(),
             rbs_signatures: HashMap::default(),
+            rbs_generic_ivars: HashMap::default(),
             rbs_spellings: HashMap::default(),
             rbs_instance_methods: HashMap::default(),
             rbs_includes: HashMap::default(),

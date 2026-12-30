@@ -3,7 +3,7 @@ use crate::ty::Ty;
 
 pub fn ty_may_be_false(ty: Option<&Ty>) -> bool {
     match ty {
-        None | Some(Ty::Untyped | Ty::Var { .. } | Ty::Bool) => true,
+        None | Some(Ty::Untyped | Ty::Var { .. } | Ty::TypeParam { .. } | Ty::Bool) => true,
         Some(Ty::Union { variants }) => variants.iter().any(|v| ty_may_be_false(Some(v))),
         Some(Ty::Class { id, .. }) => matches!(
             id.0.as_str(),

@@ -3951,6 +3951,8 @@ end
     // Rails conventions can't fully type on their own. Recursively
     // walk the sig dir, parse each file, merge into app.rbs_signatures
     // keyed by the declared class/module's fully-qualified name.
+    let mut receivers = crate::rbs::LibraryReceivers::default();
+    let mut app_fields = Vec::new();
     let sig_dir = dir.join("sig");
     if vfs.is_dir(&sig_dir) {
         let mut stack = vec![sig_dir];
@@ -3967,14 +3969,17 @@ end
                 }
                 let Some(source) = read_to_string_or_ledger(vfs, &entry)? else { continue };
                 let path_str = entry.display().to_string();
-                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
+                let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(&mut receivers)));
                 let parsed = parsed.map_err(|message| {
                     IngestError::Parse {
                         file: path_str.clone(),
                         message,
                     }
                 });
-                if let Some(sigs) = unwrap_or_record(parsed)? {
+                let sidecar = unwrap_or_record(parsed)?;
+                let has_fields = sidecar.is_some() && source.contains('@');
+                if let Some(sidecar) = sidecar {
+                    let sigs = sidecar.for_libraries(&app, None);
                     let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
                     for (class_id, methods) in sigs {
                         // This file's word on each method wins, so it also says which side it was declared on.
@@ -4005,6 +4010,9 @@ end
                         app.rbs_includes.entry(class_id).or_default().extend(modules);
                     }
                 }
+                if has_fields {
+                    app_fields.push((path_str, source));
+                }
             }
         }
     }
@@ -4026,6 +4034,12 @@ end
     // target-conditional inference would let the CRuby and spinel lanes
     // disagree about types, which is what dual-runtime parity forbids.
     for (class_id, methods) in crate::facades::signatures_for(&app) {
+        for name in methods.keys() {
+            receivers.replace(&class_id, name);
+            if let Some(sides) = app.rbs_instance_methods.get_mut(&class_id) {
+                sides.remove(name);
+            }
+        }
         app.rbs_signatures
             .entry(class_id)
             .or_default()
@@ -4049,7 +4063,7 @@ end
         for entry in entries {
             let Ok(source) = vfs.read(&entry) else { continue };
             let ((signatures, abstracts), spellings) =
-                crate::rbs::collect_spellings(|| super::sorbet_sig::ingest_sorbet_declarations(&source));
+                crate::rbs::collect_spellings(|| super::sorbet_sig::declarations_for_libraries(&source, Some(&mut receivers)));
             drop_abstract_stubs(&mut app, &abstracts);
             for (class_id, methods) in &signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
@@ -4074,7 +4088,29 @@ end
 
     // The `sig/**/*.rbs` a gem compiled from source ships: a default, under everything the app declares itself (its
     // `sig/`, the façade contracts, its own `sig` blocks), so it is read last and only fills what is still vacant.
-    read_source_gem_sigs(vfs, dir, &mut app);
+    let mut gem_fields = Vec::new();
+    read_source_gem_sigs(vfs, dir, &mut app, &mut receivers, &mut gem_fields);
+
+    // All binders are now known, including ones supplied by a different
+    // opening. App files override each other, gems only supply defaults.
+    for (file, source) in app_fields {
+        let fields = receivers.generic_ivars(&source).map_err(|message| IngestError::Parse { file, message });
+        if let Some(ivars) = unwrap_or_record(fields)? {
+            for (class, fields) in ivars {
+                app.rbs_generic_ivars.entry(class).or_default().extend(fields);
+            }
+        }
+    }
+    for source in gem_fields {
+        if let Ok(ivars) = receivers.generic_ivars(&source) {
+            for (class, fields) in ivars {
+                let declared = app.rbs_generic_ivars.entry(class).or_default();
+                for (field, ty) in fields {
+                    declared.entry(field).or_insert(ty);
+                }
+            }
+        }
+    }
 
     // The boot sources were observed before the folds; observing them
     // again would count each of their writes twice.
@@ -4803,6 +4839,9 @@ end
     let (rake_tasks_source, rake_task_gaps) = super::rake_tasks::ingest(vfs, dir);
     app.rake_tasks_source = rake_tasks_source;
     app.rake_task_gaps = rake_task_gaps;
+    // Resolve against the final openings, including methods lifted from
+    // class_eval and instance_eval, before consumers stamp their contracts.
+    receivers.finish(&mut app);
     crate::lower::serialize::stamp_singleton_coders(&mut app);
     crate::lower::encrypts::stamp_declined_encrypts(&mut app);
     crate::timings::phase("ingest: compact", || app.compact_units());
@@ -5051,7 +5090,10 @@ fn collect_binary_assets<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
 /// declares itself wins: a method the app's `sig/`, a façade contract or an app `sig` block already declares keeps that
 /// (this is read after all three), and the gem's earlier name wins over a later one. A gem's RBS the parser cannot read is skipped whole, which only leaves its methods undeclared. Only a
 /// gem compiled from source is read: for one that is not, its RBS would describe a class the app does not compile.
-fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
+fn read_source_gem_sigs<V: Vfs + ?Sized>(
+    vfs: &V, dir: &Path, app: &mut App, receivers: &mut crate::rbs::LibraryReceivers,
+    gem_fields: &mut Vec<String>,
+) {
     /// Not an unbounded walk: a gem's `sig/` is small, and a link loop would not end.
     const LIMIT: usize = 512;
     let Some(lock) = app.gem_lock.clone() else { return };
@@ -5091,9 +5133,13 @@ fn read_source_gem_sigs<V: Vfs + ?Sized>(vfs: &V, dir: &Path, app: &mut App) {
         files.sort();
         for file in files {
             let Ok(source) = vfs.read_to_string(&file) else { continue };
-            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_app_signatures(&source));
-            let Ok(signatures) = parsed else { continue };
+            let (parsed, spellings) = crate::rbs::collect_spellings(|| crate::rbs::parse_sidecar(&source, None, Some(receivers)));
+            let Ok(sidecar) = parsed else { continue };
+            let signatures = sidecar.for_libraries(app, Some(name));
             let instance = crate::rbs::parse_unambiguous_instance_method_names(&source).unwrap_or_default();
+            if source.contains('@') {
+                gem_fields.push(source);
+            }
             for (class_id, methods) in signatures {
                 let declared = app.rbs_signatures.entry(class_id.clone()).or_default();
                 for (method, ty) in methods {

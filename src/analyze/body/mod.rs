@@ -183,6 +183,8 @@ pub struct Ctx {
     /// assignments accumulated through a `Seq`, and block parameters
     /// seeded from a receiver-aware dispatch.
     pub local_bindings: HashMap<Symbol, Ty>,
+    /// Tuple aliases follow the same nested scopes as local bindings.
+    pub tuple_flow: TupleFlow,
     /// Locals whose assigned value is proven to be a class/module object.
     /// Nominal instance types alone do not establish this identity.
     pub class_objects: crate::det::HashSet<Symbol>,
@@ -262,6 +264,35 @@ pub struct Ctx {
     pub helper_body: bool,
     /// The method whose body this is (its class, name and side), which a `super` in it continues.
     pub super_method: Option<(ClassId, Symbol, bool)>,
+}
+
+impl Ctx {
+    /// Runtime files and application libraries share receiver and argument binding.
+    pub(crate) fn library_method(
+        owner: &ClassId,
+        binder: Option<&std::sync::Arc<crate::ty::ClassParams>>,
+        m: &crate::dialect::MethodDef,
+        ivars: &HashMap<Symbol, Ty>,
+    ) -> Self {
+        let mut ctx = Self::default();
+        ctx.annotate_self_dispatch = true;
+        ctx.ivar_bindings = ivars.clone();
+        ctx.self_ty = Some(Ty::Class { id: owner.clone(), args: Default::default() });
+        if let Some(binder) = binder {
+            ctx.class_side = m.receiver == crate::dialect::MethodReceiver::Class;
+            ctx.instance_body = !ctx.class_side;
+            ctx.super_method = Some((owner.clone(), m.name.clone(), ctx.class_side));
+            if ctx.instance_body {
+                ctx.self_ty = Some(binder.instance_type());
+            }
+        }
+        if let Some(Ty::Fn(sig)) = &m.signature {
+            for (p, t) in m.params.iter().zip(&sig.params) {
+                ctx.local_bindings.insert(p.name.clone(), (*t.ty).clone());
+            }
+        }
+        ctx
+    }
 }
 
 /// User-class dispatch data: table name (if any), instance shape,
@@ -3225,6 +3256,7 @@ impl<'a> BodyTyper<'a> {
             ExprNode::Let { name, value, body, .. } => {
                 let v_ty = self.analyze_expr(value, ctx);
                 let mut inner = ctx.clone();
+                inner.tuple_flow.bind(&(false, name.clone()), None);
                 inner.local_bindings.insert(name.clone(), v_ty);
                 inner.class_objects.remove(name);
                 inner.query_class_objects.remove(name);
@@ -3234,7 +3266,7 @@ impl<'a> BodyTyper<'a> {
                 self.analyze_expr(body, &inner)
             }
 
-            ExprNode::Lambda { params, rest_param, extra_params, block_param, body, .. } => {
+            ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, body, .. } => {
                 let mut inner = ctx.clone();
                 for name in params.iter().chain(rest_param.iter()).chain(block_param.iter()) {
                     inner.class_objects.remove(name);
@@ -3287,6 +3319,13 @@ impl<'a> BodyTyper<'a> {
                 if let Some(seeds) = &seeds {
                     seeds.bind_keywords(&mut inner, extra_params);
                 }
+                // Captures can change on an earlier invocation. Parameters
+                // are fresh each time, so preserve their slots until a write.
+                let mut fresh: Vec<Symbol> = params.iter().chain(rest_param.iter()).chain(block_param.iter())
+                    .chain(block_locals.iter()).chain(extra_params.iter().map(|p| &p.name))
+                    .cloned().collect();
+                for name in &fresh { inner.tuple_flow.bind(&(false, name.clone()), None); }
+                widen_mutated_tuples(body, &mut inner, &mut fresh);
                 let body_ty = self.analyze_expr(body, &inner);
                 self.block_depth.set(self.block_depth.get() - 1);
                 // A block's parameter types were seeded into `ctx` and are
@@ -3607,6 +3646,20 @@ impl<'a> BodyTyper<'a> {
                 // itself stays `SelfInstance`, so the method still answers
                 // the receiving class.
                 let recv_ty = match (recv_ty, &ctx.self_ty) {
+                    // In new(...).foo, the constructor is an intermediate
+                    // receiver even in an untyped method. Bind its arguments
+                    // here without changing a factory returning new directly.
+                    (Some(Ty::SelfInstance), Some(Ty::Class { id, .. }))
+                        if ctx.class_side
+                            && let Some(r) = recv.as_mut()
+                            && let ExprNode::Send { recv: target, method, args, .. } = &*r.node
+                            && method.as_str() == "new"
+                            && target.as_ref().is_none_or(|t| matches!(&*t.node, ExprNode::SelfRef))
+                            && let Some(applied) = self.generic_instance_type(id, args) =>
+                    {
+                        r.ty = Some(applied.clone());
+                        Some(applied)
+                    }
                     (Some(t), Some(self_ty @ Ty::Class { .. })) if ctx.class_side => {
                         Some(t.subst_self(self_ty))
                     }
@@ -3639,35 +3692,6 @@ impl<'a> BodyTyper<'a> {
                         construct: Symbol::from("ActiveStorage constructor"),
                         detail: format!("{owner}.new lacks a shared runtime constructor implementation"),
                     }));
-                }
-                // A self known only as some class or module (a `Class.new`
-                // block, a singleton class): what its `new` builds has no name.
-                if ctx.class_side
-                    && matches!(method.as_str(), "new" | "allocate")
-                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(&recv_ty, Some(Ty::Class { id, args: targs }) if targs.is_empty() && matches!(id.0.as_str(), "Class" | "Module"))
-                {
-                    for a in args.iter_mut() {
-                        self.analyze_expr(a, ctx);
-                    }
-                    return Ty::Untyped;
-                }
-                // `new` on the implicit or explicit `self` of a class-side
-                // method builds an instance of the class that RECEIVED the
-                // call: `CurrencyDb.load` runs `YamlDb.load` with `self ==
-                // CurrencyDb`. Typing it as the class the `def` sits in made
-                // every subclass factory answer the base class.
-                // (`allocate` skips the declared-constructor check: it never runs `initialize`)
-                if ctx.class_side
-                    && ((method.as_str() == "new" && !self.has_declared_constructor(recv_ty.as_ref()))
-                        || (method.as_str() == "allocate" && args.is_empty() && !self.defines_class_method(recv_ty.as_ref(), "allocate")))
-                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
-                {
-                    for a in args.iter_mut() {
-                        self.analyze_expr(a, ctx);
-                    }
-                    return Ty::SelfInstance;
                 }
                 for a in args.iter_mut() {
                     self.analyze_expr(a, ctx);
@@ -3832,6 +3856,43 @@ impl<'a> BodyTyper<'a> {
                 } else {
                     None
                 };
+                // Resolve class-side factories after typing their arguments and attached block.
+                // A self known only as some class or module (a `Class.new`
+                // block, a singleton class): what its `new` builds has no name.
+                if ctx.class_side
+                    && matches!(method.as_str(), "new" | "allocate")
+                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args: targs }) if targs.is_empty() && matches!(id.0.as_str(), "Class" | "Module"))
+                {
+                    return Ty::Untyped;
+                }
+                // `new` on the implicit or explicit `self` of a class-side
+                // method builds an instance of the class that RECEIVED the
+                // call: `CurrencyDb.load` runs `YamlDb.load` with `self ==
+                // CurrencyDb`. Typing it as the class the `def` sits in made
+                // every subclass factory answer the base class.
+                // (`allocate` skips the declared-constructor check: it never runs `initialize`)
+                if ctx.class_side
+                    && ((method.as_str() == "new" && !self.has_declared_constructor(recv_ty.as_ref()))
+                        || (method.as_str() == "allocate" && args.is_empty() && !self.defines_class_method(recv_ty.as_ref(), "allocate")))
+                    && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
+                {
+                    // A concrete method can use new(...) as an intermediate
+                    // receiver too (new(42).value). Keep inferred factories
+                    // and RBS `instance` late-bound for subclass dispatch.
+                    if method.as_str() == "new"
+                        && let Some((owner, name, true)) = &ctx.super_method
+                        && let Some(Ty::Class { id, args: params }) = &recv_ty
+                        && id == owner && params.is_empty()
+                        && let Some(Ty::Fn(sig)) = self.classes().get(id).and_then(|c| c.class_methods.get(name))
+                        && !matches!(sig.ret.as_ref(), Ty::SelfInstance | Ty::Untyped | Ty::Var { .. })
+                        && let Some(applied) = self.generic_instance_type(id, args)
+                    {
+                        return applied;
+                    }
+                    return Ty::SelfInstance;
+                }
                 // `Current.set(attr: val) { |ctx| ... }` is lowered by
                 // `lower::current_set` after analysis, so type the exact
                 // lowered shape here (const receiver, literal keyword hash,
@@ -4493,7 +4554,7 @@ impl<'a> BodyTyper<'a> {
                 }
                 if let Some(receiver) = recv.as_mut() {
                     receiver.decisions &= !(crate::expr::RESOLVED_OPERATOR_RECEIVER | crate::expr::NILABLE_OPERATOR_RECEIVER);
-                    if matches!(method.as_str(), "+" | "-" | "*" | "/" | "**" | "%" | "<" | "<=" | ">" | ">=") {
+                    if matches!(method.as_str(), "class" | "+" | "-" | "*" | "/" | "**" | "%" | "<" | "<=" | ">" | ">=") {
                         let class_object = self.is_class_object(receiver, ctx);
                         if self.owns_operator(recv_ty.as_ref(), method, class_object) {
                             receiver.decisions |= crate::expr::RESOLVED_OPERATOR_RECEIVER;
@@ -5426,6 +5487,12 @@ impl<'a> BodyTyper<'a> {
                     }
                     let (head_exprs, tail_exprs) = exprs.split_at_mut(i + 1);
                     let e = &mut head_exprs[i];
+                    // Assignment effects precede rebinding (u = u.shift).
+                    // Branch effects must instead follow the join below.
+                    let assigning = matches!(&*e.node, ExprNode::Assign { .. } | ExprNode::MultiAssign { .. });
+                    if assigning {
+                        widen_mutated_tuples(e, &mut local_ctx, &mut Vec::new());
+                    }
                     if let ExprNode::Assign { .. } = &*e.node {
                         let mut targets: Vec<(bool, Symbol)> = Vec::new();
                         let mut rhs: &Expr = e;
@@ -5436,6 +5503,10 @@ impl<'a> BodyTyper<'a> {
                                 _ => {}
                             }
                             rhs = value;
+                        }
+                        let source = local_ctx.tuple_flow.source(rhs);
+                        for slot in &targets {
+                            local_ctx.tuple_flow.bind(slot, source.as_ref());
                         }
                         let mut read_structurally_later: Option<bool> = None;
                         for (is_ivar, name) in targets {
@@ -5593,20 +5664,29 @@ impl<'a> BodyTyper<'a> {
                     // a target with no usable RHS signal is unknown, not
                     // what it held before.
                     if let ExprNode::MultiAssign { targets, value } = &*e.node {
+                        // Parallel assignment reads all sources before overwriting
+                        // any binding. In t, u = pair, t the old t survives as u.
+                        let sources: Vec<_> = match &*value.node {
+                            ExprNode::Array { elements, .. } => elements.iter()
+                                .map(|rhs| local_ctx.tuple_flow.source(rhs)).collect(),
+                            _ => Vec::new(),
+                        };
                         for (i, target) in targets.iter().enumerate() {
                             let ty = multiassign_target_ty(value, i).unwrap_or_else(unknown);
-                            match target {
-                                LValue::Ivar { name } => {
-                                    local_ctx.ivar_bindings.insert(name.clone(), ty);
-                                }
-                                LValue::Var { name, .. } => {
-                                    local_ctx.local_bindings.insert(name.clone(), ty);
-                                }
-                                _ => {}
-                            }
+                            let slot = match target {
+                                LValue::Ivar { name } => (true, name.clone()),
+                                LValue::Var { name, .. } => (false, name.clone()),
+                                _ => continue,
+                            };
+                            local_ctx.tuple_flow.bind(&slot, sources.get(i).and_then(Option::as_ref));
+                            let bindings = if slot.0 { &mut local_ctx.ivar_bindings } else { &mut local_ctx.local_bindings };
+                            bindings.insert(slot.1, ty);
                         }
                     }
                     self.propagate_match_bindings(e, &mut local_ctx, true);
+                    if !assigning {
+                        widen_mutated_tuples(e, &mut local_ctx, &mut Vec::new());
+                    }
                     // Container element write — `hash[k] ||= []` /
                     // `hash[k] = v`. Widen the container's value type so
                     // a following `hash[k].push x` / `.join` in the same
@@ -5944,9 +6024,17 @@ impl<'a> BodyTyper<'a> {
                 // Exprs + walk value. Short-circuit-aware type
                 // narrowing (suppressing the union-widen on `||=` when
                 // the target is already non-Option) is a follow-on;
-                // for now the analyzer treats the result as the value
-                // expression's type, which matches naive desugar.
+                // most operators still use the right operand as a fallback.
                 let value_ty = self.analyze_expr(value, ctx);
+                // A Float counter remains Float after e.g. n -= 1. Its
+                // binding must survive the loop even with an Integer step.
+                if let LValue::Var { name, .. } = &*target
+                    && matches!(value_ty, Ty::Int)
+                    && matches!(op.binary_op(), Some("+" | "-" | "*" | "/"))
+                    && matches!(ctx.local_bindings.get(name), Some(Ty::Float))
+                {
+                    return Ty::Float;
+                }
                 // `@x ||= {}` answers `@x` whenever it is set, so it is the
                 // slot's container, as `x || {}` is (the BoolOp arm): a
                 // memoizing reader `def _kinds = @kinds ||= {}` reads the
@@ -6050,8 +6138,12 @@ impl<'a> BodyTyper<'a> {
             }
 
             ExprNode::While { cond, body, .. } => {
-                self.analyze_expr(cond, ctx);
-                self.analyze_expr(body, ctx);
+                // Both the test and the body may observe an earlier iteration's writes.
+                let mut repeated = ctx.clone();
+                widen_mutated_tuples(cond, &mut repeated, &mut Vec::new());
+                widen_mutated_tuples(body, &mut repeated, &mut Vec::new());
+                self.analyze_expr(cond, &repeated);
+                self.analyze_expr(body, &repeated);
                 Ty::Nil
             }
 
@@ -6763,6 +6855,131 @@ fn collect_array_pushes(expr: &Expr, out: &mut Vec<(bool, Symbol, Ty)>) {
         }
     }
     expr.node.for_each_child(&mut |child| collect_array_pushes(child, out));
+}
+
+// (is_ivar, name), as in the sequence's assignment targets.
+type TupleSlot = (bool, Symbol);
+
+fn tuple_slot(expr: &Expr) -> Option<TupleSlot> {
+    match &*expr.node {
+        ExprNode::Var { name, .. } => Some((false, name.clone())),
+        ExprNode::Ivar { name } => Some((true, name.clone())),
+        _ => None,
+    }
+}
+
+/// A copied array shares its identity. A copied closure instead writes to
+/// the captured names, even if those names have since been rebound.
+enum TupleSource {
+    Array,
+    Closure(Vec<TupleSlot>),
+}
+
+#[derive(Clone, Default)]
+pub struct TupleFlow {
+    bindings: Vec<(TupleSlot, std::sync::Arc<TupleSource>)>,
+}
+
+impl TupleFlow {
+    fn get(&self, slot: &TupleSlot) -> Option<&std::sync::Arc<TupleSource>> {
+        self.bindings.iter().find(|(s, _)| s == slot).map(|(_, value)| value)
+    }
+
+    fn bind(&mut self, slot: &TupleSlot, source: Option<&std::sync::Arc<TupleSource>>) {
+        self.bindings.retain(|(s, _)| s != slot);
+        if let Some(value) = source {
+            self.bindings.push((slot.clone(), value.clone()));
+        }
+    }
+
+    fn source(&mut self, rhs: &Expr) -> Option<std::sync::Arc<TupleSource>> {
+        if let Some(slot) = tuple_slot(rhs) {
+            if let Some(value) = self.get(&slot) { return Some(value.clone()); }
+            // A parameter may be read before any assignment in this scope.
+            if matches!(rhs.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Tuple { .. })) {
+                let value = std::sync::Arc::new(TupleSource::Array);
+                self.bind(&slot, Some(&value));
+                return Some(value);
+            }
+        } else if matches!(&*rhs.node, ExprNode::Lambda { .. }) {
+            let mut writes = Vec::new();
+            collect_tuple_writes(rhs, self, &mut Vec::new(), &mut writes);
+            if !writes.is_empty() { return Some(std::sync::Arc::new(TupleSource::Closure(writes))); }
+        } else if matches!(rhs.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Tuple { .. })) {
+            return Some(std::sync::Arc::new(TupleSource::Array));
+        }
+        None
+    }
+}
+
+/// Ruby tuples are arrays. A write, removal or reorder can invalidate
+/// even a literal index through any name for the same array.
+fn widen_mutated_tuples(expr: &Expr, ctx: &mut Ctx, shadowed: &mut Vec<Symbol>) {
+    let mut writes = Vec::new();
+    collect_tuple_writes(expr, &ctx.tuple_flow, shadowed, &mut writes);
+    for slot in writes {
+        let source = ctx.tuple_flow.get(&slot);
+        let aliases = ctx.tuple_flow.bindings.iter().filter_map(|(other, value)| {
+            (other != &slot && source.is_some_and(|s| std::sync::Arc::ptr_eq(s, value))).then_some(other)
+        });
+        for (is_ivar, name) in std::iter::once(&slot).chain(aliases) {
+            let bindings = if *is_ivar { &mut ctx.ivar_bindings } else { &mut ctx.local_bindings };
+            if let Some(ty) = bindings.get_mut(name) && let Ty::Tuple { elems } = ty.peel_nilable() {
+                let array = send::tuple_as_array(elems);
+                *ty = if matches!(ty, Ty::Union { .. }) { union_of(array, Ty::Nil) } else { array };
+            }
+        }
+    }
+}
+
+fn collect_tuple_writes(expr: &Expr, flow: &TupleFlow, shadowed: &mut Vec<Symbol>, writes: &mut Vec<TupleSlot>) {
+    let outer = shadowed.len();
+    match &*expr.node {
+        ExprNode::Lambda { params, rest_param, extra_params, block_param, block_locals, .. } => {
+            shadowed.extend(params.iter().chain(rest_param).chain(block_param).chain(block_locals).cloned());
+            shadowed.extend(extra_params.iter().map(|p| p.name.clone()));
+        }
+        ExprNode::Let { name, value, body, .. } => {
+            collect_tuple_writes(value, flow, shadowed, writes);
+            shadowed.push(name.clone());
+            collect_tuple_writes(body, flow, shadowed, writes);
+            shadowed.truncate(outer);
+            return;
+        }
+        _ => {}
+    }
+    let visible = |(ivar, name): &TupleSlot| *ivar || !shadowed.contains(name);
+    let mut widen = |recv: &Expr| {
+        if let Some(slot) = tuple_slot(recv).filter(visible) { writes.push(slot); }
+    };
+    match &*expr.node {
+        ExprNode::MultiAssign { targets, .. } => {
+            for target in targets {
+                if let LValue::Index { recv, .. } = target { widen(recv); }
+            }
+        }
+        ExprNode::Assign { target: LValue::Index { recv, .. }, .. }
+        | ExprNode::OpAssign { target: LValue::Index { recv, .. }, .. } => widen(recv),
+        ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(method.as_str(), "call" | "[]" | "yield" | "===") && !flow.bindings.is_empty() => {
+                if let Some(slot) = tuple_slot(recv).filter(visible)
+                    && let Some(TupleSource::Closure(captured)) = flow.get(&slot).map(AsRef::as_ref)
+                {
+                    writes.extend(captured.iter().cloned());
+                }
+            }
+        ExprNode::Send { recv: Some(recv), method, .. }
+            if matches!(method.as_str(),
+                "reverse!" | "rotate!" | "shuffle!" | "sort!" | "sort_by!" | "slice!"
+                | "map!" | "collect!" | "compact!" | "flatten!" | "uniq!" | "select!" | "reject!" | "filter!"
+                | "[]=" | "store" | "<<" | crate::emit::shared::core_calls::APPEND_VALUE
+                | "push" | "append" | "concat" | "unshift" | "prepend" | "insert"
+                | "replace" | "fill" | "clear" | "pop" | "shift" | "delete"
+                | "delete_at" | "delete_if" | "keep_if") => widen(recv),
+        _ => {}
+    };
+    expr.node.for_each_child(&mut |child| collect_tuple_writes(child, flow, shadowed, writes));
+    shadowed.truncate(outer);
 }
 
 /// Every `flatten!` in statement `stmt` whose receiver is a plain local or
@@ -10074,6 +10291,21 @@ impl BodyTyper<'_> {
             next = class.parent.as_ref();
         }
         false
+    }
+
+    fn generic_instance_type(&self, id: &crate::ident::ClassId, args: &[Expr]) -> Option<Ty> {
+        let methods = &self.classes().get(id)?.instance_methods;
+        let init = methods.get(&Symbol::from("initialize"))?;
+        if let Some(ty) = init.constructed_type(id, args) {
+            return Some(ty);
+        }
+        // Concrete initializer arguments supply no evidence for T. Recover
+        // the binder from a sibling, but never mask a failed generic match.
+        if !matches!(init, Ty::Fn(_)) || init.contains_class_param() {
+            return None;
+        }
+        let binder = methods.values().find_map(|sig| sig.class_binder(id))?;
+        Some(Ty::Class { id: id.clone(), args: vec![Ty::Untyped; binder.names.len()].into() })
     }
 
     fn has_declared_constructor(&self, ty: Option<&Ty>) -> bool {

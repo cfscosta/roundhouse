@@ -141,9 +141,8 @@ fn ty_to_json(ty: &Ty) -> Option<Value> {
                 _ => Some(json!({ "union": out })),
             }
         }
-        Ty::Untyped | Ty::Var { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Fn(_) | Ty::Bottom => {
-            None
-        }
+        Ty::Untyped | Ty::Var { .. } | Ty::TypeParam { .. } | Ty::Tuple { .. }
+        | Ty::Record { .. } | Ty::Fn(_) | Ty::Bottom => None,
     }
 }
 

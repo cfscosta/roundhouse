@@ -307,6 +307,7 @@ fn materialize_models_with_param_binds(
 }
 
 pub fn emit_lowered_models(app: &App) -> Vec<EmittedFile> {
+    let _indexes = library::install_lookup_indexes(app);
     let (lcs, params_specs) = lowered_model_lcs(app);
     emit_model_classes(&lcs, app, &params_specs)
 }

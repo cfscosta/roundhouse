@@ -902,6 +902,7 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
         }
     };
     match ty {
+        Ty::TypeParam { .. } => "untyped".into(),
         Ty::Int => core("Integer"),
         Ty::Float => core("Float"),
         Ty::Bool => "bool".into(),
@@ -971,7 +972,9 @@ fn ty_to_rbs_in(ty: &Ty, enclosing: &[&str]) -> String {
         }
         Ty::Class { id, args } => {
             let name = type_name(id.0.as_str(), enclosing);
-            if args.is_empty() {
+            // Match the arity of the class declaration we emit. External
+            // types keep the arguments from their own RBS contract.
+            if args.is_empty() || super::library::erases_parameters(id.0.as_str()) {
                 name
             } else {
                 let a: Vec<String> = args.iter().map(rbs).collect();

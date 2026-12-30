@@ -418,6 +418,7 @@ fn installed_indexes_keep_the_app_and_models_slice_immutably_borrowed() {
         fn unrooted_read(path: Vec<String>) -> Vec<String> { path }
         fn model_body_names(_: &[Model]) -> HashSet<Symbol> { HashSet::default() }
         fn declared_spellings(_: &App) -> HashMap<String, rbs::Spellings> { HashMap::default() }
+        fn erased_parameters(_: &App) -> HashSet<String> { HashSet::default() }
     "#;
     let dir = std::env::temp_dir().join(format!("lookup-borrows-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

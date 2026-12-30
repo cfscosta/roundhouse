@@ -49,7 +49,7 @@ pub const INDEXER_INSTANCE_VALUE: u64 = 1 << 39;
 /// A class-valued query, possibly an unknown subclass. Unlike
 /// `CLASS_OBJECT_VALUE`, this does not establish exact class identity.
 pub const INDEXER_CLASS_QUERY_VALUE: u64 = 1 << 38;
-/// This receiver's operator call is backed by a registered method definition.
+/// This receiver's operator or `class` call is backed by a registered method definition.
 pub const RESOLVED_OPERATOR_RECEIVER: u64 = 1 << 6;
 /// The cast's type was declared by source, rather than synthesized by lowering.
 pub const SOURCE_TYPE_ASCRIPTION: u64 = 1 << 7;

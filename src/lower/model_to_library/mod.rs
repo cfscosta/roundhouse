@@ -272,6 +272,19 @@ pub fn lower_models_with_registry_and_params(
     lower_models_inner(models, schema, extra_class_infos, params_specs, &Default::default(), Materialization::Emit, FinderInputs::Scalar)
 }
 
+/// A class binder belongs to instance methods only, but the class may
+/// also have openings whose methods never mention a parameter.
+pub(crate) fn emits_generic_class(app: &crate::App, class: &LibraryClass) -> bool {
+    if class.is_module { return false; }
+    let Some(sigs) = app.rbs_signatures.get(&class.name) else { return false };
+    let binds = |c: &LibraryClass| c.methods().any(|m| {
+        m.receiver == MethodReceiver::Instance
+            && sigs.get(&m.name).is_some_and(|sig| sig.class_binder(&class.name).is_some())
+    });
+    binds(class) || (sigs.values().any(|sig| sig.class_binder(&class.name).is_some())
+        && app.library_classes.iter().any(|c| !c.is_module && c.name == class.name && binds(c)))
+}
+
 /// As above, for an app's emit: a model's broadcasts render its partial
 /// by the method `views` give it, which a template of the partial's name
 /// moves (`PartialStems`). Without the views a partial keeps its stem.

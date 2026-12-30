@@ -1092,6 +1092,7 @@ pub fn kwarg_call_dot(text: &str, upto: usize) -> Option<usize> {
 /// distinct from the IR's `Debug` and from the strict `.rbs` emitter.
 pub fn render_ty(ty: &Ty) -> String {
     match ty {
+        Ty::TypeParam { binder, index } => binder.names[*index].as_str().to_string(),
         Ty::Int => "Integer".to_string(),
         Ty::Float => "Float".to_string(),
         Ty::Bool => "bool".to_string(),

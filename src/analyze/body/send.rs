@@ -1540,7 +1540,7 @@ impl<'a> BodyTyper<'a> {
                             // (`{ (instance) -> void }`); substitute
                             // against the class the walk started from,
                             // as dispatch does.
-                            let self_ty = Ty::Class { id: id.clone(), args: Vec::new().into() };
+                            let self_ty = recv_ty;
                             return match sig {
                                 // A block that yields SEVERAL values
                                 // names them in its own `Ty::Fn`
@@ -1563,11 +1563,11 @@ impl<'a> BodyTyper<'a> {
                                         Some(
                                             params
                                                 .iter()
-                                                .map(|p| p.ty.subst_self(&self_ty))
+                                                .map(|p| p.ty.subst_receiver(&cid, self_ty))
                                                 .collect(),
                                         )
                                     },
-                                    _ => Some(vec![block_ty.subst_self(&self_ty)]),
+                                    _ => Some(vec![block_ty.subst_receiver(&cid, self_ty)]),
                                 },
                                 _ => None,
                             };
@@ -2434,14 +2434,20 @@ impl<'a> BodyTyper<'a> {
                 return ty;
             }
         }
-        // A tuple (a method returning `[a, b]` of mixed types — see
-        // `tuple_return_ty`) is still an Array at runtime: anything but
-        // destructuring reads it as one, over the union of its slots.
-        if let Some(Ty::Tuple { elems }) = recv_ty {
-            let as_array = Ty::Array {
-                elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
-            };
-            return self.dispatch(Some(&as_array), method, block_ret, args);
+        // Literal indexes can select a known tuple slot. Other array
+        // operations and reads after mutation use the union of the slots.
+        if let Some(ty @ Ty::Tuple { elems }) = recv_ty {
+            if method.as_str() == "[]" && let [index] = args
+                && let Some((selection, _)) = ty.tuple_index(index)
+            {
+                use crate::ty::TupleIndex;
+                return match selection {
+                    TupleIndex::Field(at) => elems[at].clone(),
+                    TupleIndex::Missing => Ty::Nil,
+                    TupleIndex::Dynamic => elems.iter().cloned().fold(Ty::Nil, union_of),
+                };
+            }
+            return self.dispatch(Some(&tuple_as_array(elems)), method, block_ret, args);
         }
         // `Class[C]` — a method that returns the class object itself
         // (see `class_object_return_ty`). Dispatch reads it back as
@@ -2552,7 +2558,7 @@ impl<'a> BodyTyper<'a> {
             // User?`) answers the same: `nil.try` is nil, already in the
             // union below.
             let recv_ty = recv_ty.map(|t| t.clone().strip_nil());
-            if let (Some(Ty::Class { id, .. }), Some(first)) = (recv_ty.as_ref(), args.first()) {
+            if let (Some(Ty::Class { id, args }), Some(first)) = (recv_ty.as_ref(), args.first()) {
                 // `try(:m)` and `try("m")` name the same method.
                 let name = match &*first.node {
                     ExprNode::Lit { value: crate::expr::Literal::Sym { value } } => Some(value.clone()),
@@ -2568,7 +2574,7 @@ impl<'a> BodyTyper<'a> {
                             // Same substitution as dispatch, against the
                             // receiver's class: `try(:instance)` on a
                             // subclass answers the subclass.
-                            let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: Vec::new().into() });
+                            let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                             return union_of(unwrap_fn_ret(&ty), Ty::Nil);
                         }
                         depth += 1;
@@ -3269,7 +3275,7 @@ impl<'a> BodyTyper<'a> {
                     // kwargs-flip checks see a concrete type.
                     // Not the ancestor's own class either: an inherited scope or finder answers the receiver's (`User.active` is a `Relation[User]`).
                     let subst = |ty: &Ty| {
-                        let ty = ty.subst_self(&Ty::Class { id: id.clone(), args: Vec::new().into() });
+                        let ty = ty.subst_receiver(&cid, &Ty::Class { id: id.clone(), args: args.clone() });
                         let receiver_is_model = self.classes().get(id).is_some_and(|c| c.table.is_some())
                             || (method.as_str() == "new" && ClassInfo::active_record_class(self.classes(), id)
                                 && !self.source_class_side(id, method) && !matches!(ty, Ty::Fn { .. }));
@@ -3461,7 +3467,11 @@ impl<'a> BodyTyper<'a> {
                 {
                     return ty;
                 }
-                let _ = args; // already shadowed below for new-call shortcut
+                if method.as_str() == "new" && args.is_empty()
+                    && let Some(applied) = self.generic_instance_type(id, call_args)
+                {
+                    return applied;
+                }
                 // Every class in Ruby responds to `.new`, returning an
                 // instance of itself. Serve this universally — covers
                 // unregistered classes (user-defined helpers) without
@@ -4461,7 +4471,7 @@ impl<'a> BodyTyper<'a> {
             for ty in cls.instance_methods.values() {
                 // `-> self` on an ancestor answers the receiver, not
                 // the ancestor — substitute before the return is read.
-                let r = unwrap_fn_ret(&ty.subst_self(recv_ty));
+                let r = unwrap_fn_ret(&ty.subst_receiver(&cid, recv_ty));
                 // A single gradual method makes the dynamic union
                 // gradual — bail early with the absorbing type.
                 if matches!(r, Ty::Untyped) {
@@ -4974,6 +4984,12 @@ fn non_nil_elem(elem: &Ty) -> Ty {
             }
         }
         other => other.clone(),
+    }
+}
+
+pub(super) fn tuple_as_array(elems: &[Ty]) -> Ty {
+    Ty::Array {
+        elem: std::sync::Arc::new(elems.iter().cloned().reduce(union_of).unwrap_or(Ty::Untyped)),
     }
 }
 

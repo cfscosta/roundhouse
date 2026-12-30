@@ -176,6 +176,16 @@ pub fn unsupported_self_instance_ty(target: &str) -> String {
     "RoundhouseUnsupportedSelfInstance".to_string()
 }
 
+pub fn unsupported_type_param(target: &str) -> String {
+    push(Diagnostic::unsupported(
+        crate::span::Span::synthetic(),
+        Some(Symbol::from(target)),
+        "class_type_parameter",
+        "this backend cannot emit a generic class declaration".to_string(),
+    ));
+    "RoundhouseUnsupportedTypeParam".to_string()
+}
+
 /// How a target spells "raise at runtime" — used to render the degrade
 /// stub. Each variant reproduces exactly the raise-equivalent that
 /// target's emitter already drops for `Expr.diagnostic` annotations, so

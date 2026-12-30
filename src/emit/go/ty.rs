@@ -65,6 +65,7 @@ pub fn go_ty_stub(ty: Option<&Ty>) -> String {
         // above, the permissive stub renderer must not absorb it into
         // `interface{}` — that would hide a defect behind a
         // valid-looking stub.
+        Some(Ty::TypeParam { .. }) => crate::emit::diagnostics::unsupported_type_param("go"),
         Some(Ty::SelfInstance) => {
             crate::emit::diagnostics::unsupported_self_instance_ty("go")
         }
@@ -151,6 +152,7 @@ pub fn go_ty(ty: &Ty) -> String {
         // A self type the analyzer should have substituted with the
         // receiving class (see `Ty::SelfInstance`). Reaching here is a
         // defect: report, never guess a struct.
+        Ty::TypeParam { .. } => crate::emit::diagnostics::unsupported_type_param("go"),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("go");
         }

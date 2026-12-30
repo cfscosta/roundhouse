@@ -44,6 +44,16 @@ pub fn ingest_sorbet_declarations(
     HashMap<ClassId, HashMap<Symbol, Ty>>,
     HashMap<ClassId, crate::det::HashSet<Symbol>>,
 ) {
+    declarations_for_libraries(source, None)
+}
+
+pub(super) fn declarations_for_libraries(
+    source: &[u8],
+    receivers: Option<&mut crate::rbs::LibraryReceivers>,
+) -> (
+    HashMap<ClassId, HashMap<Symbol, Ty>>,
+    HashMap<ClassId, crate::det::HashSet<Symbol>>,
+) {
     let result = super::prism::parse_silent(source);
     let node = result.node();
     let Some(program) = node.as_program_node() else {
@@ -51,7 +61,7 @@ pub fn ingest_sorbet_declarations(
     };
     let mut out: HashMap<ClassId, HashMap<Symbol, Ty>> = HashMap::default();
     let mut abstracts = HashMap::default();
-    let mut sides = MethodSides::default();
+    let mut sides = MethodSides { defined: HashMap::default(), receivers };
     walk(
         &program.statements().body().iter().collect::<Vec<_>>(),
         None,
@@ -73,7 +83,7 @@ pub fn ingest_sorbet_declarations(
     // both sides keeps neither and is inferred as before.
     for (class, methods) in out.iter_mut() {
         methods.retain(|name, _| {
-            !sides
+            !sides.defined
                 .get(&(class.clone(), name.clone()))
                 .is_some_and(|(instance, singleton)| *instance && *singleton)
         });
@@ -121,7 +131,10 @@ fn unnamed_relation_is_gradual(ty: &Ty) -> Ty {
 
 /// Which sides of a class define each method name: `(instance,
 /// singleton)`.
-type MethodSides = HashMap<(ClassId, Symbol), (bool, bool)>;
+struct MethodSides<'a> {
+    defined: HashMap<(ClassId, Symbol), (bool, bool)>,
+    receivers: Option<&'a mut crate::rbs::LibraryReceivers>,
+}
 
 /// `in_singleton_class` is true while walking a `class << self` body.
 /// The methods there are the enclosing class's SINGLETON methods even
@@ -136,7 +149,7 @@ fn walk(
     rbs_aliases: &crate::rbs::AliasTable,
     out: &mut HashMap<ClassId, HashMap<Symbol, Ty>>,
     abstracts: &mut HashMap<ClassId, crate::det::HashSet<Symbol>>,
-    sides: &mut MethodSides,
+    sides: &mut MethodSides<'_>,
     source: &[u8],
 ) {
     let (scope, nesting_matches) = scope.map_or((None, true), |(name, matches)| (Some(name), matches));
@@ -208,7 +221,7 @@ fn walk(
             if let Some(scope) = scope {
                 // A replacement without an accepted signature owns no spellings.
                 crate::rbs::file_spellings(&ClassId(Symbol::new(scope)), &Symbol::new(constant_id_str(&def.name())), Default::default(), nesting_matches);
-                let entry = sides
+                let entry = sides.defined
                     .entry((ClassId(Symbol::new(scope)), Symbol::new(constant_id_str(&def.name()))))
                     .or_default();
                 if in_singleton_class || def.receiver().is_some() {
@@ -217,27 +230,29 @@ fn walk(
                     entry.0 = true;
                 }
             }
-            if let (Some(sig), Some(scope)) = (pending.take(), scope) {
+            let Some(scope) = scope else { pending = None; continue };
+            let (ty, spelled) = if let Some(sig) = pending.take() {
                 if !in_singleton_class && def.receiver().is_none() && sig_is_abstract(&statements[sig]) {
                     abstracts
                         .entry(ClassId(Symbol::new(scope)))
                         .or_default()
                         .insert(Symbol::new(constant_id_str(&def.name())));
                 }
-                let (ty, spelled) = crate::rbs::spelled(|| signature_ty(&statements[sig], &def, in_singleton_class, aliases));
-                if let Some(ty) = ty {
-                    let name = Symbol::new(constant_id_str(&def.name()));
-                    crate::rbs::file_spellings(&ClassId(Symbol::new(scope)), &name, spelled, nesting_matches);
-                    out.entry(ClassId(Symbol::new(scope))).or_default().insert(name, ty);
+                crate::rbs::spelled(|| signature_ty(&statements[sig], &def, in_singleton_class, aliases))
+            } else {
+                crate::rbs::spelled(|| rbs_comment_signature(source, &def, in_singleton_class, rbs_aliases))
+            };
+            if let Some(ty) = ty {
+                let owner = ClassId(Symbol::new(scope));
+                let name = Symbol::new(constant_id_str(&def.name()));
+                // Preserve the actual receiver before the name-only table
+                // drops ambiguous pairs. Only a generic sidecar uses it.
+                if let Some(receivers) = sides.receivers.as_deref_mut() {
+                    let singleton = in_singleton_class || def.receiver().is_some();
+                    receivers.inline(&owner, &name, singleton, unnamed_relation_is_gradual(&ty), &spelled, nesting_matches);
                 }
-            }
-            else if let Some(scope) = scope {
-                let (ty, spelled) = crate::rbs::spelled(|| rbs_comment_signature(source, &def, in_singleton_class, rbs_aliases));
-                if let Some(ty) = ty {
-                    let name = Symbol::new(constant_id_str(&def.name()));
-                    crate::rbs::file_spellings(&ClassId(Symbol::new(scope)), &name, spelled, nesting_matches);
-                    out.entry(ClassId(Symbol::new(scope))).or_default().insert(name, ty);
-                }
+                crate::rbs::file_spellings(&owner, &name, spelled, nesting_matches);
+                out.entry(owner).or_default().insert(name, ty);
             }
             continue;
         }
