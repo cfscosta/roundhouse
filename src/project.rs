@@ -1268,7 +1268,7 @@ fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
         if lc.is_module || lc.origin.is_some() || !is_plain_ruby_class(app, lc) {
             continue;
         }
-        if target == BuildTarget::Rust
+        if matches!(target, BuildTarget::Rust | BuildTarget::Kotlin)
             && crate::lower::model_to_library::emits_generic_class(app, lc)
         {
             continue;

@@ -23,9 +23,9 @@ use crate::expr::{Expr, ExprNode, LValue};
 use crate::ty::{FnTy, Ty};
 
 use super::expr::{
-    begin_method, emit_expr, emit_if_return_value, hoisted_decls, register_method_param_tys, register_method_params,
+    begin_method, emit_expr, emit_return_value, hoisted_decls, register_method_param_tys, register_method_params,
     set_current_class, set_instance_prop_types, set_instance_props, set_param_names,
-    set_return_label, set_returns_unit,
+    set_return_label, set_return_ty,
 };
 use super::naming::{camel, type_name};
 use super::ty::kotlin_ty;
@@ -110,7 +110,7 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
         out.push('\n');
     }
     for m in methods {
-        out.push_str(&indent_method(&emit_method(m, "")));
+        out.push_str(&indent_method(&emit_method(&name, m, "")));
         out.push('\n');
     }
     out.push_str("}\n");
@@ -155,9 +155,23 @@ fn emit_object_body_ivars<'a>(
 }
 
 pub fn emit_library_class(lc: &LibraryClass) -> String {
+    let class = match lc.for_typed_emit() {
+        Ok(class) => class,
+        Err(detail) => return crate::emit::diagnostics::report_unsupported(
+            crate::span::Span::synthetic(), "kotlin", "generic class storage", detail,
+        ),
+    };
+    let lc = &*class;
     mixed_ivars::enter(lc);
     let name = lc.name.0.as_str();
     let class_name = type_name(name);
+    // Standalone emit has no hierarchy prepass. Raw methods that accept
+    // this class need its arity before their parameters are registered.
+    let binder = lc.class_params();
+    if let Some(binder) = binder {
+        super::expr::register_class_arity(&class_name, binder.names.len());
+        super::expr::register_instance_methods(&class_name, instance_method_names(lc));
+    }
     register_params_for(&class_name, lc.methods());
 
     // A Ruby `module` (only module-functions, no instance state) → a
@@ -198,7 +212,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             // Skip the synthetic getter/setter funs — the `var` is the
             // accessor.
             if m.kind == AccessorKind::Method {
-                out.push_str(&indent_method(&emit_method(m, "")));
+                out.push_str(&indent_method(&emit_method(&class_name, m, "")));
                 out.push('\n');
             }
         }
@@ -334,15 +348,45 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         }
     };
 
+    let declaration = match binder {
+        Some(binder) => {
+            let names = (0..binder.names.len()).map(|i| crate::emit::shared::class_param_name(binder, i)).collect::<Vec<_>>();
+            format!("{class_name}<{}>", names.join(", "))
+        }
+        None => class_name.clone(),
+    };
     let header = match init {
         Some(m) => {
-            format!("open class {class_name}({}){parent_clause}", method_params(m).join(", "))
+            format!("open class {declaration}({}){parent_clause}", method_params(&class_name, m).join(", "))
         }
-        None if message_ctor => format!("open class {class_name}(message: String? = null){parent_clause}"),
-        None => format!("open class {class_name}{parent_clause}"),
+        None if message_ctor => format!("open class {declaration}(message: String? = null){parent_clause}"),
+        None => format!("open class {declaration}{parent_clause}"),
     };
     out.push_str(&header);
     out.push_str(" {\n");
+
+    // A generic property needs definite assignment in init. Its name
+    // need not match the argument (e.g. @value = item).
+    fn definite_writes(e: &Expr, assigned: &mut HashSet<String>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, .. } => {
+                assigned.insert(camel(name.as_str()));
+            }
+            ExprNode::Seq { exprs } => {
+                for stmt in exprs { definite_writes(stmt, assigned); }
+            }
+            ExprNode::If { then_branch, else_branch, .. } => {
+                let mut yes = HashSet::default();
+                let mut no = HashSet::default();
+                definite_writes(then_branch, &mut yes);
+                definite_writes(else_branch, &mut no);
+                assigned.extend(yes.intersection(&no).cloned());
+            }
+            _ => {}
+        }
+    }
+    let mut assigned = HashSet::default();
+    if let Some(init) = init { definite_writes(&init.body, &mut assigned); }
 
     // Properties. Constructor-param-backed properties are assigned in the
     // `init` block, so they need no initializer (and a non-null type like
@@ -355,7 +399,8 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         if inherited_props.contains(n) && !ctor_param_names.contains(n) {
             continue; // inherited slot — don't redeclare
         }
-        if ctor_param_names.contains(n) {
+        if (ctor_param_names.contains(n) && !matches!(ty, Ty::TypeParam { .. }))
+            || (matches!(ty, Ty::TypeParam { .. }) && assigned.contains(n)) {
             // Constructor-param-backed: assigned in the `init` block, no
             // declaration initializer. Kotlin forbids `open` on a
             // backing-field property without an initializer, so these stay
@@ -379,6 +424,13 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         if !prop_types.contains_key(n) && !inherited_props.contains(n) {
             let m = accessor_hidden(member_modifier(n), taken(n));
             match inferred_ivar_types.get(n) {
+                // An unconstrained T can itself be nullable. Neither null nor
+                // lateinit is a valid initializer for a property of that type.
+                Some(ty @ Ty::TypeParam { .. }) if assigned.contains(n) => {
+                    // Keep the field final for definite assignment, but mangle
+                    // its JVM accessor when getX/setX is a real Ruby method.
+                    out.push_str(&format!("    {}var {n}: {}\n", accessor_hidden("", taken(n)), kotlin_ty(ty)));
+                }
                 Some(ty) => out.push_str(&format!("    {}\n", render_member(&m, n, ty))),
                 None => out.push_str(&format!("    {m}var {n}: Any? = null\n")),
             }
@@ -407,13 +459,18 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     // temporal computed getters), so a `self.x` zero-arg send in a body
     // emits as a property read; everything else gets `()`. Active for the
     // rest of this function's method emit.
-    let instance_props: HashSet<String> = prop_types
+    let mut instance_props: HashSet<String> = prop_types
         .keys()
         .chain(body_ivars.keys())
         .chain(temporal_names.iter())
         .chain(inherited_props.iter())
         .cloned()
         .collect();
+    // A real zero-argument method can share its name with an ivar.
+    // Only the ivar read uses field syntax in that case.
+    for method in instance_method_names(lc) {
+        instance_props.remove(&method);
+    }
     set_instance_props(instance_props);
     // Column scalar types, so a `self.<col> = row[k]`/`attrs[k]` write
     // coerces the untyped value to the property's type — plus inferred
@@ -432,9 +489,9 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
     // the body has a guard `return`, wrap it in `run { }` and emit
     // `return@run`.
     if let Some(m) = init {
-        begin_method(&m.body);
+        begin_method(&m.body, false);
         set_param_names(m.params.iter().map(|p| camel(p.name.as_str())).collect());
-        set_returns_unit(true);
+        set_return_ty(None);
         let has_return = body_has_return(&m.body);
         if has_return {
             set_return_label(Some("run"));
@@ -455,7 +512,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             && m.kind == AccessorKind::Method
             && m.name.as_str() != "initialize"
         {
-            out.push_str(&indent_method(&emit_method(m, member_modifier(&member_name(m)))));
+            out.push_str(&indent_method(&emit_method(&class_name, m, member_modifier(&member_name(m)))));
             out.push('\n');
         }
     }
@@ -535,7 +592,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
             ));
         }
         for m in class_methods {
-            out.push_str(&indent_method(&indent_method(&emit_method(m, ""))));
+            out.push_str(&indent_method(&indent_method(&emit_method(&class_name, m, ""))));
             out.push('\n');
         }
         out.push_str(&synth_finders);
@@ -646,11 +703,11 @@ pub fn emit_test_class(
         // @BeforeEach — JUnit orders superclass lifecycle methods first).
         // Other helpers stay plain (called by the test body).
         let rendered = if m.name.as_str().starts_with("test_") {
-            format!("@org.junit.jupiter.api.Test\n{}", emit_method(m, ""))
+            format!("@org.junit.jupiter.api.Test\n{}", emit_method(&class_name, m, ""))
         } else if m.name.as_str() == "setup" {
-            format!("@org.junit.jupiter.api.BeforeEach\n{}", emit_method(m, ""))
+            format!("@org.junit.jupiter.api.BeforeEach\n{}", emit_method(&class_name, m, ""))
         } else {
-            emit_method(m, "")
+            emit_method(&class_name, m, "")
         };
         out.push_str(&indent_method(&rendered));
         out.push('\n');
@@ -720,30 +777,22 @@ fn synth_inherited_finders(t: &str, present: &HashSet<String>) -> String {
 
 /// Register every method's parameter names under `receiver.method` for the
 /// kwargs-vs-map call-site decision (see `expr::METHOD_PARAMS`).
-fn register_params_for<'a>(receiver: &str, methods: impl Iterator<Item = &'a MethodDef>) {
-    for m in methods {
+fn register_params_for<'a>(receiver: &str, methods: impl Iterator<Item = &'a MethodDef> + Clone) {
+    for (m, key) in LibraryClass::parameter_keys(methods) {
         register_method_params(
             receiver,
-            m.name.as_str(),
-            m.params.iter().map(|p| camel(p.name.as_str())).collect(),
+            &key,
+            m.params.iter().filter(|p| m.name.as_str() != "initialize"
+                || p.keyword || p.from_keyword)
+                .map(|p| camel(p.name.as_str())).collect(),
         );
-        register_method_param_tys(receiver, m.name.as_str(), positional_signature_tys(m));
+        let params = match &m.signature {
+            Some(Ty::Fn(sig)) => sig.params.as_slice(),
+            _ => &[],
+        };
+        register_method_param_tys(receiver, &key, params);
+        super::expr::register_raw_method(receiver, m);
     }
-}
-
-/// Positional parameter types from the RBS signature, in call order.
-/// Keyword, rest, and block params are not positional arguments.
-fn positional_signature_tys(m: &MethodDef) -> Vec<Ty> {
-    use crate::ty::ParamKind;
-    let Some(Ty::Fn(fn_ty)) = m.signature.as_ref() else {
-        return Vec::new();
-    };
-    let FnTy { params, .. } = &**fn_ty;
-    params
-        .iter()
-        .filter(|p| matches!(p.kind, ParamKind::Required | ParamKind::Optional))
-        .map(|p| (*p.ty).clone())
-        .collect()
 }
 
 fn indent_method(s: &str) -> String {
@@ -920,6 +969,11 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
         let parent = lc.parent.as_ref().map(|p| type_name(p.0.as_str()));
         super::expr::register_class_hierarchy(&name, parent.as_deref(), instance_member_names(lc));
         super::expr::register_instance_methods(&name, instance_method_names(lc));
+        // A model can construct a generic library class emitted later in this batch.
+        if let Some(binder) = lc.class_params() {
+            super::expr::register_class_arity(&name, binder.names.len());
+            register_params_for(&name, lc.methods());
+        }
         let mut properties = infer_body_ivar_types(lc.methods());
         for m in lc.methods().filter(|m| m.kind == AccessorKind::AttributeReader) {
             if let Some(Ty::Fn(sig)) = m.signature.as_ref() {
@@ -934,6 +988,14 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
             members.methods.extend(jvm_methods(lc.methods()));
             members.properties.extend(properties);
         });
+    }
+    // A non-generic method can forward a raw generic to a writer. All
+    // class arities must be known before checking for those parameters.
+    for lc in classes {
+        let name = type_name(lc.name.0.as_str());
+        for m in lc.methods() {
+            super::expr::register_raw_method(&name, m);
+        }
     }
     for lc in classes.iter().filter(|lc| !lc.is_module) {
         report_runtime_accessor_clash(lc, &earlier);
@@ -957,7 +1019,7 @@ fn instance_method_names(lc: &LibraryClass) -> HashSet<String> {
         .collect()
 }
 
-fn emit_method(m: &MethodDef, modifier: &str) -> String {
+fn emit_method(owner: &str, m: &MethodDef, modifier: &str) -> String {
     // Ruby `[]` / `[]=` → Kotlin indexing operators. `set` is always
     // Unit-returning (the source RBS union return is dropped).
     let (decl_kw, name, force_unit) = match m.name.as_str() {
@@ -966,7 +1028,7 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
         _ => ("fun", camel(m.name.as_str()), false),
     };
 
-    let mut params = method_params(m);
+    let mut params = method_params(owner, m);
     // The Kotlin AR base declares the indexer over String keys
     // (`operator fun get(_name: String)` / `set(_name: String, …)`). A
     // subclass `[]`/`[]=` whose key param infers `Any?` (common when the
@@ -1006,10 +1068,10 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
         }
     };
 
-    begin_method(&m.body);
+    begin_method(&m.body, m.receiver == MethodReceiver::Class);
     set_param_names(m.params.iter().map(|p| camel(p.name.as_str())).collect());
     // A `Unit` method's guard `return nil` emits a bare `return`.
-    set_returns_unit(!returns_value);
+    set_return_ty(ret_ty.as_ref().filter(|_| returns_value));
     // A value-returning method with an empty body (Ruby `def x; end` →
     // implicit `nil`) can't emit a bare `return` in Kotlin — a non-Unit
     // function must yield a value. These are the load-bearing-empty AR
@@ -1040,26 +1102,35 @@ fn emit_method(m: &MethodDef, modifier: &str) -> String {
 
 /// Render a method's params, always typed (Kotlin requirement); falls
 /// back to `Any?` where the signature is missing.
-fn method_params(m: &MethodDef) -> Vec<String> {
+fn method_params(owner: &str, m: &MethodDef) -> Vec<String> {
     let sig_params = match m.signature.as_ref() {
         Some(Ty::Fn(fn_ty)) => Some(&fn_ty.params),
         _ => None,
     };
-    m.params
+    let mut projections = super::expr::WriterPlan::default();
+    let params = m.params
         .iter()
         .enumerate()
         .map(|(i, p)| {
             let pn = camel(p.name.as_str());
             let ty = sig_params
                 .and_then(|sp| sp.get(i))
-                .map(|sp| kotlin_ty(&sp.ty))
+                .map(|sp| super::expr::parameter_ty(&sp.ty, &p.name, owner, m, &mut projections))
                 .unwrap_or_else(|| "Any?".to_string());
             match &p.default {
-                Some(d) => format!("{pn}: {ty} = {}", emit_expr(d)),
+                Some(d) => {
+                    let value = match sig_params.and_then(|sp| sp.get(i)) {
+                        Some(sp) if sp.ty.contains_class_param() => super::expr::emit_generic_literal(d, &sp.ty),
+                        _ => emit_expr(d),
+                    };
+                    format!("{pn}: {ty} = {value}")
+                }
                 None => format!("{pn}: {ty}"),
             }
         })
-        .collect()
+        .collect();
+    super::expr::set_raw_aliases(&m.body, projections);
+    params
 }
 
 fn indent4(s: &str) -> String {
@@ -1085,40 +1156,11 @@ fn emit_body(body: &Expr, returns_value: bool) -> String {
     }
 }
 
-/// Prefix `return` unless the expression is already terminal or is a
+/// Prefix return unless the expression is already terminal or is a
 /// statement that has no value (assignment, loop).
 fn wrap_return(e: &Expr) -> String {
-    // A nested `Seq` (e.g. the `else` block of a guard-return method) has
-    // its *last* statement as its value — recurse so `return` lands there,
-    // not on the whole block. Without this, a multi-statement tail emits
-    // `return <stmt1>\n<stmt2>…` (the `return val stmt = …` bug).
-    if let ExprNode::Seq { exprs } = &*e.node {
-        if !exprs.is_empty() {
-            return emit_body(e, true);
-        }
-    }
-    // An empty `{}` / `[]` literal in return position: emit the
-    // type-argument-free constructor so the method's declared return type
-    // drives inference (`attributes()` → `MutableMap<String, Any?>`),
-    // rather than the literal's own `<Any?, Any?>` guess.
-    match &*e.node {
-        ExprNode::Hash { entries, .. } if entries.is_empty() => {
-            return "return mutableMapOf()".to_string();
-        }
-        ExprNode::Array { elements, .. } if elements.is_empty() => {
-            return "return mutableListOf()".to_string();
-        }
-        // A non-empty hash in return position drops its explicit type args so
-        // the declared return type drives inference (a permitted-params
-        // `to_h` returns `MutableMap<String, String>`); invariance is a
-        // non-issue for a return value.
-        ExprNode::Hash { .. } => {
-            return format!("return {}", super::expr::emit_return_value(e));
-        }
-        ExprNode::If { cond, then_branch, else_branch } => {
-            return format!("return {}", emit_if_return_value(cond, then_branch, else_branch));
-        }
-        _ => {}
+    if matches!(&*e.node, ExprNode::Seq { exprs } if !exprs.is_empty()) {
+        return emit_body(e, true);
     }
     // Not the assignment alone: Ruby's assignment answers the value, and a value method must return it
     if let ExprNode::Assign { target: target @ (crate::expr::LValue::Var { .. } | crate::expr::LValue::Ivar { .. }), value } = &*e.node {
@@ -1131,7 +1173,7 @@ fn wrap_return(e: &Expr) -> String {
         read.ty = value.ty.clone();
         return format!("{}\nreturn {}", emit_expr(e), emit_expr(&read));
     }
-    let s = emit_expr(e);
+    let s = emit_return_value(e);
     // A `raise Class, msg` send emits as a `throw` (type `Nothing`); like a
     // `Raise` node it needs no `return` prefix.
     let is_raise_send = matches!(
@@ -1413,6 +1455,16 @@ fn infer_body_ivar_types<'a>(methods: impl Iterator<Item = &'a MethodDef> + Clon
         collect_ivar_node_types(&m.body, &mut out);
     }
 
+    // A guarded write can narrow T? to T, even though initialize
+    // assigned nil. Keep the property nullable in that case.
+    for name in nilable_assigned {
+        if let Some(ty) = out.get_mut(&name)
+            && (matches!(ty, Ty::TypeParam { .. }) || matches!(ty, Ty::Tuple { .. }) && ty.contains_class_param())
+        {
+            *ty = Ty::Union { variants: vec![ty.clone(), Ty::Nil].into() };
+        }
+    }
+
     // Signal 2: literal assignments, only for ivars not already inferred.
     for m in methods {
         collect_ivar_literal_types(&m.body, &mut out);
@@ -1504,6 +1556,13 @@ fn literal_ty(e: &Expr) -> Option<Ty> {
 /// with no initializer; everything else takes its default initializer.
 fn render_member(modifier: &str, name: &str, ty: &Ty) -> String {
     let kt = kotlin_ty(ty);
+    if matches!(ty, Ty::TypeParam { .. }) {
+        crate::emit::diagnostics::report_unsupported(
+            crate::span::Span::synthetic(), "kotlin", "uninitialized generic property",
+            format!("@{name} of type {kt} must be assigned in initialize"),
+        );
+        return format!("{modifier}var {name}: {kt} = error(\"uninitialized generic property\")");
+    }
     let def = default_for(ty);
     if def == "null" && can_lateinit(ty) {
         format!("{modifier}lateinit var {name}: {kt}")

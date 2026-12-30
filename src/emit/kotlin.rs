@@ -30,6 +30,23 @@ mod ty;
 pub use expr::{emit_constant_for_runtime, emit_expr_for_runtime};
 pub use library::{emit_library_class_result, emit_module};
 
+fn reset_registries() {
+    expr::reset_object_accessors();
+    expr::reset_class_hierarchy();
+    expr::reset_method_params();
+    super::shared::mixed_ivars::reset();
+    library::reset_jvm_members();
+}
+
+/// Emit a standalone library with the same cross-class lookup as a project.
+/// Individual runtime files use the single-class entry point after registration.
+pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<String, String> {
+    reset_registries();
+    library::register_object_accessors(classes);
+    library::register_class_hierarchy(classes);
+    classes.iter().map(emit_library_class_result).collect()
+}
+
 pub fn emit(app: &App) -> Vec<EmittedFile> {
     let mut files = Vec::new();
 
@@ -45,11 +62,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     // runs as a pre-scan before each entry renders: it registers
     // module/object-level accessors (e.g. `ActiveRecord.adapter`) so reads
     // of them drop their call parens.
-    expr::reset_object_accessors();
-    expr::reset_class_hierarchy();
-    expr::reset_method_params();
-    super::shared::mixed_ivars::reset();
-    library::reset_jvm_members();
+    reset_registries();
     let runtime_units = crate::runtime_loader::kotlin_units(|_path, classes| {
         library::register_object_accessors(&classes);
         // Register the runtime classes (Base, …) for override resolution
@@ -78,12 +91,8 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     // factory the controllers call.
     let params_specs =
         crate::lower::controller_to_library::params::collect_specs(&app.controllers);
-    let (model_lcs, model_registry) = crate::lower::lower_models_with_registry_params_and_views(
-        &app.models,
-        &app.schema,
-        &app.views,
-        view_extras,
-        &params_specs,
+    let (model_lcs, model_registry) = crate::lower::model_to_library::lower_with_generic_classes(
+        app, view_extras, &params_specs,
     );
     // Register the model classes (ApplicationRecord, Article, …) before
     // rendering any of them, so a model that extends another model

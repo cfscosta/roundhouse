@@ -43,6 +43,7 @@ pub fn kotlin_ty(t: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { binder, index } => crate::emit::shared::class_param_name(binder, *index),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("kotlin");
         }
@@ -57,17 +58,17 @@ pub fn kotlin_ty(t: &Ty) -> String {
         // collection types to the mutable variants. A `mutates_self`-
         // driven tightening to read-only `List`/`Map` is a Phase 2+
         // refinement.
-        Ty::Array { elem } => format!("MutableList<{}>", kotlin_ty(elem)),
+        Ty::Array { elem } => format!("MutableList<{}>", storage_ty(elem)),
         Ty::Hash { key, value } => {
-            format!("MutableMap<{}, {}>", kotlin_ty(key), kotlin_ty(value))
+            format!("MutableMap<{}, {}>", storage_ty(key), storage_ty(value))
         }
 
         // Kotlin lacks N-tuples beyond Pair/Triple. 2/3 map directly;
         // wider tuples need a generated `data class` (Phase 2) — fall
         // back to `List<Any?>` for now.
         Ty::Tuple { elems } => match elems.as_slice() {
-            [a, b] => format!("Pair<{}, {}>", kotlin_ty(a), kotlin_ty(b)),
-            [a, b, c] => format!("Triple<{}, {}, {}>", kotlin_ty(a), kotlin_ty(b), kotlin_ty(c)),
+            [a, b] => format!("Pair<{}, {}>", storage_ty(a), storage_ty(b)),
+            [a, b, c] => format!("Triple<{}, {}, {}>", storage_ty(a), storage_ty(b), storage_ty(c)),
             _ => "List<Any?>".to_string(),
         },
 
@@ -92,8 +93,14 @@ pub fn kotlin_ty(t: &Ty) -> String {
         }
 
         // The soft-strict escape: `Any?`, with no emit diagnostic.
-        Ty::Var { .. } | Ty::Untyped | Ty::TypeParam { .. } => "Any?".to_string(),
+        Ty::Var { .. } | Ty::Untyped => "Any?".to_string(),
     }
+}
+
+// A method returning nil is a Unit method. A nil *value* stored in
+// a container must instead admit null, including in an invariant type.
+pub(super) fn storage_ty(ty: &Ty) -> String {
+    if matches!(ty, Ty::Nil) { "Nothing?".to_string() } else { kotlin_ty(ty) }
 }
 
 /// Render a `Ty::Class`. Last-segment naming (Kotlin resolves by import,
@@ -122,7 +129,7 @@ fn render_class(full: &str, args: &[Ty]) -> String {
         "Roundhouse::ParamValue" | "ParamValue" => return "Any?".to_string(),
         "Hash" => {
             return if args.len() == 2 {
-                format!("MutableMap<{}, {}>", kotlin_ty(&args[0]), kotlin_ty(&args[1]))
+                format!("MutableMap<{}, {}>", storage_ty(&args[0]), storage_ty(&args[1]))
             } else {
                 "MutableMap<String, Any?>".to_string()
             };
@@ -131,9 +138,14 @@ fn render_class(full: &str, args: &[Ty]) -> String {
     }
     let base = super::naming::type_name(full);
     if args.is_empty() {
-        base
+        // RBS permits a reference to a generic class without arguments.
+        // Kotlin star projections accept any instantiation at this boundary.
+        match super::expr::class_arity(&base) {
+            Some(n) => format!("{base}<{}>", vec!["*"; n].join(", ")),
+            None => base,
+        }
     } else {
-        let parts: Vec<String> = args.iter().map(kotlin_ty).collect();
+        let parts: Vec<String> = args.iter().map(storage_ty).collect();
         format!("{base}<{}>", parts.join(", "))
     }
 }
@@ -147,7 +159,11 @@ fn render_union(variants: &[Ty]) -> String {
     let non_nil: Vec<&Ty> = variants.iter().filter(|t| !matches!(t, Ty::Nil)).collect();
     match non_nil.as_slice() {
         [] => "Nothing?".to_string(),
-        [single] if has_nil => format!("{}?", kotlin_ty(single)),
+        [single] if has_nil => {
+            let mut ty = kotlin_ty(single);
+            if !ty.ends_with('?') { ty.push('?'); }
+            ty
+        }
         [single] => kotlin_ty(single),
         _ => "Any?".to_string(),
     }
