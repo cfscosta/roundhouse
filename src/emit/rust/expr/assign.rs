@@ -36,6 +36,10 @@ pub(super) fn emit_assign(target: &LValue, value: &Expr) -> String {
     } else {
         emit_expr(value)
     };
+    emit_rendered_assign(target, value, rhs)
+}
+
+pub(super) fn emit_rendered_assign(target: &LValue, value: &Expr, rhs: String) -> String {
     match target {
         // `_ = x`: Ruby's discard, which evaluates `x` and keeps nothing.
         // Rust's `_` is a pattern, not a binding (`let mut _` is a
@@ -364,7 +368,9 @@ fn some_wrap_for_assign(name: &str, value: &Expr, rhs: &str) -> String {
     let Some(declared) = local_var_ty(name) else {
         return rhs.to_string();
     };
-    if !is_option_ty(&declared) {
+    if !is_option_ty(&declared)
+        || (declared.contains_class_param() && matches!(&*value.node, ExprNode::Lit { value: crate::expr::Literal::Nil }))
+    {
         return rhs.to_string();
     }
     let rhs_is_option = value

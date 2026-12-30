@@ -14,11 +14,11 @@ mod send;
 pub(crate) mod util;
 use assign::emit_assign;
 use control::{emit_bool_op, emit_case, emit_if, emit_return, emit_seq, emit_while};
-use literal::{attach_block, emit_array, emit_closure, emit_hash, emit_string_interp};
+use literal::{emit_array, emit_closure, emit_hash, emit_string_interp};
 pub(super) use control::{owned_literal, with_case_tail_option};
 pub(super) use literal::emit_literal;
 use send::{cast_via_value_for_union, coerce_arg_for_field_ty, emit_send};
-pub(super) use send::{coerce_arg_for_param_ty, rust_emits_session_or_flash_get, value_container_literal};
+pub(super) use send::{aligned_args, coerce_arg_for_param_ty, rust_emits_session_or_flash_get, value_container_literal};
 pub(super) use util::sanitize_ident;
 use util::{indent, is_copy_ty, is_option_of, peel_nil, value_narrowing_coercion};
 
@@ -82,6 +82,24 @@ fn mark_iter_mut_param(name: &str) {
     ctx.iter_mut_params.borrow_mut().insert(name.to_string());
 }
 
+pub(super) fn is_nil_test(method: &str, args: &[Expr]) -> bool {
+    (method == "nil?" && args.is_empty()) || (matches!(method, "==" | "!=")
+        && matches!(args, [arg] if matches!(&*arg.node, ExprNode::Lit { value: crate::expr::Literal::Nil })))
+}
+
+// These two Ruby reads have the same missing-key and stored-nil
+// semantics. Keep the validation pass and the emitted nil test in sync.
+pub(super) fn nullable_lookup_value(e: &Expr) -> Option<&crate::Ty> {
+    let ExprNode::Send { recv: Some(map), method, args, block: None, .. } = &*e.node else { return None };
+    match (method.as_str(), args.as_slice()) {
+        ("[]", [_]) => {}
+        ("fetch", [_, default]) if matches!(&*default.node, ExprNode::Lit { value: crate::expr::Literal::Nil }) => {}
+        _ => return None,
+    }
+    let crate::Ty::Hash { value, .. } = map.ty.as_ref()?.peel_nilable() else { return None };
+    Some(value)
+}
+
 fn is_rebound_var(name: &str) -> bool {
     current_emit_ctx()
         .map(|ctx| ctx.rebound_vars.borrow().contains(name))
@@ -132,7 +150,13 @@ pub(super) fn narrowed_param_read(
     narrowed_ty: Option<&crate::ty::Ty>,
 ) -> Option<String> {
     let narrowed = narrowed_ty?;
-    let declared = var_decl_ty(name)?;
+    // A local shadow may replace a nullable parameter with a concrete
+    // value, or hold a different Option. Narrow the actual Rust binding.
+    let declared = if is_declared_var(name) {
+        local_var_ty(name).or_else(|| param_ty(name))?
+    } else {
+        var_decl_ty(name)?
+    };
     if is_option_of(&declared, narrowed) && !is_rebound_var(name) {
         return Some(format!("{}.clone().unwrap()", util::escape_rust_keyword(name)));
     }
@@ -453,9 +477,17 @@ pub(super) fn render_self_literal() -> String {
     if fields.is_empty() {
         "Self {}".to_string()
     } else {
-        let fields: Vec<String> = fields.iter().map(|f| crate::emit::rust::expr::util::escape_rust_keyword(f)).collect();
         format!("Self {{ {} }}", fields.join(", "))
     }
+}
+
+pub(super) fn with_constructor_helpers<F, R>(helpers: crate::det::HashMap<String, String>, f: F) -> R
+where F: FnOnce() -> R {
+    let ctx = current_emit_ctx().expect("constructor helpers outside emit context");
+    let prev = ctx.constructor_helpers.replace(helpers);
+    let result = f();
+    ctx.constructor_helpers.replace(prev);
+    result
 }
 
 /// Run `f` with `methods` registered as the current class's static-
@@ -481,6 +513,7 @@ where
 /// `EmitCtx::class_method_param_tys` with save-restore (Phase 2 of
 /// #24). Must be called inside `with_emit_ctx`.
 pub(super) fn with_class_method_param_tys<F, R>(
+    name: &str,
     map: crate::det::HashMap<String, Vec<crate::ty::Ty>>,
     defaults: crate::det::HashMap<String, Vec<Option<Expr>>>,
     f: F,
@@ -489,9 +522,11 @@ where
     F: FnOnce() -> R,
 {
     let ctx = current_emit_ctx().expect("with_class_method_param_tys called outside with_emit_ctx");
+    let enclosing = ctx.enclosing_class.replace(name.to_owned());
     let prev = std::mem::replace(&mut *ctx.class_method_param_tys.borrow_mut(), map);
     let prev_defaults = std::mem::replace(&mut *ctx.class_method_defaults.borrow_mut(), defaults);
     let r = f();
+    ctx.enclosing_class.replace(enclosing);
     *ctx.class_method_param_tys.borrow_mut() = prev;
     *ctx.class_method_defaults.borrow_mut() = prev_defaults;
     r
@@ -832,8 +867,35 @@ fn emit_loop_body(body: &Expr, param: Option<&str>) -> String {
     }))
 }
 
+/// A generic read keeps its concrete storage up to the method boundary.
+/// Match the same return sites when collecting serialization bounds.
+pub(super) fn boxes_generic_return(e: &Expr, ret: Option<&crate::ty::Ty>) -> bool {
+    let Some(ty) = e.ty.as_ref() else { return false };
+    matches!(ret, Some(crate::ty::Ty::Untyped))
+        && ty.contains_class_param()
+        && match &*e.node {
+            ExprNode::Array { .. } | ExprNode::Hash { .. } => true,
+            // A mixed union is already stored as Value. Preserve the normal
+            // tail read, including the clone required by a borrowed field.
+            ExprNode::Ivar { .. } | ExprNode::Var { .. } | ExprNode::Send { .. } =>
+                !super::ty::rust_value_shaped(ty),
+            _ => false,
+        }
+}
+
 /// Render a Rust expression node after shared complete-call primitive classification.
 fn emit_expr_inner(e: &Expr) -> String {
+    if in_return_tail() && boxes_generic_return(e, current_return_ty().as_ref()) {
+        // Analysis may add nil to a field read even when the declared
+        // field already stores the whole union as a JSON value.
+        if let ExprNode::Ivar { name } = &*e.node
+            && ivar_field_ty(name.as_str()).as_ref().is_some_and(super::ty::rust_value_shaped)
+        {
+            return format!("{}.clone()", emit_expr(e));
+        }
+        // emit_expr clears the tail flag, so the read is borrowed only once.
+        return send::into_value(e, &emit_expr);
+    }
     let native_loop = current_emit_ctx().is_some_and(|ctx| ctx.in_native_loop.get());
     if native_loop && matches!(&*e.node, ExprNode::Lambda { .. } | ExprNode::Send { block: Some(_), .. }) {
         return with_native_loop(false, || emit_expr_inner(e));
@@ -849,6 +911,17 @@ fn emit_expr_inner(e: &Expr) -> String {
     }
     if let Some(s) = core_calls::emit(e) {
         return s;
+    }
+    // Without an enclosing sequence the whole test (including both
+    // branches of an if) is the scope that needs the receiver's locals.
+    if matches!(&*e.node, ExprNode::If { .. } | ExprNode::Send { .. })
+        && let Some((prefix, test)) = control::split_nil_test(e)
+    {
+        return with_declared_vars_scope(|| {
+            let mut lines: Vec<_> = prefix.iter().map(|stmt| format!("{};", emit_expr(stmt))).collect();
+            lines.push(emit_expr_inner(&test));
+            format!("{{ {} }}", lines.join("\n"))
+        });
     }
     match &*e.node {
         ExprNode::Lit { value } => emit_literal(value),
@@ -977,6 +1050,36 @@ fn emit_expr_inner(e: &Expr) -> String {
         ExprNode::StringInterp { parts } => emit_string_interp(parts),
         ExprNode::If { cond, then_branch, else_branch } => emit_if(cond, then_branch, else_branch),
         ExprNode::Send { recv, method, args, block, .. } => {
+            if is_nil_test(method.as_str(), args) && let Some(r) = recv {
+                let predicate = if method.as_str() == "!=" { "is_some" } else { "is_none" };
+                // A narrowed read can unwrap the stored Option. A hash
+                // lookup also adds an Option for a missing key, even if
+                // the value itself is a non-nullable collection.
+                let optional = |ty: &crate::Ty| util::is_option_ty(ty) && ty.contains_class_param();
+                // [] materializes a missing entry as JSON null. For
+                // fetch(key, nil), both None and Some(Null) mean nil.
+                if let ExprNode::Send { method: lookup, .. } = &*r.node
+                    && nullable_lookup_value(r).is_some_and(|v| v.contains_class_param() && super::ty::rust_value_shaped(v))
+                {
+                    let negation = if method.as_str() == "!=" { "!" } else { "" };
+                    let check = if lookup.as_str() == "fetch" { "is_none_or(|v| v.is_null())" } else { "is_null()" };
+                    return format!("{negation}{}.{check}", emit_expr(r));
+                }
+                let test_option = match &*r.node {
+                    ExprNode::Var { name, .. } => !is_rebound_var(name.as_str())
+                        && local_var_ty(name.as_str()).or_else(|| param_ty(name.as_str())).as_ref().is_some_and(optional),
+                    ExprNode::Ivar { name } => ivar_field_ty(name.as_str()).as_ref().is_some_and(optional),
+                    _ => nullable_lookup_value(r).is_some_and(crate::Ty::contains_class_param)
+                        || r.ty.as_ref().is_some_and(optional),
+                };
+                if test_option {
+                    let value = match &*r.node {
+                        ExprNode::Var { name, .. } => util::escape_rust_keyword(name.as_str()).to_string(),
+                        _ => emit_expr(r),
+                    };
+                    return format!("{value}.{predicate}()");
+                }
+            }
             // `recv.each { ... }` on Hash / Vec — Ruby returns the
             // receiver after iterating; Rust has no `each` method on
             // these types. Emit as `.iter().for_each(...)` (Hash) /
@@ -1291,17 +1394,22 @@ fn emit_expr_inner(e: &Expr) -> String {
                     }
                 }
             }
-            let base = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
-            // A Send with attached block becomes a closure passed as
-            // the last arg. `other.each do |k, v| ... end` (Ruby) →
-            // `other.each(|k, v| { ... })` (Rust). Whether the
-            // receiver-type's method actually accepts a closure is
-            // a per-target concern; the emit shape is right and the
-            // type-checker surfaces mismatches when present.
-            match block.as_ref() {
-                None => base,
-                Some(b) => attach_block(&base, b),
+            let call = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e);
+            // The declaration retains its Rust storage layers, but the
+            // caller sees the same single nil as receiver substitution.
+            if let Some(bound @ crate::ty::Ty::Class { id, args }) = recv.as_ref()
+                .and_then(|r| r.ty.as_ref()).map(crate::ty::Ty::peel_nilable)
+                && args.iter().any(|t| matches!(t, crate::ty::Ty::Nil) || util::is_option_ty(t))
+                && let Some(ctx) = current_emit_ctx()
+                && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
+                && let Some(result) = info.results.get(method.as_str())
+            {
+                let stored = result.subst_self(bound);
+                if let Some(visible) = stored.normalized_result() {
+                    return send::tuple_component(call, &stored, &visible);
+                }
             }
+            call
         }
         ExprNode::Lambda { params, block_param: _, body, .. } => {
             // Standalone lambda (e.g. `-> { ... }` or `lambda { |x| x }`)
@@ -1327,13 +1435,26 @@ fn emit_expr_inner(e: &Expr) -> String {
         // whole statement, so every `i += 1` loop counter in a
         // transpiled runtime body never advanced.
         ExprNode::OpAssign { target, op, value } => {
+            // Rust requires both sides of a floating-point update to agree.
+            if let LValue::Var { name, .. } = target
+                && matches!(e.ty, Some(crate::ty::Ty::Float))
+                && matches!(value.ty, Some(crate::ty::Ty::Int))
+                && let Some(binary @ ("+" | "-" | "*" | "/")) = op.binary_op()
+            {
+                // A guard may narrow an Option in place or bind a plain
+                // Float. Use the normal local read and write-back for both.
+                let lhs = narrowed_param_read(name.as_str(), e.ty.as_ref())
+                    .unwrap_or_else(|| util::escape_rust_keyword(name.as_str()));
+                let rhs = format!("{lhs} {binary} ({}) as f64", emit_expr(value));
+                return assign::emit_rendered_assign(target, e, rhs);
+            }
             emit_expr(&crate::expr::desugar_op_assign(target, *op, value, e.span))
         }
         ExprNode::Return { value } => emit_return(value),
         ExprNode::Next { value: None } if native_loop => "continue".to_string(),
         ExprNode::Break { value: None } if native_loop => "break".to_string(),
         ExprNode::While { cond, body, until_form } => emit_while(cond, body, *until_form),
-        ExprNode::Hash { entries, .. } => emit_hash(entries),
+        ExprNode::Hash { entries, .. } => emit_hash(entries, e),
         ExprNode::Array { elements, .. } => emit_array(elements, e.ty.as_ref()),
         ExprNode::Range { begin, end, exclusive } => {
             // Ruby `..` is inclusive end; Rust `..=` is inclusive end.
@@ -1377,7 +1498,7 @@ fn emit_expr_inner(e: &Expr) -> String {
         // primitive (an Ivar read of `String`/`i64`/etc.); wrap with
         // `serde_json::Value::from(...)` so the match unifies on
         // `Value` regardless of which arm fired.
-        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms),
+        ExprNode::Case { scrutinee, arms } => emit_case(scrutinee, arms, None),
         // `Cast { value, target_ty }` — explicit type narrowing the
         // model lowerer emits at adapter-row sites. The lowerer's
         // `synth_from_row` wraps each `row.<col>` accessor with a

@@ -33,7 +33,180 @@ pub(super) fn coerce_arg_for_class_method(method: &str, idx: usize, arg: &Expr) 
     let Some(param_ty) = param_ty else {
         return emit_expr(arg);
     };
+    // A sibling method shares the enclosing class's rigid parameters.
+    // An empty literal must keep those parameters instead of rebinding T.
+    if param_ty.contains_class_param() {
+        return generic_value(arg, &param_ty);
+    }
     coerce_arg_for_param_ty(arg, &param_ty)
+}
+
+/// Convert a stored value without evaluating its source again.
+pub(in crate::emit::rust::expr) fn tuple_component(raw: String, from: &crate::ty::Ty, to: &crate::ty::Ty) -> String {
+    use crate::ty::Ty;
+    if from == to { return raw; }
+    // T? stored as Option<()> can be Some(()) or None. Both mean nil.
+    if matches!(to, Ty::Nil) && is_option_ty(from) {
+        return format!("{{ let _ = {raw}; }}");
+    }
+    if is_option_ty(to) {
+        if matches!(from, Ty::Nil) { return "None".into(); }
+        if is_option_ty(from) {
+            let (single, layers) = from.collapse_nilable();
+            if layers > 0 && !is_option_ty(peel_nil(to)) {
+                return tuple_component(raw + &".flatten()".repeat(layers), single, to);
+            }
+            let item = tuple_component("v".into(), peel_nil(from), peel_nil(to));
+            return format!("{raw}.map(|v| {item})");
+        }
+        let item = tuple_component(raw, from, peel_nil(to));
+        return format!("Some({item})");
+    }
+    if value_slot(to) && !value_slot(from) {
+        return match from {
+            Ty::Nil => "serde_json::Value::Null".into(),
+            Ty::Int | Ty::Float | Ty::Str | Ty::Sym | Ty::Bool => super::super::util::boxed(&raw),
+            _ => format!("serde_json::to_value({raw}).expect(\"tuple component\")"),
+        };
+    }
+    if let (Ty::Array { elem: src }, Ty::Array { elem: dst }) = (from, to) {
+        let item = tuple_component("v".into(), src, dst);
+        return format!("{raw}.into_iter().map(|v| {item}).collect::<Vec<_>>()");
+    }
+    if let (Ty::Hash { key, value }, Ty::Hash { key: k, value: v }) = (from, to) {
+        let key = tuple_component("k".into(), key, k);
+        let value = tuple_component("v".into(), value, v);
+        return format!("{raw}.into_iter().map(|(k, v)| ({key}, {value})).collect::<std::collections::HashMap<_, _>>()");
+    }
+    if let (Ty::Tuple { elems: src }, Ty::Tuple { elems: dst }) = (from, to)
+        && src.len() == dst.len()
+    {
+        let items = src.iter().zip(dst).enumerate()
+            .map(|(i, (a, b))| tuple_component(format!("{raw}.{i}"), a, b))
+            .collect::<Vec<_>>();
+        return super::super::super::ty::tuple(&items);
+    }
+    raw
+}
+
+/// A generic field owns its value, even when the substituted type is
+/// String. Use the complete receiver binding for nullable and nested slots.
+pub(in crate::emit::rust::expr) fn generic_value(arg: &Expr, storage: &crate::ty::Ty) -> String {
+    use crate::ty::Ty;
+    // Coerce each arm against the destination. A literal may need boxed
+    // elements while an existing collection may need widening (T -> T?).
+    let collection = matches!(storage, Ty::Array { .. } | Ty::Hash { .. }) && storage.contains_class_param();
+    // A nullable argument needs a value from both arms. The ordinary
+    // statement form of `if flag then x else nil end` discards x.
+    let branch_storage = collection || is_option_ty(storage);
+    if let ExprNode::Seq { exprs } = &*arg.node
+        && (branch_storage || storage.tuple_sequence(arg).is_some())
+        && let Some((last, prefix)) = exprs.split_last()
+    {
+        return super::super::with_declared_vars_scope(|| super::super::with_rebound_vars_scope(|| {
+            let stmts = prefix.iter().map(|e| format!("{}; ", emit_expr(e))).collect::<String>();
+            format!("{{ {stmts}{} }}", generic_value(last, storage))
+        }));
+    }
+    if let ExprNode::If { cond, then_branch, else_branch } = &*arg.node
+        && (branch_storage || storage.tuple_branches(arg).is_some())
+    {
+        let test = super::super::control::emit_cond(cond);
+        let yes = super::super::with_declared_vars_scope(|| generic_value(then_branch, storage));
+        let no = super::super::with_declared_vars_scope(|| generic_value(else_branch, storage));
+        return format!("if {test} {{ {yes} }} else {{ {no} }}");
+    }
+    if branch_storage && let ExprNode::Case { scrutinee, arms } = &*arg.node {
+        return super::super::control::emit_case(scrutinee, arms, Some(storage));
+    }
+    // An ivar read may include nil in the IR even when initialize
+    // assigned a required field. Use the actual emitted field type.
+    let field = match &*arg.node {
+        ExprNode::Ivar { name } => super::super::ivar_field_ty(name.as_str()),
+        _ => None,
+    };
+    let source = field.as_ref().or(arg.ty.as_ref());
+    if is_option_ty(storage) {
+        if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil }) {
+            return "None".to_string();
+        }
+        // A computed nil (e.g. a missing tuple slot) is unit outside
+        // optional storage. Evaluate it once before widening to None.
+        if matches!(source, Some(Ty::Nil)) {
+            return format!("{{ let _ = {}; None }}", emit_expr(arg));
+        }
+        if !source.is_some_and(is_option_ty) {
+            return format!("Some({})", generic_value(arg, peel_nil(storage)));
+        }
+        // A V? parameter with V = Option<T> has two Rust layers. Keep
+        // Ruby nil as outer None so the callee's nil? still succeeds.
+        if is_option_ty(peel_nil(storage)) {
+            return format!("({}).map(Some)", generic_value(arg, peel_nil(storage)));
+        }
+    }
+    if matches!(arg.ty, Some(Ty::Str | Ty::Sym)) && storage.is_stringish() {
+        if arg.decisions & super::super::super::decide::bits::STR_TO_OWNED != 0 {
+            return emit_expr(arg);
+        }
+        return format!("({}).to_string()", emit_expr(arg));
+    }
+    if value_slot(storage) && let Some(from) = source
+        && !value_slot(from) && needs_generic_json(from)
+        && !matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. }
+            | ExprNode::If { .. } | ExprNode::BoolOp { .. })
+    {
+        return tuple_component(format!("({}).clone()", emit_expr(arg)), from, storage);
+    }
+    if storage.accepts_tuple_union(arg) {
+        let target = super::super::super::ty::rust_ty(storage);
+        return format!("serde_json::from_value::<{target}>(({}).clone()).expect(\"RBS tuple\")", emit_expr(arg));
+    }
+    if let Some(from) = source
+        && from != storage
+        && !matches!(&*arg.node, ExprNode::Array { .. } | ExprNode::Hash { .. })
+        && match (peel_nil(from), peel_nil(storage)) {
+            _ if is_option_ty(storage) && is_option_ty(from) && value_slot(peel_nil(storage)) => true,
+            (Ty::Tuple { .. }, Ty::Tuple { .. })
+            | (Ty::Array { .. }, Ty::Array { .. })
+            | (Ty::Hash { .. }, Ty::Hash { .. }) => true,
+            _ => false,
+        }
+    {
+        let tuple = tuple_component("__rh_tuple".into(), from, storage);
+        return format!("{{ let __rh_tuple = ({}).clone(); {tuple} }}", emit_expr(arg));
+    }
+    if matches!(&*arg.node, ExprNode::Ivar { .. })
+        && (!value_slot(storage) || arg.ty.as_ref().is_some_and(value_slot))
+    {
+        return format!("({}).clone()", emit_expr(arg));
+    }
+    if let Some(pairs) = storage.tuple_literal(arg) {
+        let items = pairs.map(|(ty, item)| generic_value(item, ty)).collect::<Vec<_>>();
+        return super::super::super::ty::tuple(&items);
+    }
+    match (&*arg.node, storage) {
+        (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) => {
+            if entries.is_empty() {
+                return format!("<{}>::new()", super::super::super::ty::rust_ty(storage));
+            }
+            let pairs = entries.iter().map(|(k, v)| {
+                format!("({}, {})", generic_value(k, key), generic_value(v, value))
+            }).collect::<Vec<_>>();
+            format!("std::collections::HashMap::from([{}])", pairs.join(", "))
+        }
+        (ExprNode::Array { elements, .. }, Ty::Array { elem }) => {
+            if elements.is_empty() {
+                return format!("<{}>::new()", super::super::super::ty::rust_ty(storage));
+            }
+            super::super::literal::emit_owned_array(elements, arg.ty.as_ref(), elem)
+        }
+        // A nil-only slot stores unit. Only a nullable slot uses None.
+        (ExprNode::Lit { value: Literal::Nil }, Ty::Nil) => "()".to_string(),
+        // A union such as T | Integer still stores its concrete arm as Value.
+        _ if storage.contains_class_param() && value_slot(storage) => into_value(arg, &emit_expr),
+        _ if storage.contains_class_param() => emit_expr(arg),
+        _ => coerce_arg_for_param_ty(arg, storage),
+    }
 }
 
 /// Core callee-back-propagation coercion: given an arg's `Expr` and
@@ -53,6 +226,33 @@ pub(super) fn coerce_arg_for_class_method(method: &str, idx: usize, arg: &Expr) 
 ///    String-producing source (Var/Send/Ivar) → `&(raw)`.
 pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> String {
     use crate::ty::Ty;
+    if param_ty.contains_class_param() {
+        let storage = param_ty.argument_storage_type(arg);
+        return generic_value(arg, storage.as_ref().unwrap_or(param_ty));
+    }
+    // A nested elsif or case may supply nil without a literal nil at
+    // the outer node. Let the destination drive every arm.
+    if is_option_ty(param_ty) && matches!(&*arg.node, ExprNode::If { .. } | ExprNode::Case { .. }) {
+        return generic_value(arg, param_ty);
+    }
+    // A raw Box parameter is emitted as Box<Value>. When the caller
+    // constructs it here, use that storage while rendering its arguments.
+    if let Ty::Class { id, args } = param_ty
+        && args.is_empty()
+        && let Some(Ty::Class { id: actual, args: supplied }) = arg.ty.as_ref()
+        && actual == id && !supplied.is_empty()
+        && let ExprNode::Send { recv: Some(r), method, .. } = &*arg.node
+        && method.as_str() == "new" && matches!(&*r.node, ExprNode::Const { .. })
+        && let Some(ctx) = super::super::current_emit_ctx()
+        && let Some(info) = ctx.generic_classes.get(id.0.as_str().rsplit("::").next().unwrap())
+    {
+        let mut constructor = arg.clone();
+        constructor.ty = Some(Ty::Class { id: id.clone(), args: vec![Ty::Untyped; info.arity].into() });
+        return emit_expr(&constructor);
+    }
+    if value_slot(param_ty) && arg.ty.as_ref().is_some_and(Ty::contains_class_param) {
+        return into_value(arg, &emit_expr);
+    }
     // Bare `nil` into an Untyped/Value param is JSON null, not
     // `Option::None` (AssociationReflection.new(name, nil) — #832).
     if matches!(&*arg.node, ExprNode::Lit { value: Literal::Nil })
@@ -135,7 +335,14 @@ pub(crate) fn coerce_arg_for_param_ty(arg: &Expr, param_ty: &crate::ty::Ty) -> S
         ExprNode::Cast { value, .. } => value,
         _ => arg,
     };
-    if let (ExprNode::Hash { entries, .. }, Ty::Hash { .. }) = (&*literal.node, param_ty) {
+    if let (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) = (&*literal.node, param_ty) {
+        // Even when the inferred map matches the signature, bare string
+        // literals would infer &str keys instead of the callee's String.
+        if key.is_stringish() && literal.ty.as_ref() == Some(param_ty)
+            && !super::super::super::ty::rust_value_shaped(value)
+        {
+            return super::super::literal::render_hash(entries, Some(((**key).clone(), (**value).clone())));
+        }
         if entries.iter().any(|(_, v)| !boxes_as_it_is(v)) || entries.is_empty() {
             if let Some(map) = value_container_literal(literal, param_ty, &emit_expr) {
                 return map;
@@ -687,6 +894,18 @@ pub(crate) fn value_container_literal(arg: &Expr, slot: &crate::ty::Ty, emit: &d
     }
 }
 
+pub(in crate::emit::rust::expr) fn value_arm(branch: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
+    super::super::with_declared_vars_scope(|| match &*branch.node {
+        ExprNode::Seq { exprs } if !exprs.is_empty() => {
+            let (last, before) = exprs.split_last().unwrap();
+            let mut lines: Vec<String> = before.iter().map(|s| format!("{};", emit(s))).collect();
+            lines.push(into_value(last, emit));
+            lines.join(" ")
+        }
+        _ => into_value(branch, emit),
+    })
+}
+
 /// Not `Value::from` of the whole: no Rust type holds a mixed Hash, `flag && "x"` or an `if` with no `else` first.
 pub(crate) fn into_value(e: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
     use crate::expr::BoolOpKind;
@@ -706,17 +925,14 @@ pub(crate) fn into_value(e: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
         ExprNode::Cast { value, target_ty } if matches!(&*value.node, ExprNode::Hash { .. } | ExprNode::Array { .. }) && !scalar(Some(target_ty)) => {
             return into_value(value, emit);
         }
+        // A generic arm needs Serialize, even if the case as a whole
+        // is already Value-shaped. Convert the selected arm just as for if.
+        ExprNode::Case { scrutinee, arms } if e.ty.as_ref().is_some_and(Ty::contains_class_param) => {
+            return super::super::control::emit_case(scrutinee, arms, Some(&Ty::Untyped));
+        }
         ExprNode::If { cond, then_branch, else_branch } if !same_scalar(then_branch, else_branch) => {
             let cond_s = super::super::control::emit_cond(cond);
-            let arm = |branch: &Expr| super::super::with_declared_vars_scope(|| match &*branch.node {
-                ExprNode::Seq { exprs } if !exprs.is_empty() => {
-                    let (last, before) = exprs.split_last().unwrap();
-                    let mut lines: Vec<String> = before.iter().map(|s| format!("{};", emit(s))).collect();
-                    lines.push(into_value(last, emit));
-                    lines.join(" ")
-                }
-                _ => into_value(branch, emit),
-            });
+            let arm = |branch: &Expr| value_arm(branch, emit);
             return format!("if {cond_s} {{ {} }} else {{ {} }}", arm(then_branch), arm(else_branch));
         }
         ExprNode::BoolOp { op, left, right, .. } if !boxes_as_it_is(e) => {
@@ -746,10 +962,24 @@ pub(crate) fn into_value(e: &Expr, emit: &dyn Fn(&Expr) -> String) -> String {
     }
     let raw = emit(e);
     match e.ty.as_ref().map(peel_nil) {
+        Some(t) if !value_slot(t) && needs_generic_json(t) =>
+            format!("serde_json::to_value(&({raw})).expect(\"generic value\")"),
         // By reference: the Array or Hash is often read again. Not for one that holds a Time, whose JSON is not its stored text.
         Some(t @ (Ty::Array { .. } | Ty::Hash { .. })) if !holds_time(t) => format!("serde_json::to_value(&({raw})).unwrap()"),
         _ => super::super::util::boxed(&raw),
     }
+}
+
+// Value::from does not cover generic parameters or generated classes,
+// including such values nested in a concrete hash, tuple or array.
+fn needs_generic_json(ty: &crate::ty::Ty) -> bool {
+    use crate::ty::Ty;
+    let ctx = super::super::current_emit_ctx();
+    ty.find_type(&|t| match t {
+        Ty::TypeParam { .. } => true,
+        Ty::Class { id, .. } => ctx.as_ref().is_some_and(|ctx| ctx.generic_json.classes.contains(id)),
+        _ => false,
+    }).is_some()
 }
 
 fn value_slot(ty: &crate::ty::Ty) -> bool {

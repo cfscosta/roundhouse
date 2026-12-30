@@ -133,6 +133,36 @@ pub fn emit_module(methods: &[MethodDef]) -> Result<String, String> {
 /// Subsequent commits drive the per-ExprNode body emit until the
 /// produced Rust is `cargo check`-clean.
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
+    let nil_checks = if class.class_params().is_some() {
+        check_generic_nil_tests(class)?
+    } else {
+        Vec::new()
+    };
+    let mut prepared = class.for_typed_emit()?;
+    // The usual string ownership pass runs before lowering introduces
+    // mutable parameter bindings. Color the new bindings and their writes
+    // together, including both arms of a conditional RHS.
+    if class.class_params().is_some() {
+        use super::decide::str_color;
+        let registry = str_color::build_registry_from_methods(prepared.methods());
+        let mut recolor = Vec::new();
+        for (index, method) in prepared.methods().enumerate() {
+            let ExprNode::Seq { exprs } = &*method.body.node else { continue };
+            let strings: crate::det::HashSet<_> = exprs.iter().filter_map(|expr| {
+                let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*expr.node else { return None };
+                // An explicit s = t can take the place of the synthetic s = s.
+                (matches!(value.ty, Some(Ty::Str)) && method.params.iter().any(|p| p.name == *name))
+                    .then(|| name.clone())
+            }).collect();
+            if !strings.is_empty() {
+                recolor.push((index, strings));
+            }
+        }
+        for (index, strings) in recolor {
+            str_color::color_generic_method(prepared.to_mut().method_at_mut(index), &registry, strings);
+        }
+    }
+    let class = &*prepared;
     // Not for a class: a bare constant in a module body is the module's own nested class, the shape runtime modules raise
     super::expr::set_current_ruby_class_name(if class.is_module { class.name.0.as_str() } else { "" });
     // Strip the namespace prefix (`ActiveSupport::HashWithIndifferentAccess`
@@ -147,7 +177,14 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         .unwrap_or(class.name.0.as_str())
         .to_string();
 
-    let ivars = collect_ivar_types(class.methods());
+    let mut ivars = collect_ivar_types(class.methods());
+    // A guarded write sees T after narrowing, but the field can still be
+    // nil before the first write. Bare T writes were rejected above.
+    for (name, ty) in &mut ivars {
+        if matches!(ty, Ty::TypeParam { .. }) && nil_checks.iter().any(|n| n.as_str() == name) {
+            *ty = Ty::Union { variants: vec![ty.clone(), Ty::Nil].into() };
+        }
+    }
 
     // Module-singleton classes (Ruby `class << self; attr_accessor
     // :slot; end` inside a `module X`) have only class methods —
@@ -171,10 +208,11 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // case: pure value-transformation, no instance state. The
     // companion call-site rewrite in `expr.rs::emit_send` routes
     // `self.method(args)` for these methods to `Self::method(args)`.
+    let binder = class.class_params();
     let static_method_names: crate::det::HashSet<String> = class
         .methods()
         .filter(|m| {
-            matches!(m.receiver, MethodReceiver::Instance)
+            binder.is_none() && matches!(m.receiver, MethodReceiver::Instance)
                 && m.name.as_str() != "initialize"
                 && !method_reads_self(&m.body)
                 // Abstract-stub bodies (just `raise NotImplementedError`)
@@ -208,6 +246,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         })
         .map(|m| m.name.as_str().to_string())
         .collect();
+    let helpers = if binder.is_some() { constructor_helpers(class)? } else { Default::default() };
 
     // `mutates_self` flag is filled by `analyze::mutates_self::propagate`
     // alongside the str_color pass in `emit/rust.rs`'s transform
@@ -242,8 +281,54 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // ivar references. If a future non-Default ivar lands, this
     // derive will fail at compile time and we'll need a per-class
     // override.
-    writeln!(out, "#[derive(Clone, Default)]").unwrap();
-    writeln!(out, "pub struct {name} {{").unwrap();
+    if super::expr::current_emit_ctx().is_some_and(|ctx| ctx.generic_json.classes.contains(&class.name)) {
+        writeln!(out, "#[derive(Clone, Default, serde::Serialize)]").unwrap();
+    } else {
+        writeln!(out, "#[derive(Clone, Default)]").unwrap();
+    }
+    let names = binder.map(|b| (0..b.names.len()).map(|i| crate::emit::shared::class_param_name(b, i)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let (params, bounds) = if names.is_empty() {
+        (String::new(), String::new())
+    } else {
+        // Ruby field reads return owned values. The generated getter clones
+        // a non-Copy field without consuming its receiver.
+        let bounds = names.iter().enumerate().map(|(i, n)| {
+            let mut bound = format!("{n}: Clone");
+            if let Some(ctx) = super::expr::current_emit_ctx() {
+                let param = (class.name.clone(), i);
+                if ctx.generic_hash_keys.contains(&param) { bound.push_str(" + Eq + std::hash::Hash"); }
+                if ctx.generic_hash_defaults.contains(&param) { bound.push_str(" + Default"); }
+                if ctx.generic_json.string_keys.contains(&param) { bound.push_str(" + ToString"); }
+                if ctx.generic_json.params.contains(&param) { bound.push_str(" + serde::Serialize"); }
+                if ctx.generic_json.decode.contains(&param) { bound.push_str(" + serde::de::DeserializeOwned"); }
+            }
+            bound
+        }).collect::<Vec<_>>();
+        (format!("<{}>", names.join(", ")), format!("<{}>", bounds.join(", ")))
+    };
+    writeln!(out, "pub struct {name}{params} {{").unwrap();
+    // Ruby allows a class parameter used only in method signatures.
+    // Rust requires it to appear in the struct as well (E0392).
+    let mut marker = None;
+    if let Some(binder) = binder {
+        let missing: Vec<_> = names.iter().enumerate().filter_map(|(index, n)| {
+            let param = Ty::TypeParam { binder: binder.clone(), index };
+            let mut used = false;
+            for (_, ty) in &ivars {
+                super::ty::visit_rendered(ty, &mut |t| used |= t == &param);
+            }
+            (!used).then_some(n.as_str())
+        }).collect();
+        if !missing.is_empty() {
+            let mut field = String::from("_marker");
+            while ivars.iter().any(|(n, _)| *n == field) {
+                field.push('_');
+            }
+            writeln!(out, "    {field}: std::marker::PhantomData<fn() -> ({},)>,", missing.join(", ")).unwrap();
+            marker = Some(field);
+        }
+    }
     // Fields are `pub` so legacy-emit-style controller test bodies
     // (`@article.title`, `Article.last.id`) — which use field
     // access syntax rather than getter method calls — resolve
@@ -262,7 +347,10 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     // receiver) — Rust's free-function-in-impl form. Callers reach
     // them via `Type::name(...)`, same dispatch path static-safe
     // instance methods use.
-    writeln!(out, "impl {name} {{").unwrap();
+    writeln!(out, "impl{bounds} {name}{params} {{").unwrap();
+    // A class method has no instance to supply T. Put these methods
+    // on one concrete specialization so Box::make() needs no turbofish.
+    let mut class_body = String::new();
     let mut first = true;
     // Make this class's ivar → field-type table available to
     // `emit_assign` (via thread-local) so RHS values can be coerced
@@ -273,22 +361,40 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
     let ivar_type_map: crate::det::HashMap<String, Ty> =
         ivars.iter().cloned().collect();
     let class_method_param_tys = collect_class_method_param_tys(class.methods());
-    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
+    let body_result = super::expr::with_class_method_param_tys(&name, class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_ivar_types(ivar_type_map, || super::expr::with_static_methods(static_method_names.clone(), || {
         for m in class.methods() {
-            if !first {
-                writeln!(out).unwrap();
-            }
-            first = false;
+            let out = if !names.is_empty() && m.receiver == MethodReceiver::Class {
+                &mut class_body
+            } else {
+                if !first { writeln!(out).unwrap(); }
+                first = false;
+                &mut out
+            };
             let body = match m.receiver {
                 MethodReceiver::Class => {
                     // `def self.X` → `pub fn X(...)` with no receiver.
                     // Module-style call from within the impl block.
-                    super::method::emit_module_method(m)?
+                    let ctx = super::expr::current_emit_ctx().unwrap();
+                    if let Some(alias) = ctx.generic_classes.get(name.as_str()).and_then(|info| info.aliases.get(m.name.as_str())) {
+                        super::method::emit_module_method_as(m, alias)?
+                    } else {
+                        emit_module_method(m)?
+                    }
                 }
                 MethodReceiver::Instance => {
                     let is_static = static_method_names.contains(m.name.as_str());
                     let mutates = mutating_methods.contains(m.name.as_str());
-                    emit_instance_method(m, mutates, is_static, &name, &ivars)?
+                    let render = || emit_instance_method(m, mutates, is_static, None, marker.as_deref(), &ivars);
+                    if !helpers.is_empty() && m.name.as_str() == "initialize" {
+                        super::expr::with_constructor_helpers(helpers.clone(), render)?
+                    } else if let Some(alias) = helpers.get(m.name.as_str()) {
+                        let private = super::expr::with_constructor_helpers(helpers.clone(), || {
+                            emit_instance_method(m, false, true, Some(alias), marker.as_deref(), &ivars)
+                        })?;
+                        format!("{}\n{private}", render()?)
+                    } else {
+                        render()?
+                    }
                 }
             };
             for line in body.lines() {
@@ -302,6 +408,11 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         Ok::<(), String>(())
     })));
     body_result?;
+    if !class_body.is_empty() {
+        let units = vec!["()"; names.len()].join(", ");
+        writeln!(out, "}}\n\nimpl {name}<{units}> {{").unwrap();
+        out.push_str(&class_body);
+    }
     if name == "Base"
         && class
             .methods()
@@ -423,7 +534,7 @@ fn emit_module_singleton(
     let ivar_type_map: crate::det::HashMap<String, Ty> =
         ivars.iter().cloned().collect();
     let class_method_param_tys = collect_class_method_param_tys(class.methods());
-    let body_result = super::expr::with_class_method_param_tys(class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_module_singleton(true, thread_local, || {
+    let body_result = super::expr::with_class_method_param_tys(&name, class_method_param_tys, collect_class_method_defaults(class), || super::expr::with_module_singleton(true, thread_local, || {
         super::expr::with_ivar_types(ivar_type_map, || {
             let mut first = true;
             for m in class.methods() {
@@ -474,6 +585,543 @@ fn is_raise_only_body(body: &Expr) -> bool {
         ExprNode::Seq { exprs } if exprs.len() == 1 => is_raise_send(&exprs[0]),
         _ => false,
     }
+}
+
+type ParamSet = crate::det::HashSet<(crate::ident::ClassId, usize)>;
+
+/// A widened field can contain both a generated class and a parameter,
+/// e.g. Box<U>. Both must support serialization to serde_json::Value.
+#[derive(Debug, Default)]
+pub(crate) struct JsonBounds {
+    pub params: ParamSet,
+    pub decode: ParamSet,
+    pub string_keys: ParamSet,
+    pub classes: crate::det::HashSet<crate::ident::ClassId>,
+}
+
+impl JsonBounds {
+    // Match into_value: a joined IR type such as U | Integer is already
+    // Value-shaped, but each result expression is boxed separately.
+    fn require_value(&mut self, expr: &Expr) {
+        match &*expr.node {
+            ExprNode::Array { elements, .. } => for item in elements { self.require_value(item); },
+            ExprNode::Hash { entries, .. } => for (key, value) in entries {
+                if let Some(ty) = &key.ty { self.require_string_key(ty); }
+                self.require_value(value);
+            },
+            ExprNode::If { then_branch: a, else_branch: b, .. }
+            | ExprNode::BoolOp { left: a, right: b, .. } => {
+                self.require_value(a);
+                self.require_value(b);
+            }
+            ExprNode::Case { arms, .. } => for arm in arms { self.require_value(&arm.body); },
+            ExprNode::Seq { exprs } => if let Some(last) = exprs.last() { self.require_value(last); },
+            ExprNode::Cast { value, .. } if matches!(&*value.node, ExprNode::Array { .. } | ExprNode::Hash { .. }) =>
+                self.require_value(value),
+            _ => if let Some(ty) = &expr.ty { self.require(ty); },
+        }
+    }
+
+    // into_value calls to_string on each key when building a JSON object.
+    fn require_string_key(&mut self, key: &Ty) {
+        if let Ty::TypeParam { binder, index } = key {
+            self.string_keys.insert((binder.owner.clone(), *index));
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.params.len() + self.decode.len() + self.string_keys.len() + self.classes.len()
+    }
+
+    fn require_decode(&mut self, storage: &Ty) {
+        super::ty::visit_rendered(storage, &mut |ty| {
+            if let Ty::TypeParam { binder, index } = ty {
+                self.decode.insert((binder.owner.clone(), *index));
+            }
+        });
+    }
+
+    fn require(&mut self, elem: &Ty) {
+        super::ty::visit_rendered(elem, &mut |t| match t {
+            Ty::TypeParam { binder, index } => { self.params.insert((binder.owner.clone(), *index)); }
+            Ty::Class { id, .. } => { self.classes.insert(id.clone()); }
+            _ => {}
+        });
+    }
+}
+
+/// Hash keys require Eq + Hash. A bare V returned from a lookup needs
+/// Default for a missing Option<T>. A dynamic read of unlike tuple
+/// fields needs Serialize to return Value. Propagate bounds to callers.
+pub(super) fn generic_bounds<'a>(
+    classes: impl Iterator<Item = &'a LibraryClass>,
+    methods: &super::GlobalMethodsMap,
+) -> (ParamSet, ParamSet, JsonBounds) {
+    // If a constructor widens a tuple, only slots that actually
+    // become JSON values need Serialize on the caller's parameters.
+    fn component_bounds(from: &Ty, to: &Ty, json: &mut JsonBounds) {
+        if from == to { return; }
+        match (from.peel_nilable(), to.peel_nilable()) {
+            (src, dst) if super::ty::rust_value_shaped(dst) => json.require(src),
+            (Ty::Tuple { elems: src }, Ty::Tuple { elems: dst }) => {
+                for (a, b) in src.iter().zip(dst) { component_bounds(a, b, json); }
+            }
+            (Ty::Array { elem: a }, Ty::Array { elem: b }) => component_bounds(a, b, json),
+            (Ty::Hash { key, value }, Ty::Hash { key: k, value: v }) => {
+                component_bounds(key, k, json);
+                component_bounds(value, v, json);
+            }
+            _ => {}
+        }
+    }
+    fn storage_bounds(arg: &Expr, storage: &Ty, json: &mut JsonBounds) {
+        // The joined type can hide the literals boxed in each branch.
+        if let ExprNode::If { then_branch, else_branch, .. } = &*arg.node {
+            storage_bounds(then_branch, storage, json);
+            storage_bounds(else_branch, storage, json);
+        } else if let ExprNode::Case { arms, .. } = &*arg.node {
+            for arm in arms { storage_bounds(&arm.body, storage, json); }
+        } else if let ExprNode::Seq { exprs } = &*arg.node && let Some(last) = exprs.last() {
+            storage_bounds(last, storage, json);
+        } else if storage.accepts_tuple_union(arg) {
+            json.require_decode(storage);
+        } else if let Some(fields) = storage.tuple_literal(arg) {
+            for (ty, expr) in fields { storage_bounds(expr, ty, json); }
+        } else {
+            match (&*arg.node, storage.peel_nilable()) {
+                (_, dst) if super::ty::rust_value_shaped(dst) => json.require_value(arg),
+                (ExprNode::Array { elements, .. }, Ty::Array { elem }) =>
+                    for item in elements { storage_bounds(item, elem, json); },
+                (ExprNode::Hash { entries, .. }, Ty::Hash { key, value }) =>
+                    for (k, v) in entries {
+                        storage_bounds(k, key, json);
+                        storage_bounds(v, value, json);
+                    },
+                _ => if let Some(from) = &arg.ty {
+                    component_bounds(from, storage, json);
+                }
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Position { Tail, Inferred, Contextual }
+    fn collect_types<'a>(
+        e: &'a Expr, types: &mut Vec<&'a Ty>, ret: Option<&Ty>, position: Position,
+        defaults: &mut ParamSet, json: &mut JsonBounds, methods: &super::GlobalMethodsMap,
+    ) {
+        let tail = matches!(position, Position::Tail);
+        // A literal may box elements even in a temporary like [x, 1].size.
+        // Don't re-infer an argument already handled with its destination
+        // type: [x, 1] stored as (T, i64) needs no serialization.
+        let mut contextual = Vec::new();
+        let collection = matches!(&*e.node, ExprNode::Array { .. } | ExprNode::Hash { .. });
+        if tail && super::expr::boxes_generic_return(e, ret) {
+            json.require_value(e);
+        } else if collection && !matches!(position, Position::Contextual)
+            && let Some(storage) = ret.filter(|_| tail).or(e.ty.as_ref())
+            && (storage.contains_class_param() || e.ty.as_ref().is_some_and(Ty::contains_class_param))
+        {
+            storage_bounds(e, storage, json);
+        }
+        // Mirror the receiver substitution used by generic_value for
+        // constructors and instance calls. The registry uses short names.
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && !args.is_empty()
+            && let Some(bound) = (if method.as_str() == "new" {
+                e.ty.as_ref().map(|ty| crate::ty::constructor_storage(ty, ret.filter(|_| tail)))
+            } else {
+                recv.ty.as_ref()
+            })
+            && let Some(owner) = (match &*recv.node {
+                ExprNode::Const { path } => path.last().map(|name| name.as_str()),
+                _ => match bound {
+                    Ty::Class { id, .. } => id.0.as_str().rsplit("::").next(),
+                    _ => None,
+                }
+            })
+            && let Some(table) = methods.get(owner)
+            && let Some(params) = matches!(&*recv.node, ExprNode::Const { .. })
+                .then(|| table.get(&format!("self.{method}"))).flatten().or_else(|| table.get(method.as_str()))
+        {
+            for (i, (arg, param)) in super::expr::aligned_args(args, Some(params)).iter().zip(params).enumerate() {
+                let Some(arg) = arg else { continue };
+                // A keyword beside a typed argument can itself box a
+                // parameter, even if its own destination is Array[untyped].
+                if matches!(bound, Ty::Class { id, args } if !args.is_empty() && param.ty.class_binder(id).is_some())
+                    || arg.ty.as_ref().is_some_and(Ty::contains_class_param)
+                {
+                    storage_bounds(arg, &param.ty.subst_self(bound), json);
+                    // Aligned arguments are clones. Keywords share the final source hash.
+                    contextual.push(&args[i.min(args.len() - 1)]);
+                }
+            }
+        }
+        if let ExprNode::Send { recv: Some(recv), method, args, .. } = &*e.node
+            && method.as_str() == "[]" && let [index] = args.as_slice()
+            && let Some((crate::ty::TupleIndex::Dynamic, elems)) = recv.ty.as_ref().and_then(|ty| ty.tuple_index(index))
+            && ret.filter(|_| tail).or(e.ty.as_ref())
+                .is_some_and(|ty| super::ty::rust_value_shaped(ty.peel_nilable()))
+        {
+            for elem in elems {
+                json.require(elem);
+            }
+        }
+        if let ExprNode::Send { recv: Some(map), method, .. } = &*e.node
+            && method.as_str() == "[]"
+            && let Some(Ty::Hash { value, .. }) = map.ty.as_ref().map(Ty::peel_nilable)
+            && let Ty::TypeParam { binder, index } = value.as_ref()
+            && ret == Some(value.as_ref())
+        {
+            defaults.insert((binder.owner.clone(), *index));
+        }
+        if let Some(ty) = &e.ty {
+            types.push(ty);
+        }
+        // Only a returned read uses the method's result representation.
+        // A temporary in a method returning Value can still be Option<T>.
+        e.node.for_each_child(&mut |c| {
+            let child = match &*e.node {
+                ExprNode::Return { .. } => Position::Tail,
+                ExprNode::Seq { exprs } if exprs.last().is_some_and(|last| std::ptr::eq(last, c)) => position,
+                ExprNode::If { cond, .. } if !std::ptr::eq(cond, c) => position,
+                ExprNode::Case { arms, .. } if arms.iter().any(|arm| std::ptr::eq(&arm.body, c)) => position,
+                _ if collection || contextual.iter().any(|arg| std::ptr::eq(*arg, c)) => Position::Contextual,
+                _ => Position::Inferred,
+            };
+            collect_types(c, types, ret, child, defaults, json, methods)
+        });
+    }
+    let mut defaults = ParamSet::default();
+    let mut json = JsonBounds::default();
+    let classes: Vec<_> = classes.collect();
+    if !classes.iter().any(|c| c.class_params().is_some()) {
+        return (ParamSet::default(), defaults, json);
+    }
+    let inputs: Vec<_> = classes.iter().map(|class| {
+        let mut types = Vec::new();
+        for method in class.methods() {
+            // Constructor storage can come entirely from the result
+            // signature, as in Box.new(nil) returned as Box[U?].
+            if let Some(Ty::Fn(sig)) = &method.signature {
+                types.extend(sig.params.iter().map(|p| p.ty.as_ref()));
+                types.push(sig.ret.as_ref());
+                types.extend(sig.block.as_deref());
+            } else {
+                types.extend(method.signature.as_ref());
+            }
+            let ret = super::method::effective_return_ty(method);
+            collect_types(&method.body, &mut types, ret.as_ref(), Position::Tail, &mut defaults, &mut json, methods);
+        }
+        (*class, types)
+    }).collect();
+    let mut keys = crate::det::HashSet::default();
+    let mut visited = crate::det::HashSet::default();
+    loop {
+        let before = keys.len() + defaults.len() + json.len();
+        for (class, types) in &inputs {
+            if json.classes.contains(&class.name) && visited.insert(class.name.clone()) {
+                for (_, field) in collect_ivar_types(class.methods()) {
+                    super::ty::visit_rendered(&field, &mut |ty| {
+                        if let Ty::Class { id, .. } = ty { json.classes.insert(id.clone()); }
+                    });
+                }
+            }
+            // Propagate a callee's bound to each concrete argument, even
+            // when the caller has no class parameters of its own.
+            if !json.params.is_empty() || !json.decode.is_empty() || !json.string_keys.is_empty() {
+                for ty in types {
+                    super::ty::visit_rendered(ty, &mut |ty| {
+                        if let Ty::Class { id, args } = ty {
+                            for (i, arg) in args.iter().enumerate() {
+                                if json.params.contains(&(id.clone(), i)) { json.require(arg); }
+                                if json.decode.contains(&(id.clone(), i)) { json.require_decode(arg); }
+                                if json.string_keys.contains(&(id.clone(), i)) { json.require_string_key(arg); }
+                            }
+                        }
+                    });
+                }
+            }
+            let Some(binder) = class.class_params() else { continue };
+            for index in 0..binder.names.len() {
+                let param = Ty::TypeParam { binder: (*binder).clone(), index };
+                let uses = |ty: &Ty| ty.find_type(&|t| t == &param).is_some();
+                let needs_default = |t: &Ty| matches!(t, Ty::Class { id, args } if args.iter()
+                    .enumerate().any(|(i, a)| defaults.contains(&(id.clone(), i))
+                        && super::method::needs_generic_default(a, Some(&param))));
+                if types.iter().any(|ty| ty.find_type(&needs_default).is_some()) {
+                    defaults.insert((binder.owner.clone(), index));
+                }
+                let needs_hash = |t: &Ty| match t {
+                    Ty::Hash { key, .. } => uses(key),
+                    Ty::Class { id, args } => args.iter().enumerate()
+                        .any(|(i, a)| keys.contains(&(id.clone(), i)) && uses(a)),
+                    _ => false,
+                };
+                if types.iter().any(|ty| ty.find_type(&needs_hash).is_some()) {
+                    keys.insert((binder.owner.clone(), index));
+                }
+            }
+        }
+        if keys.len() + defaults.len() + json.len() == before { return (keys, defaults, json); }
+    }
+}
+
+/// Rust cannot test a bare T for nil. Even when the field is Option<T>,
+/// assigning a T would store a nullable caller's None as Some(None).
+fn check_generic_nil_tests(class: &LibraryClass) -> Result<Vec<crate::ident::Symbol>, String> {
+    use crate::ident::Symbol;
+    use super::expr::util::is_option_of;
+    type Params = crate::det::HashMap<String, Ty>;
+
+    // A guard can narrow a T? parameter to T. A block argument with
+    // the same name does not share that proof.
+    fn bare<'a>(e: &'a Expr, params: &Params) -> Option<&'a Ty> {
+        let ty @ Ty::TypeParam { .. } = e.ty.as_ref()? else { return None };
+        if let ExprNode::Var { name, .. } = &*e.node
+            && params.get(name.as_str()).is_some_and(|p| is_option_of(p, ty))
+        {
+            return None;
+        }
+        Some(ty)
+    }
+
+    // A hash lookup wraps a stored V in Some. Unless the declaration
+    // explicitly admits nil, is_none() only observes a missing key.
+    type Lookups = crate::det::HashSet<Symbol>;
+    fn lookup(e: &Expr, locals: &Lookups) -> bool {
+        match &*e.node {
+            ExprNode::Send { .. } =>
+                matches!(super::expr::nullable_lookup_value(e), Some(Ty::TypeParam { .. })),
+            ExprNode::Var { name, .. } => locals.contains(name),
+            ExprNode::Assign { value, .. } => lookup(value, locals),
+            ExprNode::Seq { exprs } => exprs.last().is_some_and(|last| lookup(last, locals)),
+            ExprNode::If { then_branch, else_branch, .. } => lookup(then_branch, locals) || lookup(else_branch, locals),
+            ExprNode::Case { arms, .. } => arms.iter().any(|arm| lookup(&arm.body, locals)),
+            _ => false,
+        }
+    }
+
+    #[derive(Default)]
+    struct LoopEdges {
+        breaks: Lookups,
+        next: Lookups,
+    }
+
+    #[derive(Default)]
+    struct NilChecks {
+        edges: Option<LoopEdges>,
+        writes: Vec<Symbol>,
+        fields: Vec<Symbol>,
+        hash_lookup: bool,
+    }
+
+    fn collect(e: &Expr, params: &mut Params, locals: &mut Lookups, seen: &mut NilChecks) -> Result<(), String> {
+        // A write in one arm does not shadow a parameter in the other.
+        // After the join only bindings unchanged on both paths are safe.
+        if let ExprNode::If { cond, then_branch, else_branch } = &*e.node {
+            collect(cond, params, locals, seen)?;
+            let mut left = params.clone();
+            let mut then_locals = locals.clone();
+            collect(then_branch, &mut left, &mut then_locals, seen)?;
+            collect(else_branch, params, locals, seen)?;
+            locals.extend(then_locals);
+            params.retain(|name, _| left.contains_key(name));
+            return Ok(());
+        }
+        // Each case arm sees the incoming bindings. A lookup can
+        // reach the join through any arm, including a missing else.
+        if let ExprNode::Case { scrutinee, arms } = &*e.node {
+            use crate::expr::Pattern;
+            collect(scrutinee, params, locals, seen)?;
+            let exhaustive = arms.iter().any(|arm| arm.guard.is_none()
+                && matches!(arm.pattern, Pattern::Wildcard | Pattern::Bind { .. }));
+            let mut possible = if exhaustive { Lookups::default() } else { locals.clone() };
+            let mut unchanged = params.clone();
+            for arm in arms {
+                let (mut branch, mut lookups) = (params.clone(), locals.clone());
+                if let Some(guard) = &arm.guard {
+                    collect(guard, &mut branch, &mut lookups, seen)?;
+                }
+                collect(&arm.body, &mut branch, &mut lookups, seen)?;
+                possible.extend(lookups);
+                unchanged.retain(|name, _| branch.contains_key(name));
+            }
+            *locals = possible;
+            *params = unchanged;
+            return Ok(());
+        }
+        if let ExprNode::While { cond, body, .. } = &*e.node {
+            // The condition can observe a lookup from the previous
+            // iteration. Join the entry path with the back edge until
+            // no new locals are possible and no parameter proof is lost.
+            let outer = seen.edges.replace(LoopEdges::default());
+            loop {
+                let entry = locals.clone();
+                let proofs = params.len();
+                collect(cond, params, locals, seen)?;
+                let exit = locals.clone();
+                collect(body, params, locals, seen)?;
+                let edges = seen.edges.as_mut().unwrap();
+                locals.extend(edges.next.drain());
+                locals.extend(entry.iter().cloned());
+                if entry.len() == locals.len() && proofs == params.len() {
+                    *locals = exit;
+                    locals.extend(edges.breaks.drain());
+                    seen.edges = outer;
+                    return Ok(());
+                }
+            }
+        }
+        // Check a write at its source, including assignments in a captured
+        // block or while evaluating the receiver of a subsequent call.
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node
+            && let Some(declared) = params.get(name.as_str())
+            && bare(value, params).is_some_and(|ty| is_option_of(declared, ty))
+        {
+            return Err(format!("Rust cannot reassign nullable parameter {name} (T?) from a bare type parameter"));
+        }
+        let mut names = Vec::new();
+        crate::analyze::rebound_names(e, &mut names);
+        let (mut block, mut block_locals);
+        let (params, locals) = if matches!(&*e.node, ExprNode::Lambda { .. }) {
+            block = params.clone();
+            block_locals = locals.clone();
+            for name in &names { block_locals.remove(name); }
+            (&mut block, &mut block_locals)
+        } else {
+            (params, locals)
+        };
+        for name in names {
+            // Only transfer proof from another tracked nullable parameter.
+            // A lookup with the same type may wrap a bare T in Some.
+            if let ExprNode::Assign { target: LValue::Var { .. }, value } = &*e.node
+                && let ExprNode::Var { name: source, .. } = &*value.node
+                && let Some(ty) = params.get(name.as_str())
+                && params.get(source.as_str()) == Some(ty)
+                && value.ty.as_ref().is_some_and(|t| t == ty || is_option_of(ty, t))
+            {
+                continue;
+            }
+            params.remove(name.as_str());
+        }
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Ivar { name }, value }
+                if bare(value, params).is_some() => seen.writes.push(name.clone()),
+            ExprNode::Send { recv, method, args, .. } => {
+                if super::expr::is_nil_test(method.as_str(), args)
+                    && let Some(ExprNode::Ivar { name }) = recv.as_ref().map(|r| &*r.node)
+                {
+                    seen.fields.push(name.clone());
+                }
+                // Passing an unconstrained T to a T? writer would wrap
+                // nil before the callee can run its guard.
+                let receiver = if method.as_str() == "new" {
+                    e.ty.as_ref()
+                } else {
+                    recv.as_ref().and_then(|r| r.ty.as_ref())
+                };
+                if !args.is_empty()
+                    && let Some(bound @ Ty::Class { id, args: types }) = receiver.map(Ty::peel_nilable)
+                    && !types.is_empty()
+                    && let Some(formals) = super::expr::global_class_method_params(
+                        id.0.as_str().rsplit("::").next().unwrap(), method.as_str(),
+                    )
+                    && super::expr::aligned_args(args, Some(&formals)).iter().zip(&formals).any(|(arg, formal)| {
+                        arg.as_ref().and_then(|a| bare(a, params))
+                            .is_some_and(|ty| is_option_of(&formal.ty.subst_self(bound), ty))
+                    })
+                {
+                    return Err(format!("{}#{method} cannot receive a bare type parameter as T? in Rust. Forward a nullable parameter instead", id.0));
+                }
+            }
+            _ => {}
+        }
+        // A block has its own break/next target.
+        let block_edges = matches!(&*e.node, ExprNode::Lambda { .. }).then(|| seen.edges.take());
+        let mut result = Ok(());
+        e.node.for_each_child(&mut |c| {
+            if result.is_ok() { result = collect(c, params, locals, seen); }
+        });
+        if let Some(outer) = block_edges { seen.edges = outer; }
+        if let Some(edges) = &mut seen.edges {
+            match &*e.node {
+                ExprNode::Break { .. } => edges.breaks.extend(locals.iter().cloned()),
+                ExprNode::Next { .. } => edges.next.extend(locals.iter().cloned()),
+                _ => {}
+            }
+        }
+        // The receiver itself can bind the local being checked.
+        if let ExprNode::Send { recv: Some(r), method, args, .. } = &*e.node
+            && super::expr::is_nil_test(method.as_str(), args) && lookup(r, locals)
+        {
+            seen.hash_lookup = true;
+        }
+        if let ExprNode::Assign { target: LValue::Var { name, .. }, value } = &*e.node {
+            if lookup(value, locals) { locals.insert(name.clone()); } else { locals.remove(name); }
+        }
+        result
+    }
+    let mut seen = NilChecks::default();
+    for m in class.methods() {
+        let mut params = super::method::collect_param_types(m);
+        params.retain(|_, ty| super::expr::util::is_option_ty(ty));
+        collect(&m.body, &mut params, &mut Lookups::default(), &mut seen)?;
+    }
+    if let Some(name) = seen.fields.iter().find(|name| seen.writes.contains(name)) {
+        return Err(format!("{} tests @{name}.nil? after storing a bare type parameter. Use a nullable parameter (T?) for the write", class.name.0));
+    }
+    if seen.hash_lookup {
+        return Err("Rust cannot test a bare generic hash value for nil. Declare nullable values explicitly, e.g. Hash[K, V?]".into());
+    }
+    Ok(seen.fields)
+}
+
+/// A generic method needs its receiver for type inference at ordinary
+/// call sites. Before Self exists, use a private associated function for
+/// each stateless helper reachable from initialize, including sibling calls.
+fn constructor_helpers(class: &LibraryClass) -> Result<crate::det::HashMap<String, String>, String> {
+    use crate::det::{HashMap, HashSet};
+    fn collect(e: &Expr, queue: &mut Vec<String>) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv, method, args, block, .. }
+                if recv.as_ref().is_none_or(|r| matches!(&*r.node, ExprNode::SelfRef)) =>
+            {
+                queue.push(method.as_str().to_owned());
+                let mut stateful = false;
+                for child in args.iter().chain(block.iter()) {
+                    stateful |= collect(child, queue);
+                }
+                stateful
+            }
+            ExprNode::SelfRef | ExprNode::Ivar { .. } => true,
+            _ => {
+                let mut stateful = matches!(&*e.node, ExprNode::Assign { target: LValue::Ivar { .. }, .. });
+                e.node.for_each_child(&mut |c| stateful |= collect(c, queue));
+                stateful
+            }
+        }
+    }
+
+    let methods: HashMap<_, _> = class.methods()
+        .filter(|m| m.receiver == MethodReceiver::Instance)
+        .map(|m| (m.name.as_str(), m)).collect();
+    let mut helpers = HashMap::default();
+    let Some(init) = methods.get("initialize") else { return Ok(helpers) };
+    // Alias collisions happen after Ruby suffixes become Rust identifiers.
+    let mut occupied: HashSet<_> = class.methods()
+        .map(|m| super::expr::sanitize_ident(m.name.as_str())).collect();
+    let mut queue = Vec::new();
+    collect(&init.body, &mut queue);
+    while let Some(key) = queue.pop() {
+        let Some(method) = methods.get(key.as_str()) else { continue };
+        if helpers.contains_key(&key) { continue; }
+        if key == "initialize" || collect(&method.body, &mut queue) {
+            return Err(format!("{}#initialize calls {key} before its instance is available", class.name.0.as_str()));
+        }
+        let alias = super::expr::util::method_alias("__rh_constructor_", &key, &mut occupied);
+        helpers.insert(key, alias);
+    }
+    Ok(helpers)
 }
 
 /// Static-method probe: returns `true` when the method body
@@ -555,11 +1203,11 @@ fn method_reads_self(body: &Expr) -> bool {
 /// `with_class_method_param_tys` to seed the callee-back-propagation
 /// lookup in emit_send for `Self::method(args)` calls.
 fn collect_class_method_param_tys<'a>(
-    methods: impl Iterator<Item = &'a MethodDef>,
+    methods: impl Iterator<Item = &'a MethodDef> + Clone,
 ) -> crate::det::HashMap<String, Vec<Ty>> {
     use crate::ty::ParamKind;
     let mut out = crate::det::HashMap::default();
-    for m in methods {
+    for (m, key) in LibraryClass::parameter_keys(methods) {
         let tys: Vec<Ty> = match m.signature.as_ref() {
             Some(Ty::Fn(fn_ty)) => {
                 let FnTy { params, .. } = &**fn_ty;
@@ -577,10 +1225,10 @@ fn collect_class_method_param_tys<'a>(
         // ("new")` resolves at `Self::new(...)` / `Article::new(...)`
         // call sites (closes E0061 arity checks like the lowerer-
         // synthesized `from_row` calling `Article.new` zero-arg).
-        if m.name.as_str() == "initialize" {
+        if m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" {
             out.insert("new".to_string(), tys.clone());
         }
-        out.insert(m.name.as_str().to_string(), tys);
+        out.insert(key.into_owned(), tys);
     }
     out
 }
@@ -605,12 +1253,12 @@ pub(super) fn source_defaults(m: &MethodDef, class: &LibraryClass) -> Vec<Option
 
 fn collect_class_method_defaults(class: &LibraryClass) -> crate::det::HashMap<String, Vec<Option<Expr>>> {
     let mut out = crate::det::HashMap::default();
-    for m in class.methods() {
+    for (m, key) in LibraryClass::parameter_keys(class.methods()) {
         let defaults = source_defaults(m, class);
-        if m.name.as_str() == "initialize" {
+        if m.receiver == MethodReceiver::Instance && m.name.as_str() == "initialize" {
             out.insert("new".to_string(), defaults.clone());
         }
-        out.insert(m.name.as_str().to_string(), defaults);
+        out.insert(key.into_owned(), defaults);
     }
     out
 }

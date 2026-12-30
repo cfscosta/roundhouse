@@ -310,6 +310,17 @@ pub(crate) fn sanitize_ident(name: &str) -> String {
     }
 }
 
+/// Operators like [] must be translated while the Ruby name is intact.
+/// A prefixed Rust keyword no longer needs its raw identifier marker.
+pub(in crate::emit::rust) fn method_alias(
+    prefix: &str, name: &str, occupied: &mut crate::det::HashSet<String>,
+) -> String {
+    let name = sanitize_ident(name);
+    let mut alias = format!("{prefix}{}", name.strip_prefix("r#").unwrap_or(&name));
+    while !occupied.insert(alias.clone()) { alias.push('_'); }
+    alias
+}
+
 /// Ruby method names → Rust analog. Generic (recv-type-agnostic)
 /// table; a richer pass keyed on the receiver's `Ty` can layer on
 /// later when ambiguities show up in real emit.

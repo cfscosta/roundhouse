@@ -266,7 +266,9 @@ pub(super) fn dispatch_method_by_recv_ty(
     // before the per-method bridge appends `.<rust_method>(...)`.
     // Mirrors the bare-var clone-suppression path too.
     let raw_recv_s = super::super::emit_send_recv(recv);
-    let args_s: Vec<String> = args.iter().map(emit_expr).collect();
+    // A non-matching bridge falls through to typed argument rendering.
+    // Avoid declaring locals in an argument we are going to discard.
+    let args_s = std::cell::LazyCell::new(|| args.iter().map(emit_expr).collect::<Vec<_>>());
     // Peel `Union<T, Nil>` to `T` for dispatch. The body-typer reports
     // Ruby's nil-on-miss shape but rust emits panic-on-miss, so the
     // runtime value really is `T`. Matching `Some(Ty::Str)` directly

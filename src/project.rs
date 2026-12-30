@@ -1268,6 +1268,11 @@ fn report_unemitted_library_classes(app: &App, target: BuildTarget) {
         if lc.is_module || lc.origin.is_some() || !is_plain_ruby_class(app, lc) {
             continue;
         }
+        if target == BuildTarget::Rust
+            && crate::lower::model_to_library::emits_generic_class(app, lc)
+        {
+            continue;
+        }
         let span = lc
             .methods().next()
             .map(|m| m.name_span)
@@ -1526,6 +1531,11 @@ fn reject_model_name_collisions(app: &App, target: BuildTarget) -> Result<(), St
         }
         for spec in crate::lower::controller_to_library::params::collect_specs(&app.controllers).iter() {
             names.push((spec.class_id.0.as_str().to_string(), spec.span, "the params class".to_string()));
+        }
+    }
+    if rust {
+        for class in app.library_classes.iter().filter(|c| crate::lower::model_to_library::emits_generic_class(app, c)) {
+            names.push((class.name.0.as_str().to_string(), class.parent_span, "the generic class".to_string()));
         }
     }
     // Only where they are written: elsewhere the class is refused already (`report_unemitted_library_classes`).

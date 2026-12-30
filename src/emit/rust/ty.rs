@@ -9,6 +9,43 @@
 
 use crate::ty::Ty;
 
+// Keep traversal in sync with the class-argument erasure in rust_ty.
+pub(super) fn retains_class_args(id: &crate::ident::ClassId) -> bool {
+    let name = id.0.as_str();
+    let short = name.rsplit("::").next().unwrap_or(name);
+    // External and erased declarations keep the original bare type.
+    // Only a class emitted with a binder can accept Rust type arguments.
+    name != "Time" && super::expr::current_emit_ctx()
+        .is_none_or(|ctx| ctx.generic_classes.contains_key(short))
+}
+
+pub(super) fn visit_rendered(ty: &Ty, visit: &mut dyn FnMut(&Ty)) {
+    visit(ty);
+    match ty {
+        Ty::Class { id, args } if retains_class_args(id) =>
+            for t in args { visit_rendered(t, visit); },
+        Ty::Array { elem } => visit_rendered(elem, visit),
+        Ty::Hash { key, value } => {
+            visit_rendered(key, visit);
+            visit_rendered(value, visit);
+        }
+        Ty::Tuple { elems } => for t in elems { visit_rendered(t, visit); },
+        Ty::Union { variants } if !ty.is_stringish() && variants.len() == 2 => {
+            if let (Ty::Nil, other) | (other, Ty::Nil) = (&variants[0], &variants[1]) {
+                visit_rendered(other, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn tuple(items: &[String]) -> String {
+    match items {
+        [one] => format!("({one},)"),
+        _ => format!("({})", items.join(", ")),
+    }
+}
+
 pub fn rust_ty(ty: &Ty) -> String {
     match ty {
         Ty::Int => "i64".to_string(),
@@ -27,6 +64,7 @@ pub fn rust_ty(ty: &Ty) -> String {
         // A self type the analyzer should have substituted with
         // the receiving class (see `Ty::SelfInstance`). Reaching
         // here is a defect: report, never guess a class.
+        Ty::TypeParam { binder, index } => crate::emit::shared::class_param_name(binder, *index),
         Ty::SelfInstance => {
             return crate::emit::diagnostics::unsupported_self_instance_ty("rust");
         }
@@ -44,7 +82,7 @@ pub fn rust_ty(ty: &Ty) -> String {
         ),
         Ty::Tuple { elems } => {
             let parts: Vec<String> = elems.iter().map(rust_ty).collect();
-            format!("({})", parts.join(", "))
+            tuple(&parts)
         }
         Ty::Record { .. } => "serde_json::Value".to_string(),
         Ty::Union { .. } if ty.is_stringish() => "String".to_string(),
@@ -60,7 +98,7 @@ pub fn rust_ty(ty: &Ty) -> String {
             // primitive via `.as_X().unwrap()`.
             "serde_json::Value".to_string()
         }),
-        Ty::Class { id, .. } => {
+        Ty::Class { id, args } => {
             let name = id.0.as_str();
             // Time → String for now; Rust's `chrono::DateTime<Utc>`
             // is the real target but the framework Ruby surface
@@ -76,7 +114,22 @@ pub fn rust_ty(ty: &Ty) -> String {
             // render as the bare type name (the namespace becomes
             // the import path, not part of the identifier). Matches
             // the Const-emit decision in `expr.rs`.
-            name.rsplit("::").next().unwrap_or(name).to_string()
+            let short = name.rsplit("::").next().unwrap_or(name);
+            // The RBS sidecar may apply arguments to a class emitted
+            // without a binder (e.g. unsupported variance). Preserve the
+            // existing bare type for those declarations.
+            if !retains_class_args(id) {
+                short.to_string()
+            } else if args.is_empty() {
+                let arity = super::expr::current_emit_ctx()
+                    .and_then(|ctx| ctx.generic_classes.get(short).map(|info| info.arity));
+                match arity {
+                    Some(n) => format!("{short}<{}>", vec!["serde_json::Value"; n].join(", ")),
+                    None => short.to_string(),
+                }
+            } else {
+                format!("{short}<{}>", args.iter().map(rust_ty).collect::<Vec<_>>().join(", "))
+            }
         }
         Ty::Fn(_) => "Box<dyn Fn()>".to_string(),
         Ty::Var { .. } => "serde_json::Value".to_string(),
@@ -87,7 +140,7 @@ pub fn rust_ty(ty: &Ty) -> String {
         // recursive normalize_value semantics. Crystal commits to
         // String fallback; TS to `any`. Rust gets the structured-but-
         // dynamic option.
-        Ty::Untyped | Ty::TypeParam { .. } => "serde_json::Value".to_string(),
+        Ty::Untyped => "serde_json::Value".to_string(),
         Ty::Bottom => "!".to_string(),
     }
 }
@@ -111,7 +164,7 @@ fn option_shape(variants: &[Ty]) -> Option<String> {
 /// and `String | Array[untyped]` are Unions, not Untyped.
 pub(crate) fn rust_value_shaped(ty: &Ty) -> bool {
     match ty {
-        Ty::Untyped | Ty::TypeParam { .. } | Ty::Var { .. } | Ty::Record { .. } => true,
+        Ty::Untyped | Ty::Var { .. } | Ty::Record { .. } => true,
         Ty::Union { variants } => !ty.is_stringish() && option_shape(variants).is_none(),
         Ty::Class { id, .. } => id.0.as_str() == "Roundhouse::ParamValue",
         _ => false,

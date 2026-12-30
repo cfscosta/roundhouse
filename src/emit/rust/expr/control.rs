@@ -181,12 +181,44 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
         }
         return format!("if !({cond_s}) {{ {} }}", discard_value(else_branch, else_wrapped));
     }
+    // The non-nil arm of @x.nil? ? fallback : @x reads T, even though
+    // the field stores Option<T>. Match once and keep the fallback lazy.
+    if in_return_tail() && !in_constructor()
+        && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*cond.node
+        && super::is_nil_test(method.as_str(), args)
+        && let ExprNode::Ivar { name } = &*recv.node
+        && let Some(ret) = current_return_ty()
+        && ret.contains_class_param()
+        && super::ivar_field_ty(name.as_str()).is_some_and(|ty| super::util::is_option_of(&ty, &ret))
+    {
+        let (present, absent) = if method.as_str() == "!=" {
+            (then_branch, else_branch)
+        } else {
+            (else_branch, then_branch)
+        };
+        if matches!(&*present.node, ExprNode::Ivar { name: read } if read == name) {
+            let field = super::util::escape_rust_keyword(name.as_str());
+            let fallback = with_declared_vars_scope(|| emit_expr_tail(absent));
+            return format!("match self.{field}.clone() {{ Some(value) => value, None => {{ {fallback} }} }}");
+        }
+    }
     // Per-branch DECLARED_VARS scope: each branch's body is a separate
     // Rust scope, so a `let json = X` in one branch doesn't carry the
     // binding into the other branch or the statements after the if.
     let cond_s = emit_cond(cond);
-    let then_s = with_declared_vars_scope(|| emit_expr_tail(then_branch));
-    let else_s = with_declared_vars_scope(|| emit_expr_tail(else_branch));
+    let arm = |branch: &Expr| {
+        let text = with_declared_vars_scope(|| emit_expr_tail(branch));
+        // A branch-local binding is a statement even at the end of a block.
+        if matches!(&*branch.node, ExprNode::Assign { target: LValue::Var { .. }, .. })
+            && text.starts_with("let ") && !text.ends_with(';')
+        {
+            format!("{text};")
+        } else {
+            text
+        }
+    };
+    let then_s = arm(then_branch);
+    let else_s = arm(else_branch);
     // Not a bare literal beside an owned String: the two arms of a Rust `if` are one type, and a literal is a `&str`
     let is_str_lit = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Str { .. } });
     let owned = |e: &Expr, s: &str| {
@@ -230,6 +262,44 @@ pub(super) fn emit_while(cond: &Expr, body: &Expr, until_form: bool) -> String {
     format!("while {cond_clause} {{\n{}\n}}", indent(&body_s, 1))
 }
 
+// Follow only expressions evaluated first and unconditionally. In
+// particular never lift a statement out of a branch or a loop body.
+pub(super) fn split_nil_test(e: &Expr) -> Option<(&[Expr], Expr)> {
+    let (prefix, value) = match &*e.node {
+        ExprNode::If { cond, .. } => split_nil_test(cond)?,
+        ExprNode::Assign { target: LValue::Var { .. }, value } => split_nil_test(value)?,
+        ExprNode::Send { recv: Some(r), method, args, .. } if method.as_str() == "!" && args.is_empty() =>
+            split_nil_test(r)?,
+        ExprNode::Send { recv: Some(r), method, args, .. } if super::is_nil_test(method.as_str(), args)
+            && r.ty.as_ref().is_some_and(|ty| super::util::is_option_ty(ty) && ty.contains_class_param()) =>
+        {
+            let exprs = match &*r.node {
+                ExprNode::Seq { exprs } => exprs.as_slice(),
+                ExprNode::Assign { .. } => std::slice::from_ref(r),
+                _ => return None,
+            };
+            let (last, prefix) = exprs.split_last()?;
+            if let ExprNode::Assign { target: LValue::Var { id, name }, .. } = &*last.node {
+                let mut read = Expr::new(last.span, ExprNode::Var { id: *id, name: name.clone() });
+                read.ty = last.ty.clone();
+                (exprs, read)
+            } else if !prefix.is_empty() {
+                (prefix, last.clone())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let mut test = e.clone();
+    match &mut *test.node {
+        ExprNode::If { cond: child, .. } | ExprNode::Assign { value: child, .. }
+        | ExprNode::Send { recv: Some(child), .. } => *child = value,
+        _ => unreachable!(),
+    }
+    Some((prefix, test))
+}
+
 pub(super) fn emit_seq(exprs: &[Expr]) -> String {
     with_rebound_vars_scope(|| {
         // Rust statements are `;`-terminated; the last expression is
@@ -249,7 +319,7 @@ pub(super) fn emit_seq(exprs: &[Expr]) -> String {
             // but `let mut x = OPT` in Rust still types as `Option<T>`
             // — the let-else form hands Rust the same narrowing.
             if i + 1 <= last {
-                if let Some((name, rendered)) = try_fuse_let_else(&exprs[i], &exprs[i + 1]) {
+                if let Some((name, rendered)) = try_fuse_let_else(&exprs[i], &exprs[i + 1], &exprs[i + 2..]) {
                     mark_rebound_var(&name);
                     lines.push(format!("{rendered};"));
                     i += 2;
@@ -260,13 +330,22 @@ pub(super) fn emit_seq(exprs: &[Expr]) -> String {
             // `if x.nil? { return Y }` where `x` is a Var. Rewrite to
             // `let Some(x) = x else { return Y; };` — rebinds `x` to
             // the unwrapped value.
-            if let Some((name, rendered)) = try_emit_param_guard_unwrap(&exprs[i]) {
+            if let Some((name, rendered)) = try_emit_param_guard_unwrap(&exprs[i], &exprs[i + 1..]) {
                 mark_rebound_var(&name);
                 lines.push(format!("{rendered};"));
                 i += 1;
                 continue;
             }
             let e = &exprs[i];
+            // A nil test evaluates its receiver unconditionally. Keep the
+            // receiver's leading assignments in the surrounding Ruby scope
+            // so later statements can still read the locals they introduce.
+            let expanded;
+            let e = if let Some((prefix, test)) = split_nil_test(e) {
+                for stmt in prefix { lines.push(format!("{};", emit_expr(stmt))); }
+                expanded = test;
+                &expanded
+            } else { e };
             // Trailing `nil` in a void-return Ruby method: drop. Lit::Nil
             // emits as `None` (Option::None constructor), which fails
             // E0308 in a function declared `-> ()`. Rust functions
@@ -359,7 +438,13 @@ pub(super) fn emit_return(value: &Expr) -> String {
             );
         // `return X` in an Option<T>-returning fn where X is typed T
         // (non-Option). Emit's job to insert the Some-wrap.
-        let needs_some_wrap = current_return_is_option()
+        // A variable or missing tuple read already uses the return
+        // slot for its nil case, including an optional mixed union.
+        let tuple_read = matches!(&*value.node, ExprNode::Send { recv: Some(r), method, args, .. }
+            if method.as_str() == "[]" && args.len() == 1
+            && r.ty.as_ref().and_then(|ty| ty.tuple_index(&args[0]))
+                .is_some_and(|(index, _)| !matches!(index, crate::ty::TupleIndex::Field(_))));
+        let needs_some_wrap = current_return_is_option() && !tuple_read
             && match value.ty.as_ref() {
                 Some(t) if !super::util::is_option_ty(t) => true,
                 _ => false,
@@ -431,20 +516,14 @@ pub(super) fn emit_bool_op(
             if let ExprNode::Send { recv: Some(r), method, args, .. } = &*left.node {
                 if method.as_str() == "[]"
                     && args.len() == 1
-                    && matches!(
-                        r.ty.as_ref().map(peel_nil),
-                        Some(crate::ty::Ty::Hash { .. })
-                    )
+                    && let Some(crate::ty::Ty::Hash { key, value }) = r.ty.as_ref().map(peel_nil)
                 {
-                    let key_s = emit_expr(&args[0]);
-                    // Hash<_, Untyped> recv → `.get(k).cloned()`
-                    // returns `Option<Value>`. Primitive default
-                    // literals need `Value::from(...)` to type-unify.
-                    let value_ty_untyped = matches!(
-                        r.ty.as_ref().map(peel_nil),
-                        Some(crate::ty::Ty::Hash { value, .. })
-                            if matches!(value.as_ref(), crate::ty::Ty::Untyped)
-                    );
+                    let key_s = if key.contains_class_param() || value.contains_class_param() {
+                        super::send::generic_hash_key(key, &args[0])
+                    } else {
+                        emit_expr(&args[0])
+                    };
+                    let value_ty_untyped = matches!(value.as_ref(), crate::ty::Ty::Untyped);
                     // String default literal -> `.to_string()` (defer
                     // to str_color if already annotated).
                     let default_s = if value_ty_untyped {
@@ -462,13 +541,16 @@ pub(super) fn emit_bool_op(
                     // Thread-local module-singleton slot (ViewHelpers
                     // @slots) — borrow in place instead of cloning the
                     // map snapshot out of the slot first.
-                    if let Some(get_s) = super::module_singleton_hash_get(r, &key_s) {
-                        return format!("{get_s}.unwrap_or({default_s})");
-                    }
-                    let recv_s = emit_expr(r);
-                    return format!(
-                        "{recv_s}.get({key_s}).cloned().unwrap_or({default_s})"
-                    );
+                    let get = super::module_singleton_hash_get(r, &key_s)
+                        .unwrap_or_else(|| format!("{}.get({key_s}).cloned()", emit_expr(r)));
+                    // Hash[K, T?] has two ways to miss: no entry or a stored nil.
+                    // Only the lookup adds an extra Option around the stored value.
+                    let generic = value.contains_class_param();
+                    let flatten = if generic && super::util::is_option_ty(value) { ".flatten()" } else { "" };
+                    let optional_default = right.ty.as_ref().is_some_and(super::util::is_option_ty)
+                        || matches!(&*right.node, ExprNode::Lit { value: Literal::Nil });
+                    let fallback = if generic && optional_default { "or" } else { "unwrap_or" };
+                    return format!("{get}{flatten}.{fallback}({default_s})");
                 }
             }
             // `Option<Untyped>` (Value) `||` literal — the default
@@ -560,7 +642,7 @@ fn emits_as_or_infix(e: &Expr) -> bool {
     !lhs_is_option && (lhs_is_bool || left.ty.is_none())
 }
 
-pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
+pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm], storage: Option<&crate::ty::Ty>) -> String {
     // `case scrutinee; when Pat; body; …; end` → Rust `match`. Used by
     // the model lowerer's `synth_index_read` / `synth_index_write`
     // (get_index / set_index), which dispatch on a Symbol-typed `name`
@@ -595,7 +677,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
         return crate::emit::diagnostics::report_unsupported(span, "rust", "Case", "");
     }
     let scrutinee_s = emit_expr(scrutinee);
-    let return_ty = current_return_ty();
+    let return_ty = storage.cloned().or_else(current_return_ty);
     let return_is_value = return_ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
     // Not the literal as the pattern: no literal has the type of a Value
     let held = match &*scrutinee.node {
@@ -604,7 +686,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
     };
     let on_value = held.as_ref().is_some_and(super::super::ty::rust_value_shaped)
         && scrutinee.ty.as_ref().is_some_and(super::super::ty::rust_value_shaped);
-    let answers_option = in_return_tail() && super::current_emit_ctx().is_some_and(|ctx| ctx.case_tail_option.get());
+    let answers_option = storage.is_none() && in_return_tail() && super::current_emit_ctx().is_some_and(|ctx| ctx.case_tail_option.get());
     let arm_strs: Vec<String> = arms
         .iter()
         .map(|arm| {
@@ -613,6 +695,14 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
                 .flatten()
                 .or_else(|| try_emit_case_pattern(&arm.pattern))
                 .expect("emit_case gated unsupported patterns above");
+            if matches!(storage, Some(crate::ty::Ty::Untyped)) {
+                let body = super::send::value_arm(&arm.body, &emit_expr);
+                return format!("        {pat_s} => {{ {body} }}");
+            }
+            if let Some(ty) = storage {
+                let body = with_declared_vars_scope(|| super::send::generic_value(&arm.body, ty));
+                return format!("        {pat_s} => {{ {body} }}");
+            }
             // Emit via `emit_expr_tail` so Ivar reads see
             // `IN_RETURN_TAIL=true` and add `.clone()` for non-Copy
             // fields. Without that, `Value::from(self.body)` below
@@ -640,7 +730,7 @@ pub(super) fn emit_case(scrutinee: &Expr, arms: &[crate::expr::Arm]) -> String {
     }
     let default_arm = if return_is_value {
         "serde_json::Value::Null".to_string()
-    } else if answers_option {
+    } else if answers_option || storage.is_some_and(super::util::is_option_ty) {
         "None".to_string()
     } else {
         "()".to_string()
@@ -752,7 +842,29 @@ pub(in crate::emit::rust) fn owned_literal(branch: &Expr, text: String) -> Strin
     }
 }
 
-fn try_emit_param_guard_unwrap(guard: &Expr) -> Option<(String, String)> {
+// The let-else optimization would shadow mutable Option storage with an
+// immutable binding. Keep the guard and narrow reads at their use sites
+// when a later write still needs the original slot, including in loops.
+fn written_after_guard(name: &crate::ident::Symbol, slot: &Expr, rest: &[Expr]) -> bool {
+    if super::param_ty(name.as_str()).is_none() { return false; }
+    let mut counts = crate::det::HashMap::default();
+    for expr in rest {
+        // Only a replacement of a different type needs a fresh binding.
+        // A concrete write to Option<T> may be followed by a nullable one.
+        if let ExprNode::Assign { target: LValue::Var { name: dest, .. }, value } = &*expr.node
+            && dest == name && !super::is_declared_var(name.as_str())
+            && let (Some(storage), Some(rhs)) = (&slot.ty, &value.ty)
+            && storage != rhs && !super::util::is_option_of(storage, rhs) && !matches!(rhs, crate::ty::Ty::Nil)
+        {
+            return false;
+        }
+        super::collect_var_assign_counts(expr, &mut counts);
+        if counts.contains_key(name.as_str()) { return true; }
+    }
+    false
+}
+
+fn try_emit_param_guard_unwrap(guard: &Expr, rest: &[Expr]) -> Option<(String, String)> {
     use crate::ty::Ty;
     let ExprNode::If { cond, then_branch, else_branch } = &*guard.node else {
         return None;
@@ -776,7 +888,7 @@ fn try_emit_param_guard_unwrap(guard: &Expr) -> Option<(String, String)> {
         &*else_branch.node,
         ExprNode::Lit { value: Literal::Nil }
     );
-    if !then_diverges || !else_is_nil {
+    if !then_diverges || !else_is_nil || written_after_guard(var_name, cond_recv, rest) {
         return None;
     }
     let diverge_s = emit_expr_tail(then_branch);
@@ -792,7 +904,7 @@ fn try_emit_param_guard_unwrap(guard: &Expr) -> Option<(String, String)> {
 ///   return ... if x.nil?
 /// (or `raise ... if x.nil?`). Emit as
 ///   let Some(x) = <opt> else { <then-branch> };
-fn try_fuse_let_else(assign: &Expr, guard: &Expr) -> Option<(String, String)> {
+fn try_fuse_let_else(assign: &Expr, guard: &Expr, rest: &[Expr]) -> Option<(String, String)> {
     use crate::ty::Ty;
     let ExprNode::Assign { target, value } = &*assign.node else {
         return None;
@@ -827,7 +939,7 @@ fn try_fuse_let_else(assign: &Expr, guard: &Expr) -> Option<(String, String)> {
         &*else_branch.node,
         ExprNode::Lit { value: Literal::Nil }
     );
-    if !then_diverges || !else_is_nil {
+    if !then_diverges || !else_is_nil || written_after_guard(assign_name, value, rest) {
         return None;
     }
     let value_s = emit_expr(value);
