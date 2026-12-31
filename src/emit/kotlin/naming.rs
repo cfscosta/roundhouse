@@ -52,6 +52,10 @@ fn is_kotlin_keyword(s: &str) -> bool {
 /// `Const` reference) so the disambiguation stays consistent.
 pub fn type_name(qualified: &str) -> String {
     let last = qualified.rsplit("::").next().unwrap_or(qualified);
+    // App models can also be named Relation, QueryParameter or TransactionOutcome.
+    if super::relation::has_binding() && matches!(qualified, "ActiveRecord::Relation" | "ActiveRecord::QueryParameter" | "ActiveRecord::TransactionOutcome") {
+        return format!("roundhouse.shared.{last}");
+    }
     // A namespaced class named like a core error (`I18n::ArgumentError`) would take the core name in the flat package.
     let shadows_core = matches!(last, "ArgumentError" | "TypeError" | "NameError" | "NoMethodError" | "RuntimeError" | "StandardError" | "KeyError" | "IndexError" | "RangeError");
     if (last == "Base" || shadows_core) && qualified.contains("::") {

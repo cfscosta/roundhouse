@@ -32,3 +32,22 @@ Only `pluck-dynamic` expects a specific `dynamic_pluck` diagnostic in both
 modes. Its runtime column has no fixed Rust result type. Rails executes both
 inputs. Any other rejection, ordinary path, failed build or mismatch fails
 the comparison.
+
+## Comparing the shared Kotlin binding
+
+Use the same fixtures, Rails oracle and SQL operation checks with a JDK and
+Gradle. The Kotlin run compiles the entire emitted application in each mode,
+including controllers. It executes the public model methods against SQLite
+through JDBC. A dynamic projection expects the Kotlin dynamic_pluck diagnostic.
+
+    cargo test --test shared_relation_matrix shared_kotlin_queries -- --ignored
+
+For a JSON report, run the driver directly after building the CLI.
+
+    ruby tests/support/shared_relation_matrix/kotlin.rb target/debug/roundhouse > kotlin.json
+
+To reuse already installed dependencies, put kotlinc on PATH and set
+KOTLIN_MATRIX_CLASSPATH to the absolute classpath of the generated app's
+dependency jars (including kotlin-stdlib and sqlite-jdbc). Omit the application
+jar itself. In this mode kotlinc compiles each freshly generated source tree
+and the driver directly, without invoking Gradle.

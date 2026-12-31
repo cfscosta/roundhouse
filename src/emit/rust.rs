@@ -741,13 +741,7 @@ pub(crate) fn emit_project(
             // Rust cannot overload where by arity. Keep where for maps and
             // expose the positional-bind method as where_sql, as in the caller.
             let collections = !calls.preloads.is_empty() || !calls.creates.is_empty();
-            let mut library = if collections {
-                crate::lower::shared_relation::prepare_collections(!calls.creates.is_empty())?
-            } else if calls.writes {
-                crate::lower::shared_relation::prepare_write()?
-            } else {
-                crate::lower::shared_relation::prepare_hash()?
-            };
+            let mut library = calls.library()?;
             for m in library.methods_mut() {
                 if m.name.as_str()=="update_all"{m.name="update_fields".into();}
                 // Internal calls must resolve to the original typed method.
@@ -776,11 +770,7 @@ pub(crate) fn emit_project(
             if !calls.transactions.is_empty() {
                 files[db_index].content = db_source(true);
             }
-            let paths = crate::runtime_src::parse_library_with_rbs(
-                include_bytes!("../lower/relation_calls/association_path.rb"),
-                "class AssociationPath\n  def self.render: (Array[Array[String]] path) -> String\nend",
-                "association_path.rb",
-            )?;
+            let paths = crate::lower::relation_calls::association_path_library()?;
             content.push_str(&emit_imported(&paths, "", true)?);
             if collections {
                 content.push_str(include_str!("../../runtime/rust/relation_collections.rs"));

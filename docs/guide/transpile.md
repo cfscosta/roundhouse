@@ -50,9 +50,10 @@ roundhouse --target ruby --query-optimization=off -o out/runtime /path/to/app
 
 ```sh
 roundhouse --target rust --with-ar-shared-runtime -o out/rust /path/to/app
+roundhouse --target kotlin --with-ar-shared-runtime -o out/kotlin /path/to/app
 ```
 
-For a single Rust build, `--with-ar-shared-runtime` connects supported
+For a single Rust or Kotlin build, `--with-ar-shared-runtime` connects supported
 queries to the compiled Ruby Relation and the generated SQLite adapter.
 For example, the model can keep a filtered relation across a conditional
 assignment and run a query only when the method asks for the first row.
@@ -65,7 +66,7 @@ rows.first
 
 The binding checks the method body, schema and declared types. It supports
 selected filters, projections, joins, aggregates, batch writes and collection
-loads. Use literal column names for `pluck` so Rust can type the result.
+loads. Use literal column names for `pluck` so the compiler can type the result.
 Unsupported queries keep their diagnostics. The flag leaves other targets
 unchanged.
 
