@@ -20,6 +20,13 @@ use super::{mix, schema_sql};
 const DB_SOURCE: &str = include_str!("../../../runtime/elixir/db.ex");
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
+    emit_project(app, None).expect("no optional Relation binding to validate")
+}
+
+pub(crate) fn emit_project(
+    app: &App,
+    calls: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     let mut files = Vec::new();
     files.push(mix::emit_mix_exs());
     if !app.models.is_empty() {
@@ -40,6 +47,6 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         });
     }
     // The v2 (`V2.*`) overlay: every app module + its runtime.
-    files.extend(super::emit_overlay_files(app));
-    files
+    files.extend(super::overlay_files(app, calls)?);
+    Ok(files)
 }

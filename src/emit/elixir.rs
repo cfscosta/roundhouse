@@ -28,10 +28,12 @@ mod expr;
 mod library;
 mod mix;
 mod paths;
+mod relation;
 mod schema_sql;
 mod test_emit;
 
 pub use entry::emit;
+pub(crate) use entry::emit_project;
 
 use paths::{output_path, OutputKind};
 
@@ -48,6 +50,13 @@ pub fn overlay_v2(files: &mut Vec<EmittedFile>, app: &App) {
 /// framework runtime (`lib/v2/inflector.ex`, …), emitted
 /// unconditionally — the slice has no app-dependent shims yet.
 pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
+    overlay_files(app, None).expect("no optional Relation binding to validate")
+}
+
+fn overlay_files(
+    app: &App,
+    calls: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     let mut out = Vec::new();
 
     // Cross-file constant resolution: register EVERY unit's `*` module
@@ -73,7 +82,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             path: output_path(OutputKind::TranspileError).path,
             content: format!("# elixir2 transpile failed: {e}\n"),
         });
-        return out;
+        return Ok(out);
     }
 
     // Register the runtime's DECLARED module-level constant names so a
@@ -169,7 +178,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
                 path: output_path(OutputKind::TranspileError).path,
                 content: format!("# elixir2 transpile failed: {e}\n"),
             });
-            return out;
+            return Ok(out);
         }
     };
 
@@ -309,7 +318,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             }
             expr::register_field_names(&class_name, &field_names);
         }
-        let (model_lcs, model_registry) =
+        let (mut model_lcs, model_registry) =
             crate::lower::model_to_library::lower_models_with_registry_params_and_views(
                 &app.models,
                 &app.schema,
@@ -317,6 +326,17 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
                 vec![],
                 &specs,
             );
+        if let Some(calls) = calls {
+            let models = calls.bind(app, &mut model_lcs);
+            if !models.is_empty() {
+                out.push(relation::emit()?);
+                for class in &mut model_lcs {
+                    if models.contains(&class.name) {
+                        relation::bind_model(class, calls);
+                    }
+                }
+            }
+        }
         expr::register_modules(model_lcs.iter());
         let model_names: crate::det::HashSet<String> =
             app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
@@ -629,7 +649,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Emit `lib/v2/main.ex` — `Main.run/0`, the boot entry. Opens the DB

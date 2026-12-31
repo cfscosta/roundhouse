@@ -5740,7 +5740,7 @@ fn target_files_inner(
         BuildTarget::Jruby => jruby_runtime_files(app, fixture, param_binds).map(with_bundled_requires),
         BuildTarget::Roda => Ok(sort_files(emit::roda::emit(app))),
         BuildTarget::Crystal => Ok(sort_files(emit::crystal::emit(app))),
-        BuildTarget::Elixir => Ok(sort_files(emit::elixir::emit(app))),
+        BuildTarget::Elixir => Ok(sort_files(emit::elixir::emit_project(app, relation)?)),
         BuildTarget::Go => Ok(sort_files(emit::go::emit(app))),
         BuildTarget::Kotlin => Ok(sort_files(emit::kotlin::emit(app))),
         BuildTarget::Python => Ok(sort_files(emit::python::emit(app))),
