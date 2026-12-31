@@ -28,10 +28,13 @@ mod expr;
 mod library;
 mod mix;
 mod paths;
+mod relation;
+mod value_class;
 mod schema_sql;
 mod test_emit;
 
 pub use entry::emit;
+pub(crate) use entry::emit_project;
 
 use paths::{output_path, OutputKind};
 
@@ -48,6 +51,13 @@ pub fn overlay_v2(files: &mut Vec<EmittedFile>, app: &App) {
 /// framework runtime (`lib/v2/inflector.ex`, …), emitted
 /// unconditionally — the slice has no app-dependent shims yet.
 pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
+    overlay_files(app, None).expect("no optional Relation binding to validate")
+}
+
+fn overlay_files(
+    app: &App,
+    mut calls: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     let mut out = Vec::new();
 
     // Cross-file constant resolution: register EVERY unit's `*` module
@@ -73,7 +83,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             path: output_path(OutputKind::TranspileError).path,
             content: format!("# elixir2 transpile failed: {e}\n"),
         });
-        return out;
+        return Ok(out);
     }
 
     // Register the runtime's DECLARED module-level constant names so a
@@ -169,7 +179,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
                 path: output_path(OutputKind::TranspileError).path,
                 content: format!("# elixir2 transpile failed: {e}\n"),
             });
-            return out;
+            return Ok(out);
         }
     };
 
@@ -309,7 +319,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             }
             expr::register_field_names(&class_name, &field_names);
         }
-        let (model_lcs, model_registry) =
+        let (mut model_lcs, model_registry) =
             crate::lower::model_to_library::lower_models_with_registry_params_and_views(
                 &app.models,
                 &app.schema,
@@ -317,6 +327,15 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
                 vec![],
                 &specs,
             );
+        let mut linked = false;
+        if let Some(calls) = calls.as_deref_mut() {
+            let models = calls.bind(app, &mut model_lcs);
+            if !models.is_empty() {
+                linked = true;
+                out.push(relation::emit(app, calls)?);
+                relation::bind_classes(&mut model_lcs, calls, &models);
+            }
+        }
         expr::register_modules(model_lcs.iter());
         let model_names: crate::det::HashSet<String> =
             app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
@@ -536,7 +555,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             // (class macros only; nothing instantiates it once concrete
             // controllers are self-contained — mirrors `ApplicationRecord`).
             let ac_base = ac_base_methods();
-            let controller_lcs: Vec<crate::dialect::LibraryClass> = raw_controller_lcs
+            let mut controller_lcs: Vec<crate::dialect::LibraryClass> = raw_controller_lcs
                 .into_iter()
                 .filter(|lc| lc.name.0.as_str() != "ApplicationController")
                 .map(|mut lc| {
@@ -552,6 +571,11 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             // Register every controller (+ `<Resource>Params`) module name
             // and (post-materialization, post-functionalize) struct fields
             // BEFORE emit, so cross-refs and field-vs-method routing resolve.
+            if let Some(calls) = calls.filter(|_| linked) {
+                calls.bind_controllers(app, &mut controller_lcs);
+                let owners: Vec<_> = controller_lcs.iter().map(|lc| lc.name.clone()).collect();
+                relation::bind_classes(&mut controller_lcs, calls, &owners);
+            }
             expr::register_modules(controller_lcs.iter());
             for class in crate::lower::functionalize::functionalize_with_external_duals(
                 controller_lcs.clone(),
@@ -647,7 +671,7 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Emit `lib/v2/main.ex` — `Main.run/0`, the boot entry. Opens the DB

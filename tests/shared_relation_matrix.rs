@@ -1,5 +1,5 @@
 //! Keep the application inputs and their recorded answers executable against Rails.
-//! The optional Rust comparison in support/shared_relation_matrix uses the same fixtures.
+//! The optional target comparison in support/shared_relation_matrix uses the same fixtures.
 #[path = "support/prerequisite.rs"]
 mod prerequisite;
 
@@ -31,12 +31,23 @@ fn relation_examples_match_rails() {
 #[test]
 #[ignore = "compiles and runs the generated Rust applications twice on SQLite"]
 fn shared_rust_queries_match_rails_in_both_modes() {
+    compare("rust.rb");
+}
+
+#[test]
+#[ignore = "compiles and runs the generated Elixir applications twice on SQLite"]
+fn shared_elixir_queries_match_rails_in_both_modes() {
+    compare("elixir.rb");
+}
+
+fn compare(driver: &str) {
     let mut command = std::process::Command::new("ruby");
     command
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/shared_relation_matrix/rust.rb"
-        ))
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/support/shared_relation_matrix")
+                .join(driver),
+        )
         .arg(env!("CARGO_BIN_EXE_roundhouse"));
     let Some(output) = prerequisite::output_of(&mut command) else {
         return;

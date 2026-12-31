@@ -18,8 +18,30 @@
 defmodule Db do
   @moduledoc false
 
+  # Keep observation local to the same process as the connection.
+  def capture_sql(run) do
+    key = {__MODULE__, :sql}
+    previous = Process.put(key, [])
+    try do
+      value = run.()
+      {value, Enum.reverse(Process.get(key))}
+    after
+      if previous, do: Process.put(key, previous), else: Process.delete(key)
+    end
+  end
+
+  defp observe(sql) do
+    key = {__MODULE__, :sql}
+    if statements = Process.get(key) do
+      unless String.upcase(sql) in ["BEGIN", "COMMIT", "ROLLBACK"] do
+        Process.put(key, [sql | statements])
+      end
+    end
+  end
+
   # Run a SELECT, materialize every row, return an opaque stmt id.
   def prepare(sql) do
+    observe(sql)
     conn = Roundhouse.Db.conn()
     {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
     rows = drain(conn, stmt, [])
@@ -32,6 +54,7 @@ defmodule Db do
   # Run a mutating statement (INSERT / UPDATE / DELETE), recording the
   # last insert rowid for `last_insert_rowid/0`.
   def exec(sql) do
+    observe(sql)
     Process.put({__MODULE__, :last_rowid}, Roundhouse.Db.execute(sql))
     :ok
   end
@@ -128,6 +151,8 @@ defmodule Db do
     end
   end
 
+  def column_bool(id, i), do: column_int(id, i) != 0
+
   def column_bool_opt(id, i) do
     case column_int_opt(id, i) do
       nil -> nil
@@ -178,6 +203,7 @@ defmodule Db do
   def escape_float_opt(nil), do: "NULL"
   def escape_float_opt(f), do: Float.to_string(f)
 
+  def escape_bool(value), do: escape_bool_opt(value)
   def escape_bool_opt(nil), do: "NULL"
   def escape_bool_opt(true), do: "1"
   def escape_bool_opt(false), do: "0"

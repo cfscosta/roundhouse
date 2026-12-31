@@ -32,3 +32,17 @@ Only `pluck-dynamic` expects a specific `dynamic_pluck` diagnostic in both
 modes. Its runtime column has no fixed Rust result type. Rails executes both
 inputs. Any other rejection, ordinary path, failed build or mismatch fails
 the comparison.
+
+### Elixir and SQLite
+
+Run the same applications with the shared Elixir binding in both modes.
+
+~~~sh
+ruby tests/support/shared_relation_matrix/elixir.rb target/debug/roundhouse > elixir.json
+~~~
+
+The driver builds each generated Mix project in a fresh directory. For an
+offline run, set `ELIXIR_MATRIX_LIB` to an existing generated project's
+`_build/dev/lib` directory. Only dependency beams are used. The application
+is compiled from the freshly emitted sources on each run. Set
+`ELIXIR_MATRIX_JOBS` to run multiple applications concurrently.

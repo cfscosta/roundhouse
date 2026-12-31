@@ -5579,7 +5579,7 @@ pub fn target_files_with_shared_ar_runtime(
     diagnostics: &mut Vec<crate::diagnostic::Diagnostic>,
 ) -> Result<Vec<(String, String)>, String> {
     // Skip even the diagnostic scan on targets without a linked provider.
-    if target != BuildTarget::Rust {
+    if !matches!(target, BuildTarget::Rust | BuildTarget::Elixir) {
         return target_files_lowering_in_place(app, fixture, target);
     }
     let mut calls = crate::lower::relation_calls::RelationCalls::new(diagnostics, target.as_str().into());
@@ -6269,13 +6269,16 @@ fn target_files_inner(
         BuildTarget::Jruby => jruby_runtime_files(app, fixture, param_binds).map(with_bundled_requires),
         BuildTarget::Roda => Ok(sort_files(emit::roda::emit(app))),
         BuildTarget::Crystal => Ok(sort_files(emit::crystal::emit(app))),
-        BuildTarget::Elixir => Ok(sort_files(emit::elixir::emit(app))),
         BuildTarget::Go => Ok(sort_files(emit::go::emit(app))),
         BuildTarget::Kotlin => Ok(sort_files(emit::kotlin::emit(app))),
         BuildTarget::Python => Ok(sort_files(emit::python::emit(app))),
-        BuildTarget::Rust => {
-            let mut relation=relation;
-            let files=emit::rust::emit_project(app, relation.as_deref_mut())?;
+        BuildTarget::Elixir | BuildTarget::Rust => {
+            let mut relation = relation;
+            let files = if target == BuildTarget::Elixir {
+                emit::elixir::emit_project(app, relation.as_deref_mut())?
+            } else {
+                emit::rust::emit_project(app, relation.as_deref_mut())?
+            };
             if relation.is_some(){report_unemitted_library_classes(app,target,relation.as_deref());}
             Ok(sort_files(files))
         },

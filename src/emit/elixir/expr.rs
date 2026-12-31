@@ -2155,6 +2155,9 @@ fn emit_block_call(recv: Option<&Expr>, method: &str, args: &[Expr], block: &Exp
     };
     let recv_s = recv.map(emit_expr).unwrap_or_default();
     let body_s = emit_method_body(body);
+    if method == "transaction" && recv_s == "Roundhouse.RelationHost" && params.is_empty() {
+        return format!("{recv_s}.transaction(fn ->\n{}\nend)", indent(&body_s, 1));
+    }
     let block_params = params.iter().map(|p| p.to_string()).collect::<Vec<_>>();
     // The `Enum.*` callback receives ONE element per item; a Ruby block
     // with multiple params (`each do |k, v|`) is iterating pairs, so the
