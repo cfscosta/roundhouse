@@ -1,8 +1,11 @@
 //! Compile the same method set exercised by the unmodified Ruby runtime.
-use std::{path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-#[path = "../examples/standalone_relation/main.rs"]
-mod example;
+use roundhouse::{emit::rust::emit_relation_library, lower::shared_relation::METHODS};
 #[path = "support/prerequisite.rs"]
 mod prerequisite;
 #[path = "support/scratch.rs"]
@@ -21,7 +24,7 @@ fn build(dir: &Path, source: &str) {
 
 #[test]
 fn the_read_is_lazy_and_executes_the_same_statements_as_ruby() {
-    let rust = example::compile().unwrap();
+    let rust = emit_relation_library().unwrap();
     assert!(rust.contains("pub fn first(&mut self) -> Option<M>"));
     assert!(rust.contains("pub model: ModelDescriptor<M>"));
     let dir = scratch::dir("standalone-relation");
@@ -53,37 +56,47 @@ fn the_read_is_lazy_and_executes_the_same_statements_as_ruby() {
     };
     assert!(ruby.status.success(), "{}", String::from_utf8_lossy(&ruby.stderr));
     let trace = std::fs::read_to_string(ruby_dir.join("trace.txt")).unwrap();
-    let mut methods: Vec<_> = example::METHODS.split_whitespace().collect();
+    let mut methods: Vec<_> = METHODS.split_whitespace().collect();
     methods.sort();
     assert_eq!(trace.trim(), methods.join(" "));
     assert_eq!(String::from_utf8(native.stdout).unwrap(), String::from_utf8(ruby.stdout).unwrap());
 }
 
-fn app(methods: &str, schema: &str) -> roundhouse::App {
-    with_base(
-        methods,
-        schema,
-        "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
-        "",
-    )
+const FLAG: &str = "--with-ar-shared-runtime";
+const RECORD: &str = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n";
+
+fn app(methods: &str, schema: &str, record: &str, ancestor: &str) -> PathBuf {
+    let dir = scratch::dir("relation-app");
+    let model = format!("class Article < ApplicationRecord\n  self.table_name = 'entries'\n{methods}\nend\n");
+    for (path, body) in [
+        ("db/schema.rb", schema),
+        ("app/models/application_record.rb", record),
+        ("app/models/scoped_base.rb", ancestor),
+        ("app/models/article.rb", &model),
+        ("sig/article.rbs", "class Article\n  def self.lookup: (Integer key) -> Article?\nend\n"),
+    ] {
+        if body.is_empty() {
+            continue;
+        }
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    dir
 }
 
-fn with_base(methods: &str, schema: &str, record: &str, ancestor: &str) -> roundhouse::App {
-    let model = format!("class Article < ApplicationRecord\n  self.table_name = 'entries'\n{methods}\nend\n");
-    roundhouse::ingest::ingest_app_from_tree(
-        [
-            ("db/schema.rb", schema),
-            ("app/models/application_record.rb", record),
-            ("app/models/scoped_base.rb", ancestor),
-            ("app/models/article.rb", &model),
-            ("sig/article.rbs", "class Article\n  def self.lookup: (Integer key) -> Article?\nend\n"),
-        ]
-        .into_iter()
-        .filter(|(_, body)| !body.is_empty())
-        .map(|(path, body)| (path.into(), body.as_bytes().to_vec()))
-        .collect(),
-    )
-    .unwrap()
+fn cli(input: &Path, out: &Path, target: &str, flags: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_roundhouse"));
+    cmd.args(["--target", target]).args(flags).arg(input).arg("-o").arg(out);
+    cmd
+}
+
+fn rejected(input: &Path, target: &str, flags: &[&str]) -> String {
+    let out = scratch::dir("rejected-read");
+    let result = cli(input, &out, target, flags).output().unwrap();
+    assert!(!result.status.success(), "unexpected success for {target} {flags:?}");
+    assert!(!out.join("src/relation.rs").exists());
+    String::from_utf8(result.stderr).unwrap()
 }
 
 const SCHEMA: &str = r#"ActiveRecord::Schema.define do
@@ -109,13 +122,11 @@ const CALLS: &str = r#"
   end
 "#;
 
-fn linked_project() -> Vec<(String, String)> {
-    use roundhouse::lower::arel::QueryOptimization;
-    let before = QueryOptimization::current();
-    let files = example::compile_app(app(CALLS, SCHEMA)).unwrap();
-    assert_eq!(QueryOptimization::current(), before);
-    let get = |path| &files.iter().find(|f| f.0 == path).unwrap().1;
-    let model = get("src/models/article.rs");
+fn linked_project(flags: &[&str]) -> PathBuf {
+    let dir = scratch::dir("linked-relation");
+    let input = app(CALLS, SCHEMA, RECORD, "");
+    run(&mut cli(&input, &dir, "rust", flags));
+    let model = fs::read_to_string(dir.join("src/models/article.rs")).unwrap();
     let lookup = model
         .split_once("pub fn lookup(key: i64) -> Option<Article> {")
         .unwrap()
@@ -127,19 +138,68 @@ fn linked_project() -> Vec<(String, String)> {
     assert_eq!(lookup, r#"Article::r#where("id = ?", vec![key]).first()"#);
     assert!(model.contains("pub fn featured() -> Option<Article>"));
     assert!(model.contains("pub fn drafts() -> Vec<Article>"));
-    assert!(get("src/relation.rs").contains(&example::compile().unwrap()));
-    files
+    let library = fs::read_to_string(dir.join("src/relation.rs")).unwrap();
+    assert!(library.contains(&emit_relation_library().unwrap()));
+    dir
 }
 
 #[test]
-fn generated_model_calls_the_public_relation_api() {
-    linked_project();
+fn shared_runtime_is_opt_in_and_leaves_other_targets_alone() {
+    linked_project(&[FLAG]);
+    let input = app(CALLS, SCHEMA, RECORD, "");
+    assert!(rejected(&input, "rust", &[]).contains("relation chain stays dynamic"));
+    let regular = rejected(&input, "kotlin", &[]);
+    assert!(regular.contains("relation chain stays dynamic"), "{regular}");
+    assert_eq!(regular, rejected(&input, "kotlin", &[FLAG]));
 }
 
 #[test]
-fn unsupported_reads_do_not_enable_a_general_query_fallback() {
-    use roundhouse::{emit::rust, lower::arel::QueryOptimization};
-    let source = example::compile().unwrap();
+fn shared_runtime_requires_a_single_transpile_target() {
+    for flags in [&[FLAG][..], &[FLAG, "--site"], &[FLAG, "--archives", "rust,kotlin"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_roundhouse")).args(flags).output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.starts_with("roundhouse: one of --target")
+                || error.starts_with("roundhouse: --with-ar-shared-runtime requires"),
+            "{error}"
+        );
+    }
+}
+
+fn unchanged_model(input: &Path) -> String {
+    let normal = scratch::dir("normal-read");
+    let shared = scratch::dir("shared-read");
+    run(&mut cli(input, &normal, "rust", &[]));
+    run(&mut cli(input, &shared, "rust", &[FLAG]));
+    let model = |dir: &Path| fs::read_to_string(dir.join("src/models/article.rs")).unwrap();
+    assert_eq!(model(&normal), model(&shared));
+    assert!(!shared.join("src/relation.rs").exists());
+    model(&shared)
+}
+
+#[test]
+fn ordinary_optimized_reads_do_not_link_the_runtime() {
+    let input = app("def self.featured; Article.where(published: true).count; end", SCHEMA, RECORD, "");
+    assert!(unchanged_model(&input).contains("SELECT COUNT(*) FROM entries WHERE published = 1"));
+}
+
+#[test]
+fn only_successfully_bound_sites_lose_their_diagnostic() {
+    let mixed = format!("{CALLS}\n def self.other; Article.where(\"id = ?\", 4).count; end");
+    let input = app(&mixed, SCHEMA, RECORD, "");
+    let normal = rejected(&input, "rust", &[]);
+    let shared = rejected(&input, "rust", &[FLAG]);
+    let errors = |s: &str| s.lines().filter(|l| l.contains("relation chain stays dynamic")).count();
+    assert!(errors(&normal) > 1, "{normal}");
+    assert_eq!(errors(&shared), 1, "{shared}");
+    assert!(
+        shared.lines().any(|line| line.contains("relation chain stays dynamic") && normal.contains(line))
+    );
+}
+
+#[test]
+fn a_custom_inherited_where_is_not_an_active_record_read() {
     let inherited_where = r#"
 class ScopedBase < ActiveRecord::Base
   self.abstract_class = true
@@ -149,46 +209,41 @@ class ScopedBase < ActiveRecord::Base
 end
 "#;
     let derived = "class ApplicationRecord < ScopedBase\n  primary_abstract_class\nend";
-    let inherited = with_base(
-        r#"def self.lookup(key)
-      Article.where("id = ?", key).first
-    end"#,
+    let input = app(
+        r#"def self.lookup(key); Article.where("id = ?", key).first; end"#,
         SCHEMA,
         derived,
         inherited_where,
     );
-    let error = rust::emit_with_relation(inherited, &source).err().expect("inherited where");
-    assert!(error.contains("unscoped"), "{error}");
+    unchanged_model(&input);
+}
 
+#[test]
+fn unsupported_reads_keep_the_regular_errors() {
     let scoped = "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  default_scope { where(published: true) }\nend";
-    for (base, error) in
-        [("class ApplicationRecord < ActiveRecord::Base\nend", "unscoped"), (scoped, "default_scope")]
-    {
-        let result = rust::emit_with_relation(with_base(CALLS, SCHEMA, base, ""), &source);
-        let reason = result.err().unwrap_or_else(|| panic!("expected rejection of {base}"));
-        assert!(reason.contains(error), "expected {error} for {base}, got {reason}");
+    for base in ["class ApplicationRecord < ActiveRecord::Base\nend", scoped] {
+        let input = app(CALLS, SCHEMA, base, "");
+        let error = rejected(&input, "rust", &[FLAG]);
+        assert!(error.contains("relation chain stays dynamic") || error.contains("default_scope"), "{error}");
     }
-    for (methods, schema, error) in [
-        (CALLS.replace("\"id = ?\", key", "id: key"), SCHEMA.to_owned(), "literal condition"),
-        (CALLS.replace("\"id = ?\"", "\"id = ? OR id = ?\""), SCHEMA.to_owned(), "integer bind"),
-        (CALLS.replace(".first", ".count"), SCHEMA.to_owned(), "unsupported Relation call"),
-        (format!("default_scope {{ where(published: true) }}\n{CALLS}"), SCHEMA.to_owned(), "unscoped"),
-        (CALLS.to_owned(), SCHEMA.replace(":entries do", ":entries, id: false do"), "id key"),
-        (CALLS.to_owned(), SCHEMA.replace(":entries do", ":entries, id: :uuid do"), "id key"),
-        (format!("def where(condition, key)\n  nil\nend\n{CALLS}"), SCHEMA.to_owned(), "unscoped"),
+    for (methods, schema) in [
+        (CALLS.replace("\"id = ?\"", "\"id = ? OR id = ?\""), SCHEMA.to_owned()),
+        (CALLS.replace("\"id = ?\", key", "id: key"), SCHEMA.to_owned()),
+        (format!("default_scope {{ where(published: true) }}\n{CALLS}"), SCHEMA.to_owned()),
+        (CALLS.to_owned(), SCHEMA.replace(":entries do", ":entries, id: false do")),
+        (CALLS.to_owned(), SCHEMA.replace(":entries do", ":entries, id: :uuid do")),
+        (format!("def where(condition, key)\n  nil\nend\n{CALLS}"), SCHEMA.to_owned()),
     ] {
-        let result = rust::emit_with_relation(app(&methods, &schema), &source);
-        let reason = result.err().unwrap_or_else(|| panic!("expected {error} for {methods} with {schema}"));
-        assert!(reason.contains(error), "expected {error} for {methods}, got {reason}");
-        assert_eq!(QueryOptimization::current(), QueryOptimization::On);
+        let input = app(&methods, &schema, RECORD, "");
+        let error = rejected(&input, "rust", &[FLAG, "--query-optimization=off"]);
+        assert!(error.contains("relation chain stays dynamic") || error.contains("default_scope"), "{error}");
     }
 }
 
 #[test]
 #[ignore = "builds the emitted Cargo project and executes its SQLite adapter"]
 fn generated_model_reads_sqlite_through_the_ruby_relation() {
-    let dir = scratch::dir("linked-relation");
-    roundhouse::project::write_to_dir(&linked_project(), &dir).unwrap();
+    let dir = linked_project(&[FLAG, "--query-optimization=off"]);
     std::fs::create_dir_all(dir.join("src/bin")).unwrap();
     std::fs::write(dir.join("src/bin/read.rs"), r#"
 use app::{db::{setup_test_db, Db}, models::Article, schema_sql::CREATE_TABLES};

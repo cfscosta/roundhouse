@@ -12,7 +12,7 @@ Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command
 | Local class with erased type parameters repeated in the contract | Keep the same Rust as local emission |
 | Recording adapter | No query before the first read |
 | Opt-in Rails model with a table override and nullable columns | Lazy reads, typed `first` and `to_a`, correct SQLite hydration |
-| Default scope on the model or base, keyless table, non-integer key or custom `where` | Reject the model binding |
+| Default scope on the model or base, keyless table, non-integer key or custom `where` | Leave the call on its existing path |
 | Hash predicate, missing bind or unsupported terminal beside a valid read | Reject the unsupported call |
 | SQLite with normal and reversed unordered scans | Same statements as Ruby, same rows, cache retains the order it loaded |
 
@@ -22,7 +22,7 @@ identifier quoting and a reader for a fixed five-column fixture. The demo uses
 the SQLite command with controlled input and delimiter-free text.
 
 The example specializes the checked-in Ruby class for one unscoped model.
-It reads the normal sidecar, the public read contract and [read.rbs](read.rbs)
+It reads the normal sidecar, the public read contract and [the read signatures](../../runtime/contracts/active_record_read.rbs)
 in order. The last file narrows the predicate to a trusted SQL string and
 positional integers. The Ruby methods still handle substitution, chaining,
 query construction and caching.
@@ -34,10 +34,17 @@ rows.where("id = ?", 7).where("rank >= ? AND rank < ?", -1, 1).first
 
 ## Opt into model calls
 
-Run `cargo run --example standalone_relation -- RAILS_APP OUTPUT_DIR` with
-a fresh output directory to link the compiled library into a Rust project.
-The example disables query optimization for this compilation only. The
-regular Rust CLI and its diagnostic policy are unchanged.
+Use the regular compiler with a fresh output directory.
+
+```sh
+roundhouse --target rust --with-ar-shared-runtime -o out/rust RAILS_APP
+```
+
+Eligible reads still compile to SQL by default. Rust links the shared
+library only when it binds a remaining read. Add `--query-optimization=off`
+to exercise the runtime without SQL optimization. Unsupported queries
+retain the regular diagnostics, even if another read in that model succeeds.
+Targets without this integration behave as before.
 
 ```ruby
 class Article < ApplicationRecord
@@ -85,4 +92,4 @@ and checks row values, lazy construction, cache reuse and a fresh read.
 
 The original Ruby runtime rereads on a second `first` if `to_a` has not loaded
 the relation. Rails 8.0.4 memoizes that call. The example preserves the Ruby
-runtime's behavior. Application generation uses this path only through the explicit opt-in.
+runtime's behavior. The flag leaves this behavior unchanged.

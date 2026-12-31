@@ -19,6 +19,7 @@
 
 pub mod arel;
 pub(crate) mod relation_calls;
+pub mod shared_relation;
 pub mod renderable;
 pub mod route_guards;
 pub mod array_columns;

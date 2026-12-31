@@ -4933,7 +4933,7 @@ pub fn target_files(
     fixture: &Path,
     target: BuildTarget,
 ) -> Result<Vec<(String, String)>, String> {
-    target_files_lent(Lent::Shared(app), fixture, target)
+    target_files_lent(Lent::Shared(app), fixture, target, None)
 }
 
 /// [`target_files`] for a caller that is done with the app's bodies: the
@@ -4945,7 +4945,21 @@ pub fn target_files_lowering_in_place(
     fixture: &Path,
     target: BuildTarget,
 ) -> Result<Vec<(String, String)>, String> {
-    target_files_lent(Lent::Own(app), fixture, target)
+    target_files_lent(Lent::Own(app), fixture, target, None)
+}
+
+/// Use the shared library for reads the target can bind. Only retire a
+/// residue diagnostic once its call has been linked into the output.
+pub fn target_files_with_shared_ar_runtime(
+    app: &mut App,
+    fixture: &Path,
+    target: BuildTarget,
+    diagnostics: &mut Vec<crate::diagnostic::Diagnostic>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut calls = crate::lower::relation_calls::RelationCalls::new(diagnostics);
+    let files = target_files_lent(Lent::Own(app), fixture, target, Some(&mut calls))?;
+    calls.retain_unbound(diagnostics);
+    Ok(files)
 }
 
 /// The app an emit reads: borrowed, or the caller's own to lower in place.
@@ -4967,6 +4981,7 @@ fn target_files_lent(
     lent: Lent<'_>,
     fixture: &Path,
     target: BuildTarget,
+    relation: Option<&mut crate::lower::relation_calls::RelationCalls>,
 ) -> Result<Vec<(String, String)>, String> {
     let app = lent.get();
     // Stage 0 of the specializer: the identity. Nothing is specialized
@@ -5003,13 +5018,13 @@ fn target_files_lent(
         // verbatim on Ruby-family targets while remaining refused on Spinel.
         namespaces.insert("Rack".to_string());
         return crate::emit::ruby::with_external_gem_namespaces(&namespaces, includes, || {
-            crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target))
+            crate::emit::ruby::expr::with_body_statements(|| target_files_inner(lent, fixture, target, relation))
         });
     }
     if target == BuildTarget::Spinel {
-        return crate::emit::ruby::expr::with_spinel_app_emit(true, || target_files_inner(lent, fixture, target));
+        return crate::emit::ruby::expr::with_spinel_app_emit(true, || target_files_inner(lent, fixture, target, relation));
     }
-    target_files_inner(lent, fixture, target)
+    target_files_inner(lent, fixture, target, relation)
 }
 
 /// The ruby family runs an automatically sourced gem as the real gem,
@@ -5076,6 +5091,7 @@ fn target_files_inner(
     mut lent: Lent<'_>,
     fixture: &Path,
     target: BuildTarget,
+    relation: Option<&mut crate::lower::relation_calls::RelationCalls>,
 ) -> Result<Vec<(String, String)>, String> {
     let app = lent.get();
     let without_inherited_replay;
@@ -5614,7 +5630,7 @@ fn target_files_inner(
         BuildTarget::Go => Ok(sort_files(emit::go::emit(app))),
         BuildTarget::Kotlin => Ok(sort_files(emit::kotlin::emit(app))),
         BuildTarget::Python => Ok(sort_files(emit::python::emit(app))),
-        BuildTarget::Rust => Ok(sort_files(emit::rust::emit(app))),
+        BuildTarget::Rust => Ok(sort_files(emit::rust::emit_project(app, relation)?)),
         BuildTarget::Swift => Ok(sort_files(emit::swift::emit(app))),
         BuildTarget::CSharp => Ok(sort_files(emit::csharp::emit(app))),
         BuildTarget::Typescript => Ok(sort_files(emit::typescript::emit(app))),

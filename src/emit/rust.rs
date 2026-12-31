@@ -350,30 +350,25 @@ pub(crate) const MODEL_SHIM_INSTANCE_METHODS: &[&str] = &[
     "id_previously_changed?", "attribute_previously_was",
 ];
 
-/// Link a trusted, compiled Relation unit into a fresh Rails app. Only this
-/// entry point opts into runtime reads. The regular project and CLI keep
-/// their existing query policy.
-pub fn emit_with_relation(mut app: App, source: &str) -> Result<Vec<EmittedFile>, String> {
-    use crate::{build_target::BuildTarget, diagnostic::Severity, lower::arel::QueryOptimization};
-    QueryOptimization::Off.with(|| {
-        let mut diagnostics = crate::session::analyze_and_lower_for(&mut app, BuildTarget::Rust);
-        diagnostics.extend(crate::analyze::diagnose(&app));
-        if let Some(error) = diagnostics.iter().find(|d| d.severity == Severity::Error) {
-            return Err(error.message.clone());
-        }
-        if app.models.is_empty() {
-            return Err("expected a model for the Relation read".into());
-        }
-        emit_project(&app, Some((source, &diagnostics)))
-    })
+/// Compile the shared read contract for the CLI and the standalone example.
+pub fn emit_relation_library() -> Result<String, String> {
+    use crate::lower::shared_relation::{CONTRACT, prepare};
+    let relation = prepare()?;
+    let (code, diagnostics) = super::diagnostics::scope(|| {
+        emit_library_classes_with_imports(&[relation], CONTRACT)
+    });
+    if !diagnostics.is_empty() {
+        return Err(format!("{diagnostics:?}"));
+    }
+    code
 }
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
     emit_project(app, None).expect("no optional Relation binding to validate")
 }
 
-fn emit_project(
-    app: &App, relation: Option<(&str, &[crate::diagnostic::Diagnostic])>,
+pub(crate) fn emit_project(
+    app: &App, relation: Option<&mut crate::lower::relation_calls::RelationCalls>,
 ) -> Result<Vec<EmittedFile>, String> {
     // Wedge 2b: route-bearing apps get a real `src/main.rs` that
     // boots tokio + axum and calls `server::start(router::router(),
@@ -634,8 +629,11 @@ fn emit_project(
         let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
             app, vec![], &params_specs,
         );
-        if let Some((source, diagnostics)) = relation {
-            let models = crate::lower::relation_calls::bind(app, &mut lcs, diagnostics)?;
+        if let Some(calls) = relation
+            && let models = calls.bind(app, &mut lcs)
+            && !models.is_empty()
+        {
+            let source = emit_relation_library()?;
             let host = include_str!("../../runtime/rust/relation_host.rs");
             let mut content = format!("{host}\n{source}\n");
             for model in models {
