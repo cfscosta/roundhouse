@@ -494,7 +494,7 @@ fn append_record_yield(branch: &Expr) -> Expr {
 /// Rewrite the statements of a (threaded) body so self-calls to
 /// record-threading methods rebind `record`. Recurses into `if`/`while`
 /// branch sequences.
-fn rebind_record_calls(e: &Expr, reg: &Registry) -> Expr {
+pub(super) fn rebind_record_calls(e: &Expr, reg: &Registry) -> Expr {
     match &*e.node {
         ExprNode::Seq { exprs } => {
             // A `rebind_stmt` may EXPAND one statement into several (a dual

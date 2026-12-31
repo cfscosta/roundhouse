@@ -44,6 +44,37 @@ pub fn functionalize(classes: Vec<LibraryClass>) -> Vec<LibraryClass> {
     functionalize_with_external_duals(classes, &crate::det::HashSet::default())
 }
 
+/// Imported value classes can initialize fields through other mutators.
+/// Preserve the threaded record in constructors, and distinguish an explicit
+/// nil result from a bare record-returning exit in a dual method.
+pub(crate) fn functionalize_value_class(mut class: LibraryClass) -> LibraryClass {
+    let methods = class.take_methods();
+    let registry = mutation_to_struct_return::compute_registry(&methods);
+    class.set_methods(methods.into_iter().map(|mut m| {
+        if m.name.as_str() == "initialize" {
+            m.body = mutation_to_struct_return::rebind_record_calls(&m.body, &registry);
+        } else if registry.dual_return.contains(m.name.as_str()) {
+            // The dual tail splitter expects a sequence even if the body
+            // consists of just one delegated call.
+            if matches!(*m.body.node, ExprNode::Send { .. }) {
+                m.body = Expr::new(m.body.span, ExprNode::Seq { exprs: vec![m.body] });
+            }
+            preserve_nil_exits(&mut m.body);
+        }
+        m
+    }).collect());
+    functionalize(vec![class]).pop().unwrap()
+}
+
+fn preserve_nil_exits(e: &mut Expr) {
+    if let ExprNode::Return { value } = &mut *e.node
+        && matches!(*value.node, ExprNode::Lit { value: Literal::Nil })
+    {
+        *value = Expr::new(value.span, ExprNode::Cast { value: value.clone(), target_ty: Ty::Nil });
+    }
+    e.node.for_each_child_mut(&mut preserve_nil_exits);
+}
+
 /// Like [`functionalize`], but seeds each class's dual-return registry
 /// with `external_duals` — dual `{record, value}` methods defined in
 /// OTHER classes (e.g. a model's `save`/`update`/`destroy`) that a

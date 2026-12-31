@@ -40,6 +40,10 @@ pub(super) fn v2_module_name(class: &str) -> String {
 /// Emit a `LibraryClass` as a full Elixir `defmodule <DottedName> do
 /// … end` (trailing newline included).
 pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
+    emit_with_imports(class, "")
+}
+
+pub(super) fn emit_with_imports(class: &LibraryClass, imports: &str) -> Result<String, String> {
     let v2_name = v2_module_name(class.name.0.as_str());
     // Register the Ruby class name for `Module#name` reflection
     // (`#{name}` in a class method resolves to this string).
@@ -56,7 +60,7 @@ pub fn emit_library_class(class: &LibraryClass) -> Result<String, String> {
         return Ok(format!("defmodule {v2_name} do\n  defexception message: \"\"\nend\n"));
     }
     let body = emit_class_body(class, &v2_name)?;
-    Ok(format!("defmodule {v2_name} do\n{body}end\n"))
+    Ok(format!("defmodule {v2_name} do\n{imports}{body}end\n"))
 }
 
 /// The body (def/defstruct lines, indented one level) that goes inside
