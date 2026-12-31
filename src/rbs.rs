@@ -232,6 +232,7 @@ pub(crate) struct Sidecar<'a> {
     declarations: crate::det::HashMap<MethodKey, Declarations>,
     generic_classes: crate::det::HashSet<ClassId>,
     import_arities: Option<&'a mut crate::det::HashMap<ClassId, ImportArity>>,
+    annotations: Option<Box<MethodAnnotations<'a>>>,
     receivers: Option<&'a mut LibraryReceivers>,
 }
 
@@ -297,6 +298,31 @@ pub(crate) fn import_arities(source: &str) -> Result<crate::det::HashMap<ClassId
     let mut out = Sidecar { import_arities: Some(&mut arities), ..Sidecar::default() };
     read_sidecar(source, None, &mut out)?;
     Ok(arities)
+}
+
+/// Collect selected annotations alongside their signatures in the ordinary
+/// sidecar walk, preserving class parameters and lexically scoped aliases.
+pub(crate) struct AnnotatedMethod {
+    pub name: Symbol,
+    pub signature: Ty,
+    pub annotation: String,
+    pub class_arity: usize,
+}
+
+struct MethodAnnotations<'a> {
+    owner: &'a str,
+    tags: &'a [&'a str],
+    seen: crate::det::HashSet<Symbol>,
+    methods: Vec<AnnotatedMethod>,
+}
+
+pub(crate) fn annotated_instance_methods(
+    source: &str, owner: &str, tags: &[&str],
+) -> Result<Vec<AnnotatedMethod>, String> {
+    let annotations = MethodAnnotations { owner, tags, seen: Default::default(), methods: vec![] };
+    let mut out = Sidecar { annotations: Some(Box::new(annotations)), ..Sidecar::default() };
+    read_sidecar(source, None, &mut out)?;
+    Ok(out.annotations.unwrap().methods)
 }
 
 fn read_sidecar(source: &str, side: Option<MethodReceiver>, out: &mut Sidecar<'_>) -> Result<(), String> {
@@ -703,6 +729,26 @@ fn collect_class_methods<'a, I: Iterator<Item = Node<'a>>>(
                     let (ty, spelled) = spelled(|| method_signature_ty(binder.as_ref(), &method, receiver, Some(class_name), aliases));
                     let ty = ty?;
                     let on_class = receiver == MethodReceiver::Class;
+                    if let Some(selected) = &mut out.annotations
+                        && class_name == selected.owner
+                    {
+                        if !on_class && !selected.seen.insert(name.clone()) {
+                            return Err(format!("duplicate instance signature for {class_name}#{name}"));
+                        }
+                        for annotation in method.annotations().iter() {
+                            let Node::Annotation(a) = annotation else { continue };
+                            let text = a.string();
+                            let Some(tag) = text.as_str().split_whitespace().next() else { continue };
+                            if !selected.tags.contains(&tag) { continue; }
+                            if !matches!(method.kind(), MethodDefinitionKind::Instance) {
+                                return Err(format!("{tag} requires an instance method: {name}"));
+                            }
+                            selected.methods.push(AnnotatedMethod {
+                                name: name.clone(), signature: ty.clone(), annotation: text.as_str().into(),
+                                class_arity: binder.as_ref().map_or(0, |b| b.names.len()),
+                            });
+                        }
+                    }
                     if out.receivers.is_some() {
                         let file = out.declarations.entry((class_id.clone(), name.clone())).or_default();
                         if on_class {

@@ -16,13 +16,21 @@ module ActiveRecord
     def _hydrate_all: (String sql) -> Array[M]
   end
 
+  # Only annotated instance methods participate in direct call binding.
+  # "public" names the default form, optionally with a dotted Ruby path.
+  # "call" gives another form of the same method a distinct public name.
   class Relation[M < Base]
     def initialize: (ModelDescriptor[M] model, ?bool scoped) -> void
     def model: () -> ModelDescriptor[M]
     def klass: () -> ModelDescriptor[M]
+    %a{roundhouse:public map}
+    %a{roundhouse:call where_sql bound}
     def where: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
+    %a{roundhouse:public where.not map}
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation[M]
+    %a{roundhouse:public}
     def to_a: () -> Array[M]
+    %a{roundhouse:public}
     def first: () -> M?
   end
 end
