@@ -24,6 +24,7 @@ mod library;
 mod naming;
 mod package;
 mod primitives;
+mod relation;
 mod ty;
 
 // Entry points consumed by `runtime_loader::kotlin_units`.
@@ -48,6 +49,13 @@ pub fn emit_library_classes(classes: &[crate::dialect::LibraryClass]) -> Result<
 }
 
 pub fn emit(app: &App) -> Vec<EmittedFile> {
+    emit_project(app, None).expect("no optional Relation binding to validate")
+}
+
+pub(crate) fn emit_project(
+    app: &App,
+    mut calls: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     let mut files = Vec::new();
 
     // Gradle scaffold (build.gradle.kts, settings.gradle.kts, .gitignore).
@@ -91,14 +99,21 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     // factory the controllers call.
     let params_specs =
         crate::lower::controller_to_library::params::collect_specs(&app.controllers);
-    let (model_lcs, model_registry) = crate::lower::model_to_library::lower_with_generic_classes(
+    let (mut model_lcs, model_registry) = crate::lower::model_to_library::lower_with_generic_classes(
         app, view_extras, &params_specs,
     );
     // Register the model classes (ApplicationRecord, Article, …) before
     // rendering any of them, so a model that extends another model
     // (Article → ApplicationRecord) sees the parent's members for override
     // resolution regardless of emit order.
+    let bound = calls.as_deref_mut().map(|c| c.bind(app, &mut model_lcs)).unwrap_or_default();
+    let read_library = match calls.as_deref() {
+        Some(calls) if !bound.is_empty() => Some(relation::prepare_registered(calls)?),
+        _ => None,
+    };
+    relation::set_binding(calls.as_deref_mut().filter(|_| read_library.is_some()));
     library::register_class_hierarchy(&model_lcs);
+    if let Some(calls) = calls.as_deref() { relation::register_extensions(calls); }
     for lc in &model_lcs {
         files.push(library::emit_class_file(lc));
     }
@@ -173,6 +188,10 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             ..Default::default()
         },
     );
+    if let Some(calls) = calls.as_deref_mut().filter(|_| read_library.is_some()) {
+        calls.bind_controllers(app, &mut controller_lcs);
+        relation::set_binding(Some(calls));
+    }
     // A property and a method share one Kotlin namespace, both camelCased:
     // `performed?` is `performedPred`, `save!` is `saveBang`, so an app
     // `@save_bang` (`saveBang`) meets the runtime's `save!`.
@@ -208,7 +227,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         let dir = if lc.origin.is_some() { "models" } else { "controllers" };
         files.push(EmittedFile {
             path: std::path::PathBuf::from(format!("src/main/kotlin/app/{dir}/{last}.kt")),
-            content: format!("package roundhouse\n\n{}", library::emit_library_class(lc)),
+            content: format!("package roundhouse\n\n{}{}", relation::imports(), library::emit_library_class(lc)),
         });
     }
 
@@ -250,7 +269,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
             let last = lc.name.0.as_str().rsplit("::").next().unwrap_or(lc.name.0.as_str());
             files.push(EmittedFile {
                 path: std::path::PathBuf::from(format!("src/test/kotlin/{last}.kt")),
-                content: format!("package roundhouse\n\n{}", library::emit_library_class(lc)),
+                content: format!("package roundhouse\n\n{}{}", relation::imports(), library::emit_library_class(lc)),
             });
         }
 
@@ -284,7 +303,11 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         });
     }
 
-    files
+    relation::set_binding(None);
+    if let (Some(calls), Some(library)) = (calls, read_library) {
+        files.extend(relation::files(app, calls, library, &bound)?);
+    }
+    Ok(files)
 }
 
 /// `src/test/kotlin/TestSetup.kt` — the app-specific test wiring the

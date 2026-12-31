@@ -401,6 +401,12 @@ fn method_params_up_chain(start: String, method: &str, class_side: bool) -> Opti
 
 /// Register a class's zero-arg instance-method names (camelCased) for the
 /// typed-receiver call-vs-property decision. See `CLASS_INSTANCE_METHODS`.
+pub(super) fn register_extension(owner: &str, method: String) {
+    CLASS_INSTANCE_METHODS.with_borrow_mut(|methods| {
+        methods.entry(owner.to_owned()).or_default().insert(method);
+    });
+}
+
 pub(super) fn register_instance_methods(name: &str, methods: HashSet<String>) {
     CLASS_INSTANCE_METHODS.with(|m| m.borrow_mut().insert(name.to_string(), methods));
 }
@@ -579,6 +585,7 @@ fn receiver_class_name(r: &Expr) -> Option<String> {
 /// Clear the class-hierarchy registry (start of an `emit` run).
 pub(super) fn reset_class_hierarchy() {
     CLASS_HIERARCHY.with(|h| h.borrow_mut().clear());
+    CLASS_INSTANCE_METHODS.with_borrow_mut(|methods| methods.clear());
 }
 
 /// Register a class's parent + instance-member-name set for override
@@ -587,6 +594,18 @@ pub(super) fn reset_class_hierarchy() {
 pub(super) fn register_class_hierarchy(name: &str, parent: Option<&str>, members: HashSet<String>) {
     CLASS_HIERARCHY
         .with(|h| h.borrow_mut().insert(name.to_string(), (parent.map(str::to_string), members)));
+}
+
+pub(super) fn inherits_from(owner: &str, ancestor: &str) -> bool {
+    CLASS_HIERARCHY.with_borrow(|classes| {
+        let mut current = owner;
+        for _ in 0..classes.len() {
+            let Some((Some(parent), _)) = classes.get(current) else { break };
+            if parent == ancestor { return true }
+            current = parent;
+        }
+        false
+    })
 }
 
 /// The instance member names visible from `class_name` upward — its own
@@ -1098,7 +1117,7 @@ fn emit_condition(cond: &Expr) -> String {
             return Some(format!("{} != null", generic_truthy(&emit_expr(e))));
         }
         if matches!(e.ty, None | Some(crate::ty::Ty::Untyped | crate::ty::Ty::Var { .. }))
-            && matches!(&*e.node, ExprNode::Var { name, .. } if is_param(name.as_str()))
+            && matches!(&*e.node, ExprNode::Var { name, .. } if is_param(name.as_str()) || super::relation::bound_input(&e.span))
         {
             // Calling equals(false) on a Ruby object could run arbitrary user code.
             let value = emit_expr(e);
@@ -1152,6 +1171,12 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
         ExprNode::StringInterp { parts } => emit_string_interp(parts),
         ExprNode::BoolOp { op, left, right, .. } => emit_bool_op(*op, left, right, e),
         ExprNode::Send { recv, method, args, block, .. } => {
+            // nil.to_s is empty text, including an untyped request input.
+            if method.as_str() == "to_s" && args.is_empty() && block.is_none()
+                && let Some(r) = recv && super::relation::bound_input(&e.span)
+            {
+                return format!("({} ?: \"\").toString()", emit_expr(r));
+            }
             let rendered = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
             // Reading a collection through Box<*> gives a captured element
             // type. Erase it at the call so a local and a direct return
@@ -1548,6 +1573,14 @@ fn emit_hash_inferred(entries: &[(Expr, Expr)]) -> String {
     format!("mutableMapOf({})", pairs.join(", "))
 }
 
+fn nullable_list_read(e: &Expr) -> Option<String> {
+    if !super::relation::emitting_host() { return None }
+    let ExprNode::Send { recv: Some(rows), method, args, block: None, .. } = &*e.node else { return None };
+    let [index] = args.as_slice() else { return None };
+    (method.as_str() == "[]" && recv_is_array(rows) && matches!(index.ty, Some(crate::Ty::Int)))
+        .then(|| format!("rhListAt({}, {})", emit_expr(rows), emit_expr(index)))
+}
+
 /// A return contract applies to each terminal expression, never to a
 /// condition or an intermediate read of the same map.
 pub(super) fn emit_return_value(e: &Expr) -> String {
@@ -1566,6 +1599,19 @@ pub(super) fn emit_return_value(e: &Expr) -> String {
         && let Some(ty) = RETURN_TY.with(|r| r.borrow().as_ref().filter(|t| t.contains_class_param()).cloned())
     {
         return emit_generic_literal(e, &ty);
+    }
+    // Kotlin tuple signatures use Pair/Triple even when the Ruby terminal is an array.
+    if super::relation::has_binding() && let ExprNode::Array { elements, .. } = &*e.node
+        && let Some(Ty::Tuple { elems }) = RETURN_TY.with_borrow(Clone::clone)
+        && elems.len() == elements.len() && matches!(elems.len(), 2 | 3)
+    {
+        let constructor = if elems.len() == 2 { "Pair" } else { "Triple" };
+        return format!("{constructor}({})", elements.iter().map(emit_expr).collect::<Vec<_>>().join(", "));
+    }
+    if RETURN_TY.with_borrow(|r| r.as_ref().is_some_and(|ty| ty != ty.peel_nilable()))
+        && let Some(read) = nullable_list_read(e)
+    {
+        return read;
     }
     match &*e.node {
         // V can itself be nullable. Hash#[] returns nil for a missing key,
@@ -1633,6 +1679,10 @@ fn emit_array(elements: &[Expr], e: &Expr) -> String {
         return emit_generic_literal(e, ty);
     }
     if elements.is_empty() {
+        // The imported library has closed expected types at calls and assignments.
+        if super::relation::emitting_host() {
+            return "mutableListOf()".into();
+        }
         // Use the annotated element type when present, else Any?.
         if let Some(crate::ty::Ty::Array { elem }) = e.ty.as_ref() {
             return format!("mutableListOf<{}>()", storage_ty(elem));
@@ -2380,6 +2430,25 @@ fn emit_send(
         }
     }
 
+    if super::relation::emitting_host() && method == "split" && let Some(r) = recv
+        && let [sep, limit] = args
+        && matches!(&*sep.node, ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() && value != " ")
+        && let ExprNode::Lit { value: Literal::Int { value } } = &*limit.node
+        && *value > 0
+    {
+        return format!("{}.split({}, limit = {value}).toMutableList()", emit_expr(r), args_s[0]);
+    }
+
+    // A negative split limit preserves trailing empty fields in Ruby.
+    if super::relation::emitting_host() && method == "split" && let Some(r) = recv
+        && matches!(r.ty, Some(crate::Ty::Str))
+        && let [sep, limit] = args
+        && matches!(&*sep.node, ExprNode::Lit { value: Literal::Str { value } } if !value.is_empty() && value != " ")
+        && matches!(&*limit.node, ExprNode::Lit { value: Literal::Int { value } } if *value < 0)
+    {
+        return format!("{}.let {{ if (it.isEmpty()) mutableListOf() else it.split({}).toMutableList() }}", emit_expr(r), args_s[0]);
+    }
+
     // String predicates with one arg.
     if let (Some(r), 1) = (recv, args.len()) {
         match method {
@@ -2577,6 +2646,13 @@ fn emit_send(
         // (no arm matches it) drops through to the general call path
         // below, which still sees the real `method`.
         let coercible = if recv_declares_method(r, method) { "\0" } else { method };
+        // Namespaced library methods have a qualified registry entry.
+        // Honor their own implementation before applying core coercions.
+        if let Some(crate::Ty::Class { id, .. }) = r.ty.as_ref().map(crate::Ty::peel_nilable)
+            && id.0.as_str().contains("::") && is_instance_method_of(id.0.as_str(), method)
+        {
+            return format!("{rs}.{}()", camel(method));
+        }
         match coercible {
             // `arr.pop` (HeaderStore#delete) drops the last element.
             "pop" if recv_is_array(r) => return format!("{rs}.removeLast()"),
@@ -2599,6 +2675,7 @@ fn emit_send(
                     _ => false,
                 };
                 return if may_be_nil {
+                    let rs = nullable_list_read(r).unwrap_or(rs);
                     format!("({rs} ?: \"\").toString()")
                 } else {
                     format!("{rs}.toString()")
@@ -2612,6 +2689,7 @@ fn emit_send(
             "to_sym" => return rs,
             "to_i" => return format!("{rs}.toString().toLong()"),
             "to_f" => return format!("{rs}.toString().toDouble()"),
+            "empty?" if super::relation::emitting_host() => return format!("rhEmpty({rs})"),
             "empty?" => return format!("{rs}.isEmpty()"),
             "any?" => return format!("{rs}.isNotEmpty()"),
             // An element that is never nil or false makes `none?` mean no elements at all

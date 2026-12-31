@@ -85,8 +85,32 @@ object Db {
         }
     }
 
+    // Capture only app statements, excluding adapter bookkeeping and transaction control.
+    private val capture = ThreadLocal<MutableList<String>>()
+    fun <T> captureSql(block: () -> T): Pair<T, List<String>> {
+        val log = mutableListOf<String>()
+        val previous = capture.get()
+        capture.set(log)
+        return try { block() to log } finally { capture.set(previous) }
+    }
+
+    fun transaction(block: () -> Boolean) {
+        val connection = conn()
+        check(connection.autoCommit) { "nested transactions are unsupported" }
+        connection.autoCommit = false
+        try {
+            if (block()) connection.commit() else connection.rollback()
+        } catch (failure: Throwable) {
+            connection.rollback()
+            throw failure
+        } finally {
+            connection.autoCommit = true
+        }
+    }
+
     // Run one-shot DDL/INSERT/UPDATE/DELETE; capture rowid + changes.
     fun exec(sql: String) {
+        capture.get()?.add(sql)
         conn().createStatement().use { st ->
             st.executeUpdate(sql)
             conn().createStatement().use { c ->
@@ -102,6 +126,7 @@ object Db {
 
     // Prepare a SELECT, returning an opaque integer handle.
     fun prepare(sql: String): Long {
+        capture.get()?.add(sql)
         val ps = conn().prepareStatement(sql)
         val rs = ps.executeQuery()
         val id = tlNextId.get() + 1
@@ -151,6 +176,8 @@ object Db {
         val rs = tlStatements.get()[stmtId]!!
         return rs.getString((i + 1).toInt())
     }
+
+    fun columnBool(stmtId: Long, i: Long): Boolean = columnInt(stmtId, i) != 0L
 
     fun columnBoolOpt(stmtId: Long, i: Long): Boolean? {
         val v = columnIntOpt(stmtId, i) ?: return null
