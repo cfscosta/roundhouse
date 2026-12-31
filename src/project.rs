@@ -5747,7 +5747,7 @@ fn target_files_inner(
         BuildTarget::Rust => Ok(sort_files(emit::rust::emit_project(app, relation)?)),
         BuildTarget::Swift => Ok(sort_files(emit::swift::emit(app))),
         BuildTarget::CSharp => Ok(sort_files(emit::csharp::emit(app))),
-        BuildTarget::Typescript => Ok(sort_files(emit::typescript::emit(app))),
+        BuildTarget::Typescript => Ok(sort_files(emit::typescript::emit_project(app, relation)?)),
         BuildTarget::TypescriptWorker => Ok(sort_files(emit::typescript::emit_with_profile(
             app,
             &crate::profile::DeploymentProfile::worker(),

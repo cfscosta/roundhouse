@@ -951,7 +951,7 @@ fn js_body_in_scope(body: &Expr, return_ty: &Ty) -> Vec<JsStmt> {
     let mut hoisted: Vec<Symbol> = reassigned
         .iter()
         // Not an enclosing scope's local: a second `let` here would shadow the one a `catch` or `finally` reads
-        .filter(|name| !is_outer_local(name))
+        .filter(|name| !is_outer_local(name) && !is_enclosing_param_name(name.as_str()))
         .filter(|name| {
             let total = count_var_for(body, name);
             let top = top_level_counts.get(*name).copied().unwrap_or(0);
@@ -1458,7 +1458,7 @@ pub(super) fn js_stmts_with_state(
             // → `const`. Subsequent occurrences (only possible for
             // reassigned names) → bare `name = value`.
             let escaped = escape_reserved_word(name.as_str());
-            let node = if is_outer_local(name) {
+            let node = if is_outer_local(name) || is_enclosing_param_name(name.as_str()) {
                 JsStmtNode::Expr(Js::new(
                     e.span,
                     JsExpr::Assign { target: Js::ident(e.span, escaped), op: "=", value: js_expr(value) },
@@ -2900,6 +2900,15 @@ fn js_send_inner(
                         .join(", "),
                 ))
             };
+            // The compiled Ruby library exposes Ruby nil to callers, including
+            // an empty cached relation's first row. JS indexes produce undefined.
+            if super::relation::emitting_library()
+                && matches!(r.ty, Some(Ty::Array { .. }))
+                && args.len() == 1
+            {
+                let item = Js::method_call(span, js_expr(r), "at", vec![index]);
+                return Js::binary(span, "??", item, Js::new(span, JsExpr::Null));
+            }
             return Js::index(span, js_expr(r), index);
         }
     }

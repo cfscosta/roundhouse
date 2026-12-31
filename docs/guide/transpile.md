@@ -50,19 +50,22 @@ roundhouse --target ruby --query-optimization=off -o out/runtime /path/to/app
 
 ```sh
 roundhouse --target rust --with-ar-shared-runtime -o out/rust /path/to/app
+roundhouse --target typescript --with-ar-shared-runtime -o out/node /path/to/app
 ```
 
 For a single transpile target, `--with-ar-shared-runtime` lets supported
 reads that remain after SQL optimization call the compiled Ruby Relation.
-Rust currently supports direct reads such as
+Rust and the synchronous TypeScript Node target support direct reads such as
 `Article.where("id = ?", key).first` in an Article method with an integer
 key. The [example](../../examples/standalone_relation/README.md) lists the
 supported model shapes and shows the emitted Rust.
 
 Other targets keep their existing behavior. Unsupported reads still produce
-the usual diagnostics. To exercise the Rust binding without SQL optimization,
-combine the flag with `--query-optimization=off`. This can expose unsupported
-queries that the optimizer would normally handle.
+the usual diagnostics. The TypeScript binding uses the generated model’s
+column projection and row hydration with the Node SQLite adapter. To exercise
+either binding without SQL optimization, combine the flag with
+`--query-optimization=off`. This can expose unsupported queries that the
+optimizer would normally handle.
 
 ## Configuration
 

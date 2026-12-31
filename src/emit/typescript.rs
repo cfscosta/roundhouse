@@ -187,6 +187,15 @@ fn patch_json_builder_datetime(content: String) -> String {
 /// from a controller body, `ArticlesFixtures.one()` from a test)
 /// types end-to-end.
 pub fn emit(app: &App) -> Vec<EmittedFile> {
+    emit_project(app, None).expect("no optional Relation binding to validate")
+}
+
+mod relation;
+
+pub(crate) fn emit_project(
+    app: &App,
+    calls: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     let mut files = Vec::new();
 
     files.push(package::emit_package_json());
@@ -624,6 +633,12 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     };
     if !moved_ivars.is_empty() {
         model_lcs.iter_mut().chain(&mut controller_lcs).chain(library_classes.to_mut()).for_each(|c| static_ivars::apply(c, &moved_ivars));
+    }
+
+    if let Some(calls) = calls {
+        if relation::bind(app, &mut model_lcs, calls) {
+            files.push(relation::emit_library()?);
+        }
     }
 
     let mut all_app_classes: Vec<crate::dialect::LibraryClass> =
@@ -1130,7 +1145,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     }
 
     expr::set_runtime_base_aliases(None);
-    files
+    Ok(files)
 }
 
 /// Append generated code to an emitted `.ts` file, keeping a trailing
@@ -2718,6 +2733,8 @@ fn js_class_member(
         None
     } else if emit_async {
         Some(TsType(ts_async_return_ty(&ret_ty)))
+    } else if let Some(result) = relation::first_result(&m.body) {
+        Some(TsType(result))
     } else {
         Some(TsType(ts_return_ty(&ret_ty)))
     };
