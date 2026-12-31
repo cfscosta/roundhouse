@@ -341,6 +341,11 @@ pub(super) fn dispatch_method_by_recv_ty(
         .filter(|t| super::super::super::ty::rust_ty(t) == "serde_json::Value")
         .filter(|_| recv_ty.is_some_and(|t| super::super::super::ty::rust_ty(t) != "serde_json::Value"));
     let recv_ty = if bound_value_ty.is_some() { bound_value_ty.as_ref() } else { recv_ty };
+    // nil.dup and nil.clone return nil. Copy the receiver before array
+    // operations unwrap it. A narrowed read already emits the inner value.
+    if matches!(recv_ty, Some(Ty::Array { .. })) && matches!(method, "dup" | "clone") && args.is_empty() {
+        return Some(format!("{raw_recv_s}.clone()"));
+    }
     // A record's reader typed `String | nil` (a nullable string column,
     // `article.title`) returns `Option<String>`. The String methods nil
     // has no answer for read the value, and a nil column panics, where
@@ -359,7 +364,6 @@ pub(super) fn dispatch_method_by_recv_ty(
     };
     match recv_ty {
         Some(Ty::Array { elem }) => match method {
-            "dup" | "clone" if args.is_empty() => Some(format!("{recv_s}.clone()")),
             // An element that is never nil or false makes `none?` mean no elements at all
             "none?" if args.is_empty() && matches!(**elem, Ty::Str | Ty::Int | Ty::Float | Ty::Sym) => {
                 Some(format!("{recv_s}.is_empty()"))

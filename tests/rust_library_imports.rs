@@ -66,8 +66,50 @@ fn main(){
 }
 "#,
     );
-    let dir = scratch::dir("generic-import");
-    std::fs::write(dir.join("main.rs"), &rs).unwrap();
+    compile_and_run("generic-import", &rs);
+}
+
+#[test]
+fn nullable_array_copies_preserve_nil_and_respect_narrowing() {
+    let source = br#"
+class Copies
+  def self.copy(items); items.clone; end
+  def self.duplicate(items); items.dup; end
+  def self.guarded(items); return [0] if items.nil?; items.clone; end
+  def self.branched(items); if items.nil?; [0]; else; items.dup; end; end
+end
+"#;
+    let rbs = r#"
+class Copies
+  def self.copy: (Array[Integer]? items) -> Array[Integer]?
+  def self.duplicate: (Array[Integer]? items) -> Array[Integer]?
+  def self.guarded: (Array[Integer]? items) -> Array[Integer]
+  def self.branched: (Array[Integer]? items) -> Array[Integer]
+end
+"#;
+    let classes = parse_library_with_rbs(source, rbs, "copies.rb").unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    rs.push_str(
+        r#"
+fn main() {
+    for copy in [Copies::copy, Copies::duplicate] {
+        assert_eq!(copy(None), None);
+        assert_eq!(copy(Some(vec![])), Some(vec![]));
+        assert_eq!(copy(Some(vec![4])), Some(vec![4]));
+    }
+    for copy in [Copies::guarded, Copies::branched] {
+        assert_eq!(copy(None), vec![0]);
+        assert_eq!(copy(Some(vec![4])), vec![4]);
+    }
+}
+"#,
+    );
+    compile_and_run("nullable-array-copies", &rs);
+}
+
+fn compile_and_run(name: &str, rs: &str) {
+    let dir = scratch::dir(name);
+    std::fs::write(dir.join("main.rs"), rs).unwrap();
     let output = Command::new("rustc")
         .current_dir(&dir)
         .args(["--edition=2024", "main.rs", "-o", "run"])
