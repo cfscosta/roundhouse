@@ -1,0 +1,78 @@
+case,key,description,inputs,rails_us,shared_prototype_us,native_provider_us,native_exclusion
+1,first,"Scope, scalar or list, then exclude self",6,90.267,20.74,3.771,
+2,named-scope,Exclude self after a named non-null scope,6,86.611,16.556,3.701,
+3,second-row,Second record in a filtered relation,3,56.322,24.39,,second
+4,take-row,Take one ordered record,2,51.072,30.945,,take
+5,last-row,Last matching record,2,54.022,32.997,,last
+6,where-missing,Parents with no notes,1,100.061,47.983,,associations
+7,where-associated,Parents with matching notes,1,94.344,35.369,,associations
+8,null-chain,Two maps and a null terminal filter,3,100.711,17.729,4.389,
+9,scalar,Single equality,2,53.406,7.702,1.323,
+10,siblings,Independent branches after a read,1,197.294,30.051,5.862,
+11,negative-list,Boolean scope with exclusions,3,77.606,19.282,,pluck
+12,bind,Duplicate check with two binds,3,45.761,3.674,,where_sql
+13,optional,Optional filter on an existing relation,3,56.994,9.941,,where_sql
+14,conditional-chain,Two independent optional filters,6,66.489,21.747,,pluck
+15,conditional-first,First enabled article after an optional filter,5,79.933,13.533,3.087,
+16,request-text,Look up a row by a converted request value,4,64.911,9.862,2.581,
+17,present-first,Optional numeric request parameter,12,78.078,12.588,3.132,
+18,present-exclusion,Independent category and exclusion filters,7,86.644,16.449,4.019,
+19,present-bound-list,Guarded lower bound followed by an ID list,7,85.067,22.059,,where_sql
+20,refine-after-count,Read totals before and after a filter,6,101.15,14.209,2.779,
+21,direct-first,First match without a named scope,3,70.044,8.875,2.753,
+22,direct-pluck,Filter and pluck a single column,3,44.811,11.837,,pluck
+23,open-chain,Return a partially filtered relation,2,61.789,17.749,,pluck
+24,nested-helpers,Pass a lazy query through two helpers,4,67.733,19.856,,pluck
+25,open-siblings,Reuse a relation returned by a helper,4,112.689,29.572,,pluck
+26,deferred-read,Change the data after the helper returns,3,116.8,22.826,,update_all
+27,filter-service,Build a relation inside a service object,4,67.139,20.015,,pluck
+28,service-handoff,Return the filtered relation to the caller,4,70.7,21.544,,pluck
+29,guarded-service,Conditionally apply a service filter,5,65.694,18.639,,pluck
+30,stateful-chain,Relation carried across filter methods,3,69.478,21.095,,pluck
+31,grouped,Negate a conjunction,1,66.022,15.865,,pluck
+32,subquery,Exclude IDs from a projected subquery,1,90.85,21.316,,select
+33,or,Visibility exception inside an OR,2,82.461,24.959,,or
+34,open-range,Open-ended range,2,58.483,14.033,,pluck
+35,null-or,Scope combining a flag and a null check,1,73.511,22.222,,or
+36,reorder,Replace an inherited order,1,48.933,8.061,,reorder_by
+37,pattern,Parameterized text search,3,51.322,7.457,,pluck
+38,write,Filtered bulk update,1,137.267,29.415,,update_all
+39,association,Find or create within an association,1,549.167,85.794,,first_or_create
+40,hydration,Two model types in one query path,1,139.25,23.643,,order
+41,null-list,List containing nil,3,44.128,25.017,,pluck
+42,literal,Control with a literal filter,1,70.906,9.318,2.834,
+43,finder,Control with a direct finder,1,22.922,8.272,2.822,
+44,inner-join,Inner join with repeated parents,1,159.828,51.378,,pluck
+45,left-join,Parents without children,1,95.783,47.387,,pluck
+46,includes,Preloaded children after a database change,1,281.1,89.469,,includes
+47,having,Bound minimum group size,3,54.05,8.781,,having
+48,update-fields,Update two columns and verify every row,1,117.333,27.075,,update_all
+49,delete,Delete a filtered subset,1,112.567,22.257,,delete_all
+50,preload-records,Read hydrated children after deletion,2,182.567,61.096,,preload
+51,preload,Explicit preload before deleting children,1,272.4,86.719,,preload
+52,pluck-string,String column with nullable values,1,40.044,9.003,,pluck
+53,pluck-hash,Qualified column from a joined table,1,74.628,33.33,,pluck
+54,pluck-ordered,Mixed projection from an outer join,1,115.072,57.707,,pluck
+55,pluck-outer-id,Non-null primary key on the optional side of a join,2,116.717,50.569,,pluck
+56,count-window,Count a partial final page,1,58.867,3.328,,offset
+57,shared-input,Reuse a list across sibling queries,3,110.4,43.685,,pluck
+58,preload-window,Batched children of a filtered page,3,174.372,60.592,,includes
+59,exists-empty,Existence on an empty page,2,6.572,5.299,,exists?
+60,first-window,First record after an offset,3,83.006,13.294,,order_by
+61,finder-quoted,Find one record by a quoted name,2,19.578,8.395,2.535,
+62,bound-write,Filtered update with a quoted replacement,1,127.0,20.736,,update_all
+63,batch-write,Filtered updates in uneven batches,1,381.233,25.472,,in_batches
+64,batch-delete,Delete rows in bounded batches,1,357.333,15.621,,in_batches
+65,transaction,Commit two dependent writes,1,194.9,38.164,,update_all
+66,rollback,Undo an update and a delete,1,217.7,39.74,,update_all
+67,aggregates,Integer sum and optional extrema,3,115.022,13.148,,sum
+68,subquery-binds,Outer and nested filters share a statement,2,98.083,30.25,,select
+69,distinct-window,Distinct parent IDs across a join,1,85.05,34.207,,pluck
+70,nested-join,Nested inner join,1,100.628,57.414,,pluck
+71,through-join,Join a has_many through association,1,98.011,52.488,,pluck
+72,nested-left,Nested left joins,1,105.494,64.842,,pluck
+73,preload-through,Preload through an intermediate model,1,518.9,160.477,,preload
+74,all-order,Filter and sort an all relation,1,57.328,15.212,,order_columns
+75,none-branch,Filter an empty relation,2,15.656,53.098,,pluck
+76,order-tie,Replace the sort order with two keys,1,60.022,13.76,,reorder_by
+77,pluck-dynamic,Column chosen at runtime,2,38.978,,,order

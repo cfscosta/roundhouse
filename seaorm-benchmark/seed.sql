@@ -1,0 +1,4 @@
+CREATE INDEX entries_rank ON entries(rank);
+WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+INSERT INTO entries SELECT i, 'Article '||i, CASE WHEN i%3=0 THEN NULL ELSE 'Subtitle '||i END, i%2,
+CASE WHEN i<=20 THEN 1 WHEN i<=220 THEN 2 ELSE 3+(i%500) END FROM seq;
