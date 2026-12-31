@@ -199,6 +199,49 @@ fn only_successfully_bound_sites_lose_their_diagnostic() {
 }
 
 #[test]
+fn a_concern_read_must_be_unambiguous_before_binding() {
+    let input = app("  include Featured", SCHEMA, RECORD, "");
+    let models = input.join("app/models");
+    fs::create_dir_all(models.join("concerns")).unwrap();
+    fs::write(
+        models.join("concerns/featured.rb"),
+        r#"module Featured
+  extend ActiveSupport::Concern
+  class_methods do
+    def featured
+      Article.where("rank >= ?", 0).first
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+
+    // A single owner can bind this read.
+    let out = scratch::dir("one-concern-owner");
+    run(&mut cli(&input, &out, "rust", &[FLAG]));
+    assert!(out.join("src/relation.rs").exists());
+
+    // The same span now also belongs to Report, where the Article read
+    // cannot bind. A third copy must not make the span unique again.
+    for name in ["Report", "Summary"] {
+        fs::write(
+            models.join(format!("{}.rb", name.to_lowercase())),
+            format!(
+                "class {name} < ApplicationRecord\n  self.table_name = 'entries'\n  include Featured\nend\n"
+            ),
+        )
+        .unwrap();
+        let normal = rejected(&input, "rust", &[]);
+        assert!(
+            normal.contains("featured.rb") && normal.contains("relation chain stays dynamic"),
+            "{normal}"
+        );
+        assert_eq!(rejected(&input, "rust", &[FLAG]), normal);
+    }
+}
+
+#[test]
 fn a_custom_inherited_where_is_not_an_active_record_read() {
     let inherited_where = r#"
 class ScopedBase < ActiveRecord::Base

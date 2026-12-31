@@ -75,6 +75,8 @@ with one integer per `?`. Hash conditions, scopes, associations and
 passing relations between methods are outside this example. Use a single
 integer `id` key, no default scope and the usual `primary_abstract_class`
 declaration on `ApplicationRecord < ActiveRecord::Base` when that file is present.
+When a concern produces multiple dynamic reads at the same source location,
+the compiler keeps the original diagnostics for those reads.
 
 External Rust classes can declare invariant parameters such as `Source[T]`
 and simple upper bounds such as `ModelDescriptor[M < Base]`. The emitter
@@ -93,3 +95,8 @@ and checks row values, lazy construction, cache reuse and a fresh read.
 The original Ruby runtime rereads on a second `first` if `to_a` has not loaded
 the relation. Rails 8.0.4 memoizes that call. The example preserves the Ruby
 runtime's behavior. The flag leaves this behavior unchanged.
+
+On an unloaded relation without an explicit order, the Ruby runtime and
+generated Rust both use `LIMIT 1` for `first`. If multiple rows match,
+adding an index can change which row is returned. Rails 8.0.4 orders
+by primary key for this model.

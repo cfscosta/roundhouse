@@ -26,10 +26,18 @@ pub(crate) struct RelationCalls {
 
 impl RelationCalls {
     pub(crate) fn new(diagnostics: &[Diagnostic]) -> Self {
-        Self {
-            candidates: diagnostics.iter().filter(|d| dynamic_read(d)).map(|d| d.span).collect(),
-            bound: HashSet::default(),
+        // A concern can copy one call into multiple owners. The residue
+        // ledger records a span per copy but no owner. Only bind sites
+        // where we can identify the exact diagnostic to retire.
+        let mut candidates = HashSet::default();
+        let mut shared = HashSet::default();
+        for d in diagnostics.iter().filter(|d| dynamic_read(d)) {
+            if !candidates.insert(d.span) {
+                shared.insert(d.span);
+            }
         }
+        candidates.retain(|span| !shared.contains(span));
+        Self { candidates, bound: HashSet::default() }
     }
 
     pub(crate) fn retain_unbound(&self, diagnostics: &mut Vec<Diagnostic>) {
