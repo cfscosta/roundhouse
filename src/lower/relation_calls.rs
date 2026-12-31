@@ -40,6 +40,10 @@ impl RelationCalls {
         Self { candidates, bound: HashSet::default() }
     }
 
+    pub(crate) fn is_bound(&self, span: Span) -> bool {
+        self.bound.contains(&span)
+    }
+
     pub(crate) fn retain_unbound(&self, diagnostics: &mut Vec<Diagnostic>) {
         diagnostics.retain(|d| !dynamic_read(d) || !self.bound.contains(&d.span));
     }

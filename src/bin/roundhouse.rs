@@ -100,12 +100,12 @@ Options:
                        is not fully covered yet.
       --with-ar-shared-runtime
                        Bind supported Active Record reads to the shared
-                       Ruby runtime where available (currently Rust).
+                       Ruby runtime where available (currently Rust and TypeScript Node).
                        Other targets keep their usual behavior.
       --query-optimization on|off
                        Fold eligible reads to SQL (default on). Use off
                        to exercise runtime reads on ruby, jruby, spinel
-                       or rust with --with-ar-shared-runtime.
+                       or rust/typescript with --with-ar-shared-runtime.
       --audit          With --target ruby, jruby or spinel: list the calls
                        in your app's code that the emitted Ruby cannot
                        answer (no such method, or the wrong number of
@@ -324,9 +324,9 @@ fn parse_args(args: Vec<String>) -> Result<Action, String> {
     let query_optimization = query_optimization.unwrap_or_default();
     if query_optimization == QueryOptimization::Off
         && !matches!(target, Some(BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel))
-        && !(target == Some(BuildTarget::Rust) && with_ar_shared_runtime)
+        && !(matches!(target, Some(BuildTarget::Rust | BuildTarget::Typescript)) && with_ar_shared_runtime)
     {
-        return Err("--query-optimization=off requires --target ruby, jruby, spinel or rust with --with-ar-shared-runtime".into());
+        return Err("--query-optimization=off requires --target ruby, jruby, spinel or rust/typescript with --with-ar-shared-runtime".into());
     }
     if !spinel_packages.is_empty() && (fractal || site || archives.is_some() || target != Some(BuildTarget::Spinel)) {
         return Err("--spinel-package is only meaningful with --target spinel".into());
