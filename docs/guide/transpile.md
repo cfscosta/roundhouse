@@ -21,7 +21,7 @@ native binary.
 
 ```
 roundhouse --target LANG [-o OUT] [INPUT] [--survey] [--allow-unsupported] [--audit]
-           [--query-optimization=on|off]
+           [--query-optimization=on|off] [--with-ar-shared-runtime]
 ```
 
 - `LANG` — one of `crystal`, `csharp`, `elixir`, `go`, `kotlin`,
@@ -45,6 +45,24 @@ This switch leaves schema checks, writes and database adapters in place.
 roundhouse --target ruby --query-optimization=on -o out/optimized /path/to/app
 roundhouse --target ruby --query-optimization=off -o out/runtime /path/to/app
 ```
+
+## Opt into the shared Active Record runtime
+
+```sh
+roundhouse --target rust --with-ar-shared-runtime -o out/rust /path/to/app
+```
+
+For a single transpile target, `--with-ar-shared-runtime` lets supported
+reads that remain after SQL optimization call the compiled Ruby Relation.
+Rust currently supports direct reads such as
+`Article.where("id = ?", key).first` in an Article method with an integer
+key. The [example](../../examples/standalone_relation/README.md) lists the
+supported model shapes and shows the emitted Rust.
+
+Other targets keep their existing behavior. Unsupported reads still produce
+the usual diagnostics. To exercise the Rust binding without SQL optimization,
+combine the flag with `--query-optimization=off`. This can expose unsupported
+queries that the optimizer would normally handle.
 
 ## Configuration
 
