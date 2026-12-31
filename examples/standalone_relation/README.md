@@ -11,6 +11,9 @@ Set `ROUNDHOUSE_REQUIRE_PREREQUISITES=1` to require Ruby and the sqlite3 command
 | External `Source[out T]`, `Source[in T]`, `Source[T = String]` or `Source[T < Array[String]]` | Reject the import and name the class |
 | Local class with erased type parameters repeated in the contract | Keep the same Rust as local emission |
 | Recording adapter | No query before the first read |
+| Opt-in Rails model with a table override and nullable columns | Lazy reads, typed `first` and `to_a`, correct SQLite hydration |
+| Default scope on the model or base, keyless table, non-integer key or custom `where` | Reject the model binding |
+| Hash predicate, missing bind or unsupported terminal beside a valid read | Reject the unsupported call |
 | SQLite with normal and reversed unordered scans | Same statements as Ruby, same rows, cache retains the order it loaded |
 
 To inspect just the library, run `cargo run --example standalone_relation`.
@@ -29,7 +32,42 @@ rows = ActiveRecord::Relation.new(Article, false)
 rows.where("id = ?", 7).where("rank >= ? AND rank < ?", -1, 1).first
 ```
 
+## Opt into model calls
+
+Run `cargo run --example standalone_relation -- RAILS_APP OUTPUT_DIR` with
+a fresh output directory to link the compiled library into a Rust project.
+The example disables query optimization for this compilation only. The
+regular Rust CLI and its diagnostic policy are unchanged.
+
+```ruby
+class Article < ApplicationRecord
+  def self.featured
+    Article.where("published = ?", 1).where("rank >= ?", 2).first
+  end
+end
+```
+
+The generated method calls the public API. The model supplies the table,
+projection and statement reader through its existing generated methods.
+
+```rust
+pub fn featured() -> Option<Article> {
+    Article::r#where("published = ?", vec![1_i64]).r#where("rank >= ?", vec![2_i64]).first()
+}
+```
+
+Run `cargo test --test rust_standalone_relation -- --include-ignored`
+to build and execute the generated project against in-memory SQLite.
+
 ## Known limitations
+
+The binding covers direct reads in a model method on the same top-level
+model. Start with the explicit model constant, chain one or more `where`
+calls and finish with `first` or `to_a`. Use trusted literal conditions
+with one integer per `?`. Hash conditions, scopes, associations and
+passing relations between methods are outside this example. Use a single
+integer `id` key, no default scope and the usual `primary_abstract_class`
+declaration on `ApplicationRecord < ActiveRecord::Base` when that file is present.
 
 External Rust classes can declare invariant parameters such as `Source[T]`
 and simple upper bounds such as `ModelDescriptor[M < Base]`. The emitter
@@ -47,4 +85,4 @@ and checks row values, lazy construction, cache reuse and a fresh read.
 
 The original Ruby runtime rereads on a second `first` if `to_a` has not loaded
 the relation. Rails 8.0.4 memoizes that call. The example preserves the Ruby
-runtime's behavior. It does not enable this path for generated applications.
+runtime's behavior. Application generation uses this path only through the explicit opt-in.

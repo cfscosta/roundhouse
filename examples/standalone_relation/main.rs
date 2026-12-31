@@ -250,10 +250,34 @@ pub fn compile() -> Result<String, String> {
     code
 }
 
+pub fn compile_app(app: roundhouse::App) -> Result<Vec<(String, String)>, String> {
+    let source = compile()?;
+    let (files, diagnostics) = diagnostics::scope(|| rust::emit_with_relation(app, &source));
+    let files = files?;
+    if !diagnostics.is_empty() {
+        return Err(format!("{diagnostics:?}"));
+    }
+    Ok(files.into_iter().map(|f| (f.path.to_string_lossy().into_owned(), f.content)).collect())
+}
+
 #[cfg(not(test))]
 fn main() -> Result<(), String> {
-    print!("{}", compile()?);
-    Ok(())
+    roundhouse::stack::run(|| {
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        match args.as_slice() {
+            [] => {
+                print!("{}", compile()?);
+                Ok(())
+            }
+            [input, output] => {
+                let app = roundhouse::ingest::ingest_app(input.as_ref()).map_err(|e| e.to_string())?;
+                let files = compile_app(app)?;
+                std::fs::create_dir(output).map_err(|e| format!("cannot create {output:?}: {e}"))?;
+                roundhouse::project::write_to_dir(&files, output.as_ref())
+            }
+            _ => Err("usage: standalone_relation [RAILS_APP OUTPUT_DIR]".into()),
+        }
+    })
 }
 
 #[test]

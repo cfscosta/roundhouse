@@ -350,7 +350,31 @@ pub(crate) const MODEL_SHIM_INSTANCE_METHODS: &[&str] = &[
     "id_previously_changed?", "attribute_previously_was",
 ];
 
+/// Link a trusted, compiled Relation unit into a fresh Rails app. Only this
+/// entry point opts into runtime reads. The regular project and CLI keep
+/// their existing query policy.
+pub fn emit_with_relation(mut app: App, source: &str) -> Result<Vec<EmittedFile>, String> {
+    use crate::{build_target::BuildTarget, diagnostic::Severity, lower::arel::QueryOptimization};
+    QueryOptimization::Off.with(|| {
+        let mut diagnostics = crate::session::analyze_and_lower_for(&mut app, BuildTarget::Rust);
+        diagnostics.extend(crate::analyze::diagnose(&app));
+        if let Some(error) = diagnostics.iter().find(|d| d.severity == Severity::Error) {
+            return Err(error.message.clone());
+        }
+        if app.models.is_empty() {
+            return Err("expected a model for the Relation read".into());
+        }
+        emit_project(&app, Some((source, &diagnostics)))
+    })
+}
+
 pub fn emit(app: &App) -> Vec<EmittedFile> {
+    emit_project(app, None).expect("no optional Relation binding to validate")
+}
+
+fn emit_project(
+    app: &App, relation: Option<(&str, &[crate::diagnostic::Diagnostic])>,
+) -> Result<Vec<EmittedFile>, String> {
     // Wedge 2b: route-bearing apps get a real `src/main.rs` that
     // boots tokio + axum and calls `server::start(router::router(),
     // …)`. Apps with no routes (empty fixtures, library-only
@@ -610,6 +634,15 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         let (mut lcs, registry) = crate::lower::model_to_library::lower_with_generic_classes(
             app, vec![], &params_specs,
         );
+        if let Some((source, diagnostics)) = relation {
+            let models = crate::lower::relation_calls::bind(app, &mut lcs, diagnostics)?;
+            let host = include_str!("../../runtime/rust/relation_host.rs");
+            let mut content = format!("{host}\n{source}\n");
+            for model in models {
+                content.push_str(&format!("bind_model!(crate::models::{});\n", model.0.as_str()));
+            }
+            files.push(EmittedFile { path: "src/relation.rs".into(), content });
+        }
         let str_color_registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &str_color_registry);
         crate::analyze::mutates_self::propagate(&mut lcs);
@@ -1729,7 +1762,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         }
     }
     rev_kept.reverse();
-    rev_kept
+    Ok(rev_kept)
 }
 
 /// Does a method of `lc` call `method` on `self`?
