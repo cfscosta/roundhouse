@@ -949,6 +949,8 @@ const RUNTIME_SRC_IMPORTS: &[(&str, &str)] = &[
     // inline SELECT expansions. Sourced from `src/db.ts` (the
     // sync better-sqlite3 wrap inlined in `emit::typescript::emit`).
     ("Db", "db"),
+    ("$RhRelation", "relation"),
+    ("$RhRelationHost", "relation"),
     // Recursive `ParamValue` type the RBS references for the
     // `@params` slot. Sourced from `src/param_value.ts`; appears in
     // every file whose signatures mention `Hash[String,

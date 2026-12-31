@@ -52,6 +52,20 @@ pub(crate) struct RelationCalls {
 }
 
 impl RelationCalls {
+    pub(crate) fn is_bound(&self, span: Span) -> bool {
+        self.bound.contains(&span)
+    }
+
+    pub(crate) fn library(&self) -> Result<LibraryClass, String> {
+        if !self.preloads.is_empty() || !self.creates.is_empty() {
+            super::shared_relation::prepare_collections(!self.creates.is_empty())
+        } else if self.writes {
+            super::shared_relation::prepare_write()
+        } else {
+            super::shared_relation::prepare_hash()
+        }
+    }
+
     pub(crate) fn new(diagnostics: &[Diagnostic], target: Symbol) -> Self {
         // A concern can copy one call into multiple owners. The residue
         // ledger records a span per copy but no owner. Only bind sites
@@ -805,6 +819,14 @@ fn cast_parameter(value: &mut Expr, method: &str) {
         parenthesized: true,
     };
     value.ty = Some(Ty::Untyped);
+}
+
+pub(crate) fn association_path_library() -> Result<Vec<LibraryClass>, String> {
+    crate::runtime_src::parse_library_with_rbs(
+        include_bytes!("relation_calls/association_path.rb"),
+        "class AssociationPath\n  def self.render: (Array[Array[String]] path) -> String\nend",
+        "association_path.rb",
+    )
 }
 
 pub(crate) fn parameter_library() -> Result<Vec<LibraryClass>, String> {

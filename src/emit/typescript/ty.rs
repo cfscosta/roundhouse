@@ -4,6 +4,31 @@ use crate::ty::Ty;
 /// Map a Roundhouse `Ty` to its TypeScript type expression.
 /// Conservative — gradual escape hatch (`Untyped`) → `any`.
 pub fn ts_ty(ty: &Ty) -> String {
+    if let Ty::Class { id, args } = ty
+        && id.0.as_str() == "ActiveRecord::Relation" && let [row] = args.as_slice()
+        && super::relation::linked_project() && !super::relation::emitting_library() {
+        return format!("$RhRelation<{}>", ts_ty(row));
+    }
+    if super::relation::emitting_library() {
+        match ty {
+            Ty::Array { elem } => return format!("Array<{}>", ts_ty(elem)),
+            Ty::TypeParam { binder, index } => return binder.names[*index].to_string(),
+            Ty::Class { id, .. } if matches!(id.0.as_str(), "ActiveRecord::ModelDescriptor" | "ActiveRecord::Relation") => {
+                return format!("{}<M>", ts_class_ty(id));
+            }
+            Ty::Union { variants } => {
+                let mut parts = Vec::new();
+                for variant in variants {
+                    let rendered = ts_ty(variant);
+                    for part in rendered.split(" | ") {
+                        if !parts.contains(&part.to_owned()) { parts.push(part.to_owned()); }
+                    }
+                }
+                return parts.join(" | ");
+            }
+            _ => {}
+        }
+    }
     match ty {
         Ty::Int | Ty::Float => "number".into(),
         Ty::Bool => "boolean".into(),

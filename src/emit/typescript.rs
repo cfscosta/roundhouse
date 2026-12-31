@@ -187,6 +187,15 @@ fn patch_json_builder_datetime(content: String) -> String {
 /// from a controller body, `ArticlesFixtures.one()` from a test)
 /// types end-to-end.
 pub fn emit(app: &App) -> Vec<EmittedFile> {
+    emit_project(app, None).expect("no optional Relation binding to validate")
+}
+
+mod relation;
+
+pub(crate) fn emit_project(
+    app: &App,
+    calls: Option<&mut crate::lower::relation_calls::RelationCalls>,
+) -> Result<Vec<EmittedFile>, String> {
     let mut files = Vec::new();
 
     files.push(package::emit_package_json());
@@ -632,6 +641,19 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         model_lcs.iter_mut().chain(&mut controller_lcs).chain(library_classes.to_mut()).for_each(|c| static_ivars::apply(c, &moved_ivars));
     }
 
+    let _relation_scope;
+    let original_models = model_lcs.len();
+    if let Some(calls) = calls {
+        if !calls.bind(app, &mut model_lcs).is_empty() {
+            _relation_scope = relation::Scope::project();
+            calls.bind_controllers(app, &mut controller_lcs);
+            relation::link(&mut model_lcs, calls, original_models);
+            relation::link(&mut controller_lcs, calls, usize::MAX);
+            library_classes.to_mut().retain(|c| !calls.filters.contains(&c.name));
+            files.push(relation::emit_library(app, calls)?);
+        }
+    }
+
     let mut all_app_classes: Vec<crate::dialect::LibraryClass> =
         Vec::with_capacity(model_lcs.len() + view_lcs.len() + jbuilder_lcs.len() + controller_lcs.len() + fixture_lcs.len() + test_lcs.len() + test_inner_lcs.len());
     all_app_classes.extend(model_lcs.iter().cloned());
@@ -944,6 +966,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         .filter(|lc| lc.origin.is_some())
         .map(|lc| lc.name.0.as_str().to_string())
         .collect();
+    synthesized_names.extend(model_lcs.iter().skip(original_models).map(|lc|lc.name.0.to_string()));
     synthesized_names.sort();
     synthesized_names.dedup();
     let mut nested_by_root: std::collections::BTreeMap<&str, Vec<&crate::dialect::LibraryClass>> =
@@ -1136,7 +1159,7 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     }
 
     expr::set_runtime_base_aliases(None);
-    files
+    Ok(files)
 }
 
 /// Append generated code to an emitted `.ts` file, keeping a trailing
@@ -2724,6 +2747,8 @@ fn js_class_member(
         None
     } else if emit_async {
         Some(TsType(ts_async_return_ty(&ret_ty)))
+    } else if let Some(result) = relation::first_result(&m.body) {
+        Some(TsType(result))
     } else {
         Some(TsType(ts_return_ty(&ret_ty)))
     };

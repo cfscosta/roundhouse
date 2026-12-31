@@ -117,6 +117,7 @@ export interface ActiveRecordAdapter {
   insert(table: string, row: Row): number;
   update(table: string, id: number, row: Row): boolean;
   delete(table: string, id: number): boolean;
+  delete_all(table: string): void;
 }
 
 // Historical note: InMemoryActiveRecordAdapter + FrameworkTestAdapter
@@ -212,6 +213,11 @@ export class SqliteActiveRecordAdapter implements ActiveRecordAdapter {
       .prepare(`UPDATE ${table} SET ${sets} WHERE id = ?`)
       .run(...values, id);
     return info.changes > 0;
+  }
+
+  // Base.delete_all is reachable alongside Relation.delete_all.
+  delete_all(table: string): void {
+    this.db.prepare('DELETE FROM "' + table.replaceAll('"', '""') + '"').run();
   }
 
   delete(table: string, id: number): boolean {

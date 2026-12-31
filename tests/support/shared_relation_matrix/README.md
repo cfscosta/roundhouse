@@ -32,3 +32,18 @@ Only `pluck-dynamic` expects a specific `dynamic_pluck` diagnostic in both
 modes. Its runtime column has no fixed Rust result type. Rails executes both
 inputs. Any other rejection, ordinary path, failed build or mismatch fails
 the comparison.
+
+### TypeScript on Node and SQLite
+
+Run the same applications with the Node binding in both modes.
+
+~~~sh
+ruby tests/support/shared_relation_matrix/typescript.rb target/debug/roundhouse > typescript.json
+~~~
+
+Each run emits a fresh project, type-checks it with `tsc --noEmit` and runs it
+with Node, tsx and better-sqlite3. The driver checks that each invocation
+constructs a shared relation, then compares results and executed SQL operations.
+To reuse installed dependencies, set `ROUNDHOUSE_TYPESCRIPT_NODE_MODULES` to
+the absolute path of a generated project's `node_modules`. Use
+`TYPESCRIPT_MATRIX_JOBS` to run multiple applications concurrently.

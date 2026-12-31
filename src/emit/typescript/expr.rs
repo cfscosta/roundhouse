@@ -951,7 +951,7 @@ fn js_body_in_scope(body: &Expr, return_ty: &Ty) -> Vec<JsStmt> {
     let mut hoisted: Vec<Symbol> = reassigned
         .iter()
         // Not an enclosing scope's local: a second `let` here would shadow the one a `catch` or `finally` reads
-        .filter(|name| !is_outer_local(name))
+        .filter(|name| !is_outer_local(name) && !is_enclosing_param_name(name.as_str()))
         .filter(|name| {
             let total = count_var_for(body, name);
             let top = top_level_counts.get(*name).copied().unwrap_or(0);
@@ -1010,7 +1010,21 @@ fn value_assigned_locals(body: &Expr) -> Vec<Symbol> {
         }
     }
     let mut out = Vec::new();
+    // A terminal two-arm conditional is a value (a ternary), even
+    // when it is the entire method. Sequences in its arms become
+    // IIFEs with bare assignments, including an optimized reader's
+    // statement handle. Declare those locals in the enclosing method.
+    let mut tail = body;
+    while let ExprNode::Seq { exprs } = &*tail.node {
+        let Some(last) = exprs.last() else { break };
+        tail = last;
+    }
     walk(body, true, &mut out);
+    if let ExprNode::If { else_branch, .. } = &*tail.node
+        && !is_nil_or_empty(else_branch)
+    {
+        walk(tail, false, &mut out);
+    }
     out.retain(|name| !is_outer_local(name) && !is_enclosing_param_name(name.as_str()));
     out.sort();
     out
@@ -1451,6 +1465,22 @@ pub(super) fn js_stmts_with_state(
     if let Some(stmts) = try_string_builder_stmt(e, declared) {
         return stmts;
     }
+    // A Ruby return inside each exits the enclosing method. JS forEach
+    // callbacks would swallow it. Keep the loop in the generated method.
+    if super::relation::emitting_library()
+        && let ExprNode::Send { recv: Some(r), method, block: Some(block), .. } = &*e.node
+        && method.as_str() == "each"
+        && let ExprNode::Lambda { params, body, .. } = &*block.node
+    {
+        let (binding, iterable) = if let [key, val] = params.as_slice() {
+            (format!("[{key}, {val}]"), Js::method_call(e.span, Js::ident(e.span, "Object"), "entries", vec![js_expr(r)]))
+        } else if let [item] = params.as_slice() {
+            (item.to_string(), js_expr(r))
+        } else { return vec![default_stmt(e, is_last, void_return)]; };
+        return vec![JsStmt::new(e.span, JsStmtNode::ForOf {
+            binding, iterable, body: js_branch(body, reassigned, &mut declared.clone()),
+        })];
+    }
     match &*e.node {
         ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
             // First occurrence of a name that we know will be reassigned
@@ -1458,7 +1488,7 @@ pub(super) fn js_stmts_with_state(
             // → `const`. Subsequent occurrences (only possible for
             // reassigned names) → bare `name = value`.
             let escaped = escape_reserved_word(name.as_str());
-            let node = if is_outer_local(name) {
+            let node = if is_outer_local(name) || is_enclosing_param_name(name.as_str()) {
                 JsStmtNode::Expr(Js::new(
                     e.span,
                     JsExpr::Assign { target: Js::ident(e.span, escaped), op: "=", value: js_expr(value) },
@@ -2651,6 +2681,11 @@ fn js_send_inner(
     parenthesized: bool,
     block: Option<&Expr>,
 ) -> Js {
+    if super::relation::linked_project() && let Some(r) = recv
+        && matches!(&r.ty, Some(Ty::Class { id, .. }) if id.0.as_str() == "ActiveRecord::Relation")
+        && block.is_none() && method != "!" && method != "nil?" {
+        return Js::method_call(span, js_expr(r), ts_method_name(method), args.iter().map(js_expr).collect());
+    }
     if let Some(recv) = crate::emit::shared::fn_call::function_receiver(recv, method, block) {
         return Js::call(span, js_expr(recv), args.iter().map(js_expr).collect());
     }
@@ -2900,6 +2935,15 @@ fn js_send_inner(
                         .join(", "),
                 ))
             };
+            // The compiled Ruby library exposes Ruby nil to callers, including
+            // an empty cached relation's first row. JS indexes produce undefined.
+            if super::relation::emitting_library()
+                && matches!(r.ty, Some(Ty::Array { .. }))
+                && args.len() == 1
+            {
+                let item = Js::method_call(span, js_expr(r), "at", vec![index]);
+                return Js::binary(span, "??", item, Js::new(span, JsExpr::Null));
+            }
             return Js::index(span, js_expr(r), index);
         }
     }
@@ -4756,7 +4800,13 @@ pub(super) fn js_literal(span: Span, lit: &Literal) -> Js {
                 span,
                 JsExpr::Regex {
                     pattern: translate_ruby_regex_anchors(pattern, multiline),
-                    flags: crate::emit::shared::regex_literal::translate_ruby_flags_for_re2_style_m(flags),
+                    flags: {
+                        let mut js = crate::emit::shared::regex_literal::translate_ruby_flags_for_re2_style_m(flags);
+                        if super::relation::emitting_library() && pattern.contains(r"\p{") && !js.contains('u') {
+                            js.push('u');
+                        }
+                        js
+                    },
                 },
             )
         }

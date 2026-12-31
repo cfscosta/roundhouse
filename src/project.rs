@@ -5286,7 +5286,9 @@ fn report_dynamic_association_joins(app: &App, target: BuildTarget) {
 /// (`xs.zip(ys)`, `n.digits` as a property read), which throws or reads
 /// `undefined`. `emit::typescript::array_method_handled`,
 /// `numeric_method_handled` and `string_method_handled` name what it does translate.
-fn report_typescript_array_sends(app: &App, target: BuildTarget) {
+fn report_typescript_array_sends(
+    app: &App, target: BuildTarget, calls: Option<&crate::lower::relation_calls::RelationCalls>,
+) {
     if !matches!(target, BuildTarget::Typescript | BuildTarget::TypescriptWorker) {
         return;
     }
@@ -5306,6 +5308,7 @@ fn report_typescript_array_sends(app: &App, target: BuildTarget) {
         .collect();
     let models: crate::det::HashSet<&str> = app.models.iter().map(|m| m.name.0.as_str()).collect();
     struct Records<'a> {
+        calls: Option<&'a crate::lower::relation_calls::RelationCalls>,
         proxies: crate::det::HashSet<(&'a str, &'a str)>,
         models: crate::det::HashSet<&'a str>,
     }
@@ -5328,7 +5331,7 @@ fn report_typescript_array_sends(app: &App, target: BuildTarget) {
             _ => false,
         }
     }
-    let records = Records { proxies, models };
+    let records = Records { proxies, models, calls };
     fn visit(expr: &crate::expr::Expr, target: BuildTarget, records: &Records) {
         use crate::expr::ExprNode;
         use crate::ty::Ty;
@@ -5346,7 +5349,8 @@ fn report_typescript_array_sends(app: &App, target: BuildTarget) {
             // Already refused by name in `report_ruby_only_sends`.
             let ruby_only = matches!(method.as_str(), "fetch" | "each_slice" | "each_cons" | "lazy" | "with_object");
             // A has_many reader types as an Array of its model, but answers a CollectionProxy (`build`, `create!`).
-            if let Some(elem) = elem.filter(|_| !is_query(r, records)) {
+            if let Some(elem) = elem.filter(|_| !is_query(r, records)
+                && !(method.as_str() == "where" && records.calls.is_some_and(|c| c.is_bound(expr.span)))) {
                 let argc = args.len() + usize::from(block.is_some());
                 if !ruby_only && !crate::emit::typescript::array_method_handled(method.as_str(), argc, block.as_ref(), elem) {
                     crate::emit::diagnostics::report_unsupported(
@@ -5579,7 +5583,7 @@ pub fn target_files_with_shared_ar_runtime(
     diagnostics: &mut Vec<crate::diagnostic::Diagnostic>,
 ) -> Result<Vec<(String, String)>, String> {
     // Skip even the diagnostic scan on targets without a linked provider.
-    if target != BuildTarget::Rust {
+    if !matches!(target, BuildTarget::Rust | BuildTarget::Typescript) {
         return target_files_lowering_in_place(app, fixture, target);
     }
     let mut calls = crate::lower::relation_calls::RelationCalls::new(diagnostics, target.as_str().into());
@@ -6090,7 +6094,9 @@ fn target_files_inner(
     report_model_attribute_defaults(app, target);
     report_builtin_aliases(app, target);
     report_dynamic_association_joins(app, target);
-    report_typescript_array_sends(app, target);
+    if relation.is_none() {
+        report_typescript_array_sends(app, target, None);
+    }
     report_dry_struct_stdlib(app, target);
     // Target-specific keyword-forwarding gates. `Refuse` and `RefuseOrdinarySuper`
     // are target-independent source-contract refusals already reported once by
@@ -6273,15 +6279,21 @@ fn target_files_inner(
         BuildTarget::Go => Ok(sort_files(emit::go::emit(app))),
         BuildTarget::Kotlin => Ok(sort_files(emit::kotlin::emit(app))),
         BuildTarget::Python => Ok(sort_files(emit::python::emit(app))),
-        BuildTarget::Rust => {
-            let mut relation=relation;
-            let files=emit::rust::emit_project(app, relation.as_deref_mut())?;
-            if relation.is_some(){report_unemitted_library_classes(app,target,relation.as_deref());}
+        BuildTarget::Typescript | BuildTarget::Rust => {
+            let mut relation = relation;
+            let files = if target == BuildTarget::Typescript {
+                emit::typescript::emit_project(app, relation.as_deref_mut())?
+            } else {
+                emit::rust::emit_project(app, relation.as_deref_mut())?
+            };
+            if relation.is_some() {
+                report_unemitted_library_classes(app, target, relation.as_deref());
+                report_typescript_array_sends(app, target, relation.as_deref());
+            }
             Ok(sort_files(files))
         },
         BuildTarget::Swift => Ok(sort_files(emit::swift::emit(app))),
         BuildTarget::CSharp => Ok(sort_files(emit::csharp::emit(app))),
-        BuildTarget::Typescript => Ok(sort_files(emit::typescript::emit(app))),
         BuildTarget::TypescriptWorker => Ok(sort_files(emit::typescript::emit_with_profile(
             app,
             &crate::profile::DeploymentProfile::worker(),
