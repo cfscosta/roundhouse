@@ -906,11 +906,15 @@ module ActiveRecord
     # primary key is id. The join builder reuses an existing join, including
     # a left join, so associated still needs a non-null key predicate.
     def where_missing(association)
-      left_outer_joins(association).where(association => { id: nil })
+      rel = spawn.joins_with_kind!("LEFT OUTER JOIN", association)
+      key = quote_qualified_ident("#{association}.id")
+      rel.push_where_cols("#{key} IS NULL", ["id"], false)
     end
 
     def where_associated(association)
-      joins(association).not(association => { id: nil })
+      rel = spawn.joins_with_kind!("INNER JOIN", association)
+      key = quote_qualified_ident("#{association}.id")
+      rel.push_where_cols("#{key} IS NOT NULL", ["id"], false)
     end
 
     # Rails' `excluding(…)` — everything in this relation except what is
@@ -5750,13 +5754,19 @@ module ActiveRecord
     # condition is on, as this relation's own does by `@model`.
     def column_predicate(col, val)
       col = sql_ident(col)
-      return value_predicate(col, "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}", val) unless col.include?(".")
-      qcol = quote_qualified_ident(col)
+      qcol = predicate_column_sql(col)
+      return value_predicate(col, qcol, val) unless col.include?(".")
       table, name = col.split(".", 2)
       other = @model._condition_model(table.to_s)
       return value_predicate(col, qcol, val) if other.nil?
       Relation.new(other, false).value_predicate(name.to_s, qcol, val)
     end
+
+    # Render the name independently of which model casts the value.
+    def predicate_column_sql(col)
+      col.include?(".") ? quote_qualified_ident(col) : qualified_column_sql(col)
+    end
+    private :predicate_column_sql
 
     def set_values(set)
       values = []

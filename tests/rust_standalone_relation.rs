@@ -62,7 +62,7 @@ fn the_read_is_lazy_and_executes_the_same_statements_as_ruby() {
 #[ignore = "builds a standalone Cargo project for scalar hash reads and runs SQLite"]
 fn scalar_conditions_and_grouped_negation() {
     let source = roundhouse::emit::rust::emit_hash_relation_library().unwrap();
-    for helper in ["association_join_tail", "reselect", "select_specs_bang", "format_select_specs", "extreme", "select_symbols", "append_select_specs_bang", "format_symbol_specs"] {
+    for helper in ["predicate_column_sql", "association_join_tail", "reselect", "select_specs_bang", "format_select_specs", "extreme", "select_symbols", "append_select_specs_bang", "format_symbol_specs"] {
         assert!(source.contains(&format!("    fn {helper}(")), "{helper} must be internal");
     }
     let driver = include_str!("../examples/standalone_relation/hash_driver.rs");

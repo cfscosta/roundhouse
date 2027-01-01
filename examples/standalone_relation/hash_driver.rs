@@ -118,7 +118,15 @@ fn main() {
     let inner = articles.joins(vec!["notes".into()]).order_sql(&by_entry);
     let joined = |r: &Relation<i64>| read(r.pluck_projection_sql(vec![id.clone()]));
     assert_eq!(joined(&inner), [7, 7, 8]);
-    let left = articles.left_outer_joins(vec!["notes".into()]).order_sql(&by_entry);
+    let mut left = articles.left_outer_joins(vec!["notes".into()]).order_sql(&by_entry);
+    assert_eq!(joined(&left), [7, 7, 8, 9]);
+    assert_eq!(joined(&articles.where_missing("notes").order_sql(&by_entry)), [9]);
+    assert_eq!(joined(&articles.where_associated("notes").order_sql(&by_entry)), [7, 7, 8]);
+    assert_eq!(joined(&left.where_associated("notes")), [7, 7, 8]);
+    let key = |value| HashMap::from([("notes.id".into(), value)]);
+    assert_eq!(joined(&left.filter_hash(key(json!(null)), vec![])), [9]);
+    assert_eq!(joined(&left.filter_hash(key(json!(12)), vec![])), [8]);
+    assert_eq!(joined(&left.exclude_hash(key(json!(null)), vec![])), [7, 7, 8]);
     assert_eq!(joined(&left), [7, 7, 8, 9]);
     let mut nested = articles.left_joins(vec!["notes.replies".into()]);
     let rows = nested.order_sql(&by_entry).order_sql(&by_reply);
