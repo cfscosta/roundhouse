@@ -104,7 +104,8 @@ fn scalar(ty: &Ty) -> bool {
 }
 
 // Only the flat reads admitted by the caller have these properties. No
-// alias, codec, enum, join, decimal scale, nested list or table-qualified key.
+// alias, codec, enum, decimal scale or nested list. A qualified key also
+// requires schema validation of the joined column before calling the host.
 struct Domain<'a> {
     subquery: bool,
     hash: Option<&'a Symbol>,
@@ -227,6 +228,9 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
             *e = value.clone();
             return;
         }
+        // The Ruby predicate_column_sql helper has already quoted the
+        // table and column separately. No admitted key needs a different
+        // model's codecs, so skip the subsequent condition-model lookup.
         ("include?", [v])
             if receiver.is_some()
                 && matches!(&*v.node, N::Lit {value: Literal::Str {value}} if value == ".") =>

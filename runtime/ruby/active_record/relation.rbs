@@ -183,6 +183,8 @@ module ActiveRecord
     def common_seeds: (Hash[Symbol, untyped] theirs) -> Hash[Symbol, untyped]
     def merge_seedable_scope: (Hash[String | Symbol, untyped] hash, ?bool nested) -> void
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation
+    def where_missing: (Symbol association) -> Relation
+    def where_associated: (Symbol association) -> Relation
     def excluding: (*untyped records) -> Relation
     def excluding_value!: (untyped val) -> Relation
     def without: (*untyped records) -> Relation
@@ -265,6 +267,7 @@ module ActiveRecord
     def normalize_join_kind: (String frag) -> String
     def join_already_present?: (String frag) -> bool
     def join_fragment: (String | Symbol spec) -> String
+    private def association_join_tail: (Symbol spec) -> String?
     def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation
@@ -625,6 +628,7 @@ module ActiveRecord
     def hash_conditions: (Hash[String | Symbol, untyped] hash) -> String
     def table_conditions: (String table, Hash[String | Symbol, untyped] conditions, Array[String] columns) -> String
     def table_relation: (String table) -> Relation?
+    private def predicate_column_sql: (String col) -> String
     def column_predicate: (String col, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | String | Integer | Float | bool | nil val) -> String
     def value_predicate: (String col, String qcol, Relation | Array[untyped] | Hash[String | Symbol, untyped] | Base | PolymorphicCondition | String | Integer | Float | bool | nil val) -> String
     def hash_predicate: (String col, String qcol, Hash[String | Symbol, untyped] val) -> String

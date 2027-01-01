@@ -902,6 +902,25 @@ module ActiveRecord
       rel
     end
 
+    # For single associations whose name is the joined table and whose
+    # primary key is id. The join builder reuses an existing join, including
+    # a left join, so associated still needs a non-null key predicate.
+    def where_missing(association)
+      rel = spawn.joins_with_kind!("LEFT OUTER JOIN", association)
+      key = quote_qualified_ident("#{association}.id")
+      rel.push_where_cols("#{key} IS NULL", ["id"], false)
+    end
+
+    def where_associated(association)
+      # Reuse a left join so an OR sibling can still select unmatched owners.
+      rel = spawn
+      rel.unload_records
+      frag = join_fragment_for("INNER JOIN", association)
+      rel.append_join_clauses!(frag) unless join_already_present?(frag)
+      key = quote_qualified_ident("#{association}.id")
+      rel.push_where_cols("#{key} IS NOT NULL", ["id"], false)
+    end
+
     # Rails' `excluding(…)` — everything in this relation except what is
     # named. Rails accepts records, arrays of records, and relations, and
     # all three already have a spelling here: `column_predicate` reads a
@@ -1875,9 +1894,13 @@ module ActiveRecord
     def append_join_clauses!(frag)
       clauses = split_join_clauses(frag)
       clauses.each do |clause|
-        unless join_already_present?(clause)
+        if !join_already_present?(clause)
           own_joins
           @joins << clause
+        elsif clause.start_with?("INNER JOIN ") && !@joins.include?(clause)
+          # An explicit inner join wins in either order. Replace in place
+          # in the clause sequence so later joins still see their parent.
+          @joins = @joins.map { |existing| normalize_join_kind(existing) == clause ? clause : existing }
         end
       end
       nil
@@ -1947,7 +1970,7 @@ module ActiveRecord
           matched = false
           if i > start && paren_depth == 0
             markers.each do |marker|
-              if frag[i, marker.length] == marker
+              if !matched && frag[i, marker.length] == marker
                 raw_piece = frag[start, i - start].to_s
                 piece = raw_piece.strip
                 if !piece.empty?
@@ -1956,7 +1979,6 @@ module ActiveRecord
                 start = i + 1
                 i += marker.length
                 matched = true
-                break
               end
             end
           end
@@ -1991,10 +2013,15 @@ module ActiveRecord
       join_fragment_for("INNER JOIN", spec)
     end
 
+    def association_join_tail(spec)
+      @model._join_tail(spec)
+    end
+    private :association_join_tail
+
     def join_fragment_for(kind, spec)
       return spec if spec.is_a?(String)
       if spec.is_a?(Symbol)
-        tail = @model._join_tail(spec)
+        tail = association_join_tail(spec)
         unless tail.nil?
           adjusted = kind == "INNER JOIN" ? tail : tail.gsub(" INNER JOIN ", " #{kind} ")
           return "#{kind} #{adjusted}"
@@ -5735,13 +5762,19 @@ module ActiveRecord
     # condition is on, as this relation's own does by `@model`.
     def column_predicate(col, val)
       col = sql_ident(col)
-      return value_predicate(col, "#{quoted_table}.#{ActiveRecord.adapter.quote_column_name(col)}", val) unless col.include?(".")
-      qcol = quote_qualified_ident(col)
+      qcol = predicate_column_sql(col)
+      return value_predicate(col, qcol, val) unless col.include?(".")
       table, name = col.split(".", 2)
       other = @model._condition_model(table.to_s)
       return value_predicate(col, qcol, val) if other.nil?
       Relation.new(other, false).value_predicate(name.to_s, qcol, val)
     end
+
+    # Render the name independently of which model casts the value.
+    def predicate_column_sql(col)
+      col.include?(".") ? quote_qualified_ident(col) : qualified_column_sql(col)
+    end
+    private :predicate_column_sql
 
     def set_values(set)
       values = []

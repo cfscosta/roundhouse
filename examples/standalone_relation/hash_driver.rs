@@ -43,6 +43,16 @@ impl<M> ModelDescriptor<M> {
     fn decode_plucked(&self, _name: impl AsRef<str>, value: Option<i64>) -> Option<i64> {
         value
     }
+    // Same fixed-schema hook that generated Ruby models expose.
+    fn _join_tail(&self, spec: impl AsRef<str>) -> Option<String> {
+        let first = r#""notes" ON "notes"."entry_id" = "entries"."id""#;
+        let second = r#""replies" ON "replies"."note_id" = "notes"."id""#;
+        match spec.as_ref() {
+            "notes" => Some(first.into()),
+            "notes.replies" | "replies" => Some(format!("{first} INNER JOIN {second}")),
+            _ => None,
+        }
+    }
     fn schema_columns(&self) -> Vec<String> {
         ["id", "title", "subtitle", "published", "rank", "order", "a.b"].map(String::from).to_vec()
     }
@@ -98,6 +108,44 @@ fn main() {
     assert_eq!(articles.exclude_subquery(matches, vec![]).to_a(), [8]);
     assert_eq!(ranked.order_sql("id ASC").to_a(), [7, 9]);
     let id = articles.qualified_column_sql("id");
+    // Preserve duplicate parents, absent child keys, and join order.
+    read("CREATE TABLE notes (id INTEGER PRIMARY KEY, entry_id INTEGER)".into());
+    read("CREATE TABLE replies (id INTEGER PRIMARY KEY, note_id INTEGER)".into());
+    read("INSERT INTO notes VALUES (10,7), (11,7), (12,8)".into());
+    read("INSERT INTO replies VALUES (100,10), (101,10), (102,12)".into());
+    let by_entry = articles.column_order("id", "ASC");
+    let by_reply = articles.quote_qualified_ident("replies.id");
+    let mut inner = articles.joins(vec!["notes".into()]).order_sql(&by_entry);
+    let joined = |r: &Relation<i64>| read(r.pluck_projection_sql(vec![id.clone()]));
+    assert_eq!(joined(&inner), [7, 7, 8]);
+    let mut left = articles.left_outer_joins(vec!["notes".into()]).order_sql(&by_entry);
+    assert_eq!(joined(&left), [7, 7, 8, 9]);
+    // A repeated association takes the stronger join in either order.
+    assert_eq!(joined(&left.joins(vec!["notes".into()])), [7, 7, 8]);
+    assert_eq!(joined(&inner.left_joins(vec!["notes".into()])), [7, 7, 8]);
+    assert_eq!(joined(&left), [7, 7, 8, 9]);
+    assert_eq!(joined(&articles.where_missing("notes").order_sql(&by_entry)), [9]);
+    assert_eq!(joined(&articles.where_associated("notes").order_sql(&by_entry)), [7, 7, 8]);
+    let mut associated = left.where_associated("notes");
+    assert_eq!(joined(&associated), [7, 7, 8]);
+    // Unlike explicit joins, associated must retain the left join for OR.
+    let unmatched = left.filter_hash(HashMap::from([("id".into(), json!(9))]), vec![]);
+    assert_eq!(joined(&associated.or(unmatched)), [7, 7, 8, 9]);
+    let key = |value| HashMap::from([("notes.id".into(), value)]);
+    assert_eq!(joined(&left.filter_hash(key(json!(null)), vec![])), [9]);
+    assert_eq!(joined(&left.filter_hash(key(json!(12)), vec![])), [8]);
+    assert_eq!(joined(&left.exclude_hash(key(json!(null)), vec![])), [7, 7, 8]);
+    assert_eq!(joined(&left), [7, 7, 8, 9]);
+    let mut nested = articles.left_joins(vec!["notes.replies".into()]);
+    assert_eq!(joined(&nested.joins(vec!["notes".into()]).order_sql(&by_entry)), [7, 7, 7, 8]);
+    let rows = nested.order_sql(&by_entry).order_sql(&by_reply);
+    assert_eq!(cells(rows.pluck_projection_sql(vec![id.clone(), by_reply])),
+        ["7|", "7|100", "7|101", "8|102", "9|"]);
+    let mut through = articles.joins(vec!["replies".into()]);
+    assert_eq!(joined(&through.order_sql(&by_entry)), [7, 7, 8]);
+    assert_eq!(joined(&through.joins(vec!["notes".into()]).order_sql(&by_entry)), [7, 7, 8]);
+    assert_eq!(joined(&articles.order_sql(&by_entry)), [7, 8, 9]);
+
     let desc = articles.column_order("id", "DESC");
     let mut groups = articles.group(vec!["rank".into()]).order_sql(&articles.column_order("rank", "ASC"));
     let grouped = |r: &Relation<i64>| read(r.pluck_projection_sql(vec!["rank".into()]));

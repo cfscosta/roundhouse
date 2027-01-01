@@ -953,3 +953,181 @@ fn integer_aggregates_reject_aliases_and_codecs_including_inherited_ones() {
         }
     }
 }
+
+#[test]
+fn qualified_pluck_requires_the_physical_primary_key() {
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles" do |t|
+              t.string "name"
+            end
+            create_table "notes", id: false do |t|
+              t.string "uuid", null: false
+              t.integer "article_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/note.rb", r#"class Note < ApplicationRecord; self.primary_key = "uuid"; end"#),
+        ("app/models/article.rb", r#"
+          class Article < ApplicationRecord
+            has_many :notes
+            def absent; Article.joins(:notes).pluck(notes: :id); end
+            def stored; Article.joins(:notes).pluck(notes: :uuid); end
+            def outer; Article.left_joins(:notes).pluck(notes: :uuid); end
+          end
+        "#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    ).unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    assert_eq!(lower("absent").unwrap_err().as_str(), "pluck");
+    send(&lower("stored").unwrap().body, "pluck", "Array[String]");
+    send(&lower("outer").unwrap().body, "pluck", "Array[String?]");
+}
+
+#[test]
+fn association_paths_and_outer_projection_types_come_from_the_schema() {
+    use roundhouse::{expr::Literal, lower::relation_api::join_path};
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles" do |t|
+              t.string "name"
+            end
+            create_table "notes" do |t|
+              t.integer "article_id", null: false
+              t.boolean "flagged", null: false
+            end
+            create_table "replies" do |t|
+              t.integer "note_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/note.rb", "class Note < ApplicationRecord; belongs_to :article; has_many :replies; end"),
+        ("app/models/reply.rb", "class Reply < ApplicationRecord; belongs_to :note; end"),
+        ("app/models/article.rb", r#"
+          class Article < ApplicationRecord
+            has_many :notes
+            has_many :replies, through: :notes
+            has_many :bad_notes, class_name: "Note", foreign_key: :missing_id
+            has_many :flagged_notes, -> { where(flagged: true) }, class_name: "Note"
+            def absent_notes; Article.where.missing(:notes).order(:id).ids; end
+            def present_notes; Article.where.associated(:notes).order(:id).ids; end
+            def wrong_table; Article.where.associated(:replies).ids; end
+            def dynamic_table(name); Article.where.missing(name).ids; end
+            def direct; Article.joins(:notes).order(:id).pluck(notes: :article_id); end
+            def outer; Article.left_joins(:notes).order(:id).pluck(notes: [:article_id], articles: [:name, :id]); end
+            def mixed(key); Article.left_outer_joins(:notes).where(notes: {id: key}).order(:id).pluck(notes: [:id], articles: [:id]); end
+            def nested; Article.left_joins(notes: :replies).order(:id).pluck(replies: :id); end
+            def through; Article.joins(:replies).pluck(replies: :id); end
+            def lazy
+              rows = Article.left_joins(:notes)
+              rows.order(:id).pluck(notes: :id)
+            end
+            def rebound(flag)
+              rows = Article.left_joins(:notes)
+              rows = Article.all if flag
+              rows.pluck(notes: :id)
+            end
+            def filtered
+              rows = Article.joins(:notes)
+              rows.where(notes: {flagged: true}).pluck(:id)
+            end
+            def negative; Article.left_joins(:notes).where.not(notes: {id: nil}).pluck(:id); end
+            def wrong_predicate; Article.left_joins(:notes).where(replies: {id: 1}).pluck(:id); end
+            def unknown_key; Article.joins(:notes).where(notes: {missing: true}).pluck(:id); end
+            def ambiguous; Article.joins(:notes).joins(:replies).pluck(notes: :id); end
+            def foreign; Article.joins(:notes).pluck(replies: :id); end
+            def missing; Article.joins(:notes).pluck(notes: :absent); end
+            def dynamic(key); Article.joins(:notes).pluck(notes: key); end
+            def no_fields; Article.joins(:notes).pluck(notes: []); end
+            def unknown; Article.joins(:absent).pluck(:id); end
+            def incomplete; Article.joins(notes: :absent).pluck(:id); end
+            def raw; Article.joins("notes").pluck(:id); end
+            def bad_key; Article.joins(:bad_notes).pluck(:id); end
+            def scoped; Article.joins(:flagged_notes).pluck(:id); end
+          end
+        "#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    ).unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let api = api();
+    let owner = &article(&app).name;
+    let lower = |name| api.lower_method(&app, owner, method(&app, name));
+    for path in ["notes.replies", "replies"] {
+        let edges = join_path(&app, owner, path).unwrap();
+        assert_eq!(edges.iter().map(|e| (e.owner.table.0.as_str(), e.owner_key.as_str(),
+            e.target.table.0.as_str(), e.target_key.as_str())).collect::<Vec<_>>(),
+            [("articles", "id", "notes", "article_id"), ("notes", "id", "replies", "note_id")]);
+    }
+    for (name, binding) in [("absent_notes", "where_missing"), ("present_notes", "where_associated")] {
+        let read = lower(name).unwrap();
+        let receiver = send(send(send(&read.body, "ids", "Array[Integer]"), "order", ROWS), binding, ROWS);
+        assert!(matches!(&*receiver.node, N::Const { .. }));
+    }
+    assert_eq!(lower("wrong_table").unwrap_err().as_str(), "associated");
+    assert_eq!(lower("dynamic_table").unwrap_err().as_str(), "missing");
+    send(&lower("direct").unwrap().body, "pluck", "Array[Integer]");
+    send(&lower("through").unwrap().body, "pluck", "Array[Integer]");
+    let nested = lower("nested").unwrap();
+    let join = send(send(&nested.body, "pluck", "Array[Integer?]"), "order", ROWS);
+    let N::Send { args, .. } = &*join.node else { panic!() };
+    assert!(matches!(&*args[0].node, N::Lit { value: Literal::Sym { value } } if value.as_str() == "notes.replies"));
+    for (name, columns, types) in [
+        ("outer", vec!["notes.article_id", "articles.name", "articles.id"], vec!["Integer?", "String?", "Integer"]),
+        ("mixed", vec!["notes.id", "articles.id"], vec!["Integer?", "Integer"]),
+    ] {
+        let e = lower(name).unwrap().body;
+        let Ty::Array { elem } = e.ty.unwrap() else { panic!() };
+        let Ty::Tuple { elems } = &*elem else { panic!() };
+        assert_eq!(elems.iter().map(print_ty).collect::<Vec<_>>(), types);
+        let N::Send { args, .. } = &*e.node else { panic!() };
+        assert_eq!(args.iter().map(|a| match &*a.node {
+            N::Lit { value: Literal::Sym { value } } => value.as_str(),
+            _ => panic!(),
+        }).collect::<Vec<_>>(), columns);
+    }
+    let lazy = lower("lazy").unwrap();
+    let N::Seq { exprs } = &*lazy.body.node else { panic!() };
+    let rows = send(send(&exprs[1], "pluck", "Array[Integer?]"), "order", ROWS);
+    assert!(matches!(&*rows.node, N::Var { name, .. } if name.as_str() == "rows"));
+    for (name, expected, key) in [
+        ("filtered", "where", "notes.flagged"),
+        ("negative", "where_not", "notes.id"),
+    ] {
+        let read = lower(name).unwrap();
+        let tail = match &*read.body.node {
+            N::Seq { exprs } => exprs.last().unwrap(),
+            _ => &read.body,
+        };
+        let filtered = send(tail, "pluck", "Array[Integer]");
+        send(filtered, expected, ROWS);
+        let N::Send { args, .. } = &*filtered.node else { panic!() };
+        let N::Hash { entries, .. } = &*args[0].node else { panic!() };
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(&*entries[0].0.node, N::Lit { value: Literal::Sym { value } } if value.as_str() == key));
+    }
+    for name in ["wrong_predicate", "unknown_key"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "where", "{name}");
+    }
+    for name in ["foreign", "missing", "dynamic", "no_fields", "rebound", "ambiguous"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
+    }
+    for name in ["unknown", "incomplete", "raw", "bad_key", "scoped"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "joins", "{name}");
+    }
+
+    // The same signature on an application method does not prove a SQL join.
+    let mut overridden = ingest_app_from_tree(files.into_iter().map(|(p, s)| {
+        let source = s.replace("class Article < ApplicationRecord",
+            "class Article < ApplicationRecord; def self.joins(name); Article.all; end");
+        (p.into(), source.into_bytes())
+    }).collect()).unwrap();
+    let _ = analyze_and_lower_for(&mut overridden, BuildTarget::Rust);
+    assert_eq!(api.lower_method(&overridden, &article(&overridden).name, method(&overridden, "direct"))
+        .unwrap_err().as_str(), "pluck");
+}
