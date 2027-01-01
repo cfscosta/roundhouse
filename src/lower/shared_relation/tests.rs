@@ -164,3 +164,17 @@ fn scalar_read_rejects_a_reassigned_input() {
     let error = hash::extend(&mut prepare().unwrap(), &source).unwrap_err();
     assert!(error.contains("reassigned predicate input"), "{error}");
 }
+
+#[test]
+fn write_symbol_lookup_requires_a_string_at_the_lookup_site() {
+    for assignment in ["lock = nil", "lock = nil if @null"] {
+        let changed = SOURCE.replacen(
+            "lock = @model._lock_column\n        unless lock",
+            &format!("lock = @model._lock_column\n        {assignment}\n        unless lock"),
+            1,
+        );
+        assert_ne!(SOURCE, changed);
+        let err = prepare_library(&changed, Contract::Write).unwrap_err();
+        assert!(err.contains("unproven symbol lookup"), "{err}");
+    }
+}

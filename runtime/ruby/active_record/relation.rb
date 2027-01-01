@@ -3289,6 +3289,33 @@ module ActiveRecord
       rel.order_sql!(term).loaded_records
     end
 
+    # Blockless in_batches writes for an unwindowed relation with one integer
+    # primary key. Reapply the original filter on every page and do not use
+    # OFFSET, since an update or a delete can shrink that filter.
+    def write_in_batches(size, updates, deleting)
+      raise ArgumentError, "Batch size must be positive" if size <= 0
+      ordered = reorder_sql(key_order("ASC")).limit(size)
+      keys = ordered.ids
+      total = 0
+      while !keys.empty?
+        batch = spawn
+        batch.where_args!(key_list_condition(keys), [])
+        if deleting
+          total += batch.delete_all
+        else
+          total += batch.update_all(updates)
+        end
+        return total if keys.length < size
+        cursor = ActiveRecord.adapter.escape_value(keys[keys.length - 1])
+        page = ordered.spawn
+        page.where_args!("#{key_sql} > #{cursor}", [])
+        keys = page.ids
+      end
+      total
+    end
+
+    private :write_in_batches
+
     # Without a block this relation stands for Rails' BatchEnumerator, whose bulk writes (`in_batches.delete_all`) answer alike.
     def in_batches(of: 1000, order: :asc)
       return self unless block_given?

@@ -38,6 +38,41 @@ impl RelationApi {
         Ok(method)
     }
 
+    /// Inspect a discarded statement in a method already lowered by
+    /// lower_method. Never turn an overridden model method into a transaction.
+    pub fn write_transaction<'a>(
+        &self,
+        app: &App,
+        owner: &ClassId,
+        stmt: &'a Expr,
+    ) -> Option<super::WriteTransaction<'a>> {
+        let N::Send {
+            recv: Some(recv),
+            method,
+            args,
+            block: Some(block),
+            ..
+        } = &*stmt.node
+        else {
+            return None;
+        };
+        if method.as_str() != "transaction"
+            || !args.is_empty()
+            || !matches!(&*recv.node,N::Const{path} if *path==owner.const_path())
+        {
+            return None;
+        }
+        let flow = Flow::new(self, app);
+        if &flow.forward(recv, method).ok()??.name != owner {
+            return None;
+        }
+        let tx = super::writes::transaction(block, owner)?;
+        for write in tx.writes {
+            self.bind_call(write, owner, Some(app))?;
+        }
+        Some(tx)
+    }
+
     /// Prepare a controller action without treating implicit sends such as
     /// params as model forwards. Keep rendering and request lowering separate.
     pub fn lower_action(&self, app: &App, source: &Expr) -> Result<Expr, Symbol> {
@@ -307,6 +342,45 @@ impl<'a> Flow<'a> {
     // calls supply their result to the next link. A dotted marker is the
     // exception: leave it intact and visit just its base.
     fn receiver(&self, recv: &mut Expr, method: &Symbol, root: Root<'_>) -> Result<(), Symbol> {
+        // The narrow batch proxy is only valid as the immediate receiver
+        // of a supported write. It must not escape as an ordinary Relation.
+        if matches!(method.as_str(), "update_all" | "delete_all")
+            && let N::Send {
+                recv: Some(base),
+                method: name,
+                block: None,
+                ..
+            } = &mut *recv.node
+            && self
+                .api
+                .0
+                .iter()
+                .any(|e| e.message == *name && e.form == Form::Batch)
+        {
+            self.visit(base, root)?;
+            let Some(model) = result_type(base).and_then(row_type) else {
+                return Err(name.clone());
+            };
+            if !super::writes::filtered(base, model) {
+                return Err(name.clone());
+            }
+            let model = model.clone();
+            let call = self
+                .api
+                .bind_call(recv, &model, Some(self.app))
+                .ok_or_else(|| method.clone())?;
+            if call.form != Form::Batch {
+                return Err(method.clone());
+            }
+            recv.ty = Some(call.result);
+            let N::Send { args, .. } = &mut *recv.node else {
+                unreachable!()
+            };
+            args[0] = super::batch_size(&args[0])
+                .ok_or_else(|| method.clone())?
+                .clone();
+            return Ok(());
+        }
         if let N::Send { method: name, args, block: None, .. } = &*recv.node
             && args.is_empty()
             && self.api.0.iter().any(|e| e.message == *method && e.marker.as_ref() == Some(name))
@@ -378,6 +452,7 @@ impl<'a> Flow<'a> {
             return Ok(());
         };
         let call = self.api.bind_call(e, model, Some(self.app)).ok_or_else(|| method.clone())?;
+        if call.form == Form::Batch { return Err(method.clone()); }
         let dotted = call.marker.is_some();
         let (name, form, result) = (call.name.clone(), call.form, call.result);
         let N::Send { recv, method, args, .. } = &mut *e.node else { unreachable!() };

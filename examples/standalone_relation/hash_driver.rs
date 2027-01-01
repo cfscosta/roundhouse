@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 mod errors_ext {
     pub struct ArgumentError;
+    pub fn raise_class(name: &str, message: String) -> ! {
+        panic!("{name} {message}")
+    }
     pub fn raise_msg(_: ArgumentError, message: String) -> ! {
         panic!("{message}")
     }

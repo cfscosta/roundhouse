@@ -869,3 +869,193 @@ fn helper_chain_keeps_lazy_rows_until_each_projection() {
         send(send(e, "pluck", "Array[Integer]"), "order", ROWS);
     }
 }
+
+#[test]
+fn scalar_bulk_writes_preserve_the_relation_until_the_integer_terminal() {
+    for call in [
+        "update_all(group_id: 3, lol: false)",
+        "update_all(group_id: nil)",
+        "delete_all",
+    ] {
+        let app = analyze(
+            &format!("def apply; Article.where(lol: true).{call}; end"),
+            "",
+        );
+        let model = article(&app);
+        let bound = api()
+            .lower_method(&app, &model.name, method(&app, "apply"))
+            .unwrap();
+        let receiver = send(&bound.body, call.split('(').next().unwrap(), "Integer");
+        send(receiver, "where", ROWS);
+    }
+}
+
+#[test]
+fn updates_reject_unknown_keys_and_values_outside_the_scalar_contract() {
+    for arg in [
+        "{}",
+        "id: 3",
+        "missing: 0",
+        "lol: nil",
+        "lol: 1",
+        "group_id: true",
+        "group_id: key",
+        "group_id: [1]",
+        "group_id: { nested: 1 }",
+        "key => 1",
+        r#""lol" => true"#,
+        r#""lol = 1""#,
+        "group_id: 1, group_id: 2",
+    ] {
+        let app = analyze(
+            &format!("def apply(key); Article.where(lol: true).update_all({arg}); end"),
+            "",
+        );
+        let owner = &article(&app).name;
+        assert!(
+            api()
+                .lower_method(&app, owner, method(&app, "apply"))
+                .is_err(),
+            "{arg}"
+        );
+    }
+}
+
+#[test]
+fn the_batch_proxy_cannot_escape_or_drop_its_options() {
+    for call in ["update_all(group_id: 3)", "delete_all"] {
+        let app = analyze(
+            &format!("def apply; Article.where(lol: true).in_batches(of: 3).{call}; end"),
+            "",
+        );
+        let model = article(&app);
+        let bound = api()
+            .lower_method(&app, &model.name, method(&app, "apply"))
+            .unwrap();
+        let receiver = send(&bound.body, call.split('(').next().unwrap(), "Integer");
+        send(receiver, "in_batches", ROWS);
+        let N::Send { args, .. } = &*receiver.node else {
+            panic!()
+        };
+        assert!(matches!(
+            &*args[0].node,
+            N::Lit {
+                value: roundhouse::expr::Literal::Int { value: 3 }
+            }
+        ));
+    }
+    for call in [
+        "in_batches(of: 2)",
+        "in_batches(of: 2).first",
+        "in_batches.delete_all",
+        "in_batches(of: 2).where(group_id: 1).delete_all",
+        "limit(2).in_batches(of: 1).delete_all",
+        "order(:id).in_batches(of: 1).delete_all",
+        "in_batches(of: 0).delete_all",
+        "in_batches(of: -1).delete_all",
+        "in_batches(of: size).delete_all",
+        "in_batches({of: 2}).delete_all",
+        "in_batches(of: 2, order: :desc).delete_all",
+        "in_batches(of: 2).update_all(id: 5)",
+        "in_batches(of: 2) { |b| b.delete_all }",
+    ] {
+        let app = analyze(
+            &format!("def apply(size); Article.where(lol: true).{call}; end"),
+            "",
+        );
+        let owner = &article(&app).name;
+        assert!(
+            api()
+                .lower_method(&app, owner, method(&app, "apply"))
+                .is_err(),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn transaction_candidates_keep_the_owner_order_and_explicit_rollback() {
+    let api = api();
+    for rollback in [false, true] {
+        let last = if rollback {
+            "raise ActiveRecord::Rollback"
+        } else {
+            ""
+        };
+        let app = analyze(
+            &format!(
+                r#"
+            def apply
+              Article.transaction do
+                Article.where(group_id: 1).update_all(lol: false)
+                Article.where(lol: false).where.not(id: 1).delete_all
+                {last}
+              end
+              Article.order(:id).pluck(:id)
+            end
+        "#
+            ),
+            "",
+        );
+        let owner = &article(&app).name;
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        let N::Seq { exprs } = &*bound.body.node else {
+            panic!()
+        };
+        let tx = api.write_transaction(&app, owner, &exprs[0]).unwrap();
+        assert_eq!(tx.writes.len(), 2);
+        assert_eq!(tx.rollback, rollback);
+        send(send(&tx.writes[0], "update_all", "Integer"), "where", ROWS);
+        send(
+            send(&tx.writes[1], "delete_all", "Integer"),
+            "where_not",
+            ROWS,
+        );
+    }
+}
+
+#[test]
+fn unsupported_transactions_are_not_partially_bound() {
+    let api = api();
+    let delete = "Article.where(group_id: 1).delete_all";
+    for body in [
+        format!("Article.transaction(requires_new: true) {{ {delete} }}"),
+        format!("Article.transaction {{ |conn| {delete} }}"),
+        format!("Article.transaction {{ {delete}; raise ArgumentError }}"),
+        format!("Article.transaction {{ raise ActiveRecord::Rollback; {delete} }}"),
+        format!("Article.transaction {{ {delete}; false }}"),
+        format!("Article.transaction {{ Article.transaction {{ {delete} }}; {delete} }}"),
+        format!("Article.transaction {{ {delete}; Article.where(lol: true).first }}"),
+        "Article.transaction { Article.limit(1).where(lol: true).delete_all }".into(),
+        "Article.transaction { raise ActiveRecord::Rollback }".into(),
+    ] {
+        let app = analyze(&format!("def apply; {body}; end"), "");
+        let owner = &article(&app).name;
+        if let Ok(bound) = api.lower_method(&app, owner, method(&app, "apply")) {
+            assert!(
+                api.write_transaction(&app, owner, &bound.body).is_none(),
+                "{body}"
+            );
+        }
+    }
+    for parent in ["def self.transaction; end", ""] {
+        let local = if parent.is_empty() {
+            "def self.transaction; end"
+        } else {
+            ""
+        };
+        let app = analyze_app(
+            &format!("{local}\ndef apply; Article.transaction {{ {delete} }}; end"),
+            "",
+            "",
+            parent,
+        );
+        let owner = &article(&app).name;
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        assert!(api.write_transaction(&app, owner, &bound.body).is_none());
+    }
+}

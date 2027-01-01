@@ -58,6 +58,12 @@ module ActiveRecord
     def none: () -> Relation[M]
     %a{roundhouse:public zero}
     def distinct: (?(bool | Symbol | String) value) -> Relation[M]
+    %a{roundhouse:public}
+    def delete_all: () -> Integer
+    %a{roundhouse:public batch}
+    def in_batches: (?of: Integer, ?order: Symbol) ?{ (Relation[M]) -> void } -> Relation[M]
+    %a{roundhouse:public update}
+    def update_all: (Hash[Symbol, untyped] | String | Array[untyped] updates) -> Integer
     %a{roundhouse:public projection}
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end

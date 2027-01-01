@@ -411,6 +411,7 @@ module ActiveRecord
     def ensure_batch_order!: (Symbol) -> void
     def batch_records: (Symbol) -> Array[Base]
     def batch_query: (String) -> Array[Base]
+    def write_in_batches: (Integer size, Hash[Symbol, untyped] updates, bool deleting) -> Integer
     def in_batches: (?of: Integer, ?order: Symbol) ?{ (Relation) -> void } -> Relation
     def batch_keys: (Symbol) -> Array[untyped]
     # `map`/`collect` return `untyped`, NOT `Array[untyped]`: the result's
