@@ -126,7 +126,11 @@ fn main() {
     assert_eq!(joined(&left), [7, 7, 8, 9]);
     assert_eq!(joined(&articles.where_missing("notes").order_sql(&by_entry)), [9]);
     assert_eq!(joined(&articles.where_associated("notes").order_sql(&by_entry)), [7, 7, 8]);
-    assert_eq!(joined(&left.where_associated("notes")), [7, 7, 8]);
+    let mut associated = left.where_associated("notes");
+    assert_eq!(joined(&associated), [7, 7, 8]);
+    // Unlike explicit joins, associated must retain the left join for OR.
+    let unmatched = left.filter_hash(HashMap::from([("id".into(), json!(9))]), vec![]);
+    assert_eq!(joined(&associated.or(unmatched)), [7, 7, 8, 9]);
     let key = |value| HashMap::from([("notes.id".into(), value)]);
     assert_eq!(joined(&left.filter_hash(key(json!(null)), vec![])), [9]);
     assert_eq!(joined(&left.filter_hash(key(json!(12)), vec![])), [8]);

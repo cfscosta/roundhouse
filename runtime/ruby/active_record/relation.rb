@@ -912,7 +912,11 @@ module ActiveRecord
     end
 
     def where_associated(association)
-      rel = spawn.joins_with_kind!("INNER JOIN", association)
+      # Reuse a left join so an OR sibling can still select unmatched owners.
+      rel = spawn
+      rel.unload_records
+      frag = join_fragment_for("INNER JOIN", association)
+      rel.append_join_clauses!(frag) unless join_already_present?(frag)
       key = quote_qualified_ident("#{association}.id")
       rel.push_where_cols("#{key} IS NOT NULL", ["id"], false)
     end
