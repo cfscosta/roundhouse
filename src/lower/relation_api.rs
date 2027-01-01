@@ -13,8 +13,6 @@ mod writes;
 pub use filters::RelationFilter;
 pub use writes::WriteTransaction;
 use writes::{batch_size, scalar_update};
-pub use writes::WriteTransaction;
-pub use filters::RelationFilter;
 
 fn relation_ty(model: &ClassId) -> Ty {
     let row = Ty::Class { id: model.clone(), args: vec![].into() };
