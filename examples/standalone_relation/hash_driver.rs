@@ -115,10 +115,14 @@ fn main() {
     read("INSERT INTO replies VALUES (100,10), (101,10), (102,12)".into());
     let by_entry = articles.column_order("id", "ASC");
     let by_reply = articles.quote_qualified_ident("replies.id");
-    let inner = articles.joins(vec!["notes".into()]).order_sql(&by_entry);
+    let mut inner = articles.joins(vec!["notes".into()]).order_sql(&by_entry);
     let joined = |r: &Relation<i64>| read(r.pluck_projection_sql(vec![id.clone()]));
     assert_eq!(joined(&inner), [7, 7, 8]);
     let mut left = articles.left_outer_joins(vec!["notes".into()]).order_sql(&by_entry);
+    assert_eq!(joined(&left), [7, 7, 8, 9]);
+    // A repeated association takes the stronger join in either order.
+    assert_eq!(joined(&left.joins(vec!["notes".into()])), [7, 7, 8]);
+    assert_eq!(joined(&inner.left_joins(vec!["notes".into()])), [7, 7, 8]);
     assert_eq!(joined(&left), [7, 7, 8, 9]);
     assert_eq!(joined(&articles.where_missing("notes").order_sql(&by_entry)), [9]);
     assert_eq!(joined(&articles.where_associated("notes").order_sql(&by_entry)), [7, 7, 8]);
@@ -129,6 +133,7 @@ fn main() {
     assert_eq!(joined(&left.exclude_hash(key(json!(null)), vec![])), [7, 7, 8]);
     assert_eq!(joined(&left), [7, 7, 8, 9]);
     let mut nested = articles.left_joins(vec!["notes.replies".into()]);
+    assert_eq!(joined(&nested.joins(vec!["notes".into()]).order_sql(&by_entry)), [7, 7, 7, 8]);
     let rows = nested.order_sql(&by_entry).order_sql(&by_reply);
     assert_eq!(cells(rows.pluck_projection_sql(vec![id.clone(), by_reply])),
         ["7|", "7|100", "7|101", "8|102", "9|"]);

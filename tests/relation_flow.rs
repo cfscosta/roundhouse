@@ -955,6 +955,40 @@ fn integer_aggregates_reject_aliases_and_codecs_including_inherited_ones() {
 }
 
 #[test]
+fn qualified_pluck_requires_the_physical_primary_key() {
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles" do |t|
+              t.string "name"
+            end
+            create_table "notes", id: false do |t|
+              t.string "uuid", null: false
+              t.integer "article_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/note.rb", r#"class Note < ApplicationRecord; self.primary_key = "uuid"; end"#),
+        ("app/models/article.rb", r#"
+          class Article < ApplicationRecord
+            has_many :notes
+            def absent; Article.joins(:notes).pluck(notes: :id); end
+            def stored; Article.joins(:notes).pluck(notes: :uuid); end
+            def outer; Article.left_joins(:notes).pluck(notes: :uuid); end
+          end
+        "#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p, s)| (p.into(), s.as_bytes().to_vec())).collect(),
+    ).unwrap();
+    let _ = analyze_and_lower_for(&mut app, BuildTarget::Rust);
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    assert_eq!(lower("absent").unwrap_err().as_str(), "pluck");
+    send(&lower("stored").unwrap().body, "pluck", "Array[String]");
+    send(&lower("outer").unwrap().body, "pluck", "Array[String?]");
+}
+
+#[test]
 fn association_paths_and_outer_projection_types_come_from_the_schema() {
     use roundhouse::{expr::Literal, lower::relation_api::join_path};
     let files = [

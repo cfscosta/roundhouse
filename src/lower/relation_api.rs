@@ -182,6 +182,13 @@ fn projected_field(app: &crate::App, model: &crate::dialect::Model, label: Symbo
         .as_ref()
         .or_else(|| table.columns.iter().find(|c| c.primary_key).map(|c| &c.name));
     let name = crate::schema::pluck_argument(label, id, key);
+    stored_projection(app, model, name, outer)
+}
+
+// Qualified names are rendered verbatim. Only a bare :id can stand for
+// the model's primary key when there is no physical id column.
+fn stored_projection(app: &crate::App, model: &crate::dialect::Model, name: Symbol, outer: bool) -> Option<Ty> {
+    let table = app.schema.tables.get(&model.table.0)?;
     let col = table.columns.iter().find(|c| c.name == name)?;
     let ty = crate::ingest::model::ty_of_column_slot(col);
     if ty.find_type(&|t| matches!(t, Ty::Untyped)).is_some() {
@@ -205,7 +212,7 @@ fn projection(
         let tables = joins::tables(app, owner, receiver, prior)?;
         for (table, column) in joins::fields(arg)? {
             let (source, outer) = tables.iter().find(|(m, _)| m.table.0 == *table)?;
-            fields.push(projected_field(app, source, column.clone(), *outer)?);
+            fields.push(stored_projection(app, source, column.clone(), *outer)?);
         }
     } else {
         for arg in args {

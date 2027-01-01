@@ -1890,9 +1890,13 @@ module ActiveRecord
     def append_join_clauses!(frag)
       clauses = split_join_clauses(frag)
       clauses.each do |clause|
-        unless join_already_present?(clause)
+        if !join_already_present?(clause)
           own_joins
           @joins << clause
+        elsif clause.start_with?("INNER JOIN ") && !@joins.include?(clause)
+          # An explicit inner join wins in either order. Replace in place
+          # in the clause sequence so later joins still see their parent.
+          @joins = @joins.map { |existing| normalize_join_kind(existing) == clause ? clause : existing }
         end
       end
       nil
