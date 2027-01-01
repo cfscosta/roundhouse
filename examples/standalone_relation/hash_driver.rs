@@ -36,11 +36,11 @@ impl ActiveRecord {
 }
 
 #[derive(Clone, Default)]
-pub struct ModelDescriptor<M>(Option<fn(String) -> Vec<M>>);
+pub struct ModelDescriptor<M>(Option<fn(String) -> Vec<M>>, &'static str);
 
 impl<M> ModelDescriptor<M> {
     fn primary_key(&self) -> String {
-        "id".into()
+        self.1.into()
     }
     fn _table_sql(&self) -> String {
         "entries".into()
@@ -64,7 +64,7 @@ fn read(sql: String) -> Vec<i64> {
 
 fn main() {
     read("INSERT INTO entries VALUES (9, 'O''Hare', NULL, 1, 0)".into());
-    let mut articles = Relation::new(ModelDescriptor(Some(read)));
+    let mut articles = Relation::new(ModelDescriptor(Some(read), "id"));
     let id = articles.qualified_column_sql("id");
     // Two entries have rank zero. Distinct must survive the handoff and
     // further composition without affecting the original relation.

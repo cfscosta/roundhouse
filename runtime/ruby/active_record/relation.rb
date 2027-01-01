@@ -3651,7 +3651,7 @@ module ActiveRecord
 
     # The key as SQL. `composite_key.rb` answers these for a key of several columns.
     def key_sql
-      "#{@table}.#{@model.primary_key}"
+      qualified_column_sql(@model.primary_key)
     end
 
     def key_order(direction)
@@ -4964,7 +4964,7 @@ module ActiveRecord
         return cached.map { |row| row.is_a?(Base) ? row._primary_key_value : row }
       end
       prior = @select_sql
-      key = @model.primary_key
+      key = ActiveRecord.adapter.quote_column_name(@model.primary_key)
       @select_sql = from_names_table? ? "#{@table}.#{key} AS v" : "#{key} AS v"
       rows = ActiveRecord.adapter.select_rows(bound_sql)
       @select_sql = prior

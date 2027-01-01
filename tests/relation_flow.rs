@@ -1157,6 +1157,19 @@ fn ordinary_batch_names_keep_their_own_keyword_arguments() {
 }
 
 #[test]
+fn ordinary_batch_chains_visit_the_receiver_once() {
+    // Re-probing each prefix would traverse the first receiver 2^24 times.
+    let chain = ".in_batches(of: 2).delete_all".repeat(24);
+    let app = analyze(
+        &format!("def apply; ArticleFilter.new{chain}; end"),
+        "class ArticleFilter; def in_batches(of:); self; end; def delete_all; self; end; end",
+    );
+    let original = method(&app, "apply");
+    let lowered = api().lower_method(&app, &article(&app).name, original).unwrap();
+    assert_eq!(lowered.body, original.body);
+}
+
+#[test]
 fn explicit_rails_rollback_bypasses_a_local_namesake() {
     let app = analyze(
         r#"

@@ -35,7 +35,7 @@ impl<M> ModelDescriptor<M> {
 #[test]
 fn bulk_write_counts_and_windowed_delete() {
     read("INSERT INTO entries VALUES (9, 'Other', NULL, 1, 0)".into());
-    let mut articles = Relation::new(ModelDescriptor(Some(read)));
+    let mut articles = Relation::new(ModelDescriptor(Some(read), "id"));
     let mut chosen = articles.filter_hash(HashMap::from([("id".into(), json!([8, 7]))]), vec![]);
     assert_eq!(chosen.to_a().len(), 2);
     let count = chosen.update_all(HashMap::from([
@@ -70,6 +70,13 @@ fn bulk_write_counts_and_windowed_delete() {
     assert_eq!(articles.write_in_batches(2, HashMap::new(), true), 5);
     assert!(articles.ids().is_empty());
     assert_eq!(articles.write_in_batches(2, HashMap::new(), true), 0);
+
+    // Exercise the projection, IN predicate and cursor with a reserved key.
+    read(r#"ALTER TABLE entries RENAME COLUMN id TO "order";
+        INSERT INTO entries VALUES (1,'a',NULL,1,1),(2,'b',NULL,1,2)"#.into());
+    let mut reserved = Relation::new(ModelDescriptor(Some(read), "order"));
+    assert_eq!(reserved.write_in_batches(1, HashMap::new(), true), 2);
+    assert!(reserved.ids().is_empty());
 }
 
 impl<M: Clone> Relation<M> {

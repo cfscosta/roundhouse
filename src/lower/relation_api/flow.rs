@@ -267,9 +267,37 @@ impl<'a> Flow<'a> {
     }
 
     fn visit(&self, e: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
+        self.visit_with_parent(e, root, None)
+    }
+
+    fn visit_with_parent(
+        &self, e: &mut Expr, root: Root<'_>, parent: Option<&Symbol>,
+    ) -> Result<(), Symbol> {
         self.qualify(e, root)?;
         if let N::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node {
             self.receiver(recv, method, root)?;
+            // Only a Relation immediately followed by a write gets the batch
+            // proxy. Ordinary calls continue below with the same lowered base.
+            if let Some(write) = parent
+                && matches!(write.as_str(), "update_all" | "delete_all")
+                && block.is_none()
+                && self.api.0.iter().any(|entry| entry.message == *method && entry.form == Form::Batch)
+                && let Some(model) = result_type(recv).and_then(row_type)
+            {
+                if !super::writes::filtered(recv, model, |base| {
+                    self.model(base).is_some_and(|m| &m.name == model)
+                }) {
+                    return Err(method.clone());
+                }
+                let model = model.clone();
+                let call = self.api.bind_call(e, &model, Some(self.app))
+                    .filter(|call| call.form == Form::Batch)
+                    .ok_or_else(|| write.clone())?;
+                e.ty = Some(call.result);
+                let N::Send { args, .. } = &mut *e.node else { unreachable!() };
+                args[0] = super::batch_size(&args[0]).ok_or_else(|| write.clone())?.clone();
+                return Ok(());
+            }
             for arg in args {
                 self.visit(arg, root)?;
             }
@@ -352,51 +380,6 @@ impl<'a> Flow<'a> {
     // calls supply their result to the next link. A dotted marker is the
     // exception: leave it intact and visit just its base.
     fn receiver(&self, recv: &mut Expr, method: &Symbol, root: Root<'_>) -> Result<(), Symbol> {
-        // The narrow batch proxy is only valid as the immediate receiver
-        // of a supported write. It must not escape as an ordinary Relation.
-        if matches!(method.as_str(), "update_all" | "delete_all")
-            && let N::Send {
-                recv: Some(base),
-                method: name,
-                block: None,
-                ..
-            } = &mut *recv.node
-            && self
-                .api
-                .0
-                .iter()
-                .any(|e| e.message == *name && e.form == Form::Batch)
-        {
-            // Probe a copy so ordinary or overridden methods still visit
-            // their receiver and arguments exactly once on the normal path.
-            let mut rows = base.clone();
-            self.visit(&mut rows, root)?;
-            let Some(model) = result_type(&rows).and_then(row_type) else {
-                return self.visit(recv, root);
-            };
-            if !super::writes::filtered(&rows, model, |root| {
-                self.model(root).is_some_and(|m| &m.name == model)
-            }) {
-                return Err(name.clone());
-            }
-            let model = model.clone();
-            *base = rows;
-            let call = self
-                .api
-                .bind_call(recv, &model, Some(self.app))
-                .ok_or_else(|| method.clone())?;
-            if call.form != Form::Batch {
-                return Err(method.clone());
-            }
-            recv.ty = Some(call.result);
-            let N::Send { args, .. } = &mut *recv.node else {
-                unreachable!()
-            };
-            args[0] = super::batch_size(&args[0])
-                .ok_or_else(|| method.clone())?
-                .clone();
-            return Ok(());
-        }
         if let N::Send { method: name, args, block: None, .. } = &*recv.node
             && args.is_empty()
             && self.api.0.iter().any(|e| e.message == *method && e.marker.as_ref() == Some(name))
@@ -414,7 +397,7 @@ impl<'a> Flow<'a> {
                 return Ok(());
             }
         }
-        self.visit(recv, root)
+        self.visit_with_parent(recv, root, Some(method))
     }
 
     fn forward(&self, recv: &Expr, name: &Symbol) -> Result<Option<&Model>, Symbol> {
