@@ -1958,7 +1958,7 @@ module ActiveRecord
           matched = false
           if i > start && paren_depth == 0
             markers.each do |marker|
-              if frag[i, marker.length] == marker
+              if !matched && frag[i, marker.length] == marker
                 raw_piece = frag[start, i - start].to_s
                 piece = raw_piece.strip
                 if !piece.empty?
@@ -1967,7 +1967,6 @@ module ActiveRecord
                 start = i + 1
                 i += marker.length
                 matched = true
-                break
               end
             end
           end
@@ -2002,10 +2001,15 @@ module ActiveRecord
       join_fragment_for("INNER JOIN", spec)
     end
 
+    def association_join_tail(spec)
+      @model._join_tail(spec)
+    end
+    private :association_join_tail
+
     def join_fragment_for(kind, spec)
       return spec if spec.is_a?(String)
       if spec.is_a?(Symbol)
-        tail = @model._join_tail(spec)
+        tail = association_join_tail(spec)
         unless tail.nil?
           adjusted = kind == "INNER JOIN" ? tail : tail.gsub(" INNER JOIN ", " #{kind} ")
           return "#{kind} #{adjusted}"

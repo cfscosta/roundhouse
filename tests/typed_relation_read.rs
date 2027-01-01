@@ -276,7 +276,7 @@ fn descriptor_matches_the_model_class_hooks() {
     let base = &classes[&base_id];
     let descriptor = &contract[&descriptor_id];
     let hooks = [
-        "table_name", "_table_sql", "primary_key", "schema_columns",
+        "table_name", "_table_sql", "primary_key", "schema_columns", "_join_tail",
         "instantiate", "_columns_sql", "_hydrate_all",
     ];
     assert_eq!(descriptor.len(), hooks.len());

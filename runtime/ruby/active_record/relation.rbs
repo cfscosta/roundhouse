@@ -267,6 +267,7 @@ module ActiveRecord
     def normalize_join_kind: (String frag) -> String
     def join_already_present?: (String frag) -> bool
     def join_fragment: (String | Symbol spec) -> String
+    private def association_join_tail: (Symbol spec) -> String?
     def join_fragment_for: (String kind, String | Symbol spec) -> String
     def left_outer_joins: (*(String | Symbol) specs) -> Relation
     def left_joins: (*(String | Symbol) specs) -> Relation

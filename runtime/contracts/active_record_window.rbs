@@ -1,6 +1,13 @@
 # Closed scalar reads. Only blockless count and zero-argument exists? are exported.
 module ActiveRecord
   class Relation[M < Base]
+    def joins: (*Symbol specs) -> Relation[M]
+    def left_joins: (*Symbol specs) -> Relation[M]
+    def left_outer_joins: (*Symbol specs) -> Relation[M]
+    def joins_specs!: (String method, Array[Symbol] specs) -> Relation[M]
+    def joins_with_kind!: (String kind, Symbol spec) -> Relation[M]
+    def join_fragment_for: (String kind, Symbol spec) -> String
+    def own_joins: () -> Relation[M]
     def group: (*Symbol parts) -> Relation[M]
     def group_parts!: (Array[Symbol] parts) -> Relation[M]
     def own_groups: () -> Relation[M]
