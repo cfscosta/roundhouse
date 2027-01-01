@@ -404,6 +404,13 @@ pub fn emit_hash_relation_library() -> Result<String, String> {
     emit_prepared_relation(crate::lower::shared_relation::prepare_hash()?)
 }
 
+/// Compile the closed write surface separately from the read-only library.
+/// The host supplies the filtered integer key reader `Relation::ids` and
+/// write hooks described in `examples/standalone_relation/README.md`.
+pub fn emit_write_relation_library() -> Result<String, String> {
+    emit_prepared_relation(crate::lower::shared_relation::prepare_write()?)
+}
+
 pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass) -> Result<String, String> {
     use crate::lower::shared_relation::CONTRACT;
     for m in relation.methods_mut() {

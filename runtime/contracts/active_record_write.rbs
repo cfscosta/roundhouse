@@ -1,0 +1,9 @@
+# The provider validates the original keys and scalar types before
+# converting a literal update hash to this closed representation.
+module ActiveRecord
+  class Relation[M < Base]
+    def key_list_condition: (Array[Integer] keys) -> String
+    def write_in_batches: (Integer size, Hash[String, Integer | String | bool | nil] updates, bool deleting) -> Integer
+    def update_all: (Hash[String, Integer | String | bool | nil] updates) -> Integer
+  end
+end

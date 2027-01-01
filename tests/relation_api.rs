@@ -204,3 +204,41 @@ fn bound_locals_must_be_scalar_on_every_branch() {
         assert_eq!(api.bind(&expr, &article).is_some(), accepted);
     }
 }
+
+#[test]
+fn update_contract_needs_a_required_map_and_affected_row_count() {
+    for decl in [
+        "def update_all: (Integer) -> Integer",
+        "def update_all: (?Hash[Symbol, untyped]) -> Integer",
+        "def update_all: (Hash[Symbol, untyped]) -> Relation[M]",
+    ] {
+        let source = format!(
+            "class ActiveRecord::Relation[M]\n %a{{roundhouse:public update}}\n {decl}\nend"
+        );
+        assert!(RelationApi::parse(&source).is_err(), "{decl}");
+    }
+    let api = RelationApi::parse(READS).unwrap();
+    // Without a model schema a literal key alone is insufficient.
+    assert!(
+        api.bind(
+            &call("rows.update_all(lol: true)"),
+            &ClassId("Article".into())
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn batches_require_the_optional_size_and_order_and_the_same_row_type() {
+    for decl in [
+        "(?of: String, ?order: Symbol) ?{ (Relation[M]) -> void } -> Relation[M]",
+        "(?of: Integer, ?order: Symbol) ?{ (Integer) -> void } -> Relation[M]",
+        "(?of: Integer, ?order: Symbol) ?{ (Relation[M]) -> void } -> Relation[Integer]",
+        "(of: Integer, ?order: Symbol) ?{ (Relation[M]) -> void } -> Relation[M]",
+    ] {
+        let source = format!(
+            "class ActiveRecord::Relation[M]\n %a{{roundhouse:public batch}}\n def in_batches: {decl}\nend"
+        );
+        assert!(RelationApi::parse(&source).is_err(), "{decl}");
+    }
+}

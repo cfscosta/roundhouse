@@ -20,6 +20,8 @@ pub const METHODS: &str = "
 
 #[path = "shared_relation/hash.rs"]
 mod hash;
+#[path = "shared_relation/write.rs"]
+mod write;
 
 use super::specialize::{Fact, Facts};
 
@@ -408,7 +410,13 @@ fn unused_default(e: &Expr, fields: &std::collections::BTreeSet<String>) -> bool
 }
 
 pub(crate) fn prepare_hash() -> Result<LibraryClass, String> {
-    let mut relation = prepare_read(SOURCE, true)?;
+    let mut relation = prepare_library(SOURCE, Contract::HashRead)?;
+    hash::extend(&mut relation, SOURCE)?;
+    Ok(relation)
+}
+
+pub(crate) fn prepare_write() -> Result<LibraryClass, String> {
+    let mut relation = prepare_library(SOURCE, Contract::Write)?;
     hash::extend(&mut relation, SOURCE)?;
     Ok(relation)
 }
@@ -418,7 +426,7 @@ pub(crate) fn prepare() -> Result<crate::dialect::LibraryClass, String> {
 }
 
 fn prepare_source(source: &str) -> Result<LibraryClass, String> {
-    prepare_read(source, false)
+    prepare_library(source, Contract::Read)
 }
 
 const WINDOW: &str = "
@@ -429,9 +437,22 @@ const WINDOW: &str = "
     count count_rows capped_limit windowed_count bound_count_sql exists? probe_existence bound_exists_sql
 ";
 
-fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contract {
+    Read,
+    HashRead,
+    Write,
+}
+
+fn prepare_library(source: &str, contract: Contract) -> Result<LibraryClass, String> {
+    let window = contract != Contract::Read;
     let extra = if window { WINDOW } else { "" };
-    let methods = format!("{METHODS} {extra}");
+    let writes = if contract == Contract::Write {
+        write::METHODS
+    } else {
+        ""
+    };
+    let methods = format!("{METHODS} {extra} {writes}");
     let sig = format!(
         "{}\n{CONTRACT}\n{}",
         include_str!("../../runtime/ruby/active_record/relation.rbs"),
@@ -439,6 +460,14 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
     );
     let sig = if window {
         format!("{sig}\n{}", include_str!("../../runtime/contracts/active_record_window.rbs"))
+    } else {
+        sig
+    };
+    let sig = if contract == Contract::Write {
+        format!(
+            "{sig}\n{}",
+            include_str!("../../runtime/contracts/active_record_write.rbs")
+        )
     } else {
         sig
     };
@@ -460,7 +489,14 @@ fn prepare_read(source: &str, window: bool) -> Result<LibraryClass, String> {
     }
     check_inputs(&relation, window)?;
     for m in relation.methods_mut() {
-        specialize_read(m, if window { input } else { fixed_read })?;
+        if m.name.as_str() == "update_all" {
+            write::prepare_update(m)?;
+        } else {
+            specialize_read(m, if window { input } else { fixed_read })?;
+            if matches!(m.name.as_str(), "write_in_batches" | "key_list_condition") {
+                write::string_facts(&mut m.body, &mut Default::default());
+            }
+        }
     }
     // An unused field can itself have been the last reader of another
     // default (for example the association seeds).

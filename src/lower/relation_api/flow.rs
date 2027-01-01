@@ -38,6 +38,51 @@ impl RelationApi {
         Ok(method)
     }
 
+    /// Inspect a discarded statement in a method already lowered by
+    /// lower_method. Never turn an overridden model method into a transaction.
+    pub fn write_transaction<'a>(
+        &self,
+        app: &App,
+        owner: &ClassId,
+        stmt: &'a Expr,
+    ) -> Option<super::WriteTransaction<'a>> {
+        let N::Send {
+            recv: Some(recv),
+            method,
+            args,
+            block: Some(block),
+            ..
+        } = &*stmt.node
+        else {
+            return None;
+        };
+        if method.as_str() != "transaction"
+            || !args.is_empty()
+            || !matches!(&*recv.node, N::Const { .. })
+        {
+            return None;
+        }
+        let flow = Flow::new(self, app);
+        if &flow.forward(recv, method).ok()??.name != owner {
+            return None;
+        }
+        let tx = super::writes::transaction(block, owner, &flow.resolver, |base| {
+            flow.model(base).is_some_and(|model| &model.name == owner)
+        })?;
+        // A bare raise can be an application method. The statement API
+        // does not retain the enclosing method side, so check both sides.
+        if tx.rollback && (source_instance_method(app, owner, "raise")
+            || ClassInfo::source_class_method(&flow.classes, owner, &"raise".into())
+            || ClassInfo::class_method_ownership_unknown(&flow.classes, owner, &"raise".into()))
+        {
+            return None;
+        }
+        for write in tx.writes {
+            self.bind_call(write, owner, Some(app))?;
+        }
+        Some(tx)
+    }
+
     /// Prepare a controller action without treating implicit sends such as
     /// params as model forwards. Keep rendering and request lowering separate.
     pub fn lower_action(&self, app: &App, source: &Expr) -> Result<Expr, Symbol> {
@@ -222,9 +267,37 @@ impl<'a> Flow<'a> {
     }
 
     fn visit(&self, e: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
+        self.visit_with_parent(e, root, None)
+    }
+
+    fn visit_with_parent(
+        &self, e: &mut Expr, root: Root<'_>, parent: Option<&Symbol>,
+    ) -> Result<(), Symbol> {
         self.qualify(e, root)?;
         if let N::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node {
             self.receiver(recv, method, root)?;
+            // Only a Relation immediately followed by a write gets the batch
+            // proxy. Ordinary calls continue below with the same lowered base.
+            if let Some(write) = parent
+                && matches!(write.as_str(), "update_all" | "delete_all")
+                && block.is_none()
+                && self.api.0.iter().any(|entry| entry.message == *method && entry.form == Form::Batch)
+                && let Some(model) = result_type(recv).and_then(row_type)
+            {
+                if !super::writes::filtered(recv, model, |base| {
+                    self.model(base).is_some_and(|m| &m.name == model)
+                }) {
+                    return Err(method.clone());
+                }
+                let model = model.clone();
+                let call = self.api.bind_call(e, &model, Some(self.app))
+                    .filter(|call| call.form == Form::Batch)
+                    .ok_or_else(|| write.clone())?;
+                e.ty = Some(call.result);
+                let N::Send { args, .. } = &mut *e.node else { unreachable!() };
+                args[0] = super::batch_size(&args[0]).ok_or_else(|| write.clone())?.clone();
+                return Ok(());
+            }
             for arg in args {
                 self.visit(arg, root)?;
             }
@@ -324,7 +397,7 @@ impl<'a> Flow<'a> {
                 return Ok(());
             }
         }
-        self.visit(recv, root)
+        self.visit_with_parent(recv, root, Some(method))
     }
 
     fn forward(&self, recv: &Expr, name: &Symbol) -> Result<Option<&Model>, Symbol> {
@@ -378,6 +451,7 @@ impl<'a> Flow<'a> {
             return Ok(());
         };
         let call = self.api.bind_call(e, model, Some(self.app)).ok_or_else(|| method.clone())?;
+        if call.form == Form::Batch { return Err(method.clone()); }
         let dotted = call.marker.is_some();
         let (name, form, result) = (call.name.clone(), call.form, call.result);
         let N::Send { recv, method, args, .. } = &mut *e.node else { unreachable!() };
