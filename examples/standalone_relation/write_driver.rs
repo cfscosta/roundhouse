@@ -37,16 +37,19 @@ fn bulk_write_counts_and_windowed_delete() {
     read("INSERT INTO entries VALUES (9, 'Other', NULL, 1, 0)".into());
     let mut articles = Relation::new(ModelDescriptor(Some(read)));
     let mut chosen = articles.filter_hash(HashMap::from([("id".into(), json!([8, 7]))]), vec![]);
+    assert_eq!(chosen.to_a().len(), 2);
     let count = chosen.update_all(HashMap::from([
         ("title".into(), json!("Editor's pick")),
         ("rank".into(), json!(21)),
     ]));
+    assert!(chosen.records.is_none());
     let updated = read(
         "SELECT id FROM entries WHERE title = 'Editor''s pick' AND rank = 21 ORDER BY id".into(),
     );
     let first = chosen.limit(1).order_sql("id ASC").delete_all();
     let remaining = chosen.to_a();
     let last = chosen.delete_all();
+    assert!(chosen.to_a().is_empty());
     let repeated = chosen.delete_all();
     let final_ids = read("SELECT id FROM entries".into());
     let values = json!([count, updated, first, remaining, last, repeated, final_ids]);

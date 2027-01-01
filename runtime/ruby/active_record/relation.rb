@@ -4498,7 +4498,9 @@ module ActiveRecord
       return 0 if @null
       sql = "DELETE FROM #{quoted_table}#{scoped_write_where(true)}"
       ActiveRecord.adapter.execute_ddl(sql)
-      ActiveRecord.adapter.changes
+      affected = ActiveRecord.adapter.changes
+      unload_records
+      affected
     end
 
     # `destroy_all` — load the scoped records and destroy each one, so
@@ -4584,7 +4586,9 @@ module ActiveRecord
       table = ActiveRecord.adapter.quote_column_name(@model.table_name)
       sql = "UPDATE #{table} SET #{set_sql}#{scoped_write_where(false)}"
       ActiveRecord.adapter.execute_ddl(sql)
-      ActiveRecord.adapter.changes
+      affected = ActiveRecord.adapter.changes
+      unload_records
+      affected
     end
 
     # Rails' bulk writes on a relation: what the relation sets on a new

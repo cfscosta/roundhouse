@@ -2,7 +2,8 @@
 //! metadata, column codecs and the values in every original filter.
 use super::{identifier, literal_map, relation_ty};
 use crate::{
-    App, ClassId, Symbol, Ty,
+    App, ClassId, Ty,
+    analyze::ConstResolver,
     expr::{Expr, ExprNode as N, Literal},
 };
 
@@ -15,7 +16,7 @@ pub struct WriteTransaction<'a> {
 
 // Paging an already windowed or joined relation requires a different cursor.
 // Require the original model and a nonempty chain of literal filter maps.
-pub(super) fn filtered(mut rows: &Expr, model: &ClassId) -> bool {
+pub(super) fn filtered(mut rows: &Expr, model: &ClassId, owns: impl Fn(&Expr) -> bool) -> bool {
     let relation = relation_ty(model);
     let mut filter = false;
     while let N::Send {
@@ -35,10 +36,10 @@ pub(super) fn filtered(mut rows: &Expr, model: &ClassId) -> bool {
         filter = true;
         rows = base;
     }
-    filter && matches!(&*rows.node, N::Const {path} if *path==model.const_path())
+    filter && matches!(&*rows.node, N::Const { .. }) && owns(rows)
 }
 
-fn rollback(e: &Expr) -> bool {
+fn rollback(e: &Expr, resolver: &ConstResolver) -> bool {
     let exception = match &*e.node {
         N::Raise { value } => value,
         N::Send {
@@ -50,10 +51,32 @@ fn rollback(e: &Expr) -> bool {
         } if method.as_str() == "raise" && args.len() == 1 => &args[0],
         _ => return false,
     };
-    matches!(&*exception.node, N::Const{path} if path.iter().map(Symbol::as_str).eq(["ActiveRecord","Rollback"]))
+    let N::Const { path } = &*exception.node else {
+        return false;
+    };
+    let rooted = path.first().is_some_and(|s| s.as_str().is_empty());
+    let names = &path[usize::from(rooted)..];
+    if !matches!(names, [ar, err] if ar.as_str() == "ActiveRecord" && err.as_str() == "Rollback") {
+        return false;
+    }
+    if let Some(name) = resolver.resolved_name(exception.span, path) {
+        return name == "ActiveRecord::Rollback";
+    }
+    // Rails constants can come from the runtime, outside the app graph.
+    // A source-defined lexical prefix still takes precedence.
+    let mut prefix = exception.span;
+    prefix.end = prefix.start + u32::from(rooted) * 2 + "ActiveRecord".len() as u32;
+    resolver
+        .resolved_name(prefix, &path[..path.len() - 1])
+        .is_none_or(|name| name == "ActiveRecord")
 }
 
-pub(super) fn transaction<'a>(block: &'a Expr, model: &ClassId) -> Option<WriteTransaction<'a>> {
+pub(super) fn transaction<'a>(
+    block: &'a Expr,
+    model: &ClassId,
+    resolver: &ConstResolver,
+    owns: impl Fn(&Expr) -> bool,
+) -> Option<WriteTransaction<'a>> {
     let N::Lambda {
         params,
         rest_param: None,
@@ -73,7 +96,7 @@ pub(super) fn transaction<'a>(block: &'a Expr, model: &ClassId) -> Option<WriteT
         N::Seq { exprs } => exprs.as_slice(),
         _ => std::slice::from_ref(body),
     };
-    let rollback = exprs.last().is_some_and(rollback);
+    let rollback = exprs.last().is_some_and(|e| rollback(e, resolver));
     let writes = &exprs[..exprs.len() - usize::from(rollback)];
     if writes.is_empty() {
         return None;
@@ -90,7 +113,7 @@ pub(super) fn transaction<'a>(block: &'a Expr, model: &ClassId) -> Option<WriteT
         };
         if e.ty != Some(Ty::Int)
             || !matches!(method.as_str(), "delete_all" | "update_all")
-            || !filtered(rows, model)
+            || !filtered(rows, model, &owns)
         {
             return None;
         }

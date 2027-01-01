@@ -1059,3 +1059,125 @@ fn unsupported_transactions_are_not_partially_bound() {
         assert!(api.write_transaction(&app, owner, &bound.body).is_none());
     }
 }
+
+#[test]
+fn rooted_models_and_rollback_resolve_like_unqualified_constants() {
+    for root in ["", "::"] {
+        let app = analyze(
+            &format!(
+                "def apply; {root}Article.transaction {{ {root}Article.where(lol: true).delete_all; raise {root}ActiveRecord::Rollback }}; end
+                 def remove; {root}Article.where(lol: true).in_batches(of: 3).delete_all; end"
+            ),
+            "",
+        );
+        let owner = &article(&app).name;
+        let api = api();
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        let tx = api.write_transaction(&app, owner, &bound.body).unwrap();
+        assert!(tx.rollback);
+        assert_eq!(tx.writes.len(), 1);
+        let batch = api
+            .lower_method(&app, owner, method(&app, "remove"))
+            .unwrap();
+        send(
+            send(&batch.body, "delete_all", "Integer"),
+            "in_batches",
+            ROWS,
+        );
+    }
+}
+
+#[test]
+fn shadowed_rollback_or_raise_cannot_discard_writes() {
+    for (local, parent) in [
+        ("def self.raise(error); false; end", ""),
+        ("", "def self.raise(error); false; end"),
+        ("def raise(error); false; end", ""),
+        (
+            "module ActiveRecord; class Rollback < StandardError; end; end",
+            "",
+        ),
+        ("module ActiveRecord; end", ""),
+    ] {
+        let app = analyze_app(
+            &format!(
+                "{local}\ndef apply; Article.transaction {{ Article.where(lol: true).delete_all; raise ActiveRecord::Rollback }}; end"
+            ),
+            "",
+            "",
+            parent,
+        );
+        let owner = &article(&app).name;
+        let api = api();
+        let bound = api
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        assert!(
+            api.write_transaction(&app, owner, &bound.body).is_none(),
+            "{local} / {parent}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_batch_names_keep_their_own_keyword_arguments() {
+    for (receiver, local, service) in [
+        (
+            "ArticleFilter",
+            "",
+            "class ArticleFilter; def self.in_batches(of:); new; end; def delete_all; 42; end; end",
+        ),
+        (
+            "Article",
+            "def self.in_batches(of:); ArticleFilter.new; end",
+            "class ArticleFilter; def delete_all; 42; end; end",
+        ),
+    ] {
+        let app = analyze(
+            &format!("{local}\ndef apply; {receiver}.in_batches(of: 2).delete_all; end"),
+            service,
+        );
+        let owner = &article(&app).name;
+        let bound = api()
+            .lower_method(&app, owner, method(&app, "apply"))
+            .unwrap();
+        let N::Send {
+            recv: Some(proxy), ..
+        } = &*bound.body.node
+        else {
+            panic!()
+        };
+        let N::Send { args, .. } = &*proxy.node else {
+            panic!()
+        };
+        assert!(matches!(&*args[0].node, N::Hash { kwargs: true, .. }));
+    }
+}
+
+#[test]
+fn explicit_rails_rollback_bypasses_a_local_namesake() {
+    let app = analyze(
+        r#"
+          module ActiveRecord
+            class Rollback < StandardError; end
+          end
+          def apply
+            ::Article.transaction do
+              ::Article.where(lol: true).delete_all
+              raise ::ActiveRecord::Rollback
+            end
+          end
+        "#,
+        "",
+    );
+    let owner = &article(&app).name;
+    let api = api();
+    let bound = api
+        .lower_method(&app, owner, method(&app, "apply"))
+        .unwrap();
+    let tx = api.write_transaction(&app, owner, &bound.body).unwrap();
+    assert!(tx.rollback);
+    assert_eq!(tx.writes.len(), 1);
+}

@@ -58,7 +58,7 @@ impl RelationApi {
         };
         if method.as_str() != "transaction"
             || !args.is_empty()
-            || !matches!(&*recv.node,N::Const{path} if *path==owner.const_path())
+            || !matches!(&*recv.node, N::Const { .. })
         {
             return None;
         }
@@ -66,7 +66,17 @@ impl RelationApi {
         if &flow.forward(recv, method).ok()??.name != owner {
             return None;
         }
-        let tx = super::writes::transaction(block, owner)?;
+        let tx = super::writes::transaction(block, owner, &flow.resolver, |base| {
+            flow.model(base).is_some_and(|model| &model.name == owner)
+        })?;
+        // A bare raise can be an application method. The statement API
+        // does not retain the enclosing method side, so check both sides.
+        if tx.rollback && (source_instance_method(app, owner, "raise")
+            || ClassInfo::source_class_method(&flow.classes, owner, &"raise".into())
+            || ClassInfo::class_method_ownership_unknown(&flow.classes, owner, &"raise".into()))
+        {
+            return None;
+        }
         for write in tx.writes {
             self.bind_call(write, owner, Some(app))?;
         }
@@ -357,14 +367,20 @@ impl<'a> Flow<'a> {
                 .iter()
                 .any(|e| e.message == *name && e.form == Form::Batch)
         {
-            self.visit(base, root)?;
-            let Some(model) = result_type(base).and_then(row_type) else {
-                return Err(name.clone());
+            // Probe a copy so ordinary or overridden methods still visit
+            // their receiver and arguments exactly once on the normal path.
+            let mut rows = base.clone();
+            self.visit(&mut rows, root)?;
+            let Some(model) = result_type(&rows).and_then(row_type) else {
+                return self.visit(recv, root);
             };
-            if !super::writes::filtered(base, model) {
+            if !super::writes::filtered(&rows, model, |root| {
+                self.model(root).is_some_and(|m| &m.name == model)
+            }) {
                 return Err(name.clone());
             }
             let model = model.clone();
+            *base = rows;
             let call = self
                 .api
                 .bind_call(recv, &model, Some(self.app))
