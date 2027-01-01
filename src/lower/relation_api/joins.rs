@@ -4,7 +4,7 @@ use super::{Literal, N, identifier};
 use crate::{
     App, ClassId, Symbol,
     dialect::{Association, Model},
-    expr::Expr,
+    expr::{Expr, LValue},
 };
 
 pub struct JoinEdge<'a> {
@@ -163,23 +163,50 @@ pub(super) fn fields(arg: &Expr) -> Option<Vec<(&Symbol, &Symbol)>> {
 
 // Only follow the bound receiver, never a predicate or subquery argument.
 // A second join to the same table would require resolving a SQL alias.
-pub(super) fn tables<'a>(
+pub(super) fn tables<'a, 'e>(
     app: &'a App,
     owner: &ClassId,
-    mut receiver: &Expr,
+    mut receiver: &'e Expr,
+    mut prior: Option<&'e Expr>,
 ) -> Option<Vec<(&'a Model, bool)>> {
     let root = app.models.iter().find(|m| m.name == *owner)?;
     let mut tables = vec![(root, false)];
-    while let N::Send {
-        recv: Some(base),
-        method,
-        args,
-        block: None,
-        ..
-    } = &*receiver.node
-    {
+    loop {
+        if let N::Var { name, id } = &*receiver.node
+            && let Some(previous) = prior.take()
+            && let N::Assign {
+                target:
+                    LValue::Var {
+                        name: local,
+                        id: slot,
+                    },
+                value,
+            } = &*previous.node
+            && local == name
+            && slot == id
+            && value.ty.as_ref() == Some(&super::relation_ty(owner))
+        {
+            receiver = value;
+            continue;
+        }
+        let N::Send {
+            recv: Some(base),
+            method,
+            args,
+            block: None,
+            ..
+        } = &*receiver.node
+        else {
+            break;
+        };
         match method.as_str() {
             "joins" | "left_joins" | "left_outer_joins" => {
+                // An application class method named joins may just return all.
+                if base.ty.as_ref() != Some(&super::relation_ty(owner))
+                    && crate::analyze::source_class_method(app, owner, method.as_str())
+                {
+                    return None;
+                }
                 let [arg] = args.as_slice() else { return None };
                 let N::Lit {
                     value: Literal::Sym { value },
@@ -201,6 +228,55 @@ pub(super) fn tables<'a>(
         receiver = base;
     }
     (tables.len() > 1).then_some(tables)
+}
+
+// Normalize the single joined field of where(notes: { id: value }) to
+// a qualified key. A hash on a stored column can be JSON, not a join.
+pub(super) fn predicate(
+    app: &App,
+    owner: &ClassId,
+    receiver: &Expr,
+    prior: Option<&Expr>,
+    arg: &Expr,
+) -> Result<Option<Expr>, ()> {
+    let N::Hash { entries, .. } = &*arg.node else {
+        return Ok(None);
+    };
+    let [(table, inner)] = entries.as_slice() else {
+        return Ok(None);
+    };
+    if !matches!(&*inner.node, N::Hash { .. }) {
+        return Ok(None);
+    }
+    let Some(tables) = tables(app, owner, receiver, prior) else {
+        return Ok(None);
+    };
+    let name = symbol(table).ok_or(())?;
+    if super::stored_column(app, owner, table).is_some() {
+        return Ok(None);
+    }
+    let (target, _) = tables[1..]
+        .iter()
+        .find(|(model, _)| &model.table.0 == name)
+        .ok_or(())?;
+    let mut result = inner.clone();
+    let N::Hash { entries, .. } = &mut *result.node else {
+        unreachable!()
+    };
+    let [(column, value)] = entries.as_mut_slice() else {
+        return Err(());
+    };
+    let field = symbol(column).ok_or(())?;
+    if super::stored_column(app, &target.name, column).is_none()
+        || matches!(&*value.node, N::Hash { .. })
+    {
+        return Err(());
+    }
+    let qualified = format!("{name}.{field}").into();
+    *column.node = N::Lit {
+        value: Literal::Sym { value: qualified },
+    };
+    Ok(Some(result))
 }
 
 // The public ids result is Array[Integer]. Keyless, composite and UUID

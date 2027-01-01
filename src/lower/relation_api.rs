@@ -196,11 +196,13 @@ fn projected_field(app: &crate::App, model: &crate::dialect::Model, label: Symbo
     })
 }
 
-fn projection(app: &crate::App, owner: &ClassId, receiver: &Expr, args: &[Expr]) -> Option<Ty> {
+fn projection(
+    app: &crate::App, owner: &ClassId, receiver: &Expr, args: &[Expr], prior: Option<&Expr>,
+) -> Option<Ty> {
     let model = app.models.iter().find(|m| m.name == *owner)?;
     let mut fields = Vec::new();
     if let [arg] = args && matches!(&*arg.node, N::Hash { .. }) {
-        let tables = joins::tables(app, owner, receiver)?;
+        let tables = joins::tables(app, owner, receiver, prior)?;
         for (table, column) in joins::fields(arg)? {
             let (source, outer) = tables.iter().find(|(m, _)| m.table.0 == *table)?;
             fields.push(projected_field(app, source, column.clone(), *outer)?);
@@ -360,7 +362,7 @@ impl RelationApi {
     /// Match a direct call without rewriting the original expression. A
     /// dotted alias consumes only a blockless, zero-argument marker.
     pub fn bind<'a>(&'a self, call: &'a Expr, model: &ClassId) -> Option<BoundCall<'a>> {
-        self.bind_call(call, model, None)
+        self.bind_call(call, model, None, None)
     }
 
     fn bind_call<'a>(
@@ -368,6 +370,7 @@ impl RelationApi {
         call: &'a Expr,
         model: &ClassId,
         app: Option<&crate::App>,
+        prior: Option<&Expr>,
     ) -> Option<BoundCall<'a>> {
         let N::Send { recv: Some(recv), method, args, block: None, .. } = &*call.node else {
             return None;
@@ -417,7 +420,7 @@ impl RelationApi {
             name: &entry.name,
             form: entry.form,
             result: if entry.form == Form::Projection {
-                projection(app?, model, receiver, args)?
+                projection(app?, model, receiver, args, prior)?
             } else {
                 entry.result.subst_self(&relation)
             },

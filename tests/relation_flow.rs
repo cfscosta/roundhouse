@@ -988,6 +988,23 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
             def mixed(key); Article.left_outer_joins(:notes).where(notes: {id: key}).order(:id).pluck(notes: [:id], articles: [:id]); end
             def nested; Article.left_joins(notes: :replies).order(:id).pluck(replies: :id); end
             def through; Article.joins(:replies).pluck(replies: :id); end
+            def lazy
+              rows = Article.left_joins(:notes)
+              rows.order(:id).pluck(notes: :id)
+            end
+            def rebound(flag)
+              rows = Article.left_joins(:notes)
+              rows = Article.all if flag
+              rows.pluck(notes: :id)
+            end
+            def filtered
+              rows = Article.joins(:notes)
+              rows.where(notes: {flagged: true}).pluck(:id)
+            end
+            def negative; Article.left_joins(:notes).where.not(notes: {id: nil}).pluck(:id); end
+            def wrong_predicate; Article.left_joins(:notes).where(replies: {id: 1}).pluck(:id); end
+            def unknown_key; Article.joins(:notes).where(notes: {missing: true}).pluck(:id); end
+            def ambiguous; Article.joins(:notes).joins(:replies).pluck(notes: :id); end
             def foreign; Article.joins(:notes).pluck(replies: :id); end
             def missing; Article.joins(:notes).pluck(notes: :absent); end
             def dynamic(key); Article.joins(:notes).pluck(notes: key); end
@@ -1040,10 +1057,43 @@ fn association_paths_and_outer_projection_types_come_from_the_schema() {
             _ => panic!(),
         }).collect::<Vec<_>>(), columns);
     }
-    for name in ["foreign", "missing", "dynamic", "no_fields"] {
+    let lazy = lower("lazy").unwrap();
+    let N::Seq { exprs } = &*lazy.body.node else { panic!() };
+    let rows = send(send(&exprs[1], "pluck", "Array[Integer?]"), "order", ROWS);
+    assert!(matches!(&*rows.node, N::Var { name, .. } if name.as_str() == "rows"));
+    for (name, expected, key) in [
+        ("filtered", "where", "notes.flagged"),
+        ("negative", "where_not", "notes.id"),
+    ] {
+        let read = lower(name).unwrap();
+        let tail = match &*read.body.node {
+            N::Seq { exprs } => exprs.last().unwrap(),
+            _ => &read.body,
+        };
+        let filtered = send(tail, "pluck", "Array[Integer]");
+        send(filtered, expected, ROWS);
+        let N::Send { args, .. } = &*filtered.node else { panic!() };
+        let N::Hash { entries, .. } = &*args[0].node else { panic!() };
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(&*entries[0].0.node, N::Lit { value: Literal::Sym { value } } if value.as_str() == key));
+    }
+    for name in ["wrong_predicate", "unknown_key"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "where", "{name}");
+    }
+    for name in ["foreign", "missing", "dynamic", "no_fields", "rebound", "ambiguous"] {
         assert_eq!(lower(name).unwrap_err().as_str(), "pluck", "{name}");
     }
     for name in ["unknown", "incomplete", "raw", "bad_key", "scoped"] {
         assert_eq!(lower(name).unwrap_err().as_str(), "joins", "{name}");
     }
+
+    // The same signature on an application method does not prove a SQL join.
+    let mut overridden = ingest_app_from_tree(files.into_iter().map(|(p, s)| {
+        let source = s.replace("class Article < ApplicationRecord",
+            "class Article < ApplicationRecord; def self.joins(name); Article.all; end");
+        (p.into(), source.into_bytes())
+    }).collect()).unwrap();
+    let _ = analyze_and_lower_for(&mut overridden, BuildTarget::Rust);
+    assert_eq!(api.lower_method(&overridden, &article(&overridden).name, method(&overridden, "direct"))
+        .unwrap_err().as_str(), "pluck");
 }
