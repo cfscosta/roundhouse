@@ -1,0 +1,248 @@
+//! Resolve only declared, unambiguous association paths. This passes keys
+//! and table identities to a provider, never a pre-rendered join clause.
+use super::{Literal, N, identifier};
+use crate::{
+    App, ClassId, Symbol,
+    dialect::{Association, Model},
+    expr::Expr,
+};
+
+pub struct JoinEdge<'a> {
+    pub owner: &'a Model,
+    pub owner_key: Symbol,
+    pub target: &'a Model,
+    pub target_key: Symbol,
+}
+
+fn edge<'a>(app: &'a App, owner: &'a Model, assoc: &Association) -> Option<JoinEdge<'a>> {
+    let name = assoc.target()?;
+    let target = app.models.iter().find(|m| m.name == *name)?;
+    if crate::lower::default_scope::default_scope(target).is_some() {
+        return None;
+    }
+    let (parent, foreign, belongs) = match assoc {
+        Association::HasMany {
+            foreign_key,
+            through: None,
+            as_interface: None,
+            scope: None,
+            extension,
+            ..
+        } if extension.is_empty() => (owner, foreign_key, false),
+        Association::BelongsTo {
+            foreign_key,
+            polymorphic: false,
+            scope: None,
+            ..
+        } => (target, foreign_key, true),
+        _ => return None,
+    };
+    let key = assoc.owner_key();
+    if assoc.declared_primary_key().is_none()
+        && parent.primary_key.as_ref().is_some_and(|k| k != &key)
+    {
+        return None;
+    }
+    let (left, right) = if belongs {
+        (foreign.clone(), key)
+    } else {
+        (key, foreign.clone())
+    };
+    for (model, col) in [(owner, &left), (target, &right)] {
+        let table = app.schema.tables.get(&model.table.0)?;
+        if !identifier(model.table.0.as_str())
+            || !identifier(col.as_str())
+            || !table.columns.iter().any(|c| c.name == *col)
+        {
+            return None;
+        }
+    }
+    Some(JoinEdge {
+        owner,
+        owner_key: left,
+        target,
+        target_key: right,
+    })
+}
+
+/// A normalized path such as notes.replies. Through reflections expand
+/// to the two real edges, using the same source selection as model reads.
+pub fn join_path<'a>(app: &'a App, owner: &ClassId, path: &str) -> Option<Vec<JoinEdge<'a>>> {
+    let mut model = app.models.iter().find(|m| m.name == *owner)?;
+    let mut tables = vec![&model.table.0];
+    let mut edges = Vec::new();
+    for name in path.split('.') {
+        if !identifier(name) {
+            return None;
+        }
+        let assoc = model
+            .associations()
+            .filter(|a| a.name().as_str() == name)
+            .last()?;
+        let mut source = assoc;
+        if let Association::HasMany {
+            through: Some(via),
+            scope: None,
+            as_interface: None,
+            extension,
+            ..
+        } = assoc
+        {
+            if !extension.is_empty() {
+                return None;
+            }
+            let first = model.associations().filter(|a| a.name() == via).last()?;
+            let step = edge(app, model, first)?;
+            model = step.target;
+            if tables.contains(&&model.table.0) {
+                return None;
+            }
+            tables.push(&model.table.0);
+            edges.push(step);
+            source = model.through_source(assoc)?;
+            if source.target()? != assoc.target()? {
+                return None;
+            }
+        }
+        let step = edge(app, model, source)?;
+        model = step.target;
+        if tables.contains(&&model.table.0) {
+            return None;
+        }
+        tables.push(&model.table.0);
+        edges.push(step);
+    }
+    Some(edges)
+}
+
+fn symbol(e: &Expr) -> Option<&Symbol> {
+    match &*e.node {
+        N::Lit {
+            value: Literal::Sym { value },
+        } if identifier(value.as_str()) => Some(value),
+        _ => None,
+    }
+}
+
+// One literal path per call. Do not interpret a raw SQL string or a
+// user-supplied dotted symbol as a nested association.
+pub(super) fn path_name(arg: &Expr) -> Option<Symbol> {
+    if let N::Hash { entries, .. } = &*arg.node {
+        let [(parent, child)] = entries.as_slice() else {
+            return None;
+        };
+        return Some(format!("{}.{}", symbol(parent)?, symbol(child)?).into());
+    }
+    symbol(arg).cloned()
+}
+
+// Preserve both hash order and the order inside each column list.
+pub(super) fn fields(arg: &Expr) -> Option<Vec<(&Symbol, &Symbol)>> {
+    let N::Hash { entries, .. } = &*arg.node else {
+        return None;
+    };
+    let mut fields = Vec::new();
+    for (table, values) in entries {
+        let table = symbol(table)?;
+        if fields.iter().any(|&(t, _)| t == table) {
+            return None;
+        }
+        let cols = match &*values.node {
+            N::Array { elements, .. } => elements.as_slice(),
+            _ => std::slice::from_ref(values),
+        };
+        if cols.is_empty() {
+            return None;
+        }
+        for col in cols {
+            fields.push((table, symbol(col)?));
+        }
+    }
+    (!fields.is_empty()).then_some(fields)
+}
+
+// Only follow the bound receiver, never a predicate or subquery argument.
+// A second join to the same table would require resolving a SQL alias.
+pub(super) fn tables<'a>(
+    app: &'a App,
+    owner: &ClassId,
+    mut receiver: &Expr,
+) -> Option<Vec<(&'a Model, bool)>> {
+    let root = app.models.iter().find(|m| m.name == *owner)?;
+    let mut tables = vec![(root, false)];
+    while let N::Send {
+        recv: Some(base),
+        method,
+        args,
+        block: None,
+        ..
+    } = &*receiver.node
+    {
+        match method.as_str() {
+            "joins" | "left_joins" | "left_outer_joins" => {
+                let [arg] = args.as_slice() else { return None };
+                let N::Lit {
+                    value: Literal::Sym { value },
+                } = &*arg.node
+                else {
+                    return None;
+                };
+                for step in join_path(app, owner, value.as_str())? {
+                    if tables.iter().any(|(m, _)| m.table == step.target.table) {
+                        return None;
+                    }
+                    tables.push((step.target, method.as_str() != "joins"));
+                }
+            }
+            "order" | "reorder" | "limit" | "offset" | "where" | "where_not" | "all"
+            | "distinct" => {}
+            _ => break,
+        }
+        receiver = base;
+    }
+    (tables.len() > 1).then_some(tables)
+}
+
+// The public ids result is Array[Integer]. Keyless, composite and UUID
+// models need a different result contract.
+pub(super) fn integer_id(app: &App, owner: &ClassId) -> bool {
+    let Some(model) = app.models.iter().find(|m| m.name == *owner) else {
+        return false;
+    };
+    let Some(table) = app.schema.tables.get(&model.table.0) else {
+        return false;
+    };
+    model
+        .primary_key
+        .as_ref()
+        .is_none_or(|key| key.as_str() == "id")
+        && table.primary_key_columns.is_empty()
+        && table
+            .columns
+            .iter()
+            .any(|c| c.primary_key && c.name.as_str() == "id")
+        && super::projected_field(app, model, "id".into(), false) == Some(crate::Ty::Int)
+}
+
+// The two Ruby helpers use the association name as the table qualifier
+// and test that table's id. Never apply them to aliases or through paths.
+pub(super) fn direct_collection(app: &App, owner: &ClassId, arg: &Expr) -> bool {
+    let Some(name) = symbol(arg) else {
+        return false;
+    };
+    let Some(path) = join_path(app, owner, name.as_str()) else {
+        return false;
+    };
+    let [edge] = path.as_slice() else {
+        return false;
+    };
+    &edge.target.table.0 == name
+        && integer_id(app, &edge.target.name)
+        && matches!(
+            edge.owner
+                .associations()
+                .filter(|a| a.name() == name)
+                .last(),
+            Some(Association::HasMany { through: None, .. })
+        )
+}

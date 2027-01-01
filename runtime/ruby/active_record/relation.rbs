@@ -183,6 +183,8 @@ module ActiveRecord
     def common_seeds: (Hash[Symbol, untyped] theirs) -> Hash[Symbol, untyped]
     def merge_seedable_scope: (Hash[String | Symbol, untyped] hash, ?bool nested) -> void
     def not: (?(Hash[String | Symbol, untyped] | String | nil) condition, *untyped args) -> Relation
+    def where_missing: (Symbol association) -> Relation
+    def where_associated: (Symbol association) -> Relation
     def excluding: (*untyped records) -> Relation
     def excluding_value!: (untyped val) -> Relation
     def without: (*untyped records) -> Relation

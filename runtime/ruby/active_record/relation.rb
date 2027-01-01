@@ -902,6 +902,17 @@ module ActiveRecord
       rel
     end
 
+    # For single associations whose name is the joined table and whose
+    # primary key is id. The join builder reuses an existing join, including
+    # a left join, so associated still needs a non-null key predicate.
+    def where_missing(association)
+      left_outer_joins(association).where(association => { id: nil })
+    end
+
+    def where_associated(association)
+      joins(association).not(association => { id: nil })
+    end
+
     # Rails' `excluding(…)` — everything in this relation except what is
     # named. Rails accepts records, arrays of records, and relations, and
     # all three already have a spelling here: `column_predicate` reads a

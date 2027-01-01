@@ -8,6 +8,9 @@ use crate::{
 };
 
 mod flow;
+mod joins;
+
+pub use joins::{JoinEdge, join_path};
 
 fn relation_ty(model: &ClassId) -> Ty {
     let row = Ty::Class { id: model.clone(), args: vec![].into() };
@@ -30,6 +33,9 @@ pub enum Form {
     SameModel,
     Column,
     IntegerColumn,
+    Join,
+    Association,
+    IntegerIds,
     Projection,
 }
 
@@ -167,36 +173,47 @@ fn integer_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> bool {
 }
 
 // A projection reads the stored column, not a possibly overridden Ruby
-// accessor. Preserve the argument order and repeated keys in tuple rows.
-fn projection(app: &crate::App, owner: &ClassId, args: &[Expr]) -> Option<Ty> {
-    let model = app.models.iter().find(|m| m.name == *owner)?;
+// accessor. Unsaved-record nullability drops out, but joined rows may be absent.
+fn projected_field(app: &crate::App, model: &crate::dialect::Model, label: Symbol, outer: bool) -> Option<Ty> {
     let table = app.schema.tables.get(&model.table.0)?;
     let id = table.columns.iter().any(|c| c.name.as_str() == "id");
     let key = model
         .primary_key
         .as_ref()
         .or_else(|| table.columns.iter().find(|c| c.primary_key).map(|c| &c.name));
+    let name = crate::schema::pluck_argument(label, id, key);
+    let col = table.columns.iter().find(|c| c.name == name)?;
+    let ty = crate::ingest::model::ty_of_column_slot(col);
+    if ty.find_type(&|t| matches!(t, Ty::Untyped)).is_some() {
+        return None;
+    }
+    Some(if outer {
+        crate::analyze::union_of(ty, Ty::Nil)
+    } else if col.nil_until_saved && col.in_database.is_none() {
+        ty.peel_nilable().clone()
+    } else {
+        ty
+    })
+}
+
+fn projection(app: &crate::App, owner: &ClassId, receiver: &Expr, args: &[Expr]) -> Option<Ty> {
+    let model = app.models.iter().find(|m| m.name == *owner)?;
     let mut fields = Vec::new();
-    for arg in args {
-        let label = match &*arg.node {
-            N::Lit { value: Literal::Sym { value } } => value.clone(),
-            N::Lit { value: Literal::Str { value } } => Symbol::from(value.as_str()),
-            _ => return None,
-        };
-        let name = crate::schema::pluck_argument(label, id, key);
-        let col = table.columns.iter().find(|c| c.name == name)?;
-        // A projection returns decoded values from a persisted row. Use
-        // the analyzer's column type (Time and Date, even on text storage)
-        // without the temporary nil of an unsaved record.
-        let ty = crate::ingest::model::ty_of_column_slot(col);
-        if ty.find_type(&|t| matches!(t, Ty::Untyped)).is_some() {
-            return None;
+    if let [arg] = args && matches!(&*arg.node, N::Hash { .. }) {
+        let tables = joins::tables(app, owner, receiver)?;
+        for (table, column) in joins::fields(arg)? {
+            let (source, outer) = tables.iter().find(|(m, _)| m.table.0 == *table)?;
+            fields.push(projected_field(app, source, column.clone(), *outer)?);
         }
-        fields.push(if col.nil_until_saved && col.in_database.is_none() {
-            ty.peel_nilable().clone()
-        } else {
-            ty
-        });
+    } else {
+        for arg in args {
+            let label = match &*arg.node {
+                N::Lit { value: Literal::Sym { value } } => value.clone(),
+                N::Lit { value: Literal::Str { value } } => Symbol::from(value.as_str()),
+                _ => return None,
+            };
+            fields.push(projected_field(app, model, label, false)?);
+        }
     }
     let elem = match fields.len() {
         0 => return None,
@@ -243,6 +260,7 @@ impl RelationApi {
             let rest = matches!(params, [_, p] if p.kind == ParamKind::Rest
                 && matches!(&*p.ty, Ty::Array { elem } if **elem == Ty::Untyped));
             let words: Vec<_> = method.annotation.split_whitespace().collect();
+            let mut exposed = message.clone();
             let (name, marker, form) = match words.as_slice() {
                 [PUBLIC] if params.is_empty() => (message.clone(), None, Form::NoArgs),
                 // A rest argument or an optional block can both be omitted.
@@ -260,12 +278,28 @@ impl RelationApi {
                 {
                     (message.clone(), None, Form::SameModel)
                 }
-                [PUBLIC, "column"]
+                [PUBLIC, kind @ ("column" | "join")]
                     if generic_relation(&sig.ret)
                         && matches!(params, [p] if p.kind == ParamKind::Rest
                             && matches!(&*p.ty, Ty::Array { elem } if accepts(elem, |t| *t == Ty::Sym))) =>
                 {
-                    (message.clone(), None, Form::Column)
+                    (message.clone(), None, if *kind == "join" { Form::Join } else { Form::Column })
+                }
+                [PUBLIC, path, "association"]
+                    if generic_relation(&sig.ret)
+                        && matches!(params, [p] if p.kind == ParamKind::Required && *p.ty == Ty::Sym) =>
+                {
+                    let (prefix, suffix) = path.split_once('.').ok_or_else(invalid)?;
+                    if !identifier(prefix) || !identifier(suffix) || message.as_str() != format!("{prefix}_{suffix}") {
+                        return Err(invalid());
+                    }
+                    exposed = Symbol::new(suffix);
+                    (message.clone(), Some(Symbol::new(prefix)), Form::Association)
+                }
+                [PUBLIC, "integer_ids"] if params.is_empty()
+                    && matches!(&*sig.ret, Ty::Array { elem } if **elem == Ty::Int) =>
+                {
+                    (message.clone(), None, Form::IntegerIds)
                 }
                 [PUBLIC, "integer_column"]
                     if *sig.ret.peel_nilable() == Ty::Int
@@ -315,10 +349,10 @@ impl RelationApi {
                 }
                 _ => return Err(invalid()),
             };
-            if entries.iter().any(|e| e.name == name || (e.message == message && e.form == form)) {
+            if entries.iter().any(|e| e.name == name || (e.message == exposed && e.form == form)) {
                 return Err(format!("duplicate Relation binding for {name}"));
             }
-            entries.push(Entry { message, name, marker, form, result: (*sig.ret).clone() });
+            entries.push(Entry { message: exposed, name, marker, form, result: (*sig.ret).clone() });
         }
         Ok(Self(entries))
     }
@@ -347,6 +381,11 @@ impl RelationApi {
                     (Form::Integer, [arg]) => arg.ty == Some(Ty::Int),
                     (Form::Order, args) => !args.is_empty() && args.iter().all(order_term),
                     (Form::SameModel, [arg]) => arg.ty == Some(relation_ty(model)),
+                    (Form::Association, [arg]) => app.is_some_and(|app| joins::direct_collection(app, model, arg)),
+                    (Form::IntegerIds, []) => app.is_some_and(|app| joins::integer_id(app, model)),
+                    (Form::Join, [arg]) => app.is_some_and(|app| {
+                        joins::path_name(arg).and_then(|path| join_path(app, model, path.as_str())).is_some()
+                    }),
                     (Form::Column, [arg]) => {
                         app.and_then(|app| stored_column(app, model, arg)).is_some()
                     }
@@ -378,7 +417,7 @@ impl RelationApi {
             name: &entry.name,
             form: entry.form,
             result: if entry.form == Form::Projection {
-                projection(app?, model, args)?
+                projection(app?, model, receiver, args)?
             } else {
                 entry.result.subst_self(&relation)
             },

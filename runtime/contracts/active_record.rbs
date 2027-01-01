@@ -72,6 +72,18 @@ module ActiveRecord
     def minimum: (String | Symbol expr) -> Integer?
     %a{roundhouse:public integer_column}
     def maximum: (String | Symbol expr) -> Integer?
+    %a{roundhouse:public join}
+    def joins: (*(String | Symbol) specs) -> Relation[M]
+    %a{roundhouse:public join}
+    def left_joins: (*(String | Symbol) specs) -> Relation[M]
+    %a{roundhouse:public join}
+    def left_outer_joins: (*(String | Symbol) specs) -> Relation[M]
+    %a{roundhouse:public where.missing association}
+    def where_missing: (Symbol association) -> Relation[M]
+    %a{roundhouse:public where.associated association}
+    def where_associated: (Symbol association) -> Relation[M]
+    %a{roundhouse:public integer_ids}
+    def ids: () -> Array[Integer]
     %a{roundhouse:public projection}
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end

@@ -414,7 +414,20 @@ impl<'a> Flow<'a> {
             *recv = base.take();
         }
         *method = name;
-        if form == Form::Bound {
+        // Normalize literal hash syntax to the symbol arguments understood
+        // by the Ruby Relation, after checking every table and column.
+        if form == Form::Join {
+            let value = super::joins::path_name(&args[0]).ok_or_else(|| method.clone())?;
+            args[0] = with_ty(Expr::new(args[0].span, N::Lit { value: Literal::Sym { value } }), Ty::Sym);
+        } else if form == Form::Projection && let [arg] = args.as_slice()
+            && matches!(&*arg.node, N::Hash { .. })
+        {
+            *args = super::joins::fields(arg).ok_or_else(|| method.clone())?.into_iter()
+                .map(|(table, col)| {
+                    let value = format!("{table}.{col}").into();
+                    with_ty(Expr::new(arg.span, N::Lit { value: Literal::Sym { value } }), Ty::Sym)
+                }).collect();
+        } else if form == Form::Bound {
             let elements = args.split_off(1);
             let elem = if elements.iter().all(|arg| arg.ty == Some(Ty::Int)) {
                 Ty::Int

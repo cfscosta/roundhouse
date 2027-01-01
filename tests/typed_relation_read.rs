@@ -84,6 +84,12 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "sum_integer",
         "minimum",
         "maximum",
+        "joins",
+        "left_joins",
+        "left_outer_joins",
+        "where_missing",
+        "where_associated",
+        "ids",
         "pluck",
     ];
     assert_eq!(methods.len(), reads.len());
@@ -160,6 +166,7 @@ fn check_reads(exports: &str) -> Result<(), String> {
             "initialize" => ("nil", "nil"),
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
             "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
+            "ids" => ("Array[Integer]", "Array[Integer]"),
             "pluck" => ("Array[untyped]", "Array[untyped]"),
             "count" | "sum_integer" => ("Integer", "Integer"),
             "minimum" | "maximum" => ("untyped", "Integer?"),
