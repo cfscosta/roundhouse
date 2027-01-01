@@ -766,7 +766,7 @@ module Main
   # tests that load main.rb don't conflict with their own test_helper
   # setup).
   #
-  # When `BLOG_DB` env var names a path, configure SqliteAdapter
+  # When the `DATABASE_PATH` env var names a path, configure SqliteAdapter
   # against that file. Otherwise default to the Rails-traditional
   # `storage/development.sqlite3` — persisted across requests and
   # consistent with every other target's default. The archive ships
@@ -775,8 +775,10 @@ module Main
   # this server default never reaches them (the `adapter.nil?` guard
   # also short-circuits when a test already configured the adapter).
   def self.default_db_path
-    db_path = ENV["BLOG_DB"]
-    return db_path if !db_path.nil? && !db_path.empty?
+    # BLOG_DB, the older name, is not dropped: a deploy that sets it would open another database without an error.
+    db_path = ENV["BLOG_DB"].to_s
+    db_path = ENV["DATABASE_PATH"].to_s if db_path.empty?
+    return db_path if !db_path.empty?
     # config/database.yml for RAILS_ENV, as Rails picks it (boot.rb's
     # AppDatabase, generated from the file at transpile time).
     env = ENV["RAILS_ENV"].to_s

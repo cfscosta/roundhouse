@@ -3279,7 +3279,7 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                         &owner,
                         &build_target,
                         &outer_args[0],
-                        super::params::model_from_params_name(spec),
+                        spec,
                         e.span,
                     )
                 } else {
@@ -3319,13 +3319,18 @@ pub(super) fn rewrite_assoc_through_parent_typed(
                 if !has_typed_factory(&model_class, spec) {
                     return None;
                 }
+                let record = spec.defers_callbacks.then(|| LValue::Var {
+                    id: VarId(0),
+                    name: fresh_build_local("record", &mut names.borrow_mut()),
+                });
                 let created = expand_create_typed(
                     &model_class,
                     &fk,
                     parent_name,
                     lhs,
                     &outer_args[0],
-                    super::params::model_from_params_name(spec),
+                    spec,
+                    record,
                     bang,
                     e.span,
                 );
@@ -3540,20 +3545,29 @@ enum AssocKind {
 /// `<Resource>Params`); `<Class>.from_params` is the per-model factory
 /// added by `model_to_library/schema.rs`. The FK setter follows the
 /// model's `attr_writer` for the foreign key column.
+///
+/// A model with initialization callbacks runs them after the FK is set, and
+/// an FK they changed is set back, as Rails does where the association has an
+/// inverse. The Ruby family does that with `[]`, past the model's own reader,
+/// which may be private, and its own writer, which Rails does not call again.
 pub(super) fn expand_build_typed(
     model_class: &str,
     fk: &str,
     parent: &Expr,
     lhs: &LValue,
     arg: &Expr,
-    factory: Symbol,
+    spec: &ParamsSpec,
     span: Span,
 ) -> Expr {
     let from_params_call = Expr::new(
         span,
         ExprNode::Send {
             recv: Some(model_const(model_class, span)),
-            method: factory,
+            method: if spec.defers_callbacks {
+                super::params::model_from_params_deferred_name(spec)
+            } else {
+                super::params::model_from_params_name(spec)
+            },
             args: vec![arg.clone()],
             block: None,
             parenthesized: true,
@@ -3582,13 +3596,64 @@ pub(super) fn expand_build_typed(
         ExprNode::Send {
             recv: Some(build_target_read(lhs, span)),
             method: Symbol::from(format!("{fk}=")),
-            args: vec![parent_id],
+            args: vec![parent_id.clone()],
             block: None,
             parenthesized: false,
         },
     );
 
-    Expr::new(span, ExprNode::Seq { exprs: vec![lhs_assign, fk_setter, build_target_read(lhs, span)] })
+    let mut exprs = vec![lhs_assign, fk_setter];
+    if spec.defers_callbacks {
+        exprs.push(Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(build_target_read(lhs, span)),
+                method: Symbol::from("after_initialize"),
+                args: vec![],
+                block: None,
+                parenthesized: true,
+            },
+        ));
+        let call = |method: &str, args: Vec<Expr>| {
+            Expr::new(
+                span,
+                ExprNode::Send {
+                    recv: Some(build_target_read(lhs, span)),
+                    method: Symbol::from(method),
+                    args,
+                    block: None,
+                    parenthesized: false,
+                },
+            )
+        };
+        let (fk_read, set_back) = if spec.ruby_values {
+            let key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from(fk) } });
+            let target = LValue::Index { recv: build_target_read(lhs, span), index: key.clone() };
+            (call("[]", vec![key]), Expr::new(span, ExprNode::Assign { target, value: parent_id.clone() }))
+        } else {
+            (call(fk, vec![]), exprs[1].clone())
+        };
+        let changed = Expr::new(
+            span,
+            ExprNode::Send {
+                recv: Some(fk_read),
+                method: Symbol::from("!="),
+                args: vec![parent_id],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        exprs.push(Expr::new(
+            span,
+            ExprNode::If {
+                cond: changed,
+                then_branch: set_back,
+                else_branch: Expr::new(span, ExprNode::Seq { exprs: vec![] }),
+            },
+        ));
+    }
+    exprs.push(build_target_read(lhs, span));
+    Expr::new(span, ExprNode::Seq { exprs })
 }
 
 /// `@<lhs> = @<parent>.<assoc>.create!(<params>)` — the typed build,
@@ -3596,6 +3661,9 @@ pub(super) fn expand_build_typed(
 /// `Assign` statement, and `flatten_seqs` splices the Seq into the
 /// action body (a Seq left in expression position renders as
 /// newline-joined lines and binds the wrong value).
+///
+/// Built in `record` where callbacks run on it: a callback that raises
+/// leaves `@<lhs>` as it was.
 #[allow(clippy::too_many_arguments)]
 fn expand_create_typed(
     model_class: &str,
@@ -3603,17 +3671,22 @@ fn expand_create_typed(
     parent: &Symbol,
     lhs: &Symbol,
     arg: &Expr,
-    factory: Symbol,
+    spec: &ParamsSpec,
+    record: Option<LValue>,
     bang: bool,
     span: Span,
 ) -> Expr {
+    let target = LValue::Ivar { name: lhs.clone() };
     let built = expand_build_typed(
         model_class, fk, &ivar(parent.as_str(), span),
-        &LValue::Ivar { name: lhs.clone() }, arg, factory, span,
+        record.as_ref().unwrap_or(&target), arg, spec, span,
     );
     let ExprNode::Seq { exprs } = &*built.node else { unreachable!("build expands to a Seq") };
     let mut exprs = exprs.clone();
-    exprs.pop().expect("typed build result");
+    let value = exprs.pop().expect("typed build result");
+    if record.is_some() {
+        exprs.push(Expr::new(span, ExprNode::Assign { target, value }));
+    }
     exprs.push(Expr::new(
         span,
         ExprNode::Send {

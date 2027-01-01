@@ -294,6 +294,9 @@ fn ruby_family_runtime_constants_are_ledgered_on_other_targets() {
      Arel::Nodes::True, Arel::Nodes::False,
      Arel::Nodes::Ordering, Arel::Nodes::Ascending, Arel::Nodes::Descending, Arel::Nodes::Predicate,
      Arel::Nodes::Grouping,
+     Arel::Nodes::InfixOperation, Arel::Nodes::Addition, Arel::Nodes::Subtraction,
+     Arel::Nodes::Multiplication, Arel::Nodes::Division,
+     Arel::Visitors, Arel::Visitors::UnsupportedVisitError,
      ActiveModel::UnknownAttributeError,
      ActiveModel::Validations::PresenceValidator,
      ActiveRecord::ConnectionFailed, ActiveRecord::ConnectionTimeoutError,
@@ -396,6 +399,13 @@ end
                 "ActiveRecord::Type::Date",
                 "Arel::Nodes::Predicate",
                 "Arel::Nodes::Grouping",
+                "Arel::Nodes::InfixOperation",
+                "Arel::Nodes::Addition",
+                "Arel::Nodes::Subtraction",
+                "Arel::Nodes::Multiplication",
+                "Arel::Nodes::Division",
+                "Arel::Visitors",
+                "Arel::Visitors::UnsupportedVisitError",
             ];
             assert_eq!(gaps.len(), expected.len(), "{gaps:?}");
             for name in expected {

@@ -807,6 +807,22 @@ pub(super) fn on_self(call: &ruby_prism::CallNode<'_>) -> bool {
     call.receiver().is_none_or(|r| r.as_self_node().is_some())
 }
 
+/// The name `call` has in a class body: Ruby's plain `attr :a, :b` is an `attr_reader`, and `attr :a, true` an `attr_accessor`.
+pub(super) fn accessor_keyword<'a>(call: &'a ruby_prism::CallNode<'_>) -> &'a str {
+    let name = constant_id_str(&call.name());
+    if name != "attr" || call.receiver().is_some_and(|r| r.as_self_node().is_none()) || call.block().is_some() {
+        return name;
+    }
+    let args: Vec<Node<'_>> = call.arguments().into_iter().flat_map(|a| a.arguments().iter()).collect();
+    let named = |arg: &Node<'_>| symbol_or_string_value(arg).is_some();
+    match args.as_slice() {
+        [name, writer] if named(name) && bool_value(writer) == Some(true) => "attr_accessor",
+        [name, writer] if named(name) && bool_value(writer) == Some(false) => "attr_reader",
+        [_, ..] if args.iter().all(named) => "attr_reader",
+        _ => "attr",
+    }
+}
+
 /// Whether the body has anything that lowers to a method on the
 /// enclosing scope: a direct `def`, an `attr_*` call, or a
 /// `class << self` block whose body contains the same. Used to decide
@@ -830,7 +846,7 @@ fn body_has_direct_method_decl(body: Option<Node<'_>>) -> bool {
         }
         if let Some(call) = stmt.as_call_node() {
             if call.receiver().is_none() {
-                let kw = constant_id_str(&call.name());
+                let kw = accessor_keyword(&call);
                 // Not only `attr_*`: a module whose only content is `mattr_accessor` / `thread_mattr_accessor` is state the app reads.
                 if matches!(kw, "attr_reader" | "attr_writer" | "attr_accessor")
                     || ["cattr_", "mattr_", "thread_mattr_", "thread_cattr_"].iter().any(|p| {

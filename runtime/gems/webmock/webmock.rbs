@@ -1,0 +1,10 @@
+module WebMock
+  module Values
+    def self.decode: (String text) -> String
+    def self.parse: (String? text) -> Hash[String, untyped]
+    def self.store: (Hash[String, untyped] into, Array[String] keys, Integer at, String? value) -> nil
+    def self.stringify_keys: (untyped value) -> untyped
+    def self.sorted: (untyped value) -> untyped
+    def self.match?: (untyped expected, untyped actual, bool text) -> bool
+  end
+end

@@ -1797,7 +1797,8 @@ module Db
   end
 
   def self.scope_prevent(base)
-    stack = scopes
+    stack = Thread.current.thread_variable_get(:db_scopes)
+    return false if stack.nil?
     i = stack.length - 1
     while i >= 0
       return stack[i].prevent if !stack[i].parked && (stack[i].global || !base)
@@ -1871,6 +1872,22 @@ module Db
   # loaded relation here does not keep its rows through `first`.
   def self.connected_to(global, role, shard, prevent)
     raise ArgumentError, "must provide a `shard` and/or `role`." if role.nil? && shard.nil?
+    if !@routed && role == :writing && (shard.nil? || shard == @default_shard)
+      stack = scopes
+      frame = DbScope.new(global, role, shard, prevent)
+      frame.slot = 0
+      stack.push(frame)
+      result = nil
+      begin
+        result = yield
+        if result.is_a?(ActiveRecord::Relation)
+          raise NotImplementedError, "connected_to returns a relation, which is not carried yet; load it in the block (to_a)"
+        end
+      ensure
+        stack.pop
+      end
+      return result
+    end
     stack = scopes
     before = scope_slot
     home = @slots.nil? || before < 0 ? nil : @slots[before]
@@ -2019,7 +2036,11 @@ module Db
   READ_QUERY = /\A(?:[(\s]|--.*\n|\/\*(?:[^*]|\*[^\/])*\*\/)*(?:pragma|begin|commit|explain|release|rollback|savepoint|select|with)/i
   OPEN_TRANSACTION = /\A(?:[(\s]|--.*\n|\/\*(?:[^*]|\*[^\/])*\*\/)*(?:begin|savepoint)\b/i
   def self.refuse_write(sql)
-    return nil if !@routed
+    if !@routed
+      return nil if !scope_prevent(false)
+      return nil if sql.match?(READ_QUERY)
+      raise ActiveRecord::ReadOnlyError, "Write query attempted while in readonly mode: " + sql
+    end
     if sql.match?(OPEN_TRANSACTION) && scope_slot != route_slot(scope_shard(false), scope_role(false))
       raise NotImplementedError, "BEGIN or SAVEPOINT on a connection outside the active model route is not supported yet"
     end

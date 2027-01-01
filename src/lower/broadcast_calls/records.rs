@@ -90,7 +90,7 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
         return Vec::new();
     }
     let mut left = Vec::new();
-    let given = |app: &App| crate::lower::view_to_library::render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models);
+    let given = |app: &App| crate::lower::view_to_library::render_locals_keys_for_app(app);
     let before = given(app);
     let owners: Vec<Model> = app.models.clone();
     let classes: Vec<LibraryClass> = app.library_classes.iter().filter(|c| broadcastable(c)).cloned().collect();
@@ -104,7 +104,13 @@ pub(super) fn apply(app: &mut App) -> Vec<Diagnostic> {
             .collect();
         // Last, as the later of two views of a name is the one answered.
         views.extend(of_format);
-        let mut all = crate::lower::view_to_library::partial_call_contracts(&views, &app.controllers, &app.library_classes, &app.models);
+        let mut all = crate::lower::view_to_library::partial_call_contracts_with(
+            &views,
+            &app.controllers,
+            &app.library_classes,
+            &app.models,
+            crate::lower::view_to_library::app_defines_fields_helper(app),
+        );
         all.retain(|at, _| named.contains(at));
         all
     };

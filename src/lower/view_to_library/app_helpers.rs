@@ -248,7 +248,7 @@ fn view_scopes(app: &App) -> Vec<HashSet<Symbol>> {
     let known_models: Vec<String> = app.models.iter().map(|m| m.name.0.as_str().to_string()).collect();
     let stems = PartialStems::of(&app.views);
     let elements = collection_element_locals(&app.views, app);
-    let keys = render_locals_keys(&app.views, &app.controllers, &app.library_classes, &app.models);
+    let keys = render_locals_keys_for_app(app);
     let template_keys = action_template_locals_keys(&app.views, &app.controllers);
     app.views
         .iter()

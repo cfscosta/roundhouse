@@ -77,7 +77,7 @@ use crate::ty::{FnTy, Ty};
 
 use super::controller_to_library::{alias_methods, descendants};
 use super::controller_to_library::params::{
-    collect_specs, helper_spec_map, model_from_params_name, params_source_class, reverse_merge_class, ParamsSpec,
+    collect_specs, helper_spec_map, model_from_params_deferred_name, model_from_params_name, params_source_class, reverse_merge_class, ParamsSpec,
     ParamsSpecs,
 };
 use super::html_safe::every_return;
@@ -1487,6 +1487,18 @@ fn rewrite_stmt(
                         },
                     ));
                 }
+                if plan.defers {
+                    prelude.push(Expr::new(
+                        e.span,
+                        ExprNode::Send {
+                            recv: Some(read(e.span)),
+                            method: Symbol::from("after_initialize"),
+                            args: vec![],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    ));
+                }
                 *rewrote = true;
                 Some(read(e.span))
             }
@@ -1521,6 +1533,8 @@ struct Site<'a> {
 
 struct Plan {
     factory: Symbol,
+    /// The model's initialization callbacks run after the merged keys are assigned.
+    defers: bool,
 }
 
 fn match_new_with_merge<'a>(
@@ -1603,9 +1617,11 @@ fn plan(site: &Site<'_>, ctx: &Ctx<'_>) -> Result<Plan, &'static str> {
     {
         return Err("a merged key has no writer on the model");
     }
-    Ok(Plan {
-        factory: model_from_params_name(site.spec),
-    })
+    let defers = ctx.models.iter().any(|m| {
+        m.name.0 == site.model && super::model_to_library::schema::factory_defers_callbacks(ctx.models, m)
+    });
+    let factory = if defers { model_from_params_deferred_name(site.spec) } else { model_from_params_name(site.spec) };
+    Ok(Plan { factory, defers })
 }
 
 /// Post-order in-place replacement — `map_expr`'s mutating twin, kept

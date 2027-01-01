@@ -2090,6 +2090,9 @@ fn expectation(expr: &Expr, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
             return Ok(Some(assertion));
         }
     }
+    if let Some(assertion) = request_count(span, matcher, &actual, positive, ctx)? {
+        return Ok(Some(assertion));
+    }
     let conditions = matcher_conditions(matcher, actual, positive, ctx)?;
     // `include(a, b)` holds when every value is included; its negation
     // when none is, so each value is its own assertion either way.
@@ -2102,6 +2105,71 @@ fn expectation(expr: &Expr, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
     } else {
         Expr::new(span, ExprNode::Seq { exprs: asserts })
     }))
+}
+
+/// WebMock's `expect(a_request(:get, url)).to have_been_made.once` and `expect(WebMock).to have_requested(:get, url)`, as the
+/// count its matchers keep: `assert(WebMock::RequestExecutionVerifier.new(pattern, times, at_least, at_most).matches?)`.
+fn request_count(span: Span, matcher: &Expr, actual: &Expr, positive: bool, ctx: &Ctx<'_>) -> Result<Option<Expr>, String> {
+    let mut chain = Vec::new();
+    let mut base = matcher;
+    while let ExprNode::Send { recv: Some(inner), .. } = &*base.node {
+        chain.push(base);
+        base = inner;
+    }
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*base.node else { return Ok(None) };
+    let name = method.as_str();
+    if ctx.custom_matchers.iter().any(|m| m == name) {
+        return Ok(None);
+    }
+    let verifier = || constant(&["WebMock".to_string(), "RequestExecutionVerifier".to_string()], span);
+    let nil = || Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+    let int = |value: i64| Expr::new(span, ExprNode::Lit { value: Literal::Int { value } });
+    let mut counts = [nil(), nil(), nil()];
+    let mut pattern = match name {
+        "have_been_made" | "have_been_requested" | "have_not_been_made" if args.is_empty() => actual.clone(),
+        "have_requested" | "have_not_requested" if args.len() == 2 => {
+            let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+            send(Some(constant(&["WebMock".to_string()], span)), "a_request", args, span)
+        }
+        _ => return Ok(None),
+    };
+    if name.contains("_not_") {
+        counts[0] = int(0);
+    }
+    for link in chain.into_iter().rev() {
+        let ExprNode::Send { method, args, block, .. } = &*link.node else { unreachable!("only sends are pushed") };
+        let (slot, count) = match (method.as_str(), args.as_slice()) {
+            ("once", []) => (0, int(1)),
+            ("twice", []) => (0, int(2)),
+            ("times", [n]) => (0, desugar(n, ctx)?),
+            ("at_least_once", []) => (1, int(1)),
+            ("at_least_twice", []) => (1, int(2)),
+            ("at_least_times", [n]) => (1, desugar(n, ctx)?),
+            ("at_most_once", []) => (2, int(1)),
+            ("at_most_twice", []) => (2, int(2)),
+            ("at_most_times", [n]) => (2, desugar(n, ctx)?),
+            // Not on `have_been_made`: there the conditions are the matcher's, and a stub's own pattern stays as it is.
+            ("with", _) if name.ends_with("_requested") && !name.contains("been") => {
+                let args = args.iter().map(|a| desugar(a, ctx)).collect::<Result<Vec<_>, _>>()?;
+                let mut with = send(Some(pattern), "with", args, link.span);
+                if let (ExprNode::Send { block: slot, .. }, Some(block)) = (&mut *with.node, block) {
+                    *slot = Some(desugar(block, ctx)?);
+                }
+                pattern = with;
+                continue;
+            }
+            (other, _) => return Err(format!("`{name}.{other}`")),
+        };
+        if block.is_some() {
+            return Err(format!("`{name}.{}` with a block", method.as_str()));
+        }
+        counts[slot] = count;
+    }
+    let mut args = vec![pattern];
+    args.extend(counts);
+    let made = send(Some(verifier()), "new", args, span);
+    let held = send(Some(made), if positive { "matches?" } else { "does_not_match?" }, Vec::new(), span);
+    Ok(Some(send(None, "assert", vec![held], span)))
 }
 
 /// The `receive(:m)` / `receive_messages(...)` / `have_received(:m)` a

@@ -489,8 +489,20 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
         // (action bodies render `Views.*`).
         let controllers_enabled = !app.controllers.is_empty();
         if controllers_enabled {
-            let model_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
+            let mut model_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
                 model_registry.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            // A factory without the initialization callbacks, beside the one
+            // that runs them, is not for a controller: a callback answers the
+            // changed record, which only the model's own class rebinds
+            // (`mutation_to_struct_return`).
+            for (_, info) in &mut model_extras {
+                let all = info.class_methods.clone();
+                info.class_methods.retain(|name, sig| {
+                    let Some(rest) = name.as_str().strip_prefix("from_deferred_") else { return true };
+                    // A `DeferredItemsController`'s own factory takes another class.
+                    all.get(&crate::ident::Symbol::from(format!("from_{rest}"))) != Some(&*sig)
+                });
+            }
             // Drop `includes(:assoc)` eager-loads for now (pass an EMPTY
             // association graph): the assoc-graph path inlines a second
             // cursor-drain + a preload-grouping `each` per `includes`,
@@ -500,14 +512,20 @@ pub fn emit_overlay_files(app: &App) -> Vec<EmittedFile> {
             // optimization deferral, not a feature gap. Re-enable with
             // `compute_association_graph(app)` once the eager-load IR
             // (multi-drain + preload-each) is functionalized.
+            let route_slugs = crate::lower::route_slugs::RouteSlugs::of(app);
             let raw_controller_lcs =
-                crate::lower::controller_to_library::lower_controllers_with_arel_views_and_assocs(
+                crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_and_routes(
                     &app.controllers,
                     model_extras,
-                    Some(&app.schema),
-                    &app.views,
-                    &[],
-                    crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
+                    crate::lower::controller_to_library::LowerControllerOptions {
+                        schema: Some(&app.schema),
+                        views: &app.views,
+                        assocs: &[],
+                        route_id_segments: route_slugs.as_ref().map(|slugs| &slugs.segments),
+                        route_slugs: route_slugs.as_ref(),
+                        app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
+                        ..Default::default()
+                    },
                 );
             // Materialize the AC baseline into each concrete controller
             // FIRST — the base `initialize` is what seeds the response-state

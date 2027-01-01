@@ -99,6 +99,7 @@ module HttpStub
   def self.file(verb, url, status, body, headers, matcher_json)
     v = verb.to_s.upcase
     u = normalize(url)
+    status = 200 if status == 0
     lines = header_lines(headers)
     i = 0
     while i < STUB_URLS.length

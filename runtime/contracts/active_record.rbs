@@ -56,6 +56,24 @@ module ActiveRecord
     def reorder: (*(String | Symbol | Hash[Symbol, Symbol | Hash[Symbol, Symbol]]) parts) -> Relation[M]
     %a{roundhouse:public}
     def none: () -> Relation[M]
+    %a{roundhouse:public zero}
+    def distinct: (?(bool | Symbol | String) value) -> Relation[M]
+    %a{roundhouse:public relation}
+    def or: (Relation[M] other) -> Relation[M]
+    %a{roundhouse:public column}
+    def select: (*(String | Symbol) specs) -> Relation[M]
+    # Accept a stored grouping column only on the way to a projection.
+    %a{roundhouse:public column}
+    def group: (*(String | Symbol) parts) -> Relation[M]
+    %a{roundhouse:call having bound}
+    def having: (String condition, *untyped args) -> Relation[M]
+    # Ungrouped integer columns only. Empty sets have no extrema.
+    %a{roundhouse:public integer_column}
+    def sum_integer: (String | Symbol expr) -> Integer
+    %a{roundhouse:public integer_column}
+    def minimum: (String | Symbol expr) -> Integer?
+    %a{roundhouse:public integer_column}
+    def maximum: (String | Symbol expr) -> Integer?
     %a{roundhouse:public projection}
     def pluck: (*(String | Symbol | Arel::Nodes::SqlLiteral) cols) -> Array[untyped]
   end

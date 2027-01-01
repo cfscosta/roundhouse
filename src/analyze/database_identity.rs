@@ -13,7 +13,8 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
     app.database_refusals
         .iter()
         .map(|refusal| {
-            let mut diagnostic = Diagnostic::unsupported(refusal.span, None, refusal.construct.as_str(), refusal.detail.clone());
+            let target = refusal.spinel_and_ruby.then(|| crate::ident::Symbol::from("non-spinel/ruby targets"));
+            let mut diagnostic = Diagnostic::unsupported(refusal.span, target, refusal.construct.as_str(), refusal.detail.clone());
             if refusal.warning {
                 diagnostic.severity = crate::diagnostic::Severity::Warning;
             }

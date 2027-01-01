@@ -27,7 +27,9 @@ pub(crate) fn rewrite_node(expr: &mut Expr) {
     // Inline form: `ActiveJob.perform_all_later(xs.map { … })`.
     if let Some(arg) = perform_all_later_arg(expr) {
         if let Some(each) = map_to_each(arg) {
-            *expr = each;
+            // `each` answers what it walked, and `perform_all_later` nil.
+            let nil = Expr::new(expr.span, ExprNode::Lit { value: crate::expr::Literal::Nil });
+            *expr = Expr::new(expr.span, ExprNode::Seq { exprs: vec![each, nil] });
             return;
         }
     }

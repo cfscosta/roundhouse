@@ -190,6 +190,7 @@ SPINEL_TESTS = [
     "params_chained_merges",
     "params_merge_date_parts",
     "has_many_create_hash_var_spinel",
+    "after_initialize_typed_params",
 ]
 # Inputs of the Sidekiq push gate (tests/sidekiq_push.rs): the files its
 # driver loads beside it.
@@ -781,7 +782,7 @@ def native_coverage(path):
         "tests/emit_and_run/net_http_patch.rs",
     }:
         suites.add("net_http_exceptions")
-    if path in {"tests/spinel_net_http_transport.rb", "tests/spinel_net_http_stream.rb", "tests/spinel_net_http_raise.rb"}:
+    if path in {"tests/spinel_net_http_transport.rb", "tests/spinel_net_http_stream.rb", "tests/spinel_net_http_raise.rb", "tests/webmock_forms.rb"} or path.startswith("runtime/gems/webmock/"):
         suites.add("spinel_net_http_start")
     if path.startswith("tests/spinel_stream_error") or path in {
         "tests/support/server_check_io.rb",

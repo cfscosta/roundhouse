@@ -299,6 +299,10 @@ mod propshaft_tags;
 mod cached_times;
 #[path = "support/solid_cache_app.rs"]
 mod solid_cache_app;
+#[path = "support/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch_app;
+#[path = "spinel_toolchain/bulk_jobs_and_touch.rs"]
+mod bulk_jobs_and_touch;
 #[path = "support/solid_queue_store_app.rs"]
 mod solid_queue_store_app;
 #[path = "spinel_toolchain/solid_cache.rs"]
@@ -1251,6 +1255,10 @@ mod sti_subclass_associations;
 mod paginate_array_app;
 #[path = "spinel_toolchain/paginate_array.rs"]
 mod paginate_array;
+#[path = "support/paginate_limits_app.rs"]
+mod paginate_limits_app;
+#[path = "spinel_toolchain/paginate_limits.rs"]
+mod paginate_limits;
 #[path = "support/turbo_frame_splat_app.rs"]
 mod turbo_frame_splat_app;
 #[path = "spinel_toolchain/turbo_frame_splat.rs"]
@@ -2516,6 +2524,10 @@ mod request_variant;
 mod variant_templates_app;
 #[path = "spinel_toolchain/variant_templates.rs"]
 mod variant_templates;
+#[path = "support/plain_attr_app.rs"]
+mod plain_attr_app;
+#[path = "spinel_toolchain/plain_attr.rs"]
+mod plain_attr;
 #[path = "support/reopened_mixins_app.rs"]
 mod reopened_mixins_app;
 #[path = "spinel_toolchain/reopened_mixins.rs"]
@@ -2535,3 +2547,5 @@ mod token_for_include;
 
 #[path = "spinel_toolchain/view_compact_blank.rs"]
 mod view_compact_blank;
+#[path = "spinel_toolchain/rubyzip_forms.rs"]
+mod rubyzip_forms;

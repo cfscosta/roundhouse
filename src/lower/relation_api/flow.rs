@@ -96,11 +96,14 @@ struct Root<'a> {
     model: Option<&'a Model>,
     rebound: bool,
     in_local: bool,
+    // A group changes the result of scalar terminals to a hash. Until
+    // that shape is modeled, keep groups inside a direct pluck chain.
+    projecting: bool,
 }
 
 impl<'a> Root<'a> {
     fn outer(model: Option<&'a Model>) -> Self {
-        Self { model, rebound: false, in_local: false }
+        Self { model, rebound: false, in_local: false, projecting: false }
     }
 }
 
@@ -222,9 +225,15 @@ impl<'a> Flow<'a> {
     }
 
     fn visit(&self, e: &mut Expr, root: Root<'_>) -> Result<(), Symbol> {
+        let projecting = root.projecting;
+        // A projection applies only to the receiver, never to an argument,
+        // block, assignment, conditional branch or subsequent statement.
+        let root = Root { projecting: false, ..root };
         self.qualify(e, root)?;
         if let N::Send { recv: Some(recv), method, args, block, .. } = &mut *e.node {
-            self.receiver(recv, method, root)?;
+            let through = method.as_str() == "pluck"
+                || (projecting && matches!(method.as_str(), "order" | "having"));
+            self.receiver(recv, method, Root { projecting: through, ..root })?;
             for arg in args {
                 self.visit(arg, root)?;
             }
@@ -262,7 +271,7 @@ impl<'a> Flow<'a> {
                 }
                 self.visit(block, root)?;
             }
-            self.send(e)?;
+            self.send(e, projecting)?;
         } else {
             let local = match &*e.node {
                 N::Assign { target, .. } | N::OpAssign { target, .. } => {
@@ -281,6 +290,16 @@ impl<'a> Flow<'a> {
                 }
             });
             result?;
+        }
+        // A list of Relation results may have been typed before binding
+        // supplied the terminal types. Keep nil in a mixed sum/extrema list.
+        if let N::Array { elements, .. } = &*e.node
+            && elements.iter().all(|v| matches!(&*v.node, N::Send { recv: Some(r), .. }
+                if result_type(r).and_then(row_type).is_some()))
+            && let Some(types) = elements.iter().map(result_type).collect::<Option<Vec<_>>>()
+            && let Some(elem) = types.into_iter().cloned().reduce(crate::analyze::union_of)
+        {
+            e.ty = Some(Ty::Array { elem: elem.into() });
         }
         // A rebound block's analyzed sequence may still name the outer
         // model. Use the corrected last expression, as Ruby does.
@@ -353,7 +372,7 @@ impl<'a> Flow<'a> {
         Ok(None)
     }
 
-    fn send(&self, e: &mut Expr) -> Result<(), Symbol> {
+    fn send(&self, e: &mut Expr, projecting: bool) -> Result<(), Symbol> {
         let N::Send { recv: Some(recv), method, .. } = &*e.node else {
             return Ok(());
         };
@@ -377,6 +396,13 @@ impl<'a> Flow<'a> {
         } else {
             return Ok(());
         };
+        if (method.as_str() == "group" && !projecting)
+            || (method.as_str() == "having"
+                && (!projecting || !matches!(&*recv.node, N::Send { method, .. }
+                    if method.as_str() == "group")))
+        {
+            return Err(method.clone());
+        }
         let call = self.api.bind_call(e, model, Some(self.app)).ok_or_else(|| method.clone())?;
         let dotted = call.marker.is_some();
         let (name, form, result) = (call.name.clone(), call.form, call.result);

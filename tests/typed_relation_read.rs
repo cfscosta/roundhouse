@@ -77,6 +77,14 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "order",
         "reorder",
         "none",
+        "distinct",
+        "or",
+        "select",
+        "group",
+        "having",
+        "sum_integer",
+        "minimum",
+        "maximum",
         "pluck",
     ];
     assert_eq!(methods.len(), reads.len());
@@ -114,6 +122,17 @@ fn check_reads(exports: &str) -> Result<(), String> {
             }
             raw.ty = model.ty.clone();
         }
+        if name == "or" {
+            let Some((raw, typed)) = expected.first_mut().zip(sig.params.first()) else {
+                return Err("missing relation".into());
+            };
+            if print_ty(&raw.ty) != "ActiveRecord::Relation"
+                || print_ty(&typed.ty) != "ActiveRecord::Relation[M]"
+            {
+                return Err("relation parameter".into());
+            }
+            raw.ty = typed.ty.clone();
+        }
         let mut block = original.block.clone();
         if name == "count" {
             let Some(Ty::Fn(raw)) = block.as_mut().map(std::sync::Arc::make_mut) else {
@@ -143,7 +162,8 @@ fn check_reads(exports: &str) -> Result<(), String> {
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
             "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
             "pluck" => ("Array[untyped]", "Array[untyped]"),
-            "count" => ("Integer", "Integer"),
+            "count" | "sum_integer" => ("Integer", "Integer"),
+            "minimum" | "maximum" => ("untyped", "Integer?"),
             "exists?" => ("bool", "bool"),
             "to_a" => ("Array[ActiveRecord::Base]", "Array[M]"),
             _ => ("ActiveRecord::Relation", "ActiveRecord::Relation[M]"),

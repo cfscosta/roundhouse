@@ -51,6 +51,82 @@ pub fn apply_column_ops_lowering(app: &mut App, target: crate::build_target::Bui
     super::for_each_model_body(app, &mut |e| rewrite_stmt(e, counters));
 }
 
+/// Every other `touch` with arguments, on a runtime that can write a column by its name: `touch(:a, :b)`, `touch(*names)`,
+/// `touch(:read_at, time: at)`, and one whose value is used. Runs after `update_kwargs`, which writes out an explicit receiver's.
+pub fn apply_touch_at(app: &mut App) {
+    use crate::ty::Ty;
+    fn names_model(ty: Option<&Ty>, models: &crate::det::HashSet<crate::ident::ClassId>) -> bool {
+        match ty {
+            Some(Ty::Class { id, .. }) => models.contains(id),
+            Some(Ty::Union { variants }) => {
+                variants.iter().any(|v| !matches!(v, Ty::Nil)) && variants.iter().all(|v| matches!(v, Ty::Nil) || names_model(Some(v), models))
+            }
+            _ => false,
+        }
+    }
+    fn walk(e: &mut Expr, on_self: bool, models: &crate::det::HashSet<crate::ident::ClassId>) {
+        e.node.for_each_child_mut(&mut |c| walk(c, on_self, models));
+        let span = e.span;
+        let ExprNode::Send { recv, method, args, block: None, .. } = &mut *e.node else { return };
+        let ours = match recv {
+            Some(r) if !matches!(&*r.node, ExprNode::SelfRef) => !on_self && names_model(r.ty.as_ref(), models),
+            _ => on_self,
+        };
+        if !ours || method.as_str() != "touch" || args.is_empty() {
+            return;
+        }
+        let mut names = args.clone();
+        let mut time = Expr::new(span, ExprNode::Lit { value: Literal::Nil });
+        time.ty = Some(Ty::Nil);
+        if let ExprNode::Hash { entries, .. } = &*names[names.len() - 1].node {
+            let [(key, value)] = &entries[..] else { return };
+            if !matches!(&*key.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "time") {
+                return;
+            }
+            time = value.clone();
+            names.pop();
+        } else if matches!(names[names.len() - 1].ty, Some(Ty::Hash { .. })) {
+            // `**options`, which reaches here as the Hash itself.
+            let options = names.pop().unwrap();
+            let mut key = Expr::new(span, ExprNode::Lit { value: Literal::Sym { value: Symbol::from("time") } });
+            key.ty = Some(Ty::Sym);
+            time = Expr::new(span, ExprNode::Send { recv: Some(options), method: Symbol::from("[]"), args: vec![key], block: None, parenthesized: true });
+            time.ty = Some(Ty::Untyped);
+        }
+        for name in &mut names {
+            if let ExprNode::Lit { value: Literal::Sym { value } } = &*name.node {
+                let text = value.as_str().to_string();
+                *name = Expr::new(span, ExprNode::Lit { value: Literal::Str { value: text } });
+                name.ty = Some(Ty::Str);
+            }
+        }
+        let plain = names.iter().all(|n| matches!(n.ty, Some(Ty::Str)));
+        let mut list = Expr::new(span, ExprNode::Array { elements: names, style: Default::default() });
+        list.ty = Some(Ty::Array { elem: if plain { Ty::Str } else { Ty::Untyped }.into() });
+        *method = Symbol::from("touch_at");
+        *args = vec![list, time];
+        e.ty = Some(Ty::Bool);
+    }
+    // An app's own `touch` is not Rails'.
+    let touch = Symbol::from("touch");
+    let own: crate::det::HashSet<String> = app
+        .models
+        .iter()
+        .filter(|m| super::model_to_library::associations::model_defines_instance_method(m, &touch))
+        .map(|m| m.name.0.as_str().to_string())
+        .collect();
+    if app.library_classes.iter().any(|lc| lc.is_module && lc.methods().any(|m| m.name == touch)) {
+        return;
+    }
+    let models = app.models.iter().filter(|m| !own.contains(m.name.0.as_str())).map(|m| m.name.clone()).collect();
+    super::for_each_model_body_named(app, &mut |model, e| {
+        if !own.contains(model) {
+            walk(e, true, &models);
+        }
+    });
+    super::for_each_hook_body(app, &mut |e| walk(e, false, &models));
+}
+
 /// The columns a call wrote, for `touch_written`.
 pub(crate) fn column_names(span: crate::span::Span, names: &[Symbol]) -> Expr {
     let text = |name: &Symbol| {

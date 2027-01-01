@@ -367,3 +367,35 @@ fn a_raising_response_block_closes_the_connection_before_the_next_request() {
     }
     std::fs::remove_dir_all(scratch).unwrap();
 }
+
+/// `runtime/gems/webmock` over the same reopen: what a test writes on WebMock's API, where no gem can be loaded.
+#[test]
+#[ignore]
+fn webmocks_api_answers_what_the_gem_does() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scratch = scratch_dir().with_file_name("roundhouse-spinel-webmock");
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(scratch.join("gems/webmock")).expect("mkdir scratch");
+    for (from, to) in [
+        ("runtime/spinel/net_http.rb", "net_http.rb"),
+        ("runtime/spinel/http_stub.rb", "http_stub.rb"),
+        ("runtime/spinel/tcp_socket_stub.rb", "tcp_socket_stub.rb"),
+        ("runtime/gems/webmock/webmock.rb", "gems/webmock/webmock.rb"),
+        ("runtime/gems/webmock/net_http.rb", "gems/webmock/net_http.rb"),
+        ("tests/webmock_forms.rb", "webmock_forms.rb"),
+    ] {
+        std::fs::copy(root.join(from), scratch.join(to)).expect("copy");
+    }
+    // `ActiveSupport::Duration`: the reopen reads a timeout given as one.
+    std::fs::write(
+        scratch.join("driver.rb"),
+        "require_relative \"gems/webmock/net_http\"\nmodule ActiveSupport\n  class Duration\n  end\nend\ninclude WebMock::API\nrequire_relative \"webmock_forms\"\n",
+    )
+    .expect("write driver");
+    let build = Command::new("spinel").args(["driver.rb", "-o", "driver"]).current_dir(&scratch).output().expect("spinel is on PATH");
+    assert!(build.status.success(), "{}\n{}", String::from_utf8_lossy(&build.stdout), String::from_utf8_lossy(&build.stderr));
+    let run = Command::new(scratch.join("driver")).output().expect("run driver");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && out.lines().any(|l| l == "done") && !out.contains("FAIL"), "{out}\n{}", String::from_utf8_lossy(&run.stderr));
+    let _ = std::fs::remove_dir_all(&scratch);
+}

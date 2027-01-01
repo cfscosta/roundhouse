@@ -418,25 +418,25 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
         expr.node.for_each_child(&mut |c| nested_attributes_fields(nested, c, out));
     }
     // A `fields_for` builder handed to a partial: the partial calls the object, which only the Ruby family's overlay builds.
-    fn nested_builder_renders(expr: &Expr, params: &[Symbol], out: &mut Vec<Diagnostic>) {
+    fn nested_builder_renders(expr: &Expr, params: &[Symbol], app_defines_fields: bool, out: &mut Vec<Diagnostic>) {
         if let ExprNode::Lambda { params: own, body, .. } = &*expr.node
             && params.iter().any(|p| own.contains(p))
         {
             let inner: Vec<_> = params.iter().filter(|p| !own.contains(p)).cloned().collect();
-            nested_builder_renders(body, &inner, out);
+            nested_builder_renders(body, &inner, app_defines_fields, out);
             return;
         }
-        if let ExprNode::Send { method, block: Some(b), .. } = &*expr.node
-            && method.as_str() == "fields_for"
+        if let ExprNode::Send { recv, method, block: Some(b), .. } = &*expr.node
+            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields" && !app_defines_fields))
             && let ExprNode::Lambda { params: own, body, .. } = &*b.node
             && let Some(param) = own.first()
         {
             let mut inner = params.to_vec();
             inner.push(param.clone());
-            nested_builder_renders(body, &inner, out);
+            nested_builder_renders(body, &inner, app_defines_fields, out);
             if let ExprNode::Send { recv, args, .. } = &*expr.node {
                 for e in recv.iter().chain(args.iter()) {
-                    nested_builder_renders(e, params, out);
+                    nested_builder_renders(e, params, app_defines_fields, out);
                 }
             }
             return;
@@ -462,15 +462,18 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                 ));
             }
         }
-        expr.node.for_each_child(&mut |c| nested_builder_renders(c, params, out));
+        expr.node.for_each_child(&mut |c| nested_builder_renders(c, params, app_defines_fields, out));
     }
     let mut out = Vec::new();
     let overrides = crate::lower::view::form_builder_overrides(app);
     let nested_attributes = crate::lower::view::nested_attribute_associations(app);
+    let fields_sym = Symbol::from("fields");
+    let app_defines_fields = app.helper_method_index.contains_key(&fields_sym)
+        || app.view_visible_controller_methods.contains(&fields_sym);
     for view in &app.views {
         visit(app, &overrides, &view.body, &mut out);
         nested(&view.body, &overrides, &[], &mut out);
-        nested_builder_renders(&view.body, &[], &mut out);
+        nested_builder_renders(&view.body, &[], app_defines_fields, &mut out);
         nested_attributes_fields(&nested_attributes, &view.body, &mut out);
     }
     out
@@ -2265,6 +2268,267 @@ fn diagnose_head(app: &App) -> Vec<Diagnostic> {
     out.extend(super::graphql::diagnose(app, diagnose_expr));
     out.extend(super::data::diagnose(app));
     out.extend(super::database_identity::diagnose(app));
+    if app.database_routes.is_none() {
+        let mut parents: crate::det::HashMap<&crate::ident::ClassId, Option<&crate::ident::ClassId>> =
+            crate::det::HashMap::default();
+        for model in &app.models {
+            parents.insert(&model.name, model.parent.as_ref());
+        }
+        for lc in &app.library_classes {
+            parents.entry(&lc.name).or_insert(lc.parent.as_ref());
+        }
+        fn body_calls_super(expr: &Expr) -> bool {
+            if matches!(&*expr.node, ExprNode::Super { .. }) {
+                return true;
+            }
+            let mut found = false;
+            expr.node.for_each_child(&mut |child| found = found || body_calls_super(child));
+            found
+        }
+        let mut overrides_cpw: HashSet<&str> = HashSet::default();
+        let mut module_instance_cpw: HashSet<&str> = HashSet::default();
+        for model in &app.models {
+            for item in &model.body {
+                if let crate::dialect::ModelBodyItem::Method { method, .. } = item
+                    && method.receiver == crate::dialect::MethodReceiver::Class
+                    && method.name.as_str() == "current_preventing_writes"
+                    && !body_calls_super(&method.body)
+                {
+                    overrides_cpw.insert(model.name.0.as_str());
+                }
+            }
+        }
+        for lc in &app.library_classes {
+            for m in lc.methods() {
+                if m.receiver == crate::dialect::MethodReceiver::Class
+                    && m.name.as_str() == "current_preventing_writes"
+                    && !body_calls_super(&m.body)
+                {
+                    overrides_cpw.insert(lc.name.0.as_str());
+                }
+                if m.receiver == crate::dialect::MethodReceiver::Instance
+                    && m.name.as_str() == "current_preventing_writes"
+                    && !body_calls_super(&m.body)
+                {
+                    module_instance_cpw.insert(lc.name.0.as_str());
+                }
+            }
+        }
+        // Close `overrides_cpw` across inheritance and `extend`ed modules.
+        // A class overriding `current_preventing_writes` with `super` is omitted
+        // from the initial set, so it joins `overrides_cpw` if and only if an
+        // ancestor or `extend`ed module supplies a safe app override; otherwise
+        // `super` reaches ActiveRecord and the class stays in `ar_cpw_classes`.
+        loop {
+            let mut added = false;
+            for model in &app.models {
+                if !overrides_cpw.contains(model.name.0.as_str()) {
+                    let parent_overrides = model.parent.as_ref().is_some_and(|p| overrides_cpw.contains(p.0.as_str()));
+                    let extend_overrides = model.body.iter().any(|item| {
+                        matches!(
+                            item,
+                            crate::dialect::ModelBodyItem::Unknown { expr, .. }
+                                if matches!(&*expr.node, ExprNode::Send { recv: None, method, args, .. }
+                                    if method.as_str() == "extend"
+                                        && args.iter().any(|a| matches!(&*a.node, ExprNode::Const { path }
+                                            if module_instance_cpw.contains(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").as_str()))))
+                        )
+                    });
+                    if parent_overrides || extend_overrides {
+                        overrides_cpw.insert(model.name.0.as_str());
+                        added = true;
+                    }
+                }
+            }
+            for lc in &app.library_classes {
+                if !overrides_cpw.contains(lc.name.0.as_str()) {
+                    let parent_overrides = lc.parent.as_ref().is_some_and(|p| overrides_cpw.contains(p.0.as_str()));
+                    let extend_overrides = lc.calls().any(|expr| {
+                        matches!(
+                            &*expr.node,
+                            ExprNode::Send { recv: None, method, args, .. }
+                                if method.as_str() == "extend"
+                                    && args.iter().any(|a| matches!(&*a.node, ExprNode::Const { path }
+                                        if module_instance_cpw.contains(path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::").as_str())))
+                        )
+                    });
+                    if parent_overrides || extend_overrides {
+                        overrides_cpw.insert(lc.name.0.as_str());
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        let mut ar_cpw_classes: HashSet<&str> = HashSet::default();
+        if !overrides_cpw.contains("ActiveRecord::Base") {
+            ar_cpw_classes.insert("ActiveRecord::Base");
+        }
+        for model in &app.models {
+            if super::descends_from_active_record(&model.name, &parents)
+                && !overrides_cpw.contains(model.name.0.as_str())
+            {
+                ar_cpw_classes.insert(model.name.0.as_str());
+            }
+        }
+        for lc in &app.library_classes {
+            if !lc.is_module
+                && lc.parent.is_some()
+                && super::descends_from_active_record(&lc.name, &parents)
+                && !overrides_cpw.contains(lc.name.0.as_str())
+            {
+                ar_cpw_classes.insert(lc.name.0.as_str());
+            }
+        }
+        fn collect_prevent_writes_queries(
+            expr: &Expr,
+            in_model_class_method: bool,
+            super_reaches_ar_cpw: bool,
+            ar_cpw_classes: &HashSet<&str>,
+            out: &mut Vec<Diagnostic>,
+        ) {
+            if super_reaches_ar_cpw && matches!(&*expr.node, ExprNode::Super { .. }) {
+                out.push(Diagnostic::unsupported(
+                    expr.span,
+                    Some(Symbol::from("non-spinel/ruby targets")),
+                    "current_preventing_writes",
+                    "`current_preventing_writes` is carried by the spinel and ruby targets' runtimes only".to_string(),
+                ));
+            }
+            if let ExprNode::Send { recv, method, .. } = &*expr.node
+                && method.as_str() == "current_preventing_writes"
+            {
+                let on_ar = match recv {
+                    Some(r) => {
+                        r.decisions & crate::expr::CLASS_OBJECT_VALUE != 0
+                            && matches!(
+                                r.ty.as_ref().map(Ty::peel_nilable),
+                                Some(Ty::Class { id, .. }) if ar_cpw_classes.contains(id.0.as_str())
+                            )
+                    }
+                    None => in_model_class_method,
+                };
+                if on_ar {
+                    out.push(Diagnostic::unsupported(
+                        expr.span,
+                        Some(Symbol::from("non-spinel/ruby targets")),
+                        "current_preventing_writes",
+                        "`current_preventing_writes` is carried by the spinel and ruby targets' runtimes only".to_string(),
+                    ));
+                }
+            }
+            expr.node.for_each_child(&mut |child| {
+                collect_prevent_writes_queries(child, in_model_class_method, super_reaches_ar_cpw, ar_cpw_classes, out)
+            });
+        }
+        fn visit_params_cpw(
+            params: &[crate::dialect::Param],
+            in_class: bool,
+            ar_cpw_classes: &HashSet<&str>,
+            out: &mut Vec<Diagnostic>,
+        ) {
+            for p in params {
+                if let Some(default) = &p.default {
+                    collect_prevent_writes_queries(default, in_class, false, ar_cpw_classes, out);
+                }
+            }
+        }
+        let model_and_lc_names: HashSet<&str> = app
+            .models
+            .iter()
+            .map(|m| m.name.0.as_str())
+            .chain(app.library_classes.iter().map(|lc| lc.name.0.as_str()))
+            .collect();
+        for model in &app.models {
+            let is_ar_target = ar_cpw_classes.contains(model.name.0.as_str());
+            for item in &model.body {
+                match item {
+                    crate::dialect::ModelBodyItem::Method { method, .. } => {
+                        let in_class = is_ar_target && method.receiver == crate::dialect::MethodReceiver::Class;
+                        let super_reaches = is_ar_target
+                            && method.receiver == crate::dialect::MethodReceiver::Class
+                            && method.name.as_str() == "current_preventing_writes";
+                        visit_params_cpw(&method.params, in_class, &ar_cpw_classes, &mut out);
+                        collect_prevent_writes_queries(&method.body, in_class, super_reaches, &ar_cpw_classes, &mut out);
+                    }
+                    crate::dialect::ModelBodyItem::Scope { scope, .. } => {
+                        visit_params_cpw(&scope.params, is_ar_target, &ar_cpw_classes, &mut out);
+                        collect_prevent_writes_queries(&scope.body, is_ar_target, false, &ar_cpw_classes, &mut out);
+                    }
+                    crate::dialect::ModelBodyItem::Unknown { expr, .. } => {
+                        collect_prevent_writes_queries(expr, is_ar_target, false, &ar_cpw_classes, &mut out);
+                    }
+                    crate::dialect::ModelBodyItem::Callback { callback, .. } => {
+                        if let Some(cond) = &callback.condition {
+                            collect_prevent_writes_queries(cond, false, false, &ar_cpw_classes, &mut out);
+                        }
+                    }
+                    crate::dialect::ModelBodyItem::Validation { validation, .. } => {
+                        if let Some(cond) = &validation.if_cond {
+                            collect_prevent_writes_queries(cond, false, false, &ar_cpw_classes, &mut out);
+                        }
+                        if let Some(cond) = &validation.unless_cond {
+                            collect_prevent_writes_queries(cond, false, false, &ar_cpw_classes, &mut out);
+                        }
+                        if let Some(message) = &validation.message_proc {
+                            collect_prevent_writes_queries(message, false, false, &ar_cpw_classes, &mut out);
+                        }
+                        for rule in &validation.rules {
+                            if let crate::dialect::ValidationRule::Uniqueness { conditions: Some(cond), .. } = rule {
+                                collect_prevent_writes_queries(&cond.body, false, false, &ar_cpw_classes, &mut out);
+                            }
+                        }
+                    }
+                    crate::dialect::ModelBodyItem::Association {
+                        assoc: crate::dialect::Association::HasMany { extension, .. },
+                        ..
+                    } => {
+                        for m in extension {
+                            visit_params_cpw(&m.params, false, &ar_cpw_classes, &mut out);
+                            collect_prevent_writes_queries(&m.body, false, false, &ar_cpw_classes, &mut out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for default in model.class_attr_defaults.values() {
+                collect_prevent_writes_queries(default, is_ar_target, false, &ar_cpw_classes, &mut out);
+            }
+        }
+        for lc in &app.library_classes {
+            let is_ar_target = ar_cpw_classes.contains(lc.name.0.as_str());
+            for method in lc.methods() {
+                let in_class = is_ar_target && method.receiver == crate::dialect::MethodReceiver::Class;
+                let super_reaches = is_ar_target
+                    && method.receiver == crate::dialect::MethodReceiver::Class
+                    && method.name.as_str() == "current_preventing_writes";
+                visit_params_cpw(&method.params, in_class, &ar_cpw_classes, &mut out);
+                collect_prevent_writes_queries(&method.body, in_class, super_reaches, &ar_cpw_classes, &mut out);
+            }
+            for (_name, value) in lc.constants() {
+                collect_prevent_writes_queries(value, is_ar_target, false, &ar_cpw_classes, &mut out);
+            }
+            for call in lc.calls() {
+                collect_prevent_writes_queries(call, is_ar_target, false, &ar_cpw_classes, &mut out);
+            }
+            for initializer in lc.ran.variables() {
+                collect_prevent_writes_queries(initializer, is_ar_target, false, &ar_cpw_classes, &mut out);
+            }
+        }
+        // Controllers, rails_application, seeds, and boot_program are not AR model class scopes.
+        crate::lower::for_each_sided_hook_body_ref(app, &mut |owner, _side, body| {
+            if owner.is_some_and(|id| model_and_lc_names.contains(id.0.as_str())) {
+                return;
+            }
+            collect_prevent_writes_queries(body, false, false, &ar_cpw_classes, &mut out);
+        });
+        // Views and test modules belong to no class, so a receiverless call there is not a model class method.
+        crate::lower::for_each_view_and_test_body_ref(app, &mut |body| {
+            collect_prevent_writes_queries(body, false, false, &ar_cpw_classes, &mut out);
+        });
+    }
     out.extend(crate::lower::model_to_library::encrypts_diagnostics(app));
     out.extend(crate::lower::model_to_library::unrolled_loop_diagnostics(app));
     out.extend(crate::lower::secure_token::diagnose(app));

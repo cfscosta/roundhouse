@@ -64,6 +64,11 @@ module ActiveJob
     nil
   end
 
+  def self.perform_all_later(*jobs)
+    jobs.flatten.each { |job| job.enqueue_in_bulk }
+    nil
+  end
+
   # Not `perform_payload`: what the job raises reaches the caller here, as from `perform_later` run inline or held.
   def self.perform_instance(name, json)
     job = JSON.parse(json)
@@ -129,6 +134,15 @@ module ActiveJob
       @scheduled_at = Time.at(at) if at > 0.0
       @queue_name = queue unless queue == ""
       enqueue_in_callbacks
+    end
+
+    # Not `enqueue`: Rails runs no callback for a job of `perform_all_later`.
+    def enqueue_in_bulk
+      @successfully_enqueued = false
+      @enqueued_at = Time.now.utc
+      ActiveJob.enqueue_instance(self)
+      @successfully_enqueued = true
+      nil
     end
 
     def enqueue_in_callbacks

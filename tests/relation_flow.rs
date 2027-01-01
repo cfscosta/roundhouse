@@ -769,3 +769,287 @@ fn projections_decode_temporal_columns_and_keep_database_nullability() {
     );
     assert_eq!(lower("unknown").unwrap_err().as_str(), "pluck");
 }
+
+#[test]
+fn filter_service_preserves_the_relation_across_a_fluent_update_and_handoff() {
+    let app = analyze(
+        "",
+        r#"
+      class ArticleFilter
+        def keep(group)
+          @items = @items.where(group_id: group)
+          self
+        end
+        def rows
+          @items.distinct
+        end
+        def initialize
+          @items = Article.all
+        end
+      end
+    "#,
+    );
+    let source = app
+        .library_classes
+        .iter()
+        .find(|c| c.name.0.as_str() == "ArticleFilter")
+        .unwrap();
+    let filter = api().lower_filter_class(&app, source).unwrap();
+    assert_eq!(filter.field.as_str(), "items");
+    assert_eq!(filter.model, article(&app).name);
+    let rows = filter
+        .class
+        .methods()
+        .find(|m| m.name.as_str() == "rows")
+        .unwrap();
+    let field = send(&rows.body, "distinct", ROWS);
+    assert_eq!(print_ty(field.ty.as_ref().unwrap()), ROWS);
+    assert!(matches!(&*field.node,N::Ivar{name} if name==&filter.field));
+}
+
+#[test]
+fn filter_candidate_requires_one_initialized_slot_and_fluent_writers() {
+    for body in [
+        "@other = @items.where(lol: true); self",
+        "@items = @items.where(lol: true); nil",
+        "@items = Article.where(lol: true); self",
+        "@items = @items.where(lol: true)",
+        "@items.distinct(false)",
+    ] {
+        let app = analyze(
+            "",
+            &format!(
+                "class ArticleFilter\n def initialize; @items = Article.all; end\n def keep; {body}; end\nend"
+            ),
+        );
+        let source = app
+            .library_classes
+            .iter()
+            .find(|c| c.name.0.as_str() == "ArticleFilter")
+            .unwrap();
+        assert!(api().lower_filter_class(&app, source).is_none(), "{body}");
+    }
+}
+
+#[test]
+fn helper_chain_keeps_lazy_rows_until_each_projection() {
+    let app = analyze(
+        r#"
+      def ids(group)
+        base = enabled(group)
+        [base.where(lol: true).order(:id).pluck(:id), base.order(:id).pluck(:id)]
+      end
+      def enabled(group)
+        grouped(group).where(lol: true)
+      end
+      def grouped(group)
+        Article.where(group_id: group)
+      end
+    "#,
+        "",
+    );
+    let lower = |name| {
+        api()
+            .lower_method(&app, &article(&app).name, method(&app, name))
+            .unwrap()
+    };
+    for name in ["grouped", "enabled"] {
+        assert_eq!(print_ty(lower(name).body.ty.as_ref().unwrap()), ROWS);
+    }
+    let ids = lower("ids");
+    let N::Seq { exprs } = &*ids.body.node else {
+        panic!()
+    };
+    assert_eq!(print_ty(exprs[0].ty.as_ref().unwrap()), ROWS);
+    let N::Array { elements, .. } = &*exprs[1].node else {
+        panic!()
+    };
+    assert_eq!(elements.len(), 2);
+    for e in elements {
+        send(send(e, "pluck", "Array[Integer]"), "order", ROWS);
+    }
+}
+
+#[test]
+fn or_keeps_both_relations_on_the_same_model_in_methods_and_scopes() {
+    let app = analyze(
+        r#"
+      scope :visible, -> { where(lol: true).or(where(group_id: nil)) }
+      def either(group)
+        Article.where(lol: true).or(Article.where(group_id: group)).where("id >= ?", 0).pluck(:id)
+      end
+      def mixed; Article.all.or(Comment.where(id: 1)); end
+      def optional(flag); Article.all.or(flag ? Article.all : nil); end
+      def unknown(other); Article.all.or(other); end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let model = article(&app);
+    let lower = |name| api.lower_method(&app, &model.name, method(&app, name));
+    let scope = api.lower_scope(&app, model, model.scopes().next().unwrap()).unwrap();
+    let query = lower("either").unwrap();
+    let filtered = send(&query.body, "pluck", "Array[Integer]");
+    for joined in [&scope.body, send(filtered, "where_sql", ROWS)] {
+        send(send(joined, "or", ROWS), "where", ROWS);
+        let N::Send { args, .. } = &*joined.node else { panic!() };
+        send(&args[0], "where", ROWS);
+    }
+    for name in ["mixed", "optional", "unknown"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "or", "{name}");
+    }
+}
+
+#[test]
+fn a_subquery_selects_one_column_on_its_own_model_without_loading_rows() {
+    let app = analyze(
+        r#"
+      def filtered(flag)
+        keys = Article.where(lol: flag).select(:group_id)
+        Comment.where.not(id: keys)
+      end
+      def dynamic(key); Article.all.select(key); end
+      def missing; Article.all.select(:bad); end
+      def many; Article.all.select(:id, :lol); end
+      def raw; Article.all.select("id AS x"); end
+      def enumerable; Article.all.select { |row| row.lol }; end
+    "#,
+        "class Comment < ApplicationRecord; end",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let read = lower("filtered").unwrap();
+    let N::Seq { exprs } = &*read.body.node else { panic!() };
+    let N::Assign { value, .. } = &*exprs[0].node else { panic!() };
+    send(send(value, "select", ROWS), "where", ROWS);
+    send(&exprs[1], "where_not", "ActiveRecord::Relation[Comment]");
+    let N::Send { args, .. } = &*exprs[1].node else { panic!() };
+    let N::Hash { entries, .. } = &*args[0].node else { panic!() };
+    assert_eq!(print_ty(entries[0].1.ty.as_ref().unwrap()), ROWS);
+    // Block select already lowered to Enumerable#filter before this pass.
+    assert_eq!(lower("enumerable").unwrap_err().as_str(), "filter");
+    for name in ["dynamic", "missing", "many", "raw"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "select", "{name}");
+    }
+}
+
+#[test]
+fn select_requires_the_physical_column_name_even_for_a_custom_primary_key() {
+    let mut app = analyze(
+        r#"
+      self.primary_key = "group_id"
+      def keys; Article.all.select(:group_id); end
+      def absent; Article.all.select(:id); end
+      def ids; Article.all.pluck(:id); end
+    "#,
+        "",
+    );
+    let name = article(&app).table.0.clone();
+    let table = app.schema.tables.get_mut(&name).unwrap();
+    table.columns.retain(|c| c.name.as_str() != "id");
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    send(&lower("keys").unwrap().body, "select", ROWS);
+    assert_eq!(lower("absent").unwrap_err().as_str(), "select");
+    send(&lower("ids").unwrap().body, "pluck", "Array[Integer?]");
+}
+
+#[test]
+fn integer_aggregates_keep_empty_set_nullability_and_require_a_stored_integer() {
+    let app = analyze(
+        r#"
+      def stats(ids)
+        rows = Article.where(id: ids)
+        [rows.sum(:group_id), rows.minimum(:group_id), rows.maximum(:id)]
+      end
+      def absent; Article.all.minimum(:absent); end
+      def dynamic(col); Article.all.maximum(col); end
+      def raw; Article.all.minimum("id + 1"); end
+      def boolean; Article.all.maximum(:lol); end
+      def grouped; Article.group(:id).minimum(:group_id); end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let read = lower("stats").unwrap();
+    let N::Seq { exprs } = &*read.body.node else { panic!() };
+    let N::Array { elements, .. } = &*exprs[1].node else { panic!() };
+    assert_eq!(print_ty(exprs[1].ty.as_ref().unwrap()), "Array[Integer?]");
+    for (i, (name, ty)) in
+        [("sum_integer", "Integer"), ("minimum", "Integer?"), ("maximum", "Integer?")]
+            .into_iter()
+            .enumerate()
+    {
+        let receiver = send(&elements[i], name, ty);
+        assert_eq!(print_ty(receiver.ty.as_ref().unwrap()), ROWS);
+    }
+    for (name, rejected) in [
+        ("absent", "minimum"),
+        ("dynamic", "maximum"),
+        ("raw", "minimum"),
+        ("boolean", "maximum"),
+        ("grouped", "group"),
+    ] {
+        assert_eq!(lower(name).unwrap_err().as_str(), rejected, "{name}");
+    }
+}
+
+#[test]
+fn grouping_stays_inside_direct_projections_with_checked_binds() {
+    let app = analyze(
+        r#"
+      def keys; Article.group(:group_id).having("COUNT(*) >= ?", 2).order(:group_id).pluck(:group_id); end
+      def simple; Article.all.group(:id).pluck(:id); end
+      def missing; Article.group(:absent).pluck(:id); end
+      def raw; Article.group("id").pluck(:id); end
+      def unknown(n); Article.group(:id).having("COUNT(*) >= ?", n).pluck(:id); end
+      def ungrouped; Article.all.having("COUNT(*) > 0").pluck(:id); end
+      def scalar; Article.group(:id).order(:id).count; end
+      def summed; Article.group(:id).sum(:id); end
+      def high; Article.group(:id).maximum(:id); end
+      def escape; Article.group(:id); end
+      def local; rows = Article.group(:id); rows.count; end
+      def branch(flag); (flag ? Article.group(:id) : Article.all).pluck(:id); end
+      def nested; Article.where(id: Article.group(:id)).pluck(:id); end
+    "#,
+        "",
+    );
+    let api = api();
+    let lower = |name| api.lower_method(&app, &article(&app).name, method(&app, name));
+    let keys = lower("keys").unwrap();
+    let ordered = send(&keys.body, "pluck", "Array[Integer?]");
+    let having = send(ordered, "order", ROWS);
+    send(send(having, "having", ROWS), "group", ROWS);
+    send(&lower("simple").unwrap().body, "pluck", "Array[Integer]");
+    for name in ["missing", "raw", "scalar", "summed", "high", "escape", "local", "branch", "nested"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "group", "{name}");
+    }
+    for name in ["unknown", "ungrouped"] {
+        assert_eq!(lower(name).unwrap_err().as_str(), "having", "{name}");
+    }
+}
+
+#[test]
+fn integer_aggregates_reject_aliases_and_codecs_including_inherited_ones() {
+    for declaration in [
+        "alias_attribute :group_id, :lol",
+        "serialize :group_id, coder: JSON",
+        "encrypts :group_id",
+        "attribute :group_id, :string",
+        "store :group_id",
+        "enum :group_id, { first: 1 }",
+        "serialize :group_id if enabled?",
+        "with_options default: 1 do; attribute :group_id, :string; end",
+        "include CustomTypes",
+        "prepend CustomTypes",
+        "extend CustomTypes",
+    ] {
+        for (child, parent) in [(declaration, ""), ("", declaration)] {
+            let code = format!("{child}\ndef smallest; Article.all.minimum(:group_id); end");
+            let app = analyze_app(&code, "", "", parent);
+            let result = api().lower_method(&app, &article(&app).name, method(&app, "smallest"));
+            assert!(result.is_err(), "{child} / {parent}");
+        }
+    }
+}

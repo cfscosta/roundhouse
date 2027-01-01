@@ -36,6 +36,10 @@ pub(crate) fn limited(app: &App) -> Vec<String> {
     app.library_classes.iter().filter(|lc| ancestry(app, lc).iter().any(|c| limits(c))).map(|lc| lc.name.0.as_str().to_string()).collect()
 }
 
+pub(super) fn any_callbacks(app: &App) -> bool {
+    app.library_classes.iter().any(runs_callbacks)
+}
+
 fn runs_callbacks(lc: &LibraryClass) -> bool {
     lc.methods().any(|m| m.name.as_str() == CALLBACK_RUNNER)
 }
@@ -56,7 +60,7 @@ fn const_name(e: &Expr) -> Option<String> {
 fn each_body<'a>(app: &'a App, f: &mut impl FnMut(Option<&crate::ident::ClassId>, &Expr)) {
     crate::lower::for_each_owned_hook_body_ref(app, f);
     for tm in &app.test_modules {
-        for body in tm.tests.iter().map(|t| &t.body).chain(tm.setup.iter()).chain(tm.helpers.iter().map(|h| &h.body)) {
+        for body in tm.tests.iter().map(|t| &t.body).chain(tm.setup.iter()).chain(tm.helpers.iter().map(|h| &h.body)).chain(tm.helpers.iter().flat_map(|h| h.params.iter().filter_map(|p| p.default.as_ref()))) {
             f(None, body);
         }
     }
@@ -95,13 +99,30 @@ fn job_sends(app: &App, jobs: &BTreeSet<String>, name: &str) -> Vec<Span> {
 pub(super) fn enqueued(app: &App, jobs: &BTreeSet<String>) -> bool {
     !jobs.is_empty()
         && (app.library_classes.iter().any(|lc| jobs.contains(lc.name.0.as_str()) && (runs_callbacks(lc) || limits(lc)))
-            || !job_sends(app, jobs, "enqueue").is_empty())
+            || !job_sends(app, jobs, "enqueue").is_empty()
+            || !bulk_sends(app).is_empty())
+}
+
+/// The calls of `ActiveJob.perform_all_later`.
+fn bulk_sends(app: &App) -> Vec<Span> {
+    fn walk(e: &Expr, out: &mut Vec<Span>) {
+        if let ExprNode::Send { recv: Some(r), method, .. } = &*e.node
+            && method.as_str() == "perform_all_later"
+            && const_name(r).as_deref() == Some("ActiveJob")
+        {
+            out.push(e.span);
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    each_body(app, &mut |_, body| walk(body, &mut out));
+    out
 }
 
 pub(super) fn sidekiq_refusals(app: &App, jobs: &BTreeSet<String>) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    for (name, construct) in [("enqueue", "ActiveJob::Base#enqueue"), ("retry_job", "ActiveJob::Base#retry_job")] {
-        let mut spans = job_sends(app, jobs, name);
+    for (name, construct) in [("enqueue", "ActiveJob::Base#enqueue"), ("retry_job", "ActiveJob::Base#retry_job"), ("perform_all_later", "ActiveJob.perform_all_later")] {
+        let mut spans = if name == "perform_all_later" { bulk_sends(app) } else { job_sends(app, jobs, name) };
         spans.sort_by_key(|s| (s.file.0, s.start, s.end));
         spans.dedup();
         out.extend(spans.into_iter().map(|span| {

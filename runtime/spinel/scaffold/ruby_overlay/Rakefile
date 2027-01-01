@@ -134,17 +134,17 @@ desc "Start Puma on :3000 (override PORT, WEB_CONCURRENCY, RAILS_MAX_THREADS)"
 task :dev => :assets do
   # Default to the seeded SQLite file (`make seed`, Rails-traditional
   # storage/development.sqlite3) so the demo opens with three articles
-  # + seven comments. Override with BLOG_DB=:memory: for an empty
+  # + seven comments. Override with DATABASE_PATH=:memory: for an empty
   # start, or any file path.
   env = {
     "RUBYOPT" => "--yjit",
-    "BLOG_DB" => ENV.fetch("BLOG_DB", "storage/development.sqlite3"),
+    "DATABASE_PATH" => ENV.fetch("DATABASE_PATH", "storage/development.sqlite3"),
   }
   sh(env, "bundle exec puma -C config/puma.rb config.ru")
 end
 
 # Rails' db:migrate / db:prepare against the database the server opens
-# (BLOG_DB, default storage/development.sqlite3).
+# (DATABASE_PATH, default storage/development.sqlite3).
 namespace :db do
   desc "Run the migrations this database has not recorded"
   task :migrate do

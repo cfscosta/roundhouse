@@ -2954,6 +2954,10 @@ fn synth_instantiate(owner: &ClassId, fire_after_initialize: bool, note_unloaded
 /// `fields` is the `permit(...)` list: only those columns are assigned
 /// (id / timestamps / FKs aren't user-controllable). Other columns
 /// stay at the defaults set by `initialize` from the empty Hash.
+///
+/// `defers` (see [`factory_defers_callbacks`]): that body is the factory
+/// without the callbacks, and `name` calls it and then runs them, as
+/// Rails' `new(attrs)` runs them once the attributes are assigned.
 pub(super) fn push_from_params_method(
     methods: &mut Vec<MethodDef>,
     model: &crate::dialect::Model,
@@ -2961,6 +2965,7 @@ pub(super) fn push_from_params_method(
     table: Option<&Table>,
     spec: &crate::lower::controller_to_library::params::ParamsSpec,
     name: Symbol,
+    defers: bool,
 ) {
     let owner = &model.name;
     let p = Symbol::from("p");
@@ -2971,7 +2976,13 @@ pub(super) fn push_from_params_method(
         ExprNode::Send {
             recv: Some(class_const(owner)),
             method: Symbol::from("new"),
-            args: Vec::new(),
+            args: if defers {
+                let attrs = Expr::new(Span::synthetic(), ExprNode::Hash { entries: Vec::new(), kwargs: false });
+                let attrs_ty = Ty::Hash { key: std::sync::Arc::new(Ty::Sym), value: std::sync::Arc::new(Ty::Untyped) };
+                vec![with_ty(attrs, attrs_ty), crate::lower::typing::lit_bool(true)]
+            } else {
+                Vec::new()
+            },
             block: None,
             parenthesized: true,
         },
@@ -3024,11 +3035,11 @@ pub(super) fn push_from_params_method(
         });
     }
 
-    stmts.push(var_ref(instance));
+    stmts.push(var_ref(instance.clone()));
 
     let owner_ty = Ty::Class { id: owner.clone(), args: vec![].into() };
     let params_ty = Ty::Class { id: spec.class_id.clone(), args: vec![].into() };
-    methods.push(MethodDef {
+    let factory = |name: Symbol, stmts: Vec<Expr>| MethodDef {
         visibility: crate::dialect::MethodVisibility::Public,
         unsupported_formals: None,
         has_anonymous_block: false,
@@ -3037,14 +3048,32 @@ pub(super) fn push_from_params_method(
         receiver: MethodReceiver::Class,
         params: vec![Param::positional(p.clone())],
         body: seq(stmts),
-        signature: Some(fn_sig(vec![(p, params_ty)], owner_ty)),
+        signature: Some(fn_sig(vec![(p.clone(), params_ty.clone())], owner_ty.clone())),
         effects: EffectSet::default(),
         enclosing_class: Some(owner.0.clone()),
         kind: AccessorKind::Method,
         is_async: false,
             mutates_self: false,
             block_param: None,
-    });
+    };
+    if !defers {
+        methods.push(factory(name, stmts));
+        return;
+    }
+    let deferred = crate::lower::controller_to_library::params::model_from_params_deferred_name(spec);
+    let call = |recv: Expr, method: Symbol, args: Vec<Expr>| {
+        Expr::new(Span::synthetic(), ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized: true })
+    };
+    let assigned = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: instance.clone() },
+            value: call(class_const(owner), deferred.clone(), vec![var_ref(p.clone())]),
+        },
+    );
+    let hook = call(var_ref(instance.clone()), Symbol::from("after_initialize"), Vec::new());
+    methods.push(factory(deferred, stmts));
+    methods.push(factory(name, vec![assigned, hook, var_ref(instance)]));
 }
 
 /// The `update` / `update!` pair for a NON-canonical permit list —
@@ -4014,6 +4043,24 @@ fn synth_column_dirty_pred(owner: &ClassId, col: &Column, name: Symbol) -> Metho
 /// nothing new on any target.
 /// The synthesized `initialize`'s second parameter, true when the caller runs the initialization callbacks itself.
 pub(crate) const DEFER_INITIALIZE_CALLBACKS: &str = "defer_initialize_callbacks";
+
+/// Whether the model's params factories run its initialization callbacks themselves, after the fields are assigned.
+/// Not where it or an ancestor may have a `new` or `initialize` that does not take the parameter: a `def self.new`, or
+/// any module it extends or prepends. One that an `included` hook extends it with is not seen.
+pub(crate) fn factory_defers_callbacks(models: &[Model], model: &Model) -> bool {
+    use crate::dialect::ModelBodyItem;
+    crate::lower::first_or_create::defers_initialize_callbacks(models, model)
+        && !std::iter::successors(Some(model), |m| m.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent)))
+            .take(models.len())
+            .flat_map(|m| &m.body)
+            .any(|item| match item {
+                ModelBodyItem::Method { method, .. } => method.receiver == MethodReceiver::Class && method.name.as_str() == "new",
+                ModelBodyItem::Unknown { expr, .. } => {
+                    matches!(&*expr.node, ExprNode::Send { method, .. } if matches!(method.as_str(), "extend" | "prepend"))
+                }
+                _ => false,
+            })
+}
 
 pub(crate) fn model_declares_after_initialize(model: &Model) -> bool {
     use crate::dialect::ModelBodyItem;

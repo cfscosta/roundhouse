@@ -19,7 +19,10 @@ use crate::ident::Symbol;
 use crate::span::Span;
 
 pub(super) fn add(app: &mut App) {
-    let (named, object_only) = named_partials(app);
+    let fields_sym = Symbol::from("fields");
+    let app_defines_fields = app.helper_method_index.contains_key(&fields_sym)
+        || app.view_visible_controller_methods.contains(&fields_sym);
+    let (named, object_only) = named_partials(app, app_defines_fields);
     let indexed = indexed_partials(app, &named);
     let mut added: Vec<(String, Symbol)> = Vec::new();
     let mut object_partials: crate::det::HashSet<(String, Symbol)> =
@@ -28,7 +31,7 @@ pub(super) fn add(app: &mut App) {
         let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
         let mut found = Vec::new();
         let mut seeded = Vec::new();
-        let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed };
+        let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed, app_defines_fields };
         scopes(&mut view.body, &scope, &mut found, &mut seeded);
         for (path, local) in found {
             added.push((partial_name(&path, &own_dir), local));
@@ -58,7 +61,7 @@ pub(super) fn add(app: &mut App) {
                 let own_dir = view.name.as_str().rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
                 let mut found = Vec::new();
                 let mut seeded = Vec::new();
-                let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed };
+                let scope = Scope { own_dir: &own_dir, named: &named, object_only: &object_only, indexed: &indexed, app_defines_fields };
                 renders(&mut view.body, &local, None, &scope, RenderOrigin::ForwardedPartial, &mut found, &mut seeded);
                 for (path, injected) in found {
                     added.push((partial_name(&path, &own_dir), injected));
@@ -99,6 +102,8 @@ struct Scope<'a> {
     object_only: &'a [String],
     /// Those of them that read its `index`, or hand it on to one that does.
     indexed: &'a [String],
+    /// True when the app defines its own `fields` helper (excluding bare `fields` from Rails form-builder handling).
+    app_defines_fields: bool,
 }
 
 fn partial_name(path: &str, own_dir: &str) -> String {
@@ -216,10 +221,13 @@ fn own_builder(args: &[Expr]) -> bool {
 }
 
 /// The builder's name and the block of a form or a `fields_for`, as `scopes` reads them.
-fn builder_block(e: &Expr) -> Option<(&Symbol, &Expr)> {
+fn builder_block(e: &Expr, app_defines_fields: bool) -> Option<(&Symbol, &Expr)> {
     let ExprNode::Send { recv, method, block: Some(block), .. } = &*e.node else { return None };
     let known = match recv {
-        None => matches!(method.as_str(), "form_with" | "form_for" | "fields_for"),
+        None => {
+            matches!(method.as_str(), "form_with" | "form_for" | "fields_for")
+                || (method.as_str() == "fields" && !app_defines_fields)
+        }
         Some(_) => method.as_str() == "fields_for",
     };
     match &*block.node {
@@ -263,8 +271,8 @@ fn indexed_partials(app: &App, named: &[(String, Symbol)]) -> Vec<String> {
 
 /// The partials some `fields_for` hands its builder, and those they hand it on to, where the lowering answers all they ask;
 /// and the names of the others.
-fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
-    fn nested(e: &Expr, own_dir: &str, chosen: bool, accepted: &dyn Fn(&str) -> bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<(String, Symbol)>) {
+fn named_partials(app: &App, app_defines_fields: bool) -> (Vec<(String, Symbol)>, Vec<String>) {
+    fn nested(e: &Expr, own_dir: &str, chosen: bool, app_defines_fields: bool, accepted: &dyn Fn(&str) -> bool, out: &mut Vec<(String, Symbol)>, refused: &mut Vec<(String, Symbol)>) {
         let mut chosen = chosen;
         if let ExprNode::Send { recv: None, method, args, block, .. } = &*e.node
             && matches!(method.as_str(), "form_with" | "form_for")
@@ -281,17 +289,27 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
             }
         }
         if let ExprNode::Send { recv, method, args, block: Some(block), .. } = &*e.node
-            && method.as_str() == "fields_for"
+            && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields" && !app_defines_fields))
             && let ExprNode::Lambda { params, body, .. } = &*block.node
             && let Some(param) = params.first()
         {
             // No record behind it: Rails' nested builder holds nil, which only its object answers for.
             let recordless = match args.as_slice() {
                 // On no builder, the lowering knows by its type whether the record may be nil, and refuses it handed on.
-                // `fields_for card` is over the record it names the fields for.
+                // `fields_for card` is over the record it names the fields for; `fields :scope, model: card` names it via `model:`.
                 _ if recv.is_none() => {
                     let nothing = |e: &Expr| matches!(&*e.node, ExprNode::Hash { .. } | ExprNode::Lit { .. } | ExprNode::StringInterp { .. });
-                    args.get(1).or(args.first()).is_none_or(nothing)
+                    if method.as_str() == "fields" {
+                        let model = args.iter().find_map(|a| match &*a.node {
+                            ExprNode::Hash { entries, .. } => entries.iter().find_map(|(k, v)| {
+                                matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } } if value.as_str() == "model").then_some(v)
+                            }),
+                            _ => None,
+                        });
+                        model.is_none_or(nothing)
+                    } else {
+                        args.get(1).or(args.first()).is_none_or(nothing)
+                    }
                 }
                 [name, ..] if args.len() == 1 || matches!(&*args[1].node, ExprNode::Hash { kwargs: true, .. }) => match &*name.node {
                     ExprNode::Lit { value: Literal::Sym { value } } => !accepted(value.as_str()),
@@ -313,7 +331,7 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
                 handed(body, param, own_dir, out);
             }
         }
-        e.node.for_each_child(&mut |c| nested(c, own_dir, chosen, accepted, out, refused));
+        e.node.for_each_child(&mut |c| nested(c, own_dir, chosen, app_defines_fields, accepted, out, refused));
     }
     fn handed(e: &Expr, param: &Symbol, own_dir: &str, out: &mut Vec<(String, Symbol)>) {
         if matches!(&*e.node, ExprNode::Lambda { params, .. } if params.contains(param)) {
@@ -355,16 +373,16 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
     }
     let dir_of = |name: &str| name.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
     /// The partials a form with the stock builder hands that builder itself.
-    fn top(e: &Expr, own_dir: &str, out: &mut Vec<(String, Symbol)>) {
-        if let Some((param, body)) = builder_block(e)
+    fn top(e: &Expr, own_dir: &str, app_defines_fields: bool, out: &mut Vec<(String, Symbol)>) {
+        if let Some((param, body)) = builder_block(e, app_defines_fields)
             && matches!(&*e.node, ExprNode::Send { recv: None, args, .. } if !own_builder(args))
         {
             handed(body, param, own_dir, out);
         }
-        e.node.for_each_child(&mut |c| top(c, own_dir, out));
+        e.node.for_each_child(&mut |c| top(c, own_dir, app_defines_fields, out));
     }
     /// Whether every render of `target` here hands it a builder in `known`, whose names can go along.
-    fn sourced(e: &Expr, known: &[Symbol], own_dir: &str, target: &(String, Symbol)) -> bool {
+    fn sourced(e: &Expr, known: &[Symbol], own_dir: &str, app_defines_fields: bool, target: &(String, Symbol)) -> bool {
         if let Some((path, locals)) = render_call(e)
             && partial_name(path, own_dir) == target.0
             && locals.iter().any(|(k, v)| {
@@ -373,12 +391,12 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
         {
             return false;
         }
-        if let Some((param, body)) = builder_block(e)
+        if let Some((param, body)) = builder_block(e, app_defines_fields)
             && let ExprNode::Send { recv, args, .. } = &*e.node
         {
             let mut inner = known.to_vec();
             inner.push(param.clone());
-            return recv.iter().chain(args).all(|c| sourced(c, known, own_dir, target)) && sourced(body, &inner, own_dir, target);
+            return recv.iter().chain(args).all(|c| sourced(c, known, own_dir, app_defines_fields, target)) && sourced(body, &inner, own_dir, app_defines_fields, target);
         }
         let shadowed: Vec<Symbol>;
         let known = match &*e.node {
@@ -389,7 +407,7 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
             _ => known,
         };
         let mut ok = true;
-        e.node.for_each_child(&mut |c| ok = ok && sourced(c, known, own_dir, target));
+        e.node.for_each_child(&mut |c| ok = ok && sourced(c, known, own_dir, app_defines_fields, target));
         ok
     }
     let mut found = Vec::new();
@@ -398,8 +416,8 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
     let associations = crate::lower::view::nested_attribute_associations(app);
     let accepted = |name: &str| associations.keys().any(|(_, assoc)| assoc == name);
     for view in &app.views {
-        nested(&view.body, &dir_of(view.name.as_str()), false, &accepted, &mut found, &mut refused);
-        top(&view.body, &dir_of(view.name.as_str()), &mut tops);
+        nested(&view.body, &dir_of(view.name.as_str()), false, app_defines_fields, &accepted, &mut found, &mut refused);
+        top(&view.body, &dir_of(view.name.as_str()), app_defines_fields, &mut tops);
     }
     if found.is_empty() {
         return (found, refused.into_iter().map(|(name, _)| name).collect());
@@ -443,7 +461,7 @@ fn named_partials(app: &App) -> (Vec<(String, Symbol)>, Vec<String>) {
                 // Nor one some render cannot hand the names to: a partial not kept here holds the object alone.
                 app.views.iter().all(|v| {
                     let known: Vec<Symbol> = found.iter().filter(|(n, _)| v.name.as_str() == n).map(|(_, l)| l.clone()).collect();
-                    sourced(&v.body, &known, &dir_of(v.name.as_str()), &target)
+                    sourced(&v.body, &known, &dir_of(v.name.as_str()), app_defines_fields, &target)
                 }) && app.views.iter().filter(|v| v.name.as_str() == *name).all(|v| {
                     // Nor one whose `locals:` declare a default that asks the builder: the builder is no parameter by then.
                     let defaults = v.strict_locals.iter().flatten().filter_map(|p| p.default.as_ref());
@@ -481,8 +499,8 @@ fn scopes(e: &mut Expr, scope: &Scope<'_>, found: &mut Vec<(String, Symbol)>, se
         });
         renders(body, &param, model.as_deref(), scope, RenderOrigin::FormScope, found, seeded);
     }
-    if let ExprNode::Send { method, block: Some(block), .. } = &mut *e.node
-        && method.as_str() == "fields_for"
+    if let ExprNode::Send { recv, method, block: Some(block), .. } = &mut *e.node
+        && (method.as_str() == "fields_for" || (recv.is_none() && method.as_str() == "fields" && !scope.app_defines_fields))
         && let ExprNode::Lambda { params, extra_params, body, .. } = &mut *block.node
         && extra_params.is_empty()
         && let Some(param) = params.first().cloned()

@@ -77,6 +77,80 @@ fn each_environment_names_its_main_database() {
     assert!(!boot.contains("production_cache"), "{boot}");
 }
 
+fn named_tree(module: &str, target: BuildTarget) -> Vec<(String, String)> {
+    let application = format!("require \"rails/all\"\nmodule {module}\n  class Application < Rails::Application\n  end\nend\n");
+    let tree: HashMap<PathBuf, Vec<u8>> = [
+        ("db/schema.rb", "ActiveRecord::Schema.define do\n  create_table :entries do |t|\n    t.string :title\n  end\nend\n"),
+        ("config/routes.rb", "Rails.application.routes.draw do\nend\n"),
+        ("config/application.rb", application.as_str()),
+        ("config/database.yml", "development:\n  adapter: sqlite3\n  database: /home/robin/blog.sqlite3\nproduction:\n  adapter: sqlite3\n  database: /srv/build/blog\n"),
+        ("app/models/entry.rb", "class Entry < ActiveRecord::Base\nend\n"),
+    ]
+    .into_iter()
+    .map(|(p, c)| (PathBuf::from(p), c.as_bytes().to_vec()))
+    .collect();
+    let mut app = roundhouse::ingest::ingest_app_from_tree(tree).expect("ingest");
+    let _ = roundhouse::session::analyze_and_lower(&mut app);
+    roundhouse::project::target_files(&app, Path::new("."), target).expect("project")
+}
+
+/// The binary, its compile root and the README carry the app's name, not the blog fixture's.
+#[test]
+fn the_spinel_program_is_named_after_the_app() {
+    for (module, name) in [("Ledger", "ledger"), ("MyShop", "my_shop"), ("Test", "test_app"), ("RealBlog", "blog")] {
+        let files = named_tree(module, BuildTarget::Spinel);
+        let get = |path: &str| files.iter().find(|(p, _)| p == path).map(|(_, c)| c.as_str()).unwrap_or_else(|| panic!("{module}: no {path}"));
+        let roots: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).filter(|p| p.starts_with("bin/")).collect();
+        assert_eq!(roots, [format!("bin/{name}.rb")], "{module}");
+        let makefile = get("Makefile");
+        assert!(makefile.contains(&format!("build: $(BUILD)/{name}\n")), "{module}:\n{makefile}");
+        assert!(makefile.contains(&format!("$(BUILD)/{name}: bin/{name}.rb ")), "{module}:\n{makefile}");
+        assert!(makefile.contains(&format!("\tcp build/bin/{name} $@")), "{module}:\n{makefile}");
+        assert!(get("README.md").contains(&format!("./build/bin/{name}\n")), "{module}");
+        assert!(get("e2e/playwright.config.js").contains(&format!("./build/bin/{name}'")), "{module}");
+        // The app's own paths are not the program's name.
+        assert!(get("boot.rb").contains("\"/home/robin/blog.sqlite3\"") && get("boot.rb").contains("\"/srv/build/blog\""), "{module}");
+        if name != "blog" {
+            for path in ["Makefile", "README.md", "SPECIMEN.md", "main.rb", "boot.rb"] {
+                let left = get(path).lines().filter(|l| path != "boot.rb" || l.starts_with('#')).find(|l| l.contains("bin/blog") || l.contains("build/blog") || l.contains("(BUILD)/blog"));
+                assert_eq!(left, None, "{module}: {path}");
+            }
+            assert!(get("README.md").contains(&format!("serves `{name}` on")), "{module}");
+        }
+    }
+}
+
+/// `DATABASE_PATH` names the file, as on the other targets; `BLOG_DB`, the older name, still does.
+#[test]
+fn the_environment_names_the_database_file() {
+    let app = ingest(Some("development:\n  adapter: sqlite3\n  database: storage/configured.sqlite3\n"));
+    let files = roundhouse::project::target_files(&app, Path::new("."), BuildTarget::Ruby).expect("Ruby project");
+    let root = std::env::temp_dir().join(format!("roundhouse-database-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    roundhouse::project::write_to_dir(&files, &root).unwrap();
+    for (env, expected) in [
+        (&[][..], "storage/configured.sqlite3"),
+        (&[("DATABASE_PATH", "new.sqlite3")][..], "new.sqlite3"),
+        (&[("BLOG_DB", "old.sqlite3")][..], "old.sqlite3"),
+        (&[("BLOG_DB", "old.sqlite3"), ("DATABASE_PATH", "new.sqlite3")][..], "old.sqlite3"),
+        (&[("BLOG_DB", ""), ("DATABASE_PATH", "new.sqlite3")][..], "new.sqlite3"),
+        (&[("BLOG_DB", ""), ("DATABASE_PATH", "")][..], "storage/configured.sqlite3"),
+    ] {
+        let output = Command::new("ruby")
+            .current_dir(&root)
+            .env_remove("BLOG_DB")
+            .env_remove("DATABASE_PATH")
+            .env("RAILS_ENV", "development")
+            .envs(env.iter().copied())
+            .args(["-e", "require_relative 'main'; print Main.default_db_path"])
+            .output()
+            .expect("run ruby");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout, expected, "{env:?}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A literal `#{…}` in a file name is the file name, not Ruby interpolation.
 #[test]
 fn a_path_is_written_as_a_literal_ruby_string() {

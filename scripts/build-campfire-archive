@@ -105,23 +105,7 @@ if [[ "$errors" -gt 0 ]]; then
 fi
 echo "  $(find "$TREE" -type f | wc -l | tr -d ' ') files"
 
-# ── 2. name the binary after the app ──────────────────────────────────
-#
-# The emitter writes `bin/blog.rb` unconditionally — spin's unit of build
-# is `bin/<name>.rb`, and the name has never been parameterised. Shipping a
-# campfire download whose binary is called `blog` is wrong where people
-# look, so rename here and fix the Makefile's two references to match.
-# FOLLOW-ON: parameterise it in src/project.rs so this step can go away.
-step "naming the binary 'campfire'"
-mv "$TREE/bin/blog.rb" "$TREE/bin/campfire.rb"
-sed -i.bak -e 's|build/bin/blog|build/bin/campfire|g' \
-           -e 's|$(BUILD)/blog|$(BUILD)/campfire|g' \
-           -e 's|build/blog|build/campfire|g' "$TREE/Makefile"
-rm -f "$TREE/Makefile.bak"
-sed -i.bak 's|build/bin/blog|build/bin/campfire|' "$TREE/bin/campfire.rb"
-rm -f "$TREE/bin/campfire.rb.bak"
-
-# ── 3. static assets ──────────────────────────────────────────────────
+# ── 2. static assets ──────────────────────────────────────────────────
 #
 # Built HERE so the download needs no Ruby. `make assets` shells `bundle
 # exec ruby` to locate four gem dirs; the binary then sendfiles the result
@@ -137,7 +121,7 @@ else
     echo "  $(find "$TREE/static" -type f | wc -l | tr -d ' ') files in static/"
 fi
 
-# ── 4. drop the attachment fixtures ───────────────────────────────────
+# ── 3. drop the attachment fixtures ───────────────────────────────────
 #
 # 50 MB of the tree is binary fixtures for the attachment tests — a single
 # 46 MB earth.png, a 3.8 MB .mov, a 494 KB jpg. Uploads work now, but
@@ -148,7 +132,7 @@ fi
 step "dropping attachment fixtures"
 rm -rf "$TREE/test/fixtures/files"
 
-# ── 5. the archive's own README and e2e suite ─────────────────────────
+# ── 4. the archive's own README and e2e suite ─────────────────────────
 #
 # The emitter injects the BLOG's README and the blog's Playwright specs
 # (`/articles`, `SELECT COUNT(*) FROM articles`). Both are replaced here
@@ -170,7 +154,7 @@ SPINEL_VERSION="$(spinel --version 2>/dev/null | head -1 || echo 'not on PATH at
 "$REPO_ROOT/scripts/campfire-archive-files" "$TREE" \
     "$ROUNDHOUSE_SHA" "$CAMPFIRE_SHA" "$SPINEL_VERSION"
 
-# ── 6. pack ───────────────────────────────────────────────────────────
+# ── 5. pack ───────────────────────────────────────────────────────────
 step "packing"
 mkdir -p "$OUT/campfire"
 tar czf "$OUT/campfire/spinel.tgz" -C "$WORK" campfire
@@ -182,7 +166,7 @@ printf '\n\033[1;32mok\033[0m  %s (%s)\n' \
     "$OUT/campfire/spinel.tgz" \
     "$(du -h "$OUT/campfire/spinel.tgz" | cut -f1 | tr -d ' ')"
 
-# ── 7. the Docker archive ─────────────────────────────────────────────
+# ── 6. the Docker archive ─────────────────────────────────────────────
 #
 # `spin pack` writes a directory that builds from C alone (matz/spinel
 # 32ad55a6): the generated TU, the runtime as source, every native

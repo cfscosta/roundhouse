@@ -114,6 +114,42 @@ fn main() {
     compile_and_run("nullable-array-copies", &rs);
 }
 
+#[test]
+fn owned_generic_receiver_can_call_a_mutating_method() {
+    let source = br#"
+class Counter
+  def initialize(item); @item = item; @count = 0; end
+  def advance; @count = @count + 1; nil; end
+  def total; @count; end
+  def peek(other); other.total; end
+  def after_step(other); other.advance; other.total; end
+end
+"#;
+    let rbs = r#"
+class Counter[T]
+  def initialize: (T item) -> void
+  def advance: () -> void
+  def total: () -> Integer
+  def peek: (Counter[T] other) -> Integer
+  def after_step: (Counter[T] other) -> Integer
+end
+"#;
+    let classes = parse_library_with_rbs(source, rbs, "counter.rb").unwrap();
+    let mut rs = rust::emit_library_classes(&classes).unwrap();
+    assert!(rs.contains("fn peek(&self, other: Counter<T>)"), "{rs}");
+    rs.push_str(
+        r#"
+fn main() {
+    let mut first = Counter::new(1_i64);
+    let second = Counter::new(2_i64);
+    assert_eq!(first.peek(second.clone()), 0);
+    assert_eq!(first.after_step(second), 1);
+}
+"#,
+    );
+    compile_and_run("generic-mutating-receiver", &rs);
+}
+
 fn compile_and_run(name: &str, rs: &str) {
     let dir = scratch::dir(name);
     std::fs::write(dir.join("main.rs"), rs).unwrap();

@@ -6,6 +6,7 @@ module ActiveRecord
     def not: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition, *Integer args) -> Relation[M]
     def where_args!: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition, Array[Integer] args) -> Relation[M]
     def add_condition: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition, Array[Integer] args, bool negate) -> bool
+    def hash_has_empty_in?: (Hash[String, Integer | String | bool | nil | Array[untyped]] condition) -> bool
     def hash_conditions: (Hash[String, Integer | String | bool | nil | Array[untyped]] hash) -> String
     def column_predicate: (String col, (Integer | String | bool | nil | Array[untyped]) val) -> String
     def value_predicate: (String col, String qcol, (Integer | String | bool | nil | Array[untyped]) val) -> String

@@ -34,6 +34,8 @@ pub struct GenericClass {
     pub arity: usize,
     /// Singleton methods sharing Rust's namespace with an instance method.
     pub aliases: HashMap<String, String>,
+    /// Instance methods that borrow this generic receiver mutably.
+    pub mutating: HashSet<String>,
     /// Declared result before substituting the receiver's type arguments.
     pub results: HashMap<String, std::sync::Arc<Ty>>,
 }

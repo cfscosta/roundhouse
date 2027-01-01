@@ -169,7 +169,7 @@ fi
 
 case "$TARGET" in
     ruby)   [[ -f "$OUT/config.ru" ]] || fail "reused emit is not a Ruby app (missing config.ru)" ;;
-    spinel) [[ -x "$OUT/build/blog" ]] || fail "reused emit is not a built Spinel app (missing build/blog)" ;;
+    spinel) [[ -x "$OUT/build/campfire" ]] || fail "reused emit is not a built Spinel app (missing build/campfire)" ;;
     rust)   [[ -x "$OUT/target/release/app" ]] || fail "reused emit is not a built Rust app (missing target/release/app)" ;;
 esac
 
@@ -210,7 +210,7 @@ case "$TARGET" in
         ;;
     spinel)
         (cd "$OUT" && BLOG_DB="$OUT/storage/development.sqlite3" PORT="$PORT" \
-            exec ./build/blog) >"$LOG" 2>&1 &
+            exec ./build/campfire) >"$LOG" 2>&1 &
         ;;
     rust)
         (cd "$OUT" && PORT="$PORT" exec ./target/release/app) >"$LOG" 2>&1 &

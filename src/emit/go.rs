@@ -321,13 +321,19 @@ func main() {\n\
         let model_extras: Vec<(crate::ident::ClassId, crate::analyze::ClassInfo)> =
             model_registry.into_iter().collect();
         let assocs = crate::lower::model_associations::compute_association_graph(app);
-        let controller_lcs = crate::lower::controller_to_library::lower_controllers_with_arel_views_and_assocs(
+        let route_slugs = crate::lower::route_slugs::RouteSlugs::of(app);
+        let controller_lcs = crate::lower::controller_to_library::lower_controllers_with_arel_views_assocs_and_routes(
             &app.controllers,
             model_extras.clone(),
-            Some(&app.schema),
-            &app.views,
-            &assocs,
-            crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
+            crate::lower::controller_to_library::LowerControllerOptions {
+                schema: Some(&app.schema),
+                views: &app.views,
+                assocs: &assocs,
+                route_id_segments: route_slugs.as_ref().map(|slugs| &slugs.segments),
+                route_slugs: route_slugs.as_ref(),
+                app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
+                ..Default::default()
+            },
         );
         // Pass the lowered models as the callee-registry extras so
         // cross-class calls like `Post.find(params[:id])` in a

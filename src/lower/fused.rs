@@ -100,8 +100,10 @@ pub fn apply_fused_late_rewrites(app: &mut App, target: crate::build_target::Bui
     let escapes = app.native_object_extend;
     // The ruby family's runtime reads the file itself, and names it: a call site's `File.binread` has lost the name.
     let reads_files = target.has_runtime_relation();
+    // `perform_later` runs the enqueue callbacks, and `perform_all_later` does not.
+    let bulk = target.has_runtime_relation() && super::job_instances::any_callbacks(app);
     super::for_each_hook_body(app, &mut |body| {
-        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache, escapes, reads_files));
+        walk_postorder(body, &mut |e| rewrite_late_hook_node(e, skip_cache, escapes, reads_files, bulk));
     });
     for view in &mut app.views {
         walk_postorder(&mut view.body, &mut super::attachables_grep::rewrite_node);
@@ -711,7 +713,7 @@ fn rewrite_test_node(e: &mut Expr, [skip_exclude, skip_in, skip_including]: [boo
     super::time_calendar::rewrite_find_zone(e);
 }
 
-fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool, reads_files: bool) {
+fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool, reads_files: bool, bulk: bool) {
     if !skip_cache {
         super::rails_cache::rewrite_node(e);
     }
@@ -719,7 +721,9 @@ fn rewrite_late_hook_node(e: &mut Expr, skip_cache: bool, escapes: bool, reads_f
     super::and_return::rewrite_node(e);
     super::case_lambda::rewrite_node(e);
     super::system_exception::rewrite_node(e);
-    super::perform_all_later::rewrite_node(e);
+    if !bulk {
+        super::perform_all_later::rewrite_node(e);
+    }
     super::attachables_grep::rewrite_node(e);
     if !reads_files {
         super::send_file::rewrite_node(e);

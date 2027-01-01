@@ -1651,6 +1651,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
         return_kind: Some(ReturnKind::RelationOfSelf),
     },
     CatalogedMethod {
+        name: "max_paginates_per",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::DbRead,
+        chain: ChainKind::Builder,
+        return_kind: Some(ReturnKind::RelationOfSelf),
+    },
+    CatalogedMethod {
         name: "without_count",
         receiver: ReceiverContext::Relation,
         effect: EffectClass::DbRead,
@@ -1663,6 +1670,13 @@ pub const AR_CATALOG: &[CatalogedMethod] = &[
     // that window.
     CatalogedMethod {
         name: "limit_value",
+        receiver: ReceiverContext::Relation,
+        effect: EffectClass::Pure,
+        chain: ChainKind::Terminal,
+        return_kind: Some(ReturnKind::IntOrNil),
+    },
+    CatalogedMethod {
+        name: "current_per_page",
         receiver: ReceiverContext::Relation,
         effect: EffectClass::Pure,
         chain: ChainKind::Terminal,

@@ -193,6 +193,8 @@ fn a_constraint_reading_a_local_of_the_routes_file_is_refused_in_place() {
         r#"->(req) { name ||= "/x"; req.path == name }"#,
         // A nested default runs inside the generated method.
         r#"->(req) { (->(x = name) { x }).call == req.path }"#,
+        // So does an element assigned beside a local.
+        r#"->(req) { name[0], ok = [req.path, true]; ok }"#,
     ] {
         let app = app(&format!(
             r#"name = "/admin"
@@ -215,6 +217,7 @@ fn a_constraint_reading_only_what_it_binds_is_asked() {
     for constraint in [
         r#"->(req) { prefix = "/a"; [prefix].any? { |p| req.path.start_with?(p) } }"#,
         r#"->(req) { n = 0; n += 1; n == req.path.size }"#,
+        r#"->(req) { first, last = req.path, "/x"; first == last }"#,
         r#"->(req) { (->(a, b = a) { b }).call(req.path) == "/x" }"#,
     ] {
         let app = app(&format!(r#"get "/x", to: "a#b", constraints: {constraint}"#));

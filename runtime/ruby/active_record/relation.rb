@@ -1686,8 +1686,8 @@ module ActiveRecord
     # The catalog types `page`, `per`, and `paginate` as builders and
     # the readers below as terminals. `total_count` leaves LIMIT and
     # OFFSET out of its SQL (`bound_count_sql`), the unpaginated total
-    # Kaminari answers. Not modeled: `padding`, `without_count`,
-    # `max_per_page` / `max_pages`, and wrapping a loaded Array.
+    # Kaminari answers. Not here: `padding`, `without_count` and the
+    # limits, which `runtime/gems/kaminari/relation.rb` adds on demand.
     #
     # The readers go through locals rather than doing arithmetic on the
     # ivars: a runtime ivar reads as `T | Nil` (see `ActionController::
@@ -1790,18 +1790,24 @@ module ActiveRecord
       spawn.group_parts!(parts)
     end
 
+    # Rails looks up the whole name before interpreting a dot as a
+    # qualifier. A stored :"a.b" and an alias-qualified :"i.category"
+    # therefore need different quoting.
+    def group_column_sql(column)
+      if column.include?(".") && !@model.schema_columns.include?(column.to_sym)
+        quote_qualified_ident(column)
+      else
+        aggregate_column(column)
+      end
+    end
+
     def group_parts!(parts)
       unload_records
-      # Symbols qualify against this relation's table (Rails renders
-      # `GROUP BY "tags"."id"`), so a grouped column stays unambiguous
-      # once a join brings in a second table carrying the same column
-      # name. Raw strings (expressions, pre-qualified columns) ride
-      # verbatim. Bare where the FROM source is not this table, as in
-      # `aggregate_column`.
-      owner = from_names_table? ? "#{@table}." : ""
+      # Quote symbol columns against the current source, just as for
+      # calculations. Strings remain caller-supplied SQL expressions.
       own_groups
       parts.each do |p|
-        @groups << (p.is_a?(Symbol) ? "#{owner}#{p}" : p.to_s)
+        @groups << (p.is_a?(Symbol) ? group_column_sql(p.to_s) : p.to_s)
       end
       self
     end
@@ -4097,10 +4103,13 @@ module ActiveRecord
         end
       end
       column = expression if column.nil?
-      if column.start_with?("\"") && column.end_with?("\"")
+      # A single quoted identifier may contain dots and escaped quotes.
+      # Never decode a qualified pair like "alias"."column" as one name.
+      if column.match?(/\A"(?:[^"]|"")+"\z/)
         column = column[1...-1].gsub("\"\"", "\"")
+      elsif !column.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+        return nil
       end
-      return nil unless column.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
       candidate = column.to_sym
       @model.schema_columns.include?(candidate) ? candidate : nil
     end
@@ -5492,7 +5501,8 @@ module ActiveRecord
         # Keep an explicit projection so HAVING can name selected
         # aliases (`select("COUNT(*) AS n").having("n > 1")`).
         cols = @select_sql.nil? ? "1 AS one" : @select_sql
-        dist = @distinct ? "DISTINCT " : ""
+        # Not of the constant: it makes one row of every group.
+        dist = @distinct && !@select_sql.nil? ? "DISTINCT " : ""
         inner = append_group_having(
           append_join_where("#{cte_prefix}SELECT #{dist}#{cols} FROM #{from_source}")
         )
@@ -6669,10 +6679,10 @@ module ActiveRecord
       parts.join(", ")
     end
 
-    # `table.col` (already accepted by `sql_ident`) with each part quoted.
+    # Quote the qualifier and column separately, including FROM aliases.
     def quote_qualified_ident(name)
-      table, column = name.split(".", 2)
-      "#{ActiveRecord.adapter.quote_column_name(table)}.#{ActiveRecord.adapter.quote_column_name(column)}"
+      parts = name.split(".", 2)
+      "#{ActiveRecord.adapter.quote_column_name(parts[0].to_s)}.#{ActiveRecord.adapter.quote_column_name(parts[1].to_s)}"
     end
   end
 end

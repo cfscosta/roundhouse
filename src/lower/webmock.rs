@@ -134,7 +134,9 @@ fn replacement_for(expr: &Expr) -> Option<Expr> {
         "with" => {
             let (verb, url) = stub_request_head(outer)?;
             let expected = body_matcher(args)?;
-            Some(stub_call(span, verb, url, None, None, None, Some(expected)))
+            // Status 0: no response was named. One after it, as `.to_raise`, is then the first.
+            let unnamed = Expr::new(span, ExprNode::Lit { value: Literal::Int { value: 0 } });
+            Some(stub_call(span, verb, url, Some(unnamed), None, None, Some(expected)))
         }
         "disable_net_connect!" if is_webmock(outer) => lower_disable_net_connect(args, span),
         "reset!" if is_webmock(outer) && args.is_empty() => Some(http_stub_call(span, "clear", vec![])),
@@ -453,7 +455,7 @@ mod tests {
         assert_eq!(method.as_str(), "stub_matching");
         assert_eq!(args.len(), 6);
         assert_eq!(str_of(&args[0]), "POST");
-        assert!(matches!(&*args[2].node, ExprNode::Lit { value: Literal::Int { value: 200 } }), "WebMock's default status");
+        assert!(matches!(&*args[2].node, ExprNode::Lit { value: Literal::Int { value: 0 } }), "no response named");
         assert_eq!(str_of(&args[3]), "");
         // The expectation is `JSON.generate({ … })`, braced.
         let ExprNode::Send { recv: Some(j), method: generate, args: gargs, .. } = &*args[5].node else { panic!("{:?}", args[5].node) };

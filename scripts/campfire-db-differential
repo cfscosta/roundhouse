@@ -143,7 +143,7 @@ fi
 step "the emit ($LANE) on :$PORT, one GET of the scenario"
 if [[ "$LANE" == spinel ]]; then
     ( cd "$OUT" && BLOG_DB="$OUT/storage/development.sqlite3" PORT="$PORT" SECRET_KEY_BASE=x \
-        exec ./build/blog ) >"$WORK/emit-server.log" 2>&1 &
+        exec ./build/campfire ) >"$WORK/emit-server.log" 2>&1 &
 else
     cp "$REPO_ROOT/tests/db_differential/trace.ru" "$OUT/trace.ru"
     ( cd "$OUT" && RAILS_ENV=development BLOG_DB=storage/development.sqlite3 SECRET_KEY_BASE=x exec ruby -S puma -p "$PORT" trace.ru ) \

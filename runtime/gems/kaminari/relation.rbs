@@ -1,0 +1,27 @@
+module ActiveRecord
+  class Base
+    def self.default_per_page: () -> Integer
+    def self.max_per_page: () -> Integer?
+    def self.max_pages: () -> Integer?
+  end
+
+  class Relation
+    @page_per: Integer?
+    @page_max: Integer?
+    @page_padding: Integer?
+    @page_countless: bool
+    @page_has_next: bool
+
+    def total_count_without_kaminari: () -> Integer
+    def page_rows: (Array[Base] rows, Integer size) -> Array[Base]
+    def asked_per!: (Integer num) -> Relation
+    def pages_before: () -> Integer
+    def max_paginates_per: (Integer? most) -> Relation
+    def page_max!: (Integer? most) -> Relation
+    def padding: ((Integer | String | nil) num) -> Relation
+    def page_padding!: (Integer skip) -> Relation
+    def without_count: () -> Relation
+    def without_count!: () -> Relation
+    def current_per_page: () -> Integer?
+  end
+end

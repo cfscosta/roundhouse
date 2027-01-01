@@ -186,7 +186,7 @@ fn calls_named(expr: &Expr, names: &[&str], out: &mut Vec<(Span, String)>) {
 /// `connected_to` family with the `role:` or `shard:` Rails requires of
 /// it. A call on another object, or without those keywords, is the
 /// app's own method of the same name.
-fn switches_in(expr: &Expr, routes: Option<&DatabaseRoutes>, out: &mut Vec<(Span, String, String)>) {
+fn switches_in(expr: &Expr, routes: Option<&DatabaseRoutes>, out: &mut Vec<(Span, String, String, bool)>) {
     if let Some(args) = handler_release_args(expr) {
         for arg in args {
             switches_in(arg, routes, out);
@@ -221,32 +221,37 @@ fn switches_in(expr: &Expr, routes: Option<&DatabaseRoutes>, out: &mut Vec<(Span
             // What a routed app's build cannot route: a default changed
             // or a connection registered while it runs.
             match (routes, class.as_deref()) {
-                (Some(_), _) if on_class && matches!(name, "default_shard=" | "default_role=") => Some(format!(
+                (Some(_), _) if on_class && matches!(name, "default_shard=" | "default_role=") => Some((format!(
                     "`{name}` changes the default a query runs on; the routed runtime reads the first declared shard and the writing role"
-                )),
-                (Some(_), Some(class)) if matches!(name, "connects_to" | "establish_connection") => Some(format!(
+                ), false)),
+                (Some(_), Some(class)) if matches!(name, "connects_to" | "establish_connection") => Some((format!(
                     "`{class}.{name}` registers a connection while the app runs; only the class-body `connects_to` is routed"
-                )),
+                ), false)),
                 _ => None,
             }
         } else if name == "connection_handler" {
-            Some(
+            Some((
                 "`connection_handler` is Rails' connection handler (pools by connection name, role and shard); \
                  the emitted runtime has one connection, to the primary"
                     .to_string(),
-            )
+                false,
+            ))
         } else {
             match routes {
                 Some(routes) if scoped_call(routes, class.as_deref(), name, args, block) => None,
-                Some(routes) if matches!(name, "connected_to" | "while_preventing_writes") => Some(format!(
+                Some(routes) if matches!(name, "connected_to" | "while_preventing_writes") => Some((format!(
                     "`{name}` here is not a scope the routed runtime carries: called on ActiveRecord::Base or `{}`, with a literal `role: :writing` or `:reading`, a symbol or computed `shard:`, a literal `prevent_writes:`, and a block of its own without parameters",
                     routes.owner.0.as_str()
+                ), false)),
+                None if single_db_prevent_writes_call(name, args, block) => Some((
+                    "`while_preventing_writes` prevents writes on the primary database: carried by the spinel and ruby targets' runtimes only".to_string(),
+                    true,
                 )),
-                _ => Some(format!("`{name}` switches the role or shard a block runs on; role and shard switching is not modeled")),
+                _ => Some((format!("`{name}` switches the role or shard a block runs on; role and shard switching is not modeled"), false)),
             }
         };
-        if let Some(detail) = detail {
-            out.push((expr.span, name.to_string(), detail));
+        if let Some((detail, spinel_and_ruby)) = detail {
+            out.push((expr.span, name.to_string(), detail, spinel_and_ruby));
         }
     }
     expr.node.for_each_child(&mut |child| switches_in(child, routes, out));
@@ -266,7 +271,7 @@ fn handler_release_args(expr: &Expr) -> Option<&[Expr]> {
 /// Every switch in a body a routed app is not carried in (a view, a seed,
 /// a test helper): a [`SWITCHES`] call on a class, whatever it passes,
 /// and a writing block ingest read as its body.
-fn switches_aside(expr: &Expr, out: &mut Vec<(Span, String, String)>) {
+fn switches_aside(expr: &Expr, out: &mut Vec<(Span, String, String, bool)>) {
     if let Some(args) = handler_release_args(expr) {
         for arg in args {
             switches_aside(arg, out);
@@ -284,9 +289,33 @@ fn switches_aside(expr: &Expr, out: &mut Vec<(Span, String, String)>) {
     };
     if let Some(name) = name {
         let detail = format!("`{name}` in a view, a seed or a test helper is not carried in an app that routes by role and shard; switch in a model, a controller or a library class");
-        out.push((expr.span, name.to_string(), detail));
+        out.push((expr.span, name.to_string(), detail, false));
     }
     expr.node.for_each_child(&mut |child| switches_aside(child, out));
+}
+
+/// Whether a single-database `while_preventing_writes` call has the clean
+/// shape the Spinel and CRuby runtimes carry: no arguments or a literal
+/// Boolean, and a parameterless block of its own.
+fn single_db_prevent_writes_call(name: &str, args: &[Expr], block: &Option<Expr>) -> bool {
+    if name != "while_preventing_writes" {
+        return false;
+    }
+    let own_block = block.as_ref().is_some_and(|b| {
+        matches!(
+            &*b.node,
+            ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, .. }
+                if params.is_empty() && extra_params.is_empty()
+        )
+    });
+    if !own_block {
+        return false;
+    }
+    match args {
+        [] => true,
+        [enabled] => matches!(&*enabled.node, ExprNode::Lit { value: Literal::Bool { .. } }),
+        _ => false,
+    }
 }
 
 /// Whether a switch is one the routed runtime runs as Rails does:
@@ -571,6 +600,7 @@ pub(super) fn refuse_routing_settings<V: crate::vfs::Vfs + ?Sized>(app: &mut App
                     construct: "database_routes_setting".to_string(),
                     detail: format!("{} sets `{key}`: {what} is not carried by the routed runtime, which reads Rails' defaults", super::sources::relative_path(&file.display().to_string())),
                     warning: false,
+                    spinel_and_ruby: false,
                 });
                 return;
             }
@@ -817,6 +847,7 @@ pub(super) fn resolve(app: &mut App, schema_rb: Option<&str>) {
                 app.models.len()
             ),
             warning: false,
+            spinel_and_ruby: false,
         });
         each_body(app, &mut |e| {
             restore_writing_scopes(e);
@@ -833,13 +864,14 @@ pub(super) fn resolve(app: &mut App, schema_rb: Option<&str>) {
             construct: construct.to_string(),
             detail: format!("{detail} ({} model(s): {}{more})", models.len(), shown.join(", ")),
             warning: false,
+            spinel_and_ruby: false,
         });
     }
 
-    switches.sort_by_key(|(s, _, _)| (s.file.0, s.start));
-    switches.dedup_by_key(|(s, _, _)| *s);
-    for (span, method, detail) in switches {
-        refusals.push(DatabaseRefusal { span, construct: method, detail, warning: false });
+    switches.sort_by_key(|(s, _, _, _)| (s.file.0, s.start));
+    switches.dedup_by_key(|(s, _, _, _)| *s);
+    for (span, method, detail, spinel_and_ruby) in switches {
+        refusals.push(DatabaseRefusal { span, construct: method, detail, warning: false, spinel_and_ruby });
     }
 
     let any_routing = owners.values().any(|o| !matches!(o, ModelDatabase::Primary));

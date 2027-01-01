@@ -3381,6 +3381,8 @@ module ActiveRecord
     # guards its index rewrite because boosts touch the message). The
     # bodies are base.rb's, restated for the transaction.
     def touch
+      # Not a child's touch: Rails passes over a parent that is not there.
+      _raise_unless_touchable unless @__touch_unnoted
       _raise_readonly_record_error if readonly?
       pending = changes_to_save["updated_at"]
       before = pending.nil? ? attributes["updated_at"] : pending[0]
@@ -3398,12 +3400,40 @@ module ActiveRecord
       true
     end
 
+    def _raise_unless_touchable
+      return nil if persisted?
+      raise ActiveRecordError, "Cannot touch on a new or destroyed record object. Consider using persisted?, new_record?, or destroyed? before touching."
+    end
+
+    # `touch(*names, time:)`: each column and `updated_at`, at one time; nil is now.
+    def touch_at(names, time)
+      _raise_unless_touchable
+      _raise_readonly_record_error if readonly?
+      stamp = time.nil? ? ActiveSupport.db_now : ActiveSupport.cast_db_time(time).to_s
+      columns = names.flatten.map { |name| self.class._resolve_attribute_alias(name.to_s) }
+      columns.each do |name|
+        known = self.class.schema_columns.any? { |column| column.to_s == name }
+        raise ActiveModel::MissingAttributeError, "can't write unknown attribute `#{name}`" unless known
+        self[name] = stamp
+      end
+      # Nothing to write, a lock's version included.
+      return true if columns.empty? && self.class.schema_columns.none? { |column| column == :updated_at || column == :updated_on }
+      @__touch_time = stamp
+      touch_written(columns)
+    ensure
+      @__touch_time = nil
+    end
+
     # Not every pending column: `names` and `updated_at` alone, as Rails' touch writes. Another change stays pending.
     def touch_written(names)
       _raise_readonly_record_error if readonly?
       self.class.transaction do
         _enlist_direct_write
         fill_timestamps(false)
+        at = @__touch_time
+        # Not left for `touch_at` to clear: an after_touch callback that touches again is at a time of its own.
+        @__touch_time = nil
+        self[:updated_at] = at if !at.nil? && self.class.schema_columns.include?(:updated_at)
         lock = self.class._lock_column
         written = names.map { |name| self.class._resolve_attribute_alias(name) }
         written.push("updated_at") if self.class.schema_columns.include?(:updated_at) && !written.include?("updated_at")

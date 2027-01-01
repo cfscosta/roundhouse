@@ -1,0 +1,5 @@
+module ActiveRecord
+  class Relation
+    def load_records_without_kaminari: () -> Array[Base]
+  end
+end

@@ -101,6 +101,8 @@ pub struct ParamsSpec {
     /// The fields that are a date, datetime or time column of the resource's model, with
     /// `Params.multiparameter_temporal`'s kind: the attribute Hash holds what a select's parts make.
     pub temporal_fields: BTreeMap<Symbol, &'static str>,
+    /// The resource's model has the factory of [`model_from_params_deferred_name`].
+    pub defers_callbacks: bool,
     /// Some call site reads `<helper>.as_json` — synthesize `as_json`,
     /// Rails' `Parameters#as_json`: the permitted values, String-keyed
     /// (the class's `to_h`). Demand-gated like `wants_to_attrs`.
@@ -1502,6 +1504,7 @@ pub fn specs_from_lists(lists: &[(Symbol, Vec<Symbol>)]) -> ParamsSpecs {
                 wants_create_bang: false,
                 wants_to_attrs: false,
                 temporal_fields: Default::default(),
+                defers_callbacks: false,
                 wants_as_json: false,
                 wants_merge: false,
                 wants_compact: false,
@@ -1572,6 +1575,7 @@ fn record(
                 wants_create_bang: false,
                 wants_to_attrs: false,
                 temporal_fields: Default::default(),
+                defers_callbacks: false,
                 wants_as_json: false,
                 wants_merge: false,
                 wants_compact: false,
@@ -1796,6 +1800,13 @@ pub fn model_from_params_name(spec: &ParamsSpec) -> Symbol {
             crate::naming::snake_case(spec.class_id.0.as_str())
         ))
     }
+}
+
+/// [`model_from_params_name`]'s factory without the model's initialization
+/// callbacks, for a caller that assigns more before it runs them. Ends in
+/// `_params` as the other does: the Ruby emit knows a factory by that.
+pub fn model_from_params_deferred_name(spec: &ParamsSpec) -> Symbol {
+    Symbol::from(model_from_params_name(spec).as_str().replacen("from_", "from_deferred_", 1))
 }
 
 /// `create` / `create!` taking this spec's class — `from_params` plus a

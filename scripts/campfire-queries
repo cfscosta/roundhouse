@@ -106,7 +106,7 @@ rm -f "$SERVE_DB-wal" "$SERVE_DB-shm"
 # -- 2. the emit ------------------------------------------------------------
 if [[ -n "$REUSE" ]]; then
     OUT="$REUSE"
-    [[ -x "$OUT/build/blog" ]] || die "no binary at $OUT/build/blog"
+    [[ -x "$OUT/build/campfire" ]] || die "no binary at $OUT/build/campfire"
     step "reusing emit at $OUT"
 else
     OUT="$(mktemp -d -t roundhouse-campfire-queries.XXXXXX)"
@@ -136,7 +136,7 @@ ORACLE_PID=$!
 
 step "booting the binary on :$EMIT_PORT (RH_SQL_TRACE=1)"
 ( cd "$OUT" && BLOG_DB="$OUT/storage/development.sqlite3" PORT="$EMIT_PORT" RH_SQL_TRACE=1 \
-    exec ./build/blog ) > "$DUMPS/binary.log" 2>&1 &
+    exec ./build/campfire ) > "$DUMPS/binary.log" 2>&1 &
 EMIT_PID=$!
 
 wait_up() {

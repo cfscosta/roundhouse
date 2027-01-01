@@ -766,6 +766,7 @@ const POST_ANALYZE_PASS_ORDER: &[(&str, &[&str])] = &[
     // include first.
     ("active_model_model", &["active_model_name"]),
     ("update_kwargs", &["generated_write_guard"]),
+    ("touch_at", &["update_kwargs"]),
     // `record.update!(creator: user)` -> `update!(creator_id: user.id)`.
     // AFTER `update_kwargs`, which INLINES the same shape into typed
     // writer assignments when it can — and a `belongs_to` writer is the
@@ -1357,6 +1358,10 @@ pub(crate) fn apply_post_analyze_lowerings_for(
     ran!("active_model_model");
     diags.extend(update_kwargs::apply_update_kwargs_inline(app));
     ran!("update_kwargs");
+    if target.has_runtime_relation() {
+        column_ops::apply_touch_at(app);
+    }
+    ran!("touch_at");
     diags.extend(assoc_attr_key::apply_assoc_attr_key_lowering(app, target.has_runtime_relation()));
     ran!("assoc_attr_key");
     record_validate::apply_record_validate_lowering(app);

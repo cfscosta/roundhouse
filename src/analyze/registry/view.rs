@@ -280,6 +280,7 @@ pub(in crate::analyze) fn register(
     action_view.class_methods.insert(Symbol::from("annotate_rendered_view_with_filenames="), Ty::Bool);
     for name in &app.view_visible_controller_methods {
         action_view.instance_methods.entry(name.clone()).or_insert(Ty::Untyped);
+        action_view.source_instance_methods.insert(name.clone());
     }
     // SimpleForm's form builder — same shape as `form_with` but the
     // yielded builder (`f.input`, `f.association`, …) is a SimpleForm
@@ -527,7 +528,7 @@ pub(crate) const VIEW_HELPERS: &[&str] = &[
     "number_field_tag", "search_field_tag", "telephone_field_tag", "tel_field_tag",
     "select_date", "url_field_tag", "date_field_tag", "time_field_tag", "datetime_local_field_tag",
     "month_field_tag", "week_field_tag", "color_field_tag", "range_field_tag",
-    "fields_for", "token_list", "class_names",
+    "fields_for", "fields", "token_list", "class_names",
     // controller/request context exposed to views (and controllers,
     // registered there too) — both return the current name as Str.
     "action_name", "controller_name", "controller_path",

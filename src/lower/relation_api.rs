@@ -8,6 +8,8 @@ use crate::{
 };
 
 mod flow;
+mod filters;
+pub use filters::RelationFilter;
 
 fn relation_ty(model: &ClassId) -> Ty {
     let row = Ty::Class { id: model.clone(), args: vec![].into() };
@@ -27,6 +29,9 @@ pub enum Form {
     Bound,
     Integer,
     Order,
+    SameModel,
+    Column,
+    IntegerColumn,
     Projection,
 }
 
@@ -75,6 +80,11 @@ fn symbol_map(ty: &Ty) -> bool {
     matches!(ty, Ty::Hash { key, value } if **key == Ty::Sym && **value == Ty::Untyped)
 }
 
+fn generic_relation(ty: &Ty) -> bool {
+    matches!(ty, Ty::Class { id, args } if id.0.as_str() == OWNER
+        && matches!(args.as_slice(), [Ty::TypeParam { binder, index: 0 }] if binder.owner == *id))
+}
+
 fn order_type(ty: &Ty) -> bool {
     let Ty::Array { elem } = ty else { return false };
     let is_symbol = |t: &Ty| *t == Ty::Sym;
@@ -111,6 +121,51 @@ fn order_term(arg: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+// select(:id) quotes the literal name. Only pluck can substitute a
+// differently named primary key on tables without an id column.
+fn stored_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> Option<Ty> {
+    let N::Lit { value: Literal::Sym { value } } = &*arg.node else { return None };
+    let model = app.models.iter().find(|m| m.name == *owner)?;
+    let table = app.schema.tables.get(&model.table.0)?;
+    let column = table.columns.iter().find(|c| c.name == *value)?;
+    Some(super::model_to_library::ty_of_column_read(column))
+}
+
+// A stored integer is not necessarily the Ruby read type. Keep this
+// overload closed to plain models, including inherited declarations.
+fn integer_column(app: &crate::App, owner: &ClassId, arg: &Expr) -> bool {
+    if !matches!(&*arg.node, N::Lit { value: Literal::Sym { value } } if identifier(value.as_str()))
+        || !stored_column(app, owner, arg).is_some_and(|ty| *ty.peel_nilable() == Ty::Int)
+    {
+        return false;
+    }
+    fn changes_read_type(e: &Expr) -> bool {
+        if matches!(&*e.node, N::Send { method, .. }
+            if matches!(method.as_str(), "serialize" | "store" | "encrypts" | "alias_attribute"
+                | "attribute" | "enum" | "include" | "prepend" | "extend"))
+        {
+            return true;
+        }
+        let mut found = false;
+        e.node.for_each_child(&mut |child| found |= changes_read_type(child));
+        found
+    }
+    let mut current = owner;
+    for _ in 0..=app.models.len() {
+        let Some(model) = app.models.iter().find(|m| m.name == *current) else {
+            return current.0.as_str() == "ActiveRecord::Base";
+        };
+        if !model.enums.is_empty() || model.body.iter().any(|item| matches!(item,
+            crate::dialect::ModelBodyItem::Unknown { expr, .. } if changes_read_type(expr)))
+        {
+            return false;
+        }
+        let Some(parent) = &model.parent else { return true };
+        current = parent;
+    }
+    false
 }
 
 // A projection reads the stored column, not a possibly overridden Ruby
@@ -192,14 +247,34 @@ impl RelationApi {
             let words: Vec<_> = method.annotation.split_whitespace().collect();
             let (name, marker, form) = match words.as_slice() {
                 [PUBLIC] if params.is_empty() => (message.clone(), None, Form::NoArgs),
-                // A rest argument or an optional block can both be omitted.
-                [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest)) => {
+                // Rest arguments, optional parameters and optional blocks can be omitted.
+                [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest | ParamKind::Optional)) => {
                     (message.clone(), None, Form::NoArgs)
                 }
                 [PUBLIC, "integer"]
                     if params.len() == 1 && head.is_some_and(|t| accepts(t, |t| *t == Ty::Int)) =>
                 {
                     (message.clone(), None, Form::Integer)
+                }
+                [PUBLIC, "relation"]
+                    if matches!(params, [p] if p.kind == ParamKind::Required
+                        && p.ty == sig.ret && generic_relation(&p.ty)) =>
+                {
+                    (message.clone(), None, Form::SameModel)
+                }
+                [PUBLIC, "column"]
+                    if generic_relation(&sig.ret)
+                        && matches!(params, [p] if p.kind == ParamKind::Rest
+                            && matches!(&*p.ty, Ty::Array { elem } if accepts(elem, |t| *t == Ty::Sym))) =>
+                {
+                    (message.clone(), None, Form::Column)
+                }
+                [PUBLIC, "integer_column"]
+                    if *sig.ret.peel_nilable() == Ty::Int
+                        && matches!(params, [p] if p.kind == ParamKind::Required
+                            && accepts(&p.ty, |t| *t == Ty::Sym)) =>
+                {
+                    (message.clone(), None, Form::IntegerColumn)
                 }
                 [PUBLIC, "projection"]
                     if projection
@@ -273,6 +348,11 @@ impl RelationApi {
                     (Form::Map, [arg]) => literal_map(arg, false),
                     (Form::Integer, [arg]) => arg.ty == Some(Ty::Int),
                     (Form::Order, args) => !args.is_empty() && args.iter().all(order_term),
+                    (Form::SameModel, [arg]) => arg.ty == Some(relation_ty(model)),
+                    (Form::Column, [arg]) => {
+                        app.and_then(|app| stored_column(app, model, arg)).is_some()
+                    }
+                    (Form::IntegerColumn, [arg]) => app.is_some_and(|app| integer_column(app, model, arg)),
                     (Form::Projection, _) => app.is_some(),
                     (Form::Bound, [sql, binds @ ..]) => {
                         matches!(&*sql.node, N::Lit { value: Literal::Str { .. } })

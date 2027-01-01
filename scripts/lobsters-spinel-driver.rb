@@ -12,7 +12,7 @@
 # spinel scaffold: every emitted app would otherwise carry a benchmark
 # harness it never runs.
 #
-#   ./build/blog --bench ROUTES SEQUENCE DUMPDIR WARMUP MIN_ITERS MIN_SECONDS SEED
+#   ./build/lobsters --bench ROUTES SEQUENCE DUMPDIR WARMUP MIN_ITERS MIN_SECONDS SEED
 #
 # SEED is the fixture file to page-copy into the (in-memory) database BLOG_DB
 # names, or "" to serve BLOG_DB as it stands. The interpreted lanes get this

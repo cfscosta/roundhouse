@@ -289,7 +289,14 @@ const RECOGNIZERS: &[Recognizer] = &[
         name: "default_per_page (Kaminari.configure { |c| c.default_per_page = })",
         origins: INIT,
         levels: TOP_HOOK,
-        reads: |p| kaminari_default_per_page(p.text.as_bytes(), PROBE).0,
+        // Not a whole block that also sets a limit to what is not carried: its own line is reported then.
+        reads: |p| kaminari_default_per_page(p.text.as_bytes(), PROBE).0 && super::kaminari_limits::carried(p.text.as_bytes(), PROBE),
+    },
+    Recognizer {
+        name: "max_per_page / max_pages (Kaminari.configure { |c| c.max_per_page = })",
+        origins: INIT,
+        levels: TOP_HOOK,
+        reads: |p| super::kaminari_limits::configured(p.text.as_bytes(), PROBE) && super::kaminari_limits::carried(p.text.as_bytes(), PROBE),
     },
     Recognizer {
         name: "inertia (InertiaRails.configure)",

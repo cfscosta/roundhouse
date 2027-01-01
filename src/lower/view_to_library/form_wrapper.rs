@@ -36,7 +36,7 @@ fn wrapped_call(m: &MethodDef, native_keywords: bool) -> Option<&Expr> {
     let ExprNode::Send { recv: None, method, block: Some(b), .. } = &*body.node else {
         return None;
     };
-    if !matches!(method.as_str(), "form_with" | "form_for" | "fields_for")
+    if !matches!(method.as_str(), "form_with" | "form_for" | "fields_for" | "fields")
         || !matches!(&*b.node, ExprNode::Var { name, .. } if *name == blk.name)
     {
         return None;

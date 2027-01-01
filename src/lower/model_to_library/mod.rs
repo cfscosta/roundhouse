@@ -3043,6 +3043,7 @@ fn build_methods_with_finder_inputs(
             Some(crate::lower::default_scope::DefaultScope::Relation(_)) => {}
             None => {}
         }
+        let defers = self::schema::factory_defers_callbacks(models, model);
         // `from_params(p: <Resource>Params)` — typed factory matching the
         // (resource, fields) tuple a controller's `permit(...)` declared.
         // Skipped silently when the model isn't permitted by any
@@ -3051,6 +3052,7 @@ fn build_methods_with_finder_inputs(
             self::schema::push_from_params_method(
                 &mut methods, model, fields, Some(table), spec,
                 crate::lower::controller_to_library::params::model_from_params_name(spec),
+                defers,
             );
         }
         // One typed update pair per permit list of this resource —
@@ -3079,6 +3081,7 @@ fn build_methods_with_finder_inputs(
             self::schema::push_from_params_method(
                 &mut methods, model, &writable, Some(table), spec,
                 crate::lower::controller_to_library::params::model_from_params_name(spec),
+                defers,
             );
             let writable = writable_permit_fields(model, Some(table), &scalar, &ids_writers);
             self::schema::push_update_typed_variants(
@@ -3124,6 +3127,7 @@ fn build_methods_with_finder_inputs(
             self::schema::push_from_params_method(
                 &mut methods, model, &writable, None, spec,
                 factory,
+                false,
             );
         }
     }

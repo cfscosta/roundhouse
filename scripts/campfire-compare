@@ -204,7 +204,7 @@ PY
     touch "$OUT/.job-hold-spliced"
 fi
 
-if [[ "$TARGET" == spinel && ! -x "$OUT/build/blog" ]]; then
+if [[ "$TARGET" == spinel && ! -x "$OUT/build/campfire" ]]; then
     step "building the Spinel binary"
     (cd "$OUT" && make build) >"$OUT/build.log" 2>&1 \
         || { tail -20 "$OUT/build.log"; die "spinel build failed"; }
@@ -239,7 +239,7 @@ if [[ "$TARGET" == spinel ]]; then
     step "booting the Spinel binary on :$EMIT_PORT (SPINEL_GC_MINOR=$MINOR_GC SPINEL_GC_VERIFY_GEN=$VERIFY_GEN)"
     ( cd "$OUT" && BLOG_DB="$OUT/storage/development.sqlite3" PORT="$EMIT_PORT" \
         SPINEL_GC_MINOR="$MINOR_GC" SPINEL_GC_VERIFY_GEN="$VERIFY_GEN" \
-        TEP_GC_STAT=1 exec ./build/blog ) > "$DUMPS/emit-server.log" 2>&1 &
+        TEP_GC_STAT=1 exec ./build/campfire ) > "$DUMPS/emit-server.log" 2>&1 &
     EMIT_PID=$!
 elif [[ "$TARGET" == rust ]]; then
     step "booting the Rust application on :$EMIT_PORT"
@@ -339,7 +339,7 @@ if [[ "$TARGET" == spinel ]]; then
         echo
         echo "  dumps kept at $DUMPS"
         die "file this upstream with minor-GC-only in the title (matz/spinel#4260); \
-the holder scan= addresses above resolve with \`nm $OUT/build/blog\`"
+the holder scan= addresses above resolve with \`nm $OUT/build/campfire\`"
     fi
     ok "no missed barrier reported by the runtime"
 fi

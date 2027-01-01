@@ -407,6 +407,9 @@ module ActiveRecord
     def _touch_unnoted: () -> bool
     def touch_written_for_child: (Array[String] names) -> bool
     def touch_written: (Array[String] names) -> bool
+    def _raise_unless_touchable: () -> nil
+    def touch_at: (Array[untyped] names, untyped time) -> bool
+    @__touch_time: String?
     def _note_touched: () -> nil
     def _note_touch_saved: (untyped before) -> nil
     @__touch_owner: Base?

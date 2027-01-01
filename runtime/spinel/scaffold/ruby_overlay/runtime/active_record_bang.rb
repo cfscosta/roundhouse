@@ -858,6 +858,18 @@ module ActiveRecord
           @detail.full_message
         end
 
+        def symbolic
+          @detail.symbolic
+        end
+
+        def kind
+          @detail.kind
+        end
+
+        def optionless
+          @detail.respond_to?(:optionless) ? @detail.optionless : true
+        end
+
         def options
           @options || {}
         end
@@ -959,6 +971,11 @@ module ActiveRecord
         _error_entries.reject(&block)
       end
 
+      def partition(&block)
+        return enum_for(:partition) unless block_given?
+        _error_entries.partition(&block)
+      end
+
       def filter_map(&block)
         entries = _error_entries
         return entries.filter_map unless block_given?
@@ -1015,6 +1032,10 @@ module ActiveRecord
       end
       def objects
         _error_details
+      end
+
+      def errors
+        _error_entries
       end
 
       def where(attribute, type = nil, **_options)
@@ -1103,15 +1124,27 @@ module ActiveRecord
 
       def merge!(other)
         return self if equal?(other)
-        if other.respond_to?(:objects)
+        if other.respond_to?(:_error_entries, true)
+          other.send(:_error_entries).each do |e|
+            optless = e.respond_to?(:optionless) ? e.optionless : true
+            _append_error_detail(e.attribute.to_s, _detail_type(e), e.message.dup, optless)
+          end
+        elsif other.respond_to?(:objects)
           other.objects.dup.each do |e|
             optless = e.respond_to?(:optionless) ? e.optionless : true
-            _append_error_detail(e.attribute, _detail_type(e), e.message, optless)
+            _append_error_detail(e.attribute.to_s, _detail_type(e), e.message.dup, optless)
           end
         elsif other.respond_to?(:each)
-          other.each { |m| add(:base, m.to_s) }
+          other.each { |m| add(:base, m.to_s.dup) }
         end
         self
+      end
+
+      def copy!(other)
+        return _error_entries if equal?(other)
+        clear
+        merge!(other)
+        _error_entries
       end
 
       def import(error, override_options = {})

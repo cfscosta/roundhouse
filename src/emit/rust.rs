@@ -358,6 +358,17 @@ pub(crate) const MODEL_SHIM_INSTANCE_METHODS: &[&str] = &[
     "id_previously_changed?", "attribute_previously_was",
 ];
 
+fn clone_read_value(value: &mut crate::expr::Expr) {
+    use crate::expr::ExprNode as N;
+    *value.node = N::Send {
+        recv: Some(value.clone()),
+        method: "clone".into(),
+        args: vec![],
+        block: None,
+        parenthesized: true,
+    };
+}
+
 // Rust owns the copied collection elements. A block parameter is
 // borrowed by each(), irrespective of its spelling in the Ruby source.
 fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
@@ -370,25 +381,30 @@ fn own_read_inputs(e: &mut crate::expr::Expr, borrowed: &[crate::Symbol]) {
         return;
     }
     e.node.for_each_child_mut(&mut |child| own_read_inputs(child, borrowed));
+    if let N::Assign { value, .. } = &mut *e.node
+        && matches!(&*value.node, N::Ivar { .. })
+        && matches!(value.ty.as_ref(), Some(Ty::Hash { .. }))
+    {
+        clone_read_value(value);
+    }
     if let N::Send { recv, method, args, .. } = &mut *e.node {
+        if let Some(r) = recv && method.as_str() == "each"
+            && matches!(&*r.node, N::Ivar { .. })
+            && matches!(r.ty.as_ref(), Some(Ty::Hash { .. }))
+        {
+            clone_read_value(r);
+        }
         if method.as_str() == "clone" && recv.is_none() {
             *recv = Some(Expr::new(e.span, N::SelfRef))
         }
         // Copy borrowed inputs at owned parameter and list boundaries.
         for arg in args {
             if matches!(&*arg.node, N::Ivar { .. })
-                && matches!(arg.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str | Ty::Array { .. }))
+                && matches!(arg.ty.as_ref().map(Ty::peel_nilable), Some(Ty::Str | Ty::Array { .. } | Ty::Hash { .. }))
                 || (matches!(method.as_str(), "<<" | "escape_value")
                     && matches!(&*arg.node, N::Var { name, .. } if borrowed.contains(name)))
             {
-                let old = arg.clone();
-                *arg.node = N::Send {
-                    recv: Some(old),
-                    method: "clone".into(),
-                    args: vec![],
-                    block: None,
-                    parenthesized: true,
-                };
+                clone_read_value(arg);
             }
         }
     }
@@ -796,13 +812,19 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
         controller_extras.extend(crate::lower::library_extras::extras_from_lcs(&view_lcs));
         controller_extras.extend(crate::lower::library_extras::extras_from_funcs(&route_helper_funcs));
         let assocs = crate::lower::model_associations::compute_association_graph(app);
-        let mut lcs = crate::lower::lower_controllers_with_arel_views_and_assocs(
+        let route_slugs = crate::lower::route_slugs::RouteSlugs::of(app);
+        let mut lcs = crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
             &app.controllers,
             controller_extras,
-            Some(&app.schema),
-            &app.views,
-            &assocs,
-            crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
+            crate::lower::LowerControllerOptions {
+                schema: Some(&app.schema),
+                views: &app.views,
+                assocs: &assocs,
+                route_id_segments: route_slugs.as_ref().map(|slugs| &slugs.segments),
+                route_slugs: route_slugs.as_ref(),
+                app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
+                ..Default::default()
+            },
         );
         let registry = crate::emit::rust::decide::str_color::build_registry(&lcs, &[]);
         crate::emit::rust::decide::str_color::color_classes(&mut lcs, &registry);
@@ -2741,6 +2763,9 @@ fn collect_global_class_methods(
         for method in class.methods() {
             let key = method.name.as_str();
             if method.receiver == crate::dialect::MethodReceiver::Instance {
+                if method.mutates_self {
+                    info.mutating.insert(key.to_owned());
+                }
                 if let Some(Ty::Fn(sig)) = &method.signature
                     && sig.ret.contains_class_param()
                 {

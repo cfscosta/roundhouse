@@ -107,11 +107,12 @@ pub fn limited() -> emit_and_run::Overlay {
         .write("app/jobs/card_job.rb", "class CardJob < ApplicationJob\n  limits_concurrency to: 2, key: ->(article) { article }, duration: 5.minutes, group: \"cards\"\n\n  def perform(article)\n    Article.create!(title: \"card of \" + article.title, body: \"written by a job\")\n  end\nend\n")
         .write("app/jobs/named_job.rb", "class NamedJob < ApplicationJob\n  limits_concurrency key: ->(name:, **) { name }\n\n  def perform(name:, loud: false)\n    raise ArgumentError, \"too loud\" if loud\n    Article.create!(title: prefix + name, body: \"written by a job\")\n  end\n\n  def prefix\n    \"named \"\n  end\nend\n")
         .write("app/jobs/child_job.rb", "class ChildJob < NamedJob\n  def prefix\n    \"child \"\n  end\nend\n")
+        .write("app/jobs/direct_job.rb", "class DirectJob < PathJob\n  def self.perform_now(path)\n    \"direct \" + path\n  end\nend\n")
         // Named as a class of the runtime's own module.
         .write("app/jobs/worker.rb", "class Worker < ApplicationJob\n  limits_concurrency to: 2, key: ->(name) { @tag = name; name }, group: ->(*) { @tag.upcase }, on_conflict: :discard\n\n  def perform(name)\n    Article.create!(title: name, body: \"written by a job\")\n  end\nend\n")
         .write(
             "app/models/limits.rb",
-            "class Limits\n  def self.workers\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n  end\n\n  def self.discarded\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/2\")\n  end\n\n  def self.cards\n    article = Article.create!(title: \"A\", body: \"a body long enough\")\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    article.id\n  end\n\n  def self.named\n    NamedJob.perform_later(name: \"n\", loud: true)\n    NamedJob.perform_later(name: \"n\")\n    ChildJob.perform_later(name: \"n\")\n    NamedJob.set(wait: 1.hour).perform_later(name: \"n\")\n  end\nend\n",
+            "class Limits\n  def self.bulk\n    ActiveJob.perform_all_later(%w[/b /b /c].map { |path| PathJob.new(path) })\n  end\n\n  def self.direct\n    raise \"not its own\" unless DirectJob.perform_now(\"/d\") == \"direct /d\"\n    DirectJob.perform_later(\"/d\")\n  end\n\n  def self.workers\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n    Worker.perform_later(\"w\")\n  end\n\n  def self.discarded\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/1\")\n    PathJob.perform_later(\"/2\")\n  end\n\n  def self.cards\n    article = Article.create!(title: \"A\", body: \"a body long enough\")\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    CardJob.perform_later(article)\n    article.id\n  end\n\n  def self.named\n    NamedJob.perform_later(name: \"n\", loud: true)\n    NamedJob.perform_later(name: \"n\")\n    ChildJob.perform_later(name: \"n\")\n    NamedJob.set(wait: 1.hour).perform_later(name: \"n\")\n  end\nend\n",
         )
 }
 
@@ -141,7 +142,13 @@ check("inherited", Article.order(:id).to_a.last(2).map(&:title).sort, ["child n"
 
 Limits.workers
 check("a job named Worker", column.call("SELECT concurrency_key FROM solid_queue_jobs WHERE class_name = 'Worker'"), "W/w W/w")
-check("workers ran", store.drain, 2)
+check("workers ran", [store.drain, count.call("failed_executions"), Article.order(:id).to_a.last(2).map(&:title)], [2, 1, %w[w w]])
+Limits.direct
+check("a child with a perform_now of its own", column.call("SELECT class_name || ' ' || concurrency_key FROM solid_queue_jobs WHERE class_name = 'DirectJob'"), "DirectJob DirectJob//d")
+check("its job ran", [store.drain, count.call("failed_executions")], [1, 1])
+Limits.bulk
+check("sent together", column.call("SELECT concurrency_key FROM solid_queue_jobs WHERE class_name = 'PathJob'"), "PathJob//b PathJob//c")
+check("sent together ran", [store.drain, count.call("failed_executions")], [2, 1])
 
 # A slot that was never given back is free once its duration has passed.
 db.execute("UPDATE solid_queue_semaphores SET value = 0, expires_at = '2026-01-01 00:00:00.000000'")

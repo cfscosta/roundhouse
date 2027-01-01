@@ -1,0 +1,145 @@
+size before: 6
+names before: ["hello.txt", "lines.txt", "a.txt", "stored.txt", "folder/", "folder/b.txt"]
+read before: "hello"
+exists: true
+names: ["hello.txt", "lines.txt", "a.txt", "stored.txt", "folder/", "folder/b.txt"]
+hello: "hello"
+lines: "one\ntwo\nthree"
+b: 5000
+comment: "about it"
+name: "ROOT/made.zip"
+to_s: "ROOT/made.zip"
+size: 6
+needs commit: false
+entry hello.txt: [5, 8, 907060870, :file, false, true, false, ""]
+entry lines.txt: [13, 8, 2255316638, :file, false, true, false, ""]
+entry a.txt: [10, 8, 3417526031, :file, false, true, false, ""]
+entry stored.txt: [5000, 0, 3499165948, :file, false, true, false, ""]
+entry folder/: [0, 0, 0, :directory, true, false, false, ""]
+entry folder/b.txt: [5000, 8, 3499165948, :file, false, true, false, ""]
+mtime: "2024-05-06 07:08:10"
+perms: "600"
+folder perms: "755"
+now: true
+hello perms: "644"
+compressed: [7, 5000]
+by folder name: "folder/"
+missing: true
+get_entry: "hello.txt"
+parent: "folder/"
+get_entry missing: Errno::ENOENT No such file or directory - nope
+read missing: Errno::ENOENT No such file or directory - nope
+read an entry: "hello"
+glob: ["hello.txt", "lines.txt", "a.txt", "stored.txt"]
+glob deep: ["hello.txt", "lines.txt", "a.txt", "stored.txt", "folder/b.txt"]
+glob block: ["folder/b.txt"]
+map: [9, 9, 5, 10, 7, 12]
+select: ["hello.txt", "lines.txt", "a.txt", "stored.txt", "folder/b.txt"]
+reject: 1
+count: 6
+find: "lines.txt"
+any: true
+sort_by: ["a.txt", "folder/", "folder/b.txt", "hello.txt", "lines.txt", "stored.txt"]
+sum: 10028
+first: "hello.txt"
+to_a: 6
+each_with_index: 6
+sorted: ["a.txt", "folder/", "folder/b.txt", "hello.txt", "lines.txt", "stored.txt"]
+gets: "one\n"
+rest: "two\nthree"
+after: ""
+after of a length: nil
+eof: true
+each_line: ["one\n", "two\n", "three"]
+readlines: ["one\n", "two\n", "three"]
+parts: ["one\n", "two\n", "thre", "e"]
+value of the block: 13
+a stream: "one"
+sysread: "\nt"
+needs commit then: true
+changed: ["stored.txt", "folder/", "folder/b.txt", "renamed.txt", "a.txt"]
+renamed: "hello"
+replaced: 5000
+written over: "anew"
+comment kept: "about it"
+add twice: Zip::EntryExistsError 'add' failed. Entry a.txt already exists.
+rename onto: Zip::EntryExistsError 'rename' failed. Entry a.txt already exists.
+mkdir twice: Errno::EEXIST File exists - File exists - folder
+remove missing: Errno::ENOENT No such file or directory - nope
+rename missing: Errno::ENOENT No such file or directory - nope
+replace missing file: Errno::ENOENT No such file or directory - ROOT/nope.txt
+absolute name: Zip::EntryNameError Illegal entry name '/abs.txt'. Names must not start with '/'.
+stream to a folder: ArgumentError cannot open stream to directory entry - 'dir/'
+committed: false
+a again: "text of a\n"
+left alone: true
+no file: Zip::Error File ROOT/none.zip not found
+an empty file: Zip::Error File ROOT/empty.zip has zero size. Did you mean to pass the create flag?
+not a zip: Zip::Error Zip end of central directory signature not found
+an empty file made one: ["x"]
+with nothing in it: [22, []]
+raised in the block: ArgumentError stop
+written all the same: ["x"]
+read while open: StandardError cannot open entry for reading while its open for writing - open.txt
+held: "written"
+new: ["open.txt"]
+a Tempfile: ["t"]
+extracted: "text of a\n"
+its mode: "600"
+its time: "2024-05-06 07:08:10"
+there already: Zip::DestinationExistsError Cannot create file or directory 'ROOT/out/a.txt'. A file already exists with that name.
+by another name: "hello"
+a folder: true
+inside it: 5000
+extract_all: ["/a.txt", "/folder", "/folder/b.txt", "/renamed.txt", "/stored.txt"]
+File.extract_all: 5
+add_recursive: ["top/one.txt", "top/sub/", "top/sub/two.txt"]
+File.add_recursive: ["one.txt", "sub/", "sub/two.txt"]
+foreach: ["top/one.txt", "top/sub/", "top/sub/two.txt"]
+count_entries: 3
+write: 5
+put_next_entry: "two.txt"
+stream one.txt: [26, 8, "", :file, 420]
+stream two.txt: [13, 0, "its comment", :file, 420]
+stream three.txt: [1000, 8, "", :file, 420]
+stream empty.txt: [0, 8, "", :file, 420]
+stream made/: [0, 0, "", :directory, 493]
+stream comment: "of the stream"
+stream body: "first and second!?line\n007"
+small: true
+position: true
+unread: ""
+signature: "PK\x03\x04"
+string: "PK"
+given: "PK"
+no entry yet: IOError closed stream
+closed: Zip::Error zip stream is closed
+next one.txt: [26, true]
+next two.txt: [13, true]
+next three.txt: [1000, true]
+next empty.txt: [0, true]
+next made/: [0, true]
+from an IO: ["given.txt", "to an IO of ours"]
+open_buffer: "kept in memory"
+open_buffer changed: ["in/memory.txt", "more.txt"]
+copied: [["one.txt", 26], ["two.txt", 13], ["three.txt", 1000], ["empty.txt", 0]]
+written twice: ["B", "B"]
+over its own entry: ["anew", ["a", "b"]]
+a String's answer: "tag"
+a name twice: [["a.txt", 4], ["b.txt", 0]]
+ZIP64: "x"
+another encoding: [[99, 97, 102, 233, 46, 116, 120, 116], "x"]
+its field: true
+to a limit: ["text", " of", " a\n"]
+by hand: ["by/hand.txt", "mine", 0, 8, :file, "2024-05-06 07:08:10", "by/"]
+hand: [["by/hand.txt", "mine", "2024-05-06 07:08:10", 7]]
+timed: [["2024-05-06 07:08:10", "640", "noted"]]
+set: [["2020-01-02 03:04:05", "changed", "t"]]
+safe: [true, false, false]
+nothing outside: false
+a wide name: [10, 3]
+sorted names: ["empty.txt", "made/", "one.txt", "three.txt", "two.txt"]
+goes on: 5000
+writes over: 5000
+not compressed: [100, 0]
+done

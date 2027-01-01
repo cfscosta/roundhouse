@@ -39,7 +39,7 @@
 # Options:
 #   --spinel     Drive the SPINEL BINARY instead of the ruby lane: emit
 #                for `--target spinel`, `make build`, and run
-#                `build/blog`. Same drive script, same probes — the
+#                `build/campfire`. Same drive script, same probes — the
 #                driver takes a base URL and knows nothing about which
 #                runtime answers it, which is what makes the two lanes
 #                comparable. Slower (a whole-program C compile) and it
@@ -242,7 +242,7 @@ if [[ "$LANE" == spinel ]]; then
     step "starting the binary on :$PORT"
     (
       cd "$OUT"
-      BLOG_DB="$OUT/storage/walk.sqlite3" PORT="$PORT" exec ./build/blog
+      BLOG_DB="$OUT/storage/walk.sqlite3" PORT="$PORT" exec ./build/campfire
     ) >"$LOG" 2>&1 &
     SERVER_PID=$!
 else

@@ -52,10 +52,10 @@ struct CreationModel {
     deferred_hook: bool,
 }
 
-fn hook_flags(app: &App, model: &crate::dialect::Model) -> (bool, bool, bool) {
+fn hook_flags(models: &[crate::dialect::Model], model: &crate::dialect::Model) -> (bool, bool, bool) {
     let initialization_hook = std::iter::successors(Some(model), |model| {
-        model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
-    }).take(app.models.len()).any(|model| model.body.iter().any(|item| match item {
+        model.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent))
+    }).take(models.len()).any(|model| model.body.iter().any(|item| match item {
         crate::dialect::ModelBodyItem::Method { method, .. } =>
             method.receiver == crate::dialect::MethodReceiver::Instance
                 && matches!(method.name.as_str(), "initialize" | "after_initialize"),
@@ -75,15 +75,21 @@ fn hook_flags(app: &App, model: &crate::dialect::Model) -> (bool, bool, bool) {
             if method.receiver == crate::dialect::MethodReceiver::Instance && method.name.as_str() == "after_initialize"
                 && method.visibility != crate::dialect::MethodVisibility::Public));
     let other_hook = defines(model, "initialize") || private_hook
-        || std::iter::successors(model.parent.as_ref().and_then(|p| app.models.iter().find(|m| &m.name == p)), |model| {
-            model.parent.as_ref().and_then(|parent| app.models.iter().find(|m| &m.name == parent))
-        }).take(app.models.len()).any(|ancestor| defines(ancestor, "initialize")
+        || std::iter::successors(model.parent.as_ref().and_then(|p| models.iter().find(|m| &m.name == p)), |model| {
+            model.parent.as_ref().and_then(|parent| models.iter().find(|m| &m.name == parent))
+        }).take(models.len()).any(|ancestor| defines(ancestor, "initialize")
             || crate::lower::model_to_library::schema::model_declares_after_initialize(ancestor));
     (initialization_hook, other_hook, own_hook)
 }
 
+/// Whether the callbacks the model runs on initialization are only its own, which its synthesized `initialize` lets a
+/// caller run later ([`DEFER_INITIALIZE_CALLBACKS`](super::model_to_library::schema::DEFER_INITIALIZE_CALLBACKS)).
+pub(crate) fn defers_initialize_callbacks(models: &[crate::dialect::Model], model: &crate::dialect::Model) -> bool {
+    matches!(hook_flags(models, model), (_, false, true))
+}
+
 pub(crate) fn deferring_models(app: &App) -> crate::det::HashSet<ClassId> {
-    app.models.iter().filter(|model| matches!(hook_flags(app, model), (_, false, true))).map(|model| model.name.clone()).collect()
+    app.models.iter().filter(|model| defers_initialize_callbacks(&app.models, model)).map(|model| model.name.clone()).collect()
 }
 
 pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::Diagnostic> {
@@ -106,7 +112,7 @@ pub fn apply_first_or_create_lowering(app: &mut App) -> Vec<crate::diagnostic::D
             crate::dialect::ModelBodyItem::Unknown { expr, .. }
                 if matches!(&*expr.node, ExprNode::Send { recv: None, method, block: None, .. }
                     if method.as_str() == "after_initialize")));
-        let (initialization_hook, other_hook, own_hook) = hook_flags(app, model);
+        let (initialization_hook, other_hook, own_hook) = hook_flags(&app.models, model);
         let lists = model.associations().filter_map(|assoc| match assoc {
             crate::dialect::Association::HasMany { name, foreign_key, through, scope, .. } =>
                 Some((name.clone(), (through.is_none() && scope.is_none()).then(|| foreign_key.clone()))),

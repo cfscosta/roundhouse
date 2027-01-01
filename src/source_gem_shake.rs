@@ -220,36 +220,35 @@ impl UnreachedGemCode {
                     && (matches!(m.kind, AccessorKind::AttributeReader | AccessorKind::AttributeWriter)
                         || IMPLICIT.contains(&m.name.as_str())
                         || reached.methods.contains(&(owner.to_string(), m.receiver == MethodReceiver::Class, m.name.to_string())));
-                if !kept && !m.body.span.is_synthetic() {
+                if !kept && m.body.span.file.0 != 0 {
                     unreached.push(m.body.span);
                 } else if !reached.may_pass_block(&gems, owner, m.name.as_str()) {
                     block_given_branches(&m.body, &mut unreached);
                 }
             }
             if !class_reached {
-                unreached.extend(c.include_spans().copied().filter(|s| !s.is_synthetic()));
-                unreached.extend(c.constants().map(|(_, v)| v.span).filter(|s| !s.is_synthetic()));
+                unreached.extend(c.include_spans().copied().filter(|s| s.file.0 != 0));
+                unreached.extend(c.constants().map(|(_, v)| v.span).filter(|s| s.file.0 != 0));
             }
         }
-        unreached.extend(app.views.iter().filter(|v| gems.unreached_action_view(v.name.as_str(), &reached)).map(|v| v.body.span).filter(|s| !s.is_synthetic()));
+        unreached.extend(app.views.iter().filter(|v| gems.unreached_action_view(v.name.as_str(), &reached)).map(|v| v.body.span).filter(|s| s.file.0 != 0));
         // Not only library classes: a gem's controller no route dispatches to runs no action either.
         let unrouted = crate::ingest::unreachable_views::unrouted_gem_controllers(app);
         for c in app.controllers.iter().filter(|c| unrouted.contains(c.name.0.as_str())) {
-            unreached.extend(c.actions().map(|a| a.body.span).chain(c.class_methods().map(|m| m.body.span)).filter(|s| !s.is_synthetic()));
+            unreached.extend(c.actions().map(|a| a.body.span).chain(c.class_methods().map(|m| m.body.span)).filter(|s| s.file.0 != 0));
         }
         Some(UnreachedGemCode(unreached))
     }
 
     /// Whether `span` lies in gem code the app does not reach.
     pub fn covers(&self, span: &crate::span::Span) -> bool {
-        self.0.iter().any(|u| u.file == span.file && u.start <= span.start && span.end <= u.end)
+        span.file.0 != 0 && self.0.iter().any(|u| u.file == span.file && u.start <= span.start && span.end <= u.end)
     }
 
     /// [`demote_unreached_gem_errors`] over this code.
     pub fn demote(&self, diags: &mut [crate::diagnostic::Diagnostic]) {
         use crate::diagnostic::Severity;
-        let within = |span: &crate::span::Span| self.0.iter().any(|u| u.file == span.file && u.start <= span.start && span.end <= u.end);
-        for d in diags.iter_mut().filter(|d| d.severity == Severity::Error && !d.span.is_synthetic() && within(&d.span)) {
+        for d in diags.iter_mut().filter(|d| d.severity == Severity::Error && self.covers(&d.span)) {
             d.severity = Severity::Info;
             d.message.push_str(" (in a gem's code the app does not reach: the Spinel tree leaves it out)");
         }
@@ -1091,14 +1090,30 @@ impl<'a> Gems<'a> {
         // Not from a gem controller no route dispatches to: what it calls is never run.
         let unrouted = crate::ingest::unreachable_views::unrouted_gem_controllers(app);
         // The controllers' bodies, not their files: a library class beside one in the file is still reached.
-        let dead: Vec<crate::span::Span> = app
-            .controllers
-            .iter()
-            .filter(|c| unrouted.contains(c.name.0.as_str()))
-            .flat_map(|c| c.actions().map(|a| a.body.span).chain(c.class_methods().map(|m| m.body.span)).collect::<Vec<_>>())
-            .filter(|s| !s.is_synthetic())
-            .collect();
-        let in_dead = |span: &crate::span::Span| dead.iter().any(|d| d.file == span.file && d.start <= span.start && span.end <= d.end);
+        // Match fileless (`FileId(0)`) synthesized bodies by pointer identity rather than byte offsets so
+        // unrelated generated snippets (`<validates_with>`, `<delegate>`, ...) never collide on `FileId(0)`.
+        let mut dead_spans: Vec<crate::span::Span> = Vec::new();
+        let mut dead_ptrs: HashSet<*const crate::expr::Expr> = HashSet::default();
+        for c in app.controllers.iter().filter(|c| unrouted.contains(c.name.0.as_str())) {
+            for body in c.actions().map(|a| &a.body).chain(c.class_methods().map(|m| &m.body)) {
+                dead_ptrs.insert(body as *const crate::expr::Expr);
+                if body.span.file.0 != 0 {
+                    dead_spans.push(body.span);
+                }
+            }
+            for param in c.class_methods().flat_map(|m| &m.params) {
+                if let Some(default) = &param.default {
+                    dead_ptrs.insert(default as *const crate::expr::Expr);
+                }
+            }
+        }
+        let in_dead = |e: &crate::expr::Expr| {
+            dead_ptrs.contains(&(e as *const crate::expr::Expr))
+                || (e.span.file.0 != 0
+                    && dead_spans
+                        .iter()
+                        .any(|d| d.file == e.span.file && d.start <= e.span.start && e.span.end <= d.end))
+        };
         // Not every body in a gem's files: what a file runs as it loads (`ingest::gem_load_program`) and its `app/` controllers are no library class's, so the walk never reads them.
         let mut walked: HashMap<FileId, Vec<(u32, u32)>> = HashMap::default();
         for c in app.library_classes.iter().filter(|c| self.is_gem(c)) {
@@ -1106,13 +1121,13 @@ impl<'a> Gems<'a> {
                 .chain(c.constants().map(|(_, v)| v.span))
                 .chain(c.calls().map(|e| e.span))
                 .chain(c.ran.variables().map(|e| e.span));
-            for span in spans.filter(|s| !s.is_synthetic()) {
+            for span in spans.filter(|s| s.file.0 != 0) {
                 walked.entry(span.file).or_default().push((span.start, span.end));
             }
         }
         let in_walked = |span: &crate::span::Span| walked.get(&span.file).is_some_and(|w| w.iter().any(|(start, end)| *start <= span.start && span.end <= *end));
         crate::lower::for_each_emit_body_ref(app, &mut |e| {
-            if (e.span.file.0 == 0 || !mounted(app, e.span.file) || !in_walked(&e.span)) && !in_dead(&e.span) {
+            if (e.span.file.0 == 0 || !mounted(app, e.span.file) || !in_walked(&e.span)) && !in_dead(e) {
                 s.body(e, &[]);
             }
         });
@@ -2525,7 +2540,7 @@ mod tests {
     /// real-blog with `gems` installed under `vendor/bundle` and locked as
     /// the app's dependencies, `edits` applied, analyzed and lowered as
     /// the Spinel emit sees it.
-    fn spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
+    fn unshaken_spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "roundhouse-gem-shake-{}-{}",
@@ -2553,8 +2568,13 @@ mod tests {
             edit(&dir, path, find, replace);
         }
         let (app, _) = crate::ingest::prism::scope(|| crate::ingest::ingest_app(&dir));
-        let mut app = app.expect("ingest the gem fixture");
+        let app = app.expect("ingest the gem fixture");
         let _ = std::fs::remove_dir_all(&dir);
+        app
+    }
+
+    fn spinel_app(gems: &[(&str, &[&str])], files: &[(&str, &str)], edits: &[(&str, &str, &str)]) -> App {
+        let mut app = unshaken_spinel_app(gems, files, edits);
         crate::session::analyze_and_lower_for(&mut app, BuildTarget::Spinel);
         app
     }
@@ -2890,6 +2910,79 @@ mod tests {
         assert!(
             reached.methods.contains(&method("Vcheck::RejectCheck", false, "validate_each")),
             "expected prepended validate_each on included module to be reached: {reached:#?}"
+        );
+    }
+
+    #[test]
+    fn expanded_validates_with_fileless_body_not_shadowed_by_unrouted_gem_controller() {
+        let mut app = unshaken_spinel_app(
+            &[("vcheck (1.0)", &[])],
+            &[
+                ("vcheck-1.0/lib/vcheck.rb", "require \"vcheck/engine\"\nrequire \"vcheck/validator\"\n"),
+                ("vcheck-1.0/lib/vcheck/engine.rb", "module Vcheck\n  class Engine < ::Rails::Engine\n  end\nend\n"),
+                (
+                    "vcheck-1.0/lib/vcheck/validator.rb",
+                    "module Vcheck\n  class DeadHelper\n    def self.ping\n      :dead\n    end\n  end\n\n  class FooValidator < ActiveModel::EachValidator\n    def validate_each(record, attr, val)\n      record.errors.add(attr, :invalid) if val.blank?\n    end\n  end\nend\n",
+                ),
+                (
+                    "vcheck-1.0/app/controllers/vcheck/unused_controller.rb",
+                    "module Vcheck\n  class UnusedController < ActionController::Base\n    delegate :ping, to: :dead_helper\n\n    def show\n      render plain: \"unused\"\n    end\n\n    private\n\n    def dead_helper\n      Vcheck::DeadHelper\n    end\n  end\nend\n",
+                ),
+            ],
+            &[(
+                "app/models/article.rb",
+                "class Article < ApplicationRecord\n",
+                "class Article < ApplicationRecord\n  validates_with Vcheck::FooValidator, attributes: [:title]\n\n",
+            )],
+        );
+        // Simulate a fileless (`FileId(0)`) synthesized action on the unrouted gem controller
+        // whose byte range overlaps the `<validates_with>` method expanded on `Article`.
+        let synth_span = crate::span::Span { file: FileId(0), start: 1, end: 500 };
+        let ctrl = app
+            .controllers
+            .iter_mut()
+            .find(|c| c.name.0.as_str() == "Vcheck::UnusedController")
+            .expect("Vcheck::UnusedController must exist in unshaken fixture");
+        let dead_call = crate::expr::Expr::new(
+            synth_span,
+            ExprNode::Send {
+                recv: Some(crate::expr::Expr::new(
+                    synth_span,
+                    ExprNode::Const { path: vec![crate::ident::Symbol::from("Vcheck"), crate::ident::Symbol::from("DeadHelper")] },
+                )),
+                method: crate::ident::Symbol::from("ping"),
+                args: vec![],
+                block: None,
+                parenthesized: false,
+            },
+        );
+        let mut template = ctrl
+            .body
+            .iter()
+            .find(|item| matches!(item, crate::dialect::ControllerBodyItem::Action { .. }))
+            .expect("UnusedController has show action")
+            .clone();
+        if let crate::dialect::ControllerBodyItem::Action { action, .. } = &mut template {
+            action.name = crate::ident::Symbol::from("synthesized_preview");
+            action.name_span = synth_span;
+            action.body = dead_call;
+        }
+        ctrl.body.push(template);
+        // Expand `validates_with` before shaking, matching `session::analyze_and_lower_for`.
+        let diags = crate::ingest::validates_with::expand(&mut app, crate::build_target::BuildTarget::Ruby);
+        assert!(diags.is_empty(), "unexpected validates_with diags: {diags:#?}");
+        let reached = reached(&app);
+        assert!(
+            reached.classes.contains("Vcheck::FooValidator"),
+            "expected source-gem validator reached via fileless validates_with method: {reached:#?}"
+        );
+        assert!(
+            reached.methods.contains(&method("Vcheck::FooValidator", false, "validate_each")),
+            "expected validate_each kept on reached validator: {reached:#?}"
+        );
+        assert!(
+            !reached.classes.contains("Vcheck::DeadHelper"),
+            "unrouted gem controller's fileless action must still stay dead: {reached:#?}"
         );
     }
 

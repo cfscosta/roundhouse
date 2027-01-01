@@ -14,8 +14,8 @@ module HttpStub
   STUB_MATCHER_JSON: Array[String]
   ENABLED: Array[bool]
   def self.normalize: (String url) -> String
-  def self.stub: (String verb, String url, Integer status, String body, Hash[String, String] headers) -> nil
-  def self.stub_matching: (String verb, String url, Integer status, String body, Hash[String, String] headers, String expected_json) -> nil
+  def self.stub: (String verb, String url, Integer status, String body, Hash[String, String] headers) -> untyped
+  def self.stub_matching: (String verb, String url, Integer status, String body, Hash[String, String] headers, String expected_json) -> untyped
   def self.file: (String verb, String url, Integer status, String body, Hash[String, String] headers, String matcher_json) -> nil
   def self.header_lines: (Hash[String, String] headers) -> String
   def self.headers_at: (Integer i) -> Hash[String, String]

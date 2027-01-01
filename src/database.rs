@@ -202,4 +202,9 @@ pub struct DatabaseRefusal {
     /// that configuration, and that routing is the error.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub warning: bool,
+    /// True when the refusal is answered by the Spinel and CRuby runtimes
+    /// (e.g. single-database `while_preventing_writes`) and dropped for those
+    /// targets by `session::drop_runtime_answered`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spinel_and_ruby: bool,
 }

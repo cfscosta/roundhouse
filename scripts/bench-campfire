@@ -718,7 +718,7 @@ build_spinel_binary() {
     step "building the spinel binary (a few minutes)"
     ( cd "$SP_EMIT" && make build ) > "$LOG_DIR/build-spinel.log" 2>&1 \
         || { fail "spinel build failed (see $LOG_DIR/build-spinel.log)"; return 1; }
-    [[ -x "$SP_EMIT/build/bin/blog" ]] \
+    [[ -x "$SP_EMIT/build/bin/campfire" ]] \
         || { fail "spinel build produced no binary"; return 1; }
     # The binary serves static/assets, which only `make assets` fills:
     # without it every stylesheet the room page links is a 404. Its gem
@@ -727,7 +727,7 @@ build_spinel_binary() {
     step "staging the spinel tree's assets"
     ( cd "$SP_EMIT" && bundle install && make assets ) > "$LOG_DIR/assets-spinel.log" 2>&1 \
         || fail "spinel make assets failed (see $LOG_DIR/assets-spinel.log)"
-    ok "spinel binary at $SP_EMIT/build/bin/blog"
+    ok "spinel binary at $SP_EMIT/build/bin/campfire"
 }
 
 WANT_SPINEL=0
@@ -736,7 +736,7 @@ for _l in "${LANES[@]}"; do [[ "$_l" == spinel* ]] && WANT_SPINEL=1; done
 # promise is "reuse what is on disk", and an A/B that rebuilds the emit
 # with a different `spin.toml` (an allocator, say) has to be able to run
 # the harness against THAT binary rather than a fresh emit's.
-if (( WANT_SPINEL )) && { (( SKIP_PREPARE == 0 )) || [[ ! -x "$SP_EMIT/build/bin/blog" ]]; }; then
+if (( WANT_SPINEL )) && { (( SKIP_PREPARE == 0 )) || [[ ! -x "$SP_EMIT/build/bin/campfire" ]]; }; then
     if ! build_spinel_binary; then
         fail "dropping the spinel lanes"
         NEW_LANES=()
@@ -1204,7 +1204,7 @@ start_lane() {
                 SPINEL_GC_STATS=1 SPINEL_GC_PHASES=1 \
                 DATABASE_POOL_SIZE=64 BLOG_DB=storage/development.sqlite3 \
                 PORT="$port" SECRET_KEY_BASE="$SPINEL_SECRET" \
-                ./build/bin/blog ) > "$log" 2>&1 &
+                ./build/bin/campfire ) > "$log" 2>&1 &
             SERVER_PID=$!
             ;;
         rust)
@@ -1742,9 +1742,9 @@ run_socket_phase() {
     tier_cpus="$(awk -F- '{ if (NF==2) print $2-$1+1; else print 1 }' <<< "$SOCKET_CPUS")"
     rails_workers="$(ruby -e 'print (ARGV[0].to_i * 0.666).ceil' "$tier_cpus")"
 
-    if [[ -x "$SP_EMIT/build/bin/blog" ]]; then
+    if [[ -x "$SP_EMIT/build/bin/campfire" ]]; then
         step "socket phase: the binary, $SOCKET_SIZES sockets on cpus $SOCKET_CPUS"
-        "$sweep" --lane binary --bin "$SP_EMIT/build/bin/blog" \
+        "$sweep" --lane binary --bin "$SP_EMIT/build/bin/campfire" \
             --db "$db" --cookies "$cookies" --cpus "$SOCKET_CPUS" \
             --workers "$tier_cpus" --sizes "$SOCKET_SIZES" --per-room "$per_room" \
             --secret "$SPINEL_SECRET" --out "$OUT_DIR/sockets-binary" \

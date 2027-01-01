@@ -301,8 +301,9 @@ pub(super) fn conditional_accessor<'pr>(
     let call = stmt.as_call_node()?;
     (call.receiver().is_none()
         && call.block().is_none()
-        && matches!(constant_id_str(&call.name()), "attr_reader" | "attr_writer" | "attr_accessor")
-        && call.arguments().is_some_and(|args| args.arguments().iter().all(|arg| symbol_or_string_value(&arg).is_some())))
+        && matches!(super::util::accessor_keyword(&call), "attr_reader" | "attr_writer" | "attr_accessor")
+        // Not the flag of `attr :desk, true` as a name that is none: `accessor_keyword` has read it.
+        && (constant_id_str(&call.name()) == "attr" || call.arguments().is_some_and(|args| args.arguments().iter().all(|arg| symbol_or_string_value(&arg).is_some()))))
     .then_some((None, call))
 }
 
@@ -909,7 +910,7 @@ fn statement_has_unmodeled_call(stmt: &Node<'_>) -> bool {
         if !targets_includer {
             return false;
         }
-        return !TRACKED_DECLARATIONS.contains(&constant_id_str(&call.name())) && class_side_attribute_names(&call).is_none();
+        return !TRACKED_DECLARATIONS.contains(&super::util::accessor_keyword(&call)) && class_side_attribute_names(&call).is_none();
     }
     branch_has_unmodeled_call(stmt)
 }
@@ -1366,7 +1367,7 @@ impl Visibility {
                     continue;
                 }
                 if let Some((inline_vis, call)) = conditional_accessor(stmt) {
-                    let kw = constant_id_str(&call.name());
+                    let kw = super::util::accessor_keyword(&call);
                     let vis = inline_vis.unwrap_or(default);
                     for arg in call.arguments().into_iter().flat_map(|a| a.arguments().iter()) {
                         let Some(name) = symbol_or_string_value(&arg) else { continue };
@@ -1933,9 +1934,8 @@ impl Visibility {
                 }
                 continue;
             };
-            let name = call.name();
-            let name = constant_id_str(&name);
-            if call.receiver().is_some() && !(name == "included" && super::util::on_self(&call)) {
+            let name = super::util::accessor_keyword(&call);
+            if call.receiver().is_some() && !(matches!(name, "included" | "attr_reader" | "attr_writer" | "attr_accessor") && super::util::on_self(&call)) {
                 if !class_side
                     && super::util::on_self(&call)
                     && name == "module_function"

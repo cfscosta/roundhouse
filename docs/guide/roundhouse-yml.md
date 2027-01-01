@@ -254,7 +254,8 @@ form:
   refused rather than misread;
 - `require "webmock/rspec"` and `WebMock.disable_net_connect!` (with
   literal `allow:` hosts and `allow_localhost:`), ahead of every
-  example, and `stub_request` in the examples;
+  example, `stub_request` in the examples, and the counts `have_been_made`,
+  `have_been_requested` and `have_requested` keep;
 - `VCR.configure` that hooks into WebMock, for what it does to an
   example with no cassette: a request nothing stubs raises. The error is
   WebMock's, and a request only an `ignore_request` block lets through

@@ -143,7 +143,7 @@ if opts[:bcrypt] && File.directory?(opts[:bcrypt])
 end
 
 # ── build ────────────────────────────────────────────────────────────
-BIN = File.join(TREE, "build", "blog")
+BIN = File.join(TREE, "build", "lobsters")
 
 # WHO COMPILED THIS. An interpreted lane names its runtime in every artifact
 # (RUBY_DESCRIPTION), so a row on the page can always be tied back to the

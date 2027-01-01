@@ -1695,7 +1695,9 @@ fn every_runtime_method_body_concretely_typed() {
     // or nil, and which one decides whether it is written.
     // MEASURED 1722 with `Integer#cast`'s `value.to_i` (active_record/types.rb), +1: past `return nil unless value.respond_to?(:to_i)` the
     // value is of a class the inference has not seen, as in the branch of an `if` that asks the same.
-    const CEILING: usize = 1722;
+    // MEASURED 1728 with `touch_at` (connection.rb), +6: a splat hands it names and lists of them, and `time:` is a Time, a Date,
+    // text or nil.
+    const CEILING: usize = 1728;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"

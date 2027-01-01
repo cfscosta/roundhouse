@@ -1,0 +1,21 @@
+# The caller supplies only another typed relation projected to a single
+# stored column. No user-provided text is a Subquery.
+module ActiveRecord
+  class Subquery
+    def to_subquery_sql: () -> String
+  end
+
+  class Relation[M < Base]
+    private def select: (*Symbol specs) -> Relation[M]
+    private def append_select_specs!: (Array[Symbol] specs) -> Relation[M]
+    private def format_select_specs: (Array[Symbol] specs) -> String
+    def where: (Hash[String, Subquery] condition, *Integer args) -> Relation[M]
+    def not: (Hash[String, Subquery] condition, *Integer args) -> Relation[M]
+    def where_args!: (Hash[String, Subquery] condition, Array[Integer] args) -> Relation[M]
+    def add_condition: (Hash[String, Subquery] condition, Array[Integer] args, bool negate) -> bool
+    def hash_has_empty_in?: (Hash[String, Subquery] condition) -> bool
+    def hash_conditions: (Hash[String, Subquery] hash) -> String
+    def column_predicate: (String col, Subquery val) -> String
+    def value_predicate: (String col, String qcol, Subquery val) -> String
+  end
+end

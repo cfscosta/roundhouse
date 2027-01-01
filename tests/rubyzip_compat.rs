@@ -116,6 +116,67 @@ end
 end
 "#,
         );
+        // As mastodon writes a backup and discourse a folder, and as both read one.
+        app.write(
+            "app/services/zip_writer.rb",
+            r#"class ZipWriter
+  NOTE = "note.json"
+
+  def self.backup(path, disk)
+    Zip::File.open(path, create: true) do |zip|
+      dump!(zip)
+      zip.add("disk/a.txt", disk)
+      zip.mkdir("made")
+      zip.comment = "backup"
+    end
+  end
+
+  def self.dump!(zipfile)
+    zipfile.get_output_stream(NOTE) do |io|
+      io.write("{")
+      io.puts("}")
+      io << "end"
+    end
+  end
+
+  def self.change(path)
+    Zip::File.open(path) do |zip|
+      zip.rename(NOTE, "renamed.json")
+      zip.remove("made")
+    end
+  end
+
+  def self.listing(path)
+    Zip::File.open(path) do |zip|
+      names = zip.map { |entry| entry.name }
+      kept = zip.select { |entry| entry.file? }.sort_by { |entry| entry.name }
+      [names, kept.map { |entry| entry.size }, zip.comment, zip.glob("**/*.txt").map(&:name), zip.size]
+    end
+  end
+
+  def self.take(path, name, folder)
+    Zip::File.open(path) { |zip| zip.extract(name, name, destination_directory: folder) }
+  rescue Zip::DestinationExistsError
+    "there already"
+  end
+
+  def self.first_line(path, name)
+    zip = Zip::File.open(path)
+    entry = zip.find_entry(name)
+    return nil if entry.nil?
+    line = entry.get_input_stream { |io| io.gets }
+    zip.close
+    line
+  end
+
+  def self.refused(path)
+    Zip::File.open(path) { |zip| zip.get_entry("nope").name }
+  rescue Errno::ENOENT => e
+    e.message
+  end
+end
+"#,
+        );
         app
     }
 
@@ -232,6 +293,21 @@ ensure
   os.close
 end
 
+require_relative "app/models/zip_writer"
+disk = File.join(__dir__, "disk.txt")
+File.write(disk, "on disk")
+backup = File.join(__dir__, "backup.zip")
+ZipWriter.backup(backup, disk)
+listed = ZipWriter.listing(backup)
+raise "listing: #{listed.inspect}" unless listed == [["note.json", "disk/a.txt", "made/"], [7, 6], "backup", ["disk/a.txt"], 3]
+raise "line" unless ZipWriter.first_line(backup, "note.json") == "{}\n" && ZipWriter.first_line(backup, "no").nil?
+ZipWriter.change(backup)
+raise "changed: #{ZipWriter.listing(backup).inspect}" unless ZipWriter.listing(backup)[0] == ["disk/a.txt", "renamed.json"]
+raise "refused" unless ZipWriter.refused(backup) == "No such file or directory - nope"
+ZipWriter.take(backup, "renamed.json", __dir__)
+raise "taken" unless File.read(File.join(__dir__, "renamed.json")) == "{}\nend"
+raise "twice" unless ZipWriter.take(backup, "renamed.json", __dir__) == "there already"
+
 puts "RUBYZIP_COMPAT_OK"
 "#;
     std::fs::write(out_spinel.join("_probe.rb"), probe).unwrap();
@@ -246,4 +322,42 @@ puts "RUBYZIP_COMPAT_OK"
         run.status.success() && stdout.contains("RUBYZIP_COMPAT_OK"),
         "ruby probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+}
+
+#[test]
+fn the_port_answers_what_the_gem_does() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = scratch::dir("roundhouse-rubyzip-forms");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(root.join("runtime/spinel/rubyzip.rb"), dir.join("rubyzip.rb")).unwrap();
+    std::fs::copy(root.join("tests/rubyzip_forms.rb"), dir.join("forms.rb")).unwrap();
+    let run = Command::new("ruby").args(["forms.rb", "made"]).current_dir(&dir).output().expect("run ruby");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), include_str!("rubyzip_forms.expected"));
+}
+
+#[test]
+fn a_locked_2_x_extracts_to_the_path_it_is_given() {
+    let app = App::new();
+    app.write("Gemfile", "source \"https://rubygems.org\"\ngem \"rails\"\ngem \"rubyzip\"\n");
+    app.write("Gemfile.lock", "GEM\n  remote: https://rubygems.org/\n  specs:\n    rubyzip (2.4.1)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rubyzip\n");
+    let (ok, err, out) = app.emit("spinel");
+    assert!(ok, "{err}");
+    let probe = r#"
+require_relative "runtime/rubyzip"
+Dir.mkdir(File.join(__dir__, "taken"))
+path = File.join(__dir__, "old.zip")
+File.write(File.join(__dir__, "a.txt"), "a")
+File.chmod(0o600, File.join(__dir__, "a.txt"))
+Zip::File.open(path, true) { |zip| zip.add("a.txt", File.join(__dir__, "a.txt")) }
+given = File.join(__dir__, "taken", "b.txt")
+Zip::File.open(path) { |zip| zip.extract("a.txt", given) }
+raise "not where it was told" unless File.read(given) == "a"
+raise "restored a mode" if (File.stat(given).mode & 0o777) == 0o600
+puts "done"
+"#;
+    std::fs::write(out.join("_probe.rb"), probe).unwrap();
+    let run = Command::new("ruby").arg("_probe.rb").current_dir(&out).output().expect("run ruby");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }

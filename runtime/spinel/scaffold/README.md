@@ -313,7 +313,7 @@ from this fixture:
 
 - **Tests use `:memory:` SQLite** — single-process, start fresh.
   The server defaults to the Rails-traditional
-  `storage/development.sqlite3` (override via `BLOG_DB`) so state
+  `storage/development.sqlite3` (override via `DATABASE_PATH`) so state
   survives across requests. The archive ships `storage/.keep` so the
   directory exists on first run; the seeded DB itself is rebuilt with
   `make seed` (or `sqlite3 storage/development.sqlite3 < db/seed.sql`)
@@ -328,8 +328,8 @@ from this fixture:
   demo to its seeded state.
 - **`:memory:` SQLite loses everything on process exit.** Used by
   tests, which configure it explicitly. `make run` (single-shot CGI)
-  and the server's unset-`BLOG_DB` default both now open
-  `storage/development.sqlite3`; pass `BLOG_DB=:memory:` for an
+  and the server's unset-`DATABASE_PATH` default both now open
+  `storage/development.sqlite3`; pass `BLOG_DB= DATABASE_PATH=:memory:` for an
   ephemeral run.
 - **No transactions, no foreign-key enforcement at DB level**, no
   prepared-statement caching, no connection pooling. The application

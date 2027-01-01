@@ -164,7 +164,7 @@ PY
     fi
 else
     spinel_link_path
-    if [[ ! -x "$OUT/build/blog" ]]; then
+    if [[ ! -x "$OUT/build/campfire" ]]; then
         step "building the binary"
         (cd "$OUT" && make build) >"$OUT/build.log" 2>&1 \
             || { tail -20 "$OUT/build.log"; die "spinel build failed"; }
@@ -203,7 +203,7 @@ ORACLE_PID=$!
 step "booting the emit ($LANE) on :$EMIT_PORT"
 if [[ "$LANE" == spinel ]]; then
     ( cd "$OUT" && BLOG_DB="$OUT/storage/development.sqlite3" PORT="$EMIT_PORT" \
-        SECRET_KEY_BASE="$KEY" exec ./build/blog ) > "$LOGS/emit-server.log" 2>&1 &
+        SECRET_KEY_BASE="$KEY" exec ./build/campfire ) > "$LOGS/emit-server.log" 2>&1 &
 else
     ( cd "$OUT" && RAILS_ENV=development BLOG_DB=storage/development.sqlite3 SECRET_KEY_BASE="$KEY" \
         exec ruby -S puma -p "$EMIT_PORT" config.ru ) > "$LOGS/emit-server.log" 2>&1 &

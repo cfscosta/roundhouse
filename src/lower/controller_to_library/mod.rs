@@ -324,6 +324,10 @@ pub struct LowerControllerOptions<'a> {
     pub concern_spliced_actions: Option<
         &'a crate::det::HashMap<ClassId, crate::det::HashMap<Symbol, ClassId>>,
     >,
+    /// App-level decision for whether a view-visible `fields` helper is
+    /// defined (`view_to_library::app_defines_fields_helper(app)`).
+    /// `None` falls back to scanning `library_classes`.
+    pub app_defines_fields: Option<bool>,
 }
 
 /// The ivars the controller lowering itself writes for the runtime's own
@@ -370,6 +374,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
         wrap_parameters_by_default,
         concern_spliced_actions,
         jbuilder_loaded,
+        app_defines_fields,
     } = opts;
     // `None` (every wrapper's default) means the projection stays
     // purely shape-directed — what it was before this table existed.
@@ -393,7 +398,7 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     params_specs.mark_file_fields(models);
     params_specs.carry_nested(carry_nested_params, true);
     params_specs.set_preserve_nil_index(preserve_nil_params_index);
-    self::typed_update::mark_model_resources(&mut params_specs, models, schema);
+    self::typed_update::mark_model_resources(&mut params_specs, models, schema, &extras);
     let params_lcs = self::params::synthesize_params_classes(&params_specs);
     // What `@parent.<assoc>.build` / `.find` expand to: the same
     // declarations the typed association seed reads.
@@ -412,8 +417,21 @@ pub(crate) fn lower_controllers_with_arel_views_assocs_routes_and_relation_slots
     LAYOUT_READS_ACTION_NAME.with(|c| c.set(crate::lower::view_to_library::layout_reads_action_name(views)));
     // Controller-side partial renders (`render partial: "commentbox",
     // locals: {…}`) bind against the partial's def-site parameter order.
-    let partials: PartialMap =
-        crate::lower::view_to_library::partial_call_contracts(views, controllers, library_classes, models);
+    let partials: PartialMap = match app_defines_fields {
+        Some(flag) => crate::lower::view_to_library::partial_call_contracts_with(
+            views,
+            controllers,
+            library_classes,
+            models,
+            flag,
+        ),
+        None => crate::lower::view_to_library::partial_call_contracts(
+            views,
+            controllers,
+            library_classes,
+            models,
+        ),
+    };
 
     let mut all_methods: Vec<(Vec<MethodDef>, &Controller)> = Vec::new();
     let custom_turbo_stream_actions =

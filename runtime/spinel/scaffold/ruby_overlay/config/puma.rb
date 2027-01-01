@@ -60,7 +60,7 @@ before_worker_boot do
   if defined?(Main) && Main.respond_to?(:default_db_path)
     Db.configure(Main.default_db_path) if defined?(Db)
   elsif defined?(Db)
-    Db.configure(ENV.fetch("BLOG_DB", "storage/development.sqlite3"))
+    Db.configure(ENV["BLOG_DB"] || ENV["DATABASE_PATH"] || "storage/development.sqlite3")
   end
   if recurring_lock && defined?(ActiveJob) && ActiveJob.respond_to?(:claim_recurring_tasks)
     ActiveJob.claim_recurring_tasks(recurring_lock)

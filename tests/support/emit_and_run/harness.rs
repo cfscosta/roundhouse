@@ -1335,8 +1335,8 @@ pub mod bundle {
     pub const HTTP: &str = "<native-http>";
 
     pub fn spin_build(tree: &Path) -> Result<(), String> {
-        let output = Command::new("spin").args(["build", "blog"]).current_dir(tree).output().map_err(|e| format!("spawn spin: {e}"))?;
-        if output.status.success() && tree.join("build/bin/blog").is_file() {
+        let output = Command::new("spin").arg("build").current_dir(tree).output().map_err(|e| format!("spawn spin: {e}"))?;
+        if output.status.success() && tree.join("build/bin").is_dir() {
             return Ok(());
         }
         Err(format!(

@@ -161,7 +161,7 @@ module Main
   # tests that load main.rb don't conflict with their own test_helper
   # setup).
   #
-  # When `BLOG_DB` env var names a path, configure SqliteAdapter
+  # When the `DATABASE_PATH` env var names a path, configure SqliteAdapter
   # against that file. Otherwise the database config/database.yml names
   # for RAILS_ENV (development when unset), as Rails opens it, and failing
   # that the Rails-traditional
@@ -178,8 +178,10 @@ module Main
   # EMPTY database and campfire's sign-in came back `no such table:
   # bans` from a file whose `bans` table is right there on disk.
   def self.default_db_path
-    db_path = ENV["BLOG_DB"]
-    return db_path if !db_path.nil? && !db_path.empty?
+    # BLOG_DB, the older name, is not dropped: a deploy that sets it would open another database without an error.
+    db_path = ENV["BLOG_DB"].to_s
+    db_path = ENV["DATABASE_PATH"].to_s if db_path.empty?
+    return db_path if !db_path.empty?
     # config/database.yml for RAILS_ENV, as Rails picks it (boot.rb's
     # AppDatabase, generated from the file at transpile time).
     env = ENV["RAILS_ENV"].to_s
@@ -1084,7 +1086,7 @@ module Main
         puts "  OS workers per process: one per core; SPINEL_WORKERS=N caps it"
         puts "  TEP_SERVER=fiber runs the fiber-per-connection server instead"
         puts "    (HTTP only, one thread; the measurement lane, matz/spinel#4306)"
-        puts "  SQLite file: BLOG_DB env, else config/database.yml for RAILS_ENV, else storage/development.sqlite3"
+        puts "  SQLite file: DATABASE_PATH env (BLOG_DB, the older name, wins), else config/database.yml for RAILS_ENV, else storage/development.sqlite3"
         puts "  db:migrate runs pending migrations; db:prepare sets up a new"
         puts "    database (the schema and its versions, then newer migrations)"
         puts "    or migrates an existing one"

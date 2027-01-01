@@ -963,6 +963,7 @@ fn lower_controllers_for_spinel_slice(
             concern_spliced_actions: Some(&app.concern_spliced_actions),
             // Not `has`: its railtie runs only where Bundler requires it.
             jbuilder_loaded: app.gem_lock.as_ref().map(|lock| lock.loads_in_production("jbuilder")),
+            app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
         },
         Some(&relation_arg_slots),
     );

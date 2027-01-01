@@ -16,7 +16,7 @@
 #
 # Usage:  scripts/alloc-window --tree DIR --path /rooms/1 [options]
 #
-#   --tree DIR     an emitted spinel tree with build/bin/blog built
+#   --tree DIR     an emitted spinel tree, built (`spin build`)
 #                  (`spin build`) and storage/development.sqlite3 staged
 #   --path P       the request to measure (repeat the same page N times)
 #   --login        sign in first as the bench seed's user1 (campfire)
@@ -54,7 +54,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n "$TREE" && -n "$URL_PATH" ]] || { echo "alloc-window: --tree and --path are required" >&2; exit 2; }
-BIN="$TREE/build/bin/blog"
+PROGRAM="$(basename "$(ls "$TREE"/bin/*.rb | head -1)" .rb)"
+BIN="$TREE/build/bin/$PROGRAM"
 [[ -x "$BIN" ]] || { echo "alloc-window: no binary at $BIN (spin build first)" >&2; exit 2; }
 [[ -f "$TREE/storage/development.sqlite3" ]] || { echo "alloc-window: no storage/development.sqlite3 under $TREE" >&2; exit 2; }
 [[ -n "$OUT" ]] || OUT="$(mktemp -d -t alloc-window.XXXXXX)"
@@ -72,7 +73,7 @@ rm -f "$TREE/storage/development.sqlite3-wal" "$TREE/storage/development.sqlite3
     SPINEL_WORKERS="$WORKERS" DATABASE_POOL_SIZE=16 \
     BLOG_DB=storage/development.sqlite3 PORT="$PORT" \
     SECRET_KEY_BASE="${SECRET_KEY_BASE:-campfire-oracle-benchmark-secret-not-a-deployment}" \
-    ./build/bin/blog ) > "$OUT/server.log" 2>&1 &
+    "./build/bin/$PROGRAM" ) > "$OUT/server.log" 2>&1 &
 pid=$!
 for _ in $(seq 1 60); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 0.5; done
 curl -s -o /dev/null "http://127.0.0.1:$PORT/" || { echo "alloc-window: server never answered; see $OUT/server.log" >&2; exit 1; }

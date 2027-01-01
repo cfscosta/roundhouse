@@ -1,12 +1,40 @@
 # Closed scalar reads. Only blockless count and zero-argument exists? are exported.
 module ActiveRecord
   class Relation[M < Base]
+    def distinct: (?bool value) -> Relation[M]
+    def distinct!: (bool value) -> Relation[M]
+    def group: (*Symbol parts) -> Relation[M]
+    def group_parts!: (Array[Symbol] parts) -> Relation[M]
+    def own_groups: () -> Relation[M]
+    def having: (String condition, *(Integer | String) args) -> Relation[M]
+    def having_args!: (String condition, Array[Integer | String] args) -> Relation[M]
+    def own_havings: () -> Relation[M]
+    def or!: (Relation[M] other) -> Relation[M]
+    def merge_reference_names!: (Relation[M] other) -> nil
+    def own_lists: () -> Relation[M]
+    def own_references: () -> Relation[M]
+    def take_query_lists: (
+      Array[String] wheres, Array[Array[String]] where_cols, Array[bool] where_null,
+      Array[String] joins, Array[String] orders, Array[String] groups, Array[String] havings,
+      Array[String] ctes, Array[Symbol] includes, Array[String] references, Hash[Symbol, untyped] attrs
+    ) -> Relation[M]
     def none!: () -> Relation[M]
     def reorder_sql: (String fragment) -> Relation[M]
     def clear_ordering: () -> Relation[M]
     def reordered!: () -> Relation[M]
     def limit: (Integer n) -> Relation[M]
     def offset: (Integer n) -> Relation[M]
+    @select_sql: String?
+    def minimum: (Symbol expr) -> Integer?
+    def maximum: (Symbol expr) -> Integer?
+    private def extreme: (Symbol expr, String function) -> Integer?
+    private def extreme_cast_column: (String column) -> Symbol
+    private def cast_schema_value: (Integer? value, Symbol column) -> Integer?
+    private def reselect: (*String specs) -> Relation[M]
+    private def select_specs!: (Array[String] specs) -> Relation[M]
+    private def format_select_specs: (Array[String] specs) -> String
+    def sum_integer: (Symbol expr) -> Integer
+    private def sum_sql: (Symbol expr, ?String function) -> String
     def count: () -> Integer
     def where: (String condition, *(Integer | String) args) -> Relation[M]
     def where_args!: (String condition, Array[Integer | String] args) -> Relation[M]

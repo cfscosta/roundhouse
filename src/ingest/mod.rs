@@ -27,6 +27,7 @@ mod controller_name_constants;
 mod parent_changed;
 mod params_filter_constants;
 pub(crate) mod unreachable_views;
+mod kaminari_limits;
 mod kaminari_views;
 mod locale_templates;
 mod view_paths;

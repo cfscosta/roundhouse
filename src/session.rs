@@ -353,7 +353,20 @@ pub fn drop_runtime_answered(target: crate::build_target::BuildTarget, diags: &m
     // Spinel's and CRuby's SQLite Db open the pools of an app that routes by role and shard (`ingest::database_ownership`);
     // other targets keep the refusal.
     if matches!(target, BuildTarget::Spinel | BuildTarget::Ruby) {
-        diags.retain(|diagnostic| !matches!(&diagnostic.kind, crate::diagnostic::DiagnosticKind::Unsupported { construct, .. } if construct.as_str() == "database_routes"));
+        diags.retain(|diagnostic| !matches!(
+            &diagnostic.kind,
+            crate::diagnostic::DiagnosticKind::Unsupported { construct, .. } if construct.as_str() == "database_routes"
+        ));
+        diags.retain(|diagnostic| !matches!(
+            &diagnostic.kind,
+            crate::diagnostic::DiagnosticKind::Unsupported { target: Some(only), .. } if only.as_str() == "non-spinel/ruby targets"
+        ));
+    }
+    if target == BuildTarget::Ruby {
+        diags.retain(|diagnostic| !matches!(
+            &diagnostic.kind,
+            crate::diagnostic::DiagnosticKind::Unsupported { target: Some(only), .. } if only.as_str() == "non-ruby targets"
+        ));
     }
     if matches!(target, BuildTarget::Ruby | BuildTarget::Jruby | BuildTarget::Spinel) {
         diags.retain(|diagnostic| !matches!(&diagnostic.kind, crate::diagnostic::DiagnosticKind::Unsupported { target: Some(only), .. } if only.as_str() == "strict targets"));

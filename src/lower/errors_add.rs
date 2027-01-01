@@ -554,6 +554,15 @@ fn copied_owner(args: &[Expr]) -> Option<Option<Expr>> {
     }
 }
 
+/// Whether `merge!` / `copy!` is passed a standalone `ActiveModel::Errors`
+/// value (e.g. a method parameter or narrowed local rather than
+/// `<other_record>.errors`). Answered by CRuby's `RecordErrors` overlay and
+/// refused for other targets.
+pub(crate) fn is_standalone_errors_arg(method: &str, args: &[Expr]) -> bool {
+    matches!(method, "merge!" | "copy!")
+        && matches!(args, [other] if matches!(&other.ty, Some(crate::ty::Ty::Class { id, .. }) if id.0.as_str() == "ActiveModel::Errors"))
+}
+
 /// Shared with analyze, which types `import`, `merge!` and `copy!` only when this holds.
 pub(crate) fn import_grounds(method: &str, args: &[Expr], is_model: &dyn Fn(&crate::ident::ClassId) -> bool) -> bool {
     match method {
@@ -760,13 +769,41 @@ fn rewrite_import(expr: &mut Expr, labels: &Labels, diags: &mut Vec<Diagnostic>)
     if !matches!(method, "import" | "merge!" | "copy!") || !is_errors_ty(reader) {
         return false;
     }
-    let ExprNode::Send { recv: owner, method: em, args: ea, .. } = &*reader.node else { return false };
+    let is_model = |id: &crate::ident::ClassId| labels.data.models.contains_key(id);
+    let standalone = is_standalone_errors_arg(method, args);
+    let ExprNode::Send { recv: owner, method: em, args: ea, .. } = &*reader.node else {
+        if standalone {
+            diags.push(Diagnostic::unsupported(
+                expr.span,
+                Some(Symbol::from("non-ruby targets")),
+                format!("errors.{method}"),
+                format!("`errors.{method}` with a standalone `ActiveModel::Errors` value runs on CRuby's runtime only"),
+            ));
+        }
+        return false;
+    };
     if em.as_str() != "errors" || !ea.is_empty() {
+        if standalone {
+            diags.push(Diagnostic::unsupported(
+                expr.span,
+                Some(Symbol::from("non-ruby targets")),
+                format!("errors.{method}"),
+                format!("`errors.{method}` with a standalone `ActiveModel::Errors` value runs on CRuby's runtime only"),
+            ));
+        }
+        return false;
+    }
+    if standalone && !import_grounds(method, args, &is_model) {
+        diags.push(Diagnostic::unsupported(
+            expr.span,
+            Some(Symbol::from("non-ruby targets")),
+            format!("errors.{method}"),
+            format!("`errors.{method}` with a standalone `ActiveModel::Errors` value runs on CRuby's runtime only"),
+        ));
         return false;
     }
     let i18n = labels.model(reader);
     let pieces = format_pieces(i18n.errors_format());
-    let is_model = |id: &crate::ident::ClassId| labels.data.models.contains_key(id);
     let reason = if !import_grounds(method, args, &is_model) {
         Some(match method {
             "import" => "an error and an `attribute:` Symbol are grounded, no other option",

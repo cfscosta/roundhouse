@@ -836,6 +836,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         base.class_methods.entry(Symbol::from("log_arguments=")).or_insert(Ty::Nil);
     }
     {
+        let jobs = classes.entry(ClassId(Symbol::from("ActiveJob"))).or_default();
+        jobs.is_module = true;
+        jobs.class_methods.entry(Symbol::from("perform_all_later")).or_insert(Ty::Nil);
+    }
+    {
         let delivery = classes.entry(ClassId(Symbol::from("ActionMailer::MailDeliveryJob"))).or_default();
         delivery.parent = Some(ClassId(Symbol::from("ActiveJob::Base")));
     }
@@ -1460,6 +1465,21 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
             Some(ClassId(Symbol::from(parent)));
     }
+    // `Arel::Visitors::UnsupportedVisitError` (`arel_predicates.rb` on the
+    // Ruby/JRuby overlay): inherits directly from `StandardError` in Rails
+    // (not `Arel::ArelError`), raised when `InfixOperation#to_sql` visits an
+    // unsupported scalar operand.
+    classes.entry(ClassId(Symbol::from("Arel::Visitors"))).or_default().is_module = true;
+    register_stdlib_class(
+        classes,
+        "Arel::Visitors::UnsupportedVisitError",
+        &[],
+        &exception_surface,
+    );
+    classes
+        .entry(ClassId(Symbol::from("Arel::Visitors::UnsupportedVisitError")))
+        .or_default()
+        .parent = Some(ClassId(Symbol::from("StandardError")));
     // `rescue Errno::ENOENT` / `Errno::EIO`: every Errno class that both
     // CRuby (on every POSIX platform) and Spinel's runtime define. The
     // lookup is by exact name, so the family is registered whole.
@@ -2097,13 +2117,31 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         let zip_out = Ty::Class { id: ClassId(Symbol::from("Zip::OutputStream")), args: vec![].into() };
         let str_or_nil = Ty::Union { variants: vec![Ty::Str, Ty::Nil].into() };
 
-        register_stdlib_class(classes, "Zip", &[], &[]);
+        let time = Ty::Class { id: ClassId(Symbol::from("Time")), args: vec![].into() };
+        let strs = Ty::Array { elem: std::sync::Arc::new(Ty::Str) };
+        let entries = Ty::Array { elem: std::sync::Arc::new(zip_entry.clone()) };
+        let int_or_nil = Ty::Union { variants: vec![Ty::Int, Ty::Nil].into() };
+
+        let mut settings = vec![("default_compression", Ty::Int), ("default_compression=", Ty::Int)];
+        for (reader, writer) in [
+            ("on_exists_proc", "on_exists_proc="),
+            ("continue_on_exists_proc", "continue_on_exists_proc="),
+            ("sort_entries", "sort_entries="),
+            ("unicode_names", "unicode_names="),
+            ("write_zip64_support", "write_zip64_support="),
+            ("warn_invalid_date", "warn_invalid_date="),
+            ("case_insensitive_match", "case_insensitive_match="),
+            ("validate_entry_sizes", "validate_entry_sizes="),
+        ] {
+            settings.extend([(reader, Ty::Bool), (writer, Ty::Bool)]);
+        }
+        register_stdlib_class(classes, "Zip", &settings, &[]);
         classes.entry(ClassId(Symbol::from("Zip"))).or_default().is_module = true;
 
-        for exc in ["Zip::Error", "Zip::CompressionMethodError", "Zip::EntryNameError"] {
+        for exc in ZIP_ERRORS {
             register_stdlib_class(classes, exc, &[], &exception_surface);
-            if exc != "Zip::Error" {
-                classes.entry(ClassId(Symbol::from(exc))).or_default().parent =
+            if *exc != "Zip::Error" {
+                classes.entry(ClassId(Symbol::from(*exc))).or_default().parent =
                     Some(ClassId(Symbol::from("Zip::Error")));
             }
         }
@@ -2113,6 +2151,11 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("write", Ty::Int),
             ("<<", zip_buf.clone()),
+            ("print", Ty::Nil),
+            ("puts", Ty::Nil),
+            ("printf", Ty::Nil),
+            ("binmode", zip_buf.clone()),
+            ("flush", zip_buf.clone()),
             ("string", Ty::Str),
             ("bytesize", Ty::Int),
             ("size", Ty::Int),
@@ -2127,6 +2170,16 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
 
         register_stdlib_class(classes, "Zip::EntryInputStream", &[], &[
             ("read", str_or_nil.clone()),
+            ("sysread", str_or_nil.clone()),
+            ("gets", str_or_nil.clone()),
+            ("readline", Ty::Str),
+            ("readlines", strs.clone()),
+            ("each_line", yielding(Ty::Untyped, Ty::Str)),
+            ("lineno", Ty::Int),
+            ("pos", Ty::Int),
+            ("size", Ty::Int),
+            ("rewind", Ty::Int),
+            ("eof", Ty::Bool),
             ("eof?", Ty::Bool),
             ("close", Ty::Nil),
             ("closed?", Ty::Bool),
@@ -2139,45 +2192,106 @@ pub(in crate::analyze) fn register(classes: &mut HashMap<ClassId, ClassInfo>) {
         ], &[
             ("get_next_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
             ("read", str_or_nil.clone()),
+            ("sysread", str_or_nil.clone()),
+            ("gets", str_or_nil.clone()),
+            ("readlines", strs),
+            ("each_line", yielding(Ty::Untyped, Ty::Str)),
             ("eof?", Ty::Bool),
             ("rewind", Ty::Int),
             ("close", Ty::Nil),
             ("closed?", Ty::Bool),
         ]);
 
-        register_stdlib_class(classes, "Zip::Entry", &[], &[
+        register_stdlib_class(classes, "Zip::Entry", &[("new", zip_entry.clone())], &[
             ("name", Ty::Str),
+            ("name=", Ty::Str),
+            ("to_s", Ty::Str),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
             ("size", Ty::Int),
             ("compressed_size", Ty::Int),
             ("crc", Ty::Int),
             ("compression_method", Ty::Int),
+            ("compression_method=", Ty::Int),
+            ("compression_level", Ty::Int),
+            ("time", time.clone()),
+            ("time=", time.clone()),
+            ("mtime", time.clone()),
+            ("mtime=", time),
+            ("unix_perms", int_or_nil),
+            ("unix_perms=", Ty::Untyped),
             ("ftype", Ty::Sym),
             ("directory?", Ty::Bool),
             ("file?", Ty::Bool),
             ("symlink?", Ty::Bool),
-            ("get_input_stream", yielding(Ty::Untyped, zip_in)),
+            ("encrypted?", Ty::Bool),
+            ("name_is_directory?", Ty::Bool),
+            ("name_safe?", Ty::Bool),
+            ("parent_as_string", str_or_nil),
+            ("get_input_stream", yielding(Ty::Untyped, zip_in.clone())),
+            ("extract", yielding(zip_entry.clone(), zip_entry.clone())),
+            ("set_extra_attributes_on_path", Ty::Untyped),
         ]);
 
         register_stdlib_class(classes, "Zip::File", &[
             ("new", zip_file.clone()),
             ("open", yielding(Ty::Untyped, zip_file.clone())),
+            ("open_buffer", yielding(Ty::Untyped, zip_file.clone())),
+            ("foreach", yielding(Ty::Untyped, zip_entry.clone())),
+            ("count_entries", Ty::Int),
+            ("extract_all", Ty::Untyped),
+            ("add_recursive", Ty::Untyped),
         ], &[
-            ("entries", Ty::Array { elem: std::sync::Arc::new(zip_entry.clone()) }),
-            ("each", yielding(zip_file, zip_entry.clone())),
-            ("find_entry", Ty::Union { variants: vec![zip_entry, Ty::Nil].into() }),
+            ("name", Ty::Str),
+            ("to_s", Ty::Str),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
+            ("size", Ty::Int),
+            ("entries", entries.clone()),
+            ("each", yielding(entries.clone(), zip_entry.clone())),
+            ("glob", yielding(entries, zip_entry.clone())),
+            ("find_entry", Ty::Union { variants: vec![zip_entry.clone(), Ty::Nil].into() }),
+            ("get_entry", zip_entry.clone()),
+            ("get_input_stream", yielding(Ty::Untyped, zip_in)),
+            ("get_output_stream", yielding(Ty::Untyped, zip_buf.clone())),
             ("read", Ty::Str),
-            ("close", Ty::Nil),
+            ("add", Ty::Untyped),
+            ("add_stored", Ty::Untyped),
+            ("add_recursive", zip_file.clone()),
+            ("mkdir", Ty::Untyped),
+            ("remove", Ty::Untyped),
+            ("rename", Ty::Untyped),
+            ("replace", Ty::Untyped),
+            ("extract", yielding(Ty::Untyped, zip_entry.clone())),
+            ("extract_all", yielding(zip_file, zip_entry.clone())),
+            ("commit", Ty::Untyped),
+            ("commit_required?", Ty::Bool),
+            ("write_buffer", zip_buf.clone()),
+            ("restore_ownership=", Ty::Bool),
+            ("restore_permissions=", Ty::Bool),
+            ("restore_times=", Ty::Bool),
+            ("close", Ty::Untyped),
         ]);
+        let file = classes.entry(ClassId(Symbol::from("Zip::File"))).or_default();
+        file.includes.push(ClassId(Symbol::from("Enumerable")));
+        file.each_forwards_block = true;
 
         register_stdlib_class(classes, "Zip::OutputStream", &[
             ("new", zip_out.clone()),
             ("open", yielding(Ty::Untyped, zip_out.clone())),
-            ("write_buffer", yielding(zip_buf, zip_out.clone())),
+            ("write_buffer", yielding(zip_buf.clone(), zip_out.clone())),
         ], &[
-            ("put_next_entry", Ty::Nil),
+            ("put_next_entry", zip_entry),
             ("write", Ty::Int),
             ("<<", zip_out),
-            ("close", Ty::Nil),
+            ("print", Ty::Nil),
+            ("puts", Ty::Untyped),
+            ("printf", Ty::Nil),
+            ("putc", Ty::Untyped),
+            ("comment", Ty::Str),
+            ("comment=", Ty::Str),
+            ("close", Ty::Untyped),
+            ("close_buffer", zip_buf),
         ]);
     }
     // `IO` / `Process` / `Timeout` — Campfire tip names these as Consts
@@ -2715,6 +2829,11 @@ fn register_application_surface(rails_cls: &mut ClassInfo, classes: &mut HashMap
     // Read as a module, not the runtime's class: only `key_len` is served, so an encryptor of the app's own (`.new(key)`) is reported.
     classes.entry(ClassId(Symbol::from("ActiveSupport::MessageEncryptor"))).or_default().is_module = true;
 }
+
+pub(crate) const ZIP_ERRORS: &[&str] = &[
+    "Zip::Error", "Zip::CompressionMethodError", "Zip::DecompressionError", "Zip::DestinationExistsError",
+    "Zip::DestinationFileExistsError", "Zip::EntryExistsError", "Zip::EntryNameError", "Zip::EntrySizeError",
+];
 
 fn register_stdlib_class(
     classes: &mut HashMap<ClassId, ClassInfo>,

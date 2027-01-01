@@ -145,13 +145,19 @@ pub fn emit(app: &App) -> Vec<EmittedFile> {
     let mut controller_extras = view_lower_extras;
     controller_extras.extend(crate::lower::extras_from_lcs(&view_lcs));
     let assocs = crate::lower::model_associations::compute_association_graph(app);
-    let mut controller_lcs = crate::lower::lower_controllers_with_arel_views_and_assocs(
+    let route_slugs = crate::lower::route_slugs::RouteSlugs::of(app);
+    let mut controller_lcs = crate::lower::lower_controllers_with_arel_views_assocs_and_routes(
         &app.controllers,
         controller_extras,
-        Some(&app.schema),
-        &app.views,
-        &assocs,
-        crate::lower::route_slugs::RouteSlugs::of(app).as_ref(),
+        crate::lower::LowerControllerOptions {
+            schema: Some(&app.schema),
+            views: &app.views,
+            assocs: &assocs,
+            route_id_segments: route_slugs.as_ref().map(|slugs| &slugs.segments),
+            route_slugs: route_slugs.as_ref(),
+            app_defines_fields: Some(crate::lower::view_to_library::app_defines_fields_helper(app)),
+            ..Default::default()
+        },
     );
     let needs_app_controller = app
         .controllers

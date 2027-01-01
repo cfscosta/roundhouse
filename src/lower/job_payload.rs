@@ -1132,6 +1132,7 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
     }
     let mut emitted_wildcard = false;
     let stored = !app.solid_queue.is_empty();
+    let generated = compiled_perform_later(app);
     for lc in lcs.iter_mut() {
         let own_name = lc.name.0.as_str().to_string();
         if matches!(job_adapter(app, &own_name).as_deref(), Some("inline" | "test")) { continue; }
@@ -1161,8 +1162,14 @@ pub fn apply_ruby(lcs: &mut [LibraryClass], app: &App) {
                 }
             }
         }
+        // Not a `perform_later` the app wrote, for which only `set(…)`'s entry point was generated.
+        let entry = match generated.contains(&own_name.as_str()) {
+            true => "perform_later",
+            false if plan.fallback.is_some() => "perform_later_with",
+            false => continue,
+        };
         let Some(wrapper) = lc.methods_mut().find(|m| {
-            m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == "perform_later"
+            m.receiver == crate::dialect::MethodReceiver::Class && m.name.as_str() == entry
         }) else {
             continue;
         };
@@ -1264,6 +1271,24 @@ fn fallback_spans(app: &App, plan: &JobPlan) -> Vec<crate::span::Span> {
     spans.sort_by_key(|s| (s.file.0, s.start, s.end));
     spans.dedup();
     spans
+}
+
+/// The jobs whose `perform_later` is the one `job_class_side` wrote: its body has the span of the `perform` it calls.
+pub(crate) fn compiled_perform_later(app: &App) -> Vec<&str> {
+    use crate::dialect::MethodReceiver;
+    let names: BTreeSet<&str> = app
+        .library_classes
+        .iter()
+        .filter(|lc| {
+            lc.methods().filter(|m| m.receiver == MethodReceiver::Class && m.name.as_str() == "perform_later").any(|entry| {
+                ancestry(app, lc).iter().flat_map(|up| up.methods()).any(|m| {
+                    m.receiver == MethodReceiver::Instance && m.name.as_str() == "perform" && m.body.span == entry.body.span
+                })
+            })
+        })
+        .map(|lc| lc.name.0.as_str())
+        .collect();
+    names.into_iter().collect()
 }
 
 /// A literal adapter set on this exact job, across its reopenings.

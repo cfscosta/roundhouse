@@ -44,12 +44,7 @@ use crate::expr::{Expr, ExprNode, Literal};
 use crate::ident::Symbol;
 
 pub(crate) fn call_contracts(app: &App) -> Contracts {
-    crate::lower::view_to_library::partial_call_contracts(
-        &app.views,
-        &app.controllers,
-        &app.library_classes,
-        &app.models,
-    )
+    crate::lower::view_to_library::partial_call_contracts_for_app(app)
 }
 
 /// The test class's helpers that hand back attachments, split into the

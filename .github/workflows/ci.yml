@@ -1668,7 +1668,7 @@ jobs:
         run: |
           mkdir -p build
           tar -xzf campfire-compare-spinel.tar.gz -C build
-          test -x build/campfire-compare-spinel/build/blog
+          test -x build/campfire-compare-spinel/build/campfire
       - name: System libvips + libsqlite3-dev + libjemalloc-dev
         # Runtime deps for the served binary and the oracle. Dev packages
         # match the producer link set. libvips-dev is a large apt install.

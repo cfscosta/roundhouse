@@ -15,19 +15,29 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-/// `spin build blog` in `tree`; panics with the compiler's output.
+/// The binary `spin build` leaves in `tree`, named for its one compile root, `bin/<name>.rb`.
+pub fn program(tree: &Path) -> std::path::PathBuf {
+    let root = std::fs::read_dir(tree.join("bin"))
+        .expect("bin/")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .find(|p| p.extension().is_some_and(|e| e == "rb"))
+        .expect("bin/<name>.rb");
+    tree.join("build/bin").join(root.file_stem().unwrap())
+}
+
+/// `spin build` in `tree`; panics with the compiler's output.
 pub fn build(tree: &Path) {
     if std::env::var_os("RH_SPINEL_BUNDLE_COLLECT").is_some() {
         panic!("spinel bundle collect: not bundled");
     }
     let output = Command::new("spin")
-        .args(["build", "blog"])
+        .arg("build")
         .current_dir(tree)
         .output()
         .unwrap_or_else(|e| panic!("spawn spin: {e}"));
     assert!(
-        output.status.success() && tree.join("build/bin/blog").is_file(),
-        "`spin build blog` failed in {}\n=== stdout ===\n{}\n=== stderr ===\n{}",
+        output.status.success() && program(tree).is_file(),
+        "`spin build` failed in {}\n=== stdout ===\n{}\n=== stderr ===\n{}",
         tree.display(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -66,7 +76,7 @@ impl Server {
         let log = tree.join("server.log");
         let out = std::fs::File::create(&log).expect("create server.log");
         let err = out.try_clone().expect("clone server.log");
-        let child = Command::new(tree.join("build/bin/blog"))
+        let child = Command::new(program(tree))
             .current_dir(tree)
             .env("PORT", port.to_string())
             .env("BLOG_DB", tree.join("native_http.sqlite3"))
@@ -75,7 +85,7 @@ impl Server {
             .stdout(out)
             .stderr(err)
             .spawn()
-            .expect("start build/bin/blog");
+            .expect("start the app binary");
         let mut server = Server { child, prefork: env.iter().any(|(name, _)| *name == "WORKERS"), port, log, cookie: String::new(), token: String::new() };
         let deadline = Instant::now() + Duration::from_secs(30);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {

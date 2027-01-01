@@ -112,7 +112,7 @@ pub(crate) fn database_configurations(text: &str, file: FileId) -> Configuration
     let mut out = Configurations::default();
     let at = |start: usize, len: usize| Span { file, start: start as u32, end: (start + len) as u32 };
     let refuse = |out: &mut Configurations, span: Span, detail: String| {
-        out.refusals.push(DatabaseRefusal { span, construct: "database_configurations".to_string(), detail, warning: true });
+        out.refusals.push(DatabaseRefusal { span, construct: "database_configurations".to_string(), detail, warning: true, spinel_and_ruby: false });
     };
     if let Some(start) = control_tag(text) {
         refuse(
@@ -468,7 +468,7 @@ fn unresolved(text: &str, reason: &str) -> NamedSchema {
         out.primary = Some(Err(()));
         let reason: String = shown(reason.lines().next().unwrap_or_default()).chars().take(120).collect();
         let detail = format!("config/database.yml couldn't be read to check `test.primary`'s `schema_dump` ({reason}), so the file it names isn't read");
-        out.refusals.push(DatabaseRefusal { span: Span { file: FileId(0), start: at as u32, end: at as u32 }, construct: "schema_dump".to_string(), detail, warning: false });
+        out.refusals.push(DatabaseRefusal { span: Span { file: FileId(0), start: at as u32, end: at as u32 }, construct: "schema_dump".to_string(), detail, warning: false, spinel_and_ruby: false });
     }
     out
 }
@@ -575,7 +575,7 @@ pub(crate) fn named_schema<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> NamedSchema 
         if env.values().any(|config| matches!(config, Value::Mapping(c) if c.keys().any(|k| k.as_str().is_some_and(|k| k.trim_start_matches(':') == "schema_dump")))) {
             out.primary = Some(Err(()));
             let detail = "`test.primary`'s `schema_dump` is not supported: the test environment names a configuration with a key that isn't a string, so its primary can't be named".to_string();
-            out.refusals.push(DatabaseRefusal { span: at(env_at.unwrap_or(0)), construct: "schema_dump".to_string(), detail, warning: false });
+            out.refusals.push(DatabaseRefusal { span: at(env_at.unwrap_or(0)), construct: "schema_dump".to_string(), detail, warning: false, spinel_and_ruby: false });
         }
         return out;
     };
@@ -628,7 +628,7 @@ pub(crate) fn named_schema<V: Vfs + ?Sized>(vfs: &V, dir: &Path) -> NamedSchema 
         // A quoted String key (`'schema_dump':`) is that key; `':schema_dump'` stays apart from the Symbol key.
         let unquoted = |k: &str| ['\'', '"'].iter().find_map(|q| k.strip_prefix(*q)?.strip_suffix(*q)).map(str::to_string);
         let line_of = |key: &str| lines.iter().find(|(_, k, _)| k == key || !key.starts_with(':') && unquoted(k).as_deref() == Some(key));
-        let mut refuse = |offset: usize, detail: String, warning: bool| out.refusals.push(DatabaseRefusal { span: at(offset), construct: "schema_dump".to_string(), detail, warning });
+        let mut refuse = |offset: usize, detail: String, warning: bool| out.refusals.push(DatabaseRefusal { span: at(offset), construct: "schema_dump".to_string(), detail, warning, spinel_and_ruby: false });
         if name != primary_name {
             // Not read: the runtime opens only the primary. Reported when the file exists.
             let skip = matches!(config.get("replica"), Some(Value::Bool(true))) || matches!(config.get("database_tasks"), Some(Value::Bool(false)));

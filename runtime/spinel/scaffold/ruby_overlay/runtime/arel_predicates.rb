@@ -10,6 +10,29 @@
 # bind substitution from compiling. Spinel's String handles are being
 # redesigned; this moves there once they land.
 module Arel
+  module Visitors
+    class UnsupportedVisitError < StandardError
+    end
+  end
+
+  module Math
+    def +(other)
+      Nodes::Grouping.new(Nodes::Addition.new(self, other))
+    end
+
+    def -(other)
+      Nodes::Grouping.new(Nodes::Subtraction.new(self, other))
+    end
+
+    def *(other)
+      Nodes::Multiplication.new(self, other)
+    end
+
+    def /(other)
+      Nodes::Division.new(self, other)
+    end
+  end
+
   # `Arel.star` returns an `Arel::Nodes::SqlLiteral` so callers can both
   # project `arel_table[Arel.star]` (`table.*`) and aggregate `Arel.star.count`.
   def self.star
@@ -355,6 +378,8 @@ module Arel
   end
 
   class Attribute
+    include Arel::Math
+
     def to_sql
       @qualified
     end
@@ -547,6 +572,8 @@ module Arel
 
     # A WHERE predicate (`attr.eq(v)`) that combines with another.
     class Predicate < Node
+      include Arel::Math
+
       def initialize(sql)
         @sql = sql
       end
@@ -556,29 +583,134 @@ module Arel
       end
 
       def or(other)
-        Predicate.new("(#{@sql} OR #{other})")
+        Predicate.new("(#{to_s} OR #{other})")
       end
 
       def and(other)
-        Predicate.new("(#{@sql} AND #{other})")
+        Predicate.new("(#{to_s} AND #{other})")
       end
     end
 
     # Parenthesised SQL expression (`Arel::Nodes::Grouping.new(expr)`).
+    # Evaluated lazily on `to_sql`/`to_s` and collapses nested `Grouping`
+    # nodes, matching Rails' `visit_Arel_Nodes_Grouping`.
     class Grouping < Predicate
       attr_reader :expr
 
       def initialize(expr)
         @expr = expr
-        inner = expr.respond_to?(:to_sql) ? expr.to_sql : expr.to_s
-        super("(#{inner})")
       end
+
+      def to_sql
+        return @expr.to_sql if @expr.is_a?(Grouping)
+        inner = @expr.respond_to?(:to_sql) ? @expr.to_sql : @expr.to_s
+        "(#{inner})"
+      end
+
+      def to_s
+        to_sql
+      end
+    end
+
+    class InfixOperation < Node
+      include Arel::Math
+
+      attr_reader :operator, :left, :right
+
+      def initialize(operator, left, right)
+        @operator = operator
+        @left = left
+        @right = right
+      end
+
+      def to_sql
+        "#{_visit_operand(@left)} #{@operator} #{_visit_operand(@right)}"
+      end
+
+      def to_s
+        to_sql
+      end
+
+      private
+
+      def _visit_operand(op)
+        if op.is_a?(Node) || op.is_a?(Arel::Attribute)
+          op.to_sql
+        elsif op.is_a?(Arel::SelectManager)
+          "(#{op.to_sql})"
+        elsif op.is_a?(::Integer)
+          op.to_s
+        elsif op.is_a?(::Array) || (defined?(::Set) && op.is_a?(::Set))
+          op.map { |e| _visit_operand(e) }.join(", ")
+        elsif op.is_a?(::Float) ||
+              (defined?(::BigDecimal) && op.is_a?(::BigDecimal)) ||
+              op.is_a?(::String) ||
+              op.is_a?(::Symbol) ||
+              op.is_a?(::TrueClass) ||
+              op.is_a?(::FalseClass) ||
+              op.is_a?(::NilClass) ||
+              (defined?(::Date) && op.is_a?(::Date)) ||
+              op.class.ancestors.include?(::Time) ||
+              op.is_a?(::Hash) ||
+              op.is_a?(::Class) ||
+              (defined?(::ActiveSupport::Multibyte::Chars) && op.is_a?(::ActiveSupport::Multibyte::Chars))
+          raise Arel::Visitors::UnsupportedVisitError,
+            "Unsupported argument type: #{op.class}. Construct an Arel node instead."
+        else
+          raise TypeError, "Cannot visit #{op.class}"
+        end
+      end
+    end
+
+    class Addition < InfixOperation
+      def initialize(left, right)
+        super(:+, left, right)
+      end
+    end
+
+    class Subtraction < InfixOperation
+      def initialize(left, right)
+        super(:-, left, right)
+      end
+    end
+
+    class Multiplication < InfixOperation
+      def initialize(left, right)
+        super(:*, left, right)
+      end
+    end
+
+    class Division < InfixOperation
+      def initialize(left, right)
+        super(:/, left, right)
+      end
+    end
+
+    class Quoted
+      include Arel::Math
+    end
+
+    class Not
+      include Arel::Math
+    end
+
+    class True
+      include Arel::Math
+    end
+
+    class False
+      include Arel::Math
+    end
+
+    class Ordering
+      include Arel::Math
     end
 
     # Extend `Arel::Nodes::Case` to support the simple form
     # `Arel::Nodes::Case.new(col).when(val).then(res)` alongside searched
     # `Arel::Nodes::Case.new.when(pred).then(res)`.
     class Case
+      include Arel::Math
       def initialize(case_expr = nil)
         @case = case_expr
         @predicates = []
@@ -607,6 +739,8 @@ module Arel
 
     # SQL aggregate / named function (`attr.sum`, `attr.sum.as("total")`, `Arel.star.count.eq(1)`).
     class NamedFunction < Node
+      include Arel::Math
+
       attr_reader :name, :expressions, :alias_name
 
       def initialize(name, expressions, alias_name = nil, distinct: false)
@@ -633,6 +767,8 @@ module Arel
     end
 
     class As < Node
+      include Arel::Math
+
       attr_reader :left, :right
 
       def initialize(left, right)
@@ -689,6 +825,8 @@ module Arel
     end
 
     class Union < Node
+      include Arel::Math
+
       attr_reader :left, :right
 
       def initialize(left, right)
@@ -721,6 +859,8 @@ module Arel
     end
 
     class UnionAll < Node
+      include Arel::Math
+
       attr_reader :left, :right
 
       def initialize(left, right)

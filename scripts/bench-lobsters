@@ -1119,7 +1119,7 @@ pack_tree() {
 ## Build it
 
     # needs spinel + spin on PATH
-    rm -f build/bin/blog && spin build
+    rm -f build/bin/lobsters && spin build
 
 The published lane did NOT link your system libsqlite3: the bench box puts
 a vendored SQLite static library — built at the same version the ruby-bench
@@ -1140,7 +1140,7 @@ deferred routes are roundhouse-side gaps, not spinel's; the ledger is
 `bench/lobsters/declared-gaps.json` in the roundhouse repo.
 
     BLOG_DB="file:lobsters_bench?mode=memory&cache=shared" \
-      ./build/bin/blog --bench routes.txt sequence.txt bodies 15 10 10 storage/bench.sqlite3
+      ./build/bin/lobsters --bench routes.txt sequence.txt bodies 15 10 10 storage/bench.sqlite3
 
 Positional args after the two files: a directory for response-body dumps,
 then WARMUP MIN_ITERS MIN_TIME — ruby-bench's harness rule (15 discarded
@@ -1162,7 +1162,7 @@ read, and that is decided by address-space layout. Measured here: 2
 crashes in 24 full-sequence runs at spinel 576e3f06, 14 in 20 at
 4b099a1a — same tree both times, so a single clean run is luck, not
 resolution. Loop it; on macOS every crash leaves a symbolized backtrace
-in `~/Library/Logs/DiagnosticReports/blog-*.ips`.
+in `~/Library/Logs/DiagnosticReports/lobsters-*.ips`.
 
 Three levers, all measured on this app:
 
