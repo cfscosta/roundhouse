@@ -1278,8 +1278,12 @@ fn emit_expr_inner(e: &Expr) -> String {
                         let k = params[0].as_str();
                         let v = params[1].as_str();
                         let mut body_s = block_body(body);
+                        // Iteration borrows the map. A typed library value stored in
+                        // another map needs the same ownership transfer as a JSON value.
                         if let Some(crate::ty::Ty::Hash { key, value }) = r.ty.as_ref()
-                            && super::ty::rust_value_shaped(value)
+                            && (super::ty::rust_value_shaped(value)
+                                || (current_emit_ctx().is_some_and(|c| c.bound_library)
+                                    && matches!(**value, crate::ty::Ty::Class { .. })))
                         {
                             if item_passed_by_value(body, v) {
                                 body_s = format!("let {v} = {v}.clone();\n{body_s}");
@@ -1360,6 +1364,19 @@ fn emit_expr_inner(e: &Expr) -> String {
                                 if matches!(**key, crate::ty::Ty::Str | crate::ty::Ty::Sym)
                         );
                         if key_is_str {
+                            // A return in an ordinary block leaves the containing method.
+                            // Preserve deterministic key order without a closure boundary.
+                            if current_emit_ctx().is_some_and(|c| c.bound_library)
+                                && block.as_ref().is_some_and(|b| !is_strict_lambda(b))
+                                && has_return(body, |_| true)
+                            {
+                                return format!(
+                                    "{{ let _m = {recv_s}; \
+                                     let mut _items: Vec<_> = _m.iter().collect(); \
+                                     _items.sort_by(|a, b| a.0.cmp(b.0)); \
+                                     for ({k}, {v}) in _items {{ {body_s}; }} }}"
+                                );
+                            }
                             return format!(
                                 "{{ let _m = {recv_s}; \
                                  let mut _items: Vec<_> = _m.iter().collect(); \

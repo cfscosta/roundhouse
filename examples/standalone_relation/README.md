@@ -64,8 +64,8 @@ the SQL predicates. The host escapes scalars and supplies a SQLite reader.
 
 The caller supplies flat, schema-checked column names and matching integer,
 boolean, string or nil values, or flat lists of those values. An empty
-positive list returns no records, but this standalone read may still
-query SQLite. This closed read excludes aliases, casts, codecs, enums,
+positive list marks the relation empty so a read can skip SQLite.
+A negated empty list does not set that flag. This closed read excludes aliases, casts, codecs, enums,
 associations, nested lists, ranges and writes. The example checks the
 selected operations and does not change application emission.
 
@@ -117,3 +117,34 @@ The scalar adapter reads the single column used by counts and existence
 probes. It does not hydrate records. The example excludes grouped and
 distinct calculations, array or named SQL binds, blocks, and unchecked
 dynamic parameters. A zero limit short-circuits the existence probe.
+
+## Combining reads
+
+The hash driver also exercises the Ruby methods for combining same-model
+relations, grouping before a projection and reading ungrouped integer
+aggregates. Combining two filtered relations leaves both inputs reusable.
+
+```ruby
+live = Entry.where(published: true)     # ActiveRecord::Relation[Entry]
+rows = live.or(Entry.where(id: 7))     # ActiveRecord::Relation[Entry]
+rows.minimum(:rank)                    # Integer?
+rows.maximum(:rank)                    # Integer?
+```
+
+The integer overloads require a stored column on a plain model. An empty
+set gives zero for the sum and nil for both extrema. Grouped calculations
+return different shapes in Rails. This binding allows grouping and a
+bound HAVING clause only on a direct path to a literal projection.
+
+```ruby
+ids = Entry.where(rank: 0).select(:id) # ActiveRecord::Relation[Entry]
+Entry.where.not(id: ids).to_a          # Array[Entry]
+```
+
+For this predicate the [subquery signatures](../../runtime/contracts/active_record_subquery.rbs)
+compile the same hash methods with a projected relation as their operand.
+The host wraps the single-column SQL returned by the Ruby
+`to_subquery_sql` method. The inner read does not load records. The
+private projection helpers cannot be used to hydrate partial rows through
+the host API. The caller must validate the column and model before using
+this overload. The example does not enable it for CLI-generated apps.

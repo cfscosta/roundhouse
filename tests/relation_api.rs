@@ -103,6 +103,12 @@ fn no_binding_for_helpers_wrong_shapes_or_nonempty_markers() {
         "rows.where&.not(id: 1)",
         r#"rows.where("id = #{key}")"#,
         r#"rows.where("id = ?", key) { 1 }"#,
+        "rows.or",
+        "rows.or(key)",
+        "rows.minimum(:id)",
+        "rows.sum_integer(:id)",
+        "rows.or(rows, rows)",
+        "rows.or(rows) { 1 }",
         "rows.order(:id, key)",
         "rows.order(id: :sideways)",
         "rows.order(id: :asc, title: :bad)",
@@ -151,6 +157,15 @@ fn incompatible_or_ambiguous_exports_are_rejected() {
         "%a{roundhouse:public integer}\n def one: (n: Integer) -> M",
         "%a{roundhouse:public projection}\n def one: (*Integer) -> Array[untyped]",
         "%a{roundhouse:public projection}\n def one: (*(String | Symbol)) -> untyped",
+        "%a{roundhouse:public relation}\n def one: (Relation) -> Relation[M]",
+        "%a{roundhouse:public relation}\n def one: (?Relation[M]) -> Relation[M]",
+        "%a{roundhouse:public relation}\n def one: (Relation[Article]) -> Relation[Article]",
+        "%a{roundhouse:public relation}\n def one: (Relation[M]) -> M",
+        "%a{roundhouse:public column}\n def one: (*String) -> Relation[M]",
+        "%a{roundhouse:public column}\n def one: (*Symbol) -> Array[M]",
+        "%a{roundhouse:public integer_column}\n def one: (String) -> Integer",
+        "%a{roundhouse:public integer_column}\n def one: (*Symbol) -> Integer",
+        "%a{roundhouse:public integer_column}\n def one: (Symbol) -> String",
         "%a{roundhouse:public unknown}\n def one: () -> M",
     ] {
         let source = format!("class ActiveRecord::Relation[M]\n {decl}\nend");
@@ -197,9 +212,11 @@ fn bound_locals_must_be_scalar_on_every_branch() {
         (Ty::Untyped, false),
         (Ty::Array { elem: Ty::Int.into() }, false),
     ] {
-        let mut expr = call(r#"rows.where("id = ?", key)"#);
-        let N::Send { args, .. } = &mut *expr.node else { unreachable!() };
-        args[1].ty = Some(ty);
-        assert_eq!(api.bind(&expr, &article).is_some(), accepted);
+        for ruby in [r#"rows.where("id = ?", key)"#, r#"rows.having("COUNT(*) >= ?", key)"#] {
+            let mut expr = call(ruby);
+            let N::Send { args, .. } = &mut *expr.node else { unreachable!() };
+            args[1].ty = Some(ty.clone());
+            assert_eq!(api.bind(&expr, &article).is_some(), accepted, "{ruby}");
+        }
     }
 }

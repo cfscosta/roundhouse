@@ -191,6 +191,28 @@ pub(super) fn emit_if(cond: &Expr, then_branch: &Expr, else_branch: &Expr) -> St
         }
         return format!("if !({cond_s}) {{ {} }}", discard_value(else_branch, else_wrapped));
     }
+    // A literal fallback in an interpolation still needs the non-nil
+    // field value, even when the enclosing method returns a string.
+    if super::current_emit_ctx().is_some_and(|c| c.bound_library)
+        && let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*cond.node
+        && method.as_str() == "nil?" && args.is_empty()
+        && let ExprNode::Ivar { name } = &*recv.node
+        && matches!(&*else_branch.node, ExprNode::Ivar { name: read } if read == name)
+        && let Some(storage) = super::ivar_field_ty(name.as_str())
+    {
+        if matches!(&*then_branch.node, ExprNode::Lit { value: Literal::Int { .. } })
+            && super::util::is_option_of(&storage, &crate::Ty::Int)
+        {
+            return format!("{}.unwrap_or({})", emit_expr(recv), emit_expr(then_branch));
+        }
+        // Borrowed string arguments must produce owned text on both paths.
+        if matches!(&*then_branch.node, ExprNode::Var { .. })
+            && then_branch.ty == Some(crate::Ty::Str)
+            && super::util::is_option_of(&storage, &crate::Ty::Str)
+        {
+            return format!("({}).clone().unwrap_or_else(|| ({}).to_string())", emit_expr(recv), emit_expr(then_branch));
+        }
+    }
     // The non-nil arm of @x.nil? ? fallback : @x reads T, even though
     // the field stores Option<T>. Match once and keep the fallback lazy.
     if in_return_tail() && !in_constructor()

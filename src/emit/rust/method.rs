@@ -773,7 +773,9 @@ pub(super) fn emit_instance_method(
     } else {
         render_return(m)
     };
-    let visibility = if helper_name.is_some() { "" } else { "pub " };
+    let private = matches!(m.visibility, crate::dialect::MethodVisibility::Private)
+        && super::expr::current_emit_ctx().is_some_and(|c| c.bound_library);
+    let visibility = if helper_name.is_some() || private { "" } else { "pub " };
     writeln!(out, "{visibility}fn {fn_name}{params}{ret_clause} {{").unwrap();
     // Function-tail Some(...) wrap: if the method returns Option<T>
     // and the body's tail expression is T-typed (non-Option), wrap

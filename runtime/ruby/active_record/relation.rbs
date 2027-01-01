@@ -252,6 +252,7 @@ module ActiveRecord
     def next_page: () -> Integer?
     def prev_page: () -> Integer?
     def group: (*(String | Symbol) parts) -> Relation
+    def group_column_sql: (String column) -> String
     def group_parts!: (Array[String | Symbol] parts) -> Relation
     def having: (String condition, *untyped args) -> Relation
     def having_args!: (String condition, Array[untyped] args) -> Relation

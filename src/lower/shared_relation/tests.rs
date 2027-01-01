@@ -164,3 +164,140 @@ fn scalar_read_rejects_a_reassigned_input() {
     let error = hash::extend(&mut prepare().unwrap(), &source).unwrap_err();
     assert!(error.contains("reassigned predicate input"), "{error}");
 }
+
+#[test]
+fn copying_lists_must_preserve_empty_preloads() {
+    for (old, new) in [
+        ("def copy_symbol_list(xs)\n      out = []", "def copy_symbol_list(xs)\n      out = [:posts]"),
+        ("@includes = copy_symbol_list(includes)", "@includes = copy_symbol_list(orders)"),
+        ("          @includes,\n          @references,", "          @orders,\n          @references,"),
+        ("@includes = copy_symbol_list(includes)", "@includes = copy_symbol_list(includes)\n      includes << :posts"),
+        ("@includes = []", "@includes = [:posts]"),
+        ("          @includes,\n          @references,", "          @includes,\n          @references,\n          @references,"),
+        ("def or!(other)\n", "def or!(other)\n      @includes << :posts\n"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        let err = prepare_read(&changed, true).unwrap_err();
+        assert!(err.contains("includes"), "{old}: {err}");
+    }
+}
+
+#[test]
+fn copied_fields_must_stay_initialized() {
+    for (old, new) in [
+        ("@shared_wheres = false", "@shared_wheres = nil"),
+        ("@scope_attributes = {}", "@scope_attributes = nil"),
+        ("@shared_wheres = true", "@shared_wheres = nil"),
+        ("@scope_attributes = copy_scope_attributes(attrs)", "@scope_attributes = nil"),
+        ("def _start_lists\n", "def _start_lists\n      return if @null\n"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE);
+        assert!(prepare_read(&changed, true).is_err(), "{old}");
+    }
+}
+
+#[test]
+fn group_only_folds_symbol_guards_on_a_read_only_list() {
+    for (old, new) in [
+        ("def group_parts!(parts)\n", "def group_parts!(parts)\n      parts << \"x\"\n"),
+        ("def group_parts!(parts)\n", "def group_parts!(parts)\n      parts = []\n"),
+        ("parts.each do |p|\n        @groups", "parts.each do |p|\n        p = \"x\"\n        @groups"),
+        ("@groups << (p.is_a?(Symbol)", "@groups << (p.is_a?(String)"),
+        ("def group_parts!(parts)", "def group_parts!(*parts)"),
+        ("def group_parts!(parts)", "def group_parts!(parts = [:id])"),
+        ("p.is_a?(Symbol) ? group_column_sql(p.to_s) : p.to_s",
+         "p.is_a?(Symbol) ? ->(p) { p.is_a?(Symbol) ? 1 : 0 } : nil"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        let err = prepare_read(&changed, true).unwrap_err();
+        assert!(err.contains("group_parts!") && err.contains("is_a?"), "{err}");
+    }
+}
+
+#[test]
+fn a_symbol_aggregate_skips_the_string_guard_even_when_distinct() {
+    // Exercise the right side even in a contract that fixes @distinct to false.
+    let ruby = SOURCE.replacen("dist = @distinct && !(expr.is_a?(String)", "dist = !(expr.is_a?(String)", 1);
+    assert_ne!(ruby, SOURCE);
+    prepare_read(&ruby, true).unwrap();
+
+    let other = ruby.replacen("dist = !(expr.is_a?(String)", "dist = !(expr.is_a?(Object)", 1);
+    let error = prepare_read(&other, true).unwrap_err();
+    assert!(error.contains("sum_sql") && error.contains("is_a?"), "{error}");
+}
+
+#[test]
+fn aggregate_only_folds_a_required_symbol_argument() {
+    for new in [
+        "def sum_sql(expr = \"id\", function = \"SUM\")",
+        "def sum_sql(expr, function = \"SUM\")\n      expr = \"id\"",
+        "def sum_sql(expr, function = \"SUM\")\n      expr = \"id\" if @null",
+    ] {
+        let changed = SOURCE.replacen("def sum_sql(expr, function = \"SUM\")", new, 1);
+        assert_ne!(changed, SOURCE);
+        let err = prepare_read(&changed, true).unwrap_err();
+        assert!(err.contains("sum_sql") && err.contains("is_a?"), "{err}");
+    }
+}
+
+#[test]
+fn the_private_reselection_preserves_the_full_row_read_contract() {
+    for (old,new) in [
+        ("@select_sql = nil", "@select_sql = \"id\""),
+        ("def clear_ordering\n", "def clear_ordering\n      @select_sql = \"id\"\n"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = specs.first"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = format_select_specs(specs)\n      @select_sql = nil"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        assert!(prepare_read(&changed,true).unwrap_err().contains("select_sql"), "{old}");
+    }
+}
+
+#[test]
+fn integer_projections_require_the_original_column_and_guarded_cell() {
+    for (old, new) in [
+        ("raw = expr.to_s", "expr = :other\n      raw = expr.to_s"),
+        ("raw = expr.to_s", "raw = function.to_s"),
+        ("raw = expr.to_s", "raw = expr.to_s\n      raw = function if @null"),
+        ("def extreme_cast_column(column)", "def extreme_cast_column(column = :id)"),
+        ("@model.schema_columns.include?(column)\n        return grouped_extreme", "@model.schema_columns.include?(function)\n        return grouped_extreme"),
+        ("return nil if rows.length == 0", "return nil if rows.length == 1"),
+        ("return nil if rows.length == 0", "nil if rows.length == 0"),
+        (r#"value = rows[0]["value"]"#, r#"value = rows[1]["value"]"#),
+        (r#"raise ArgumentError, "The method .reselect() must contain arguments." if specs.empty?"#, "self.select_specs!(specs)"),
+        ("scoped = reselect(projection)", "alternate = reselect(projection)"),
+        ("scoped.clear_ordering\n      rows = ActiveRecord.adapter.select_rows(scoped.bound_sql)", "scoped.clear_ordering\n      rows = ActiveRecord.adapter.select_rows(bound_sql)"),
+        ("cast_col.nil? ? value : cast_schema_value", "value.nil? ? value : cast_schema_value"),
+        ("cast_schema_value(@model.decode_plucked(cast_col, value), cast_col)", "cast_schema_value(@model.decode_plucked(cast_col, value), raw)"),
+        ("spawn.select_specs!(specs)", "self.select_specs!(specs)"),
+        ("spawn.select_specs!(specs)", "spawn.select_specs!([])"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = other.format_select_specs(specs)"),
+        ("@select_sql = format_select_specs(specs)", "@select_sql = format_select_specs([])"),
+        ("unload_records\n      @select_sql = format_select_specs(specs)", "spawn\n      @select_sql = format_select_specs(specs)"),
+        ("def clear_ordering\n", "def clear_ordering\n      reselect(:id)\n"),
+    ] {
+        let changed = SOURCE.replacen(old, new, 1);
+        assert_ne!(changed, SOURCE, "{old}");
+        assert!(prepare_read(&changed, true).is_err(), "{new}");
+    }
+}
+
+#[test]
+fn subquery_projection_must_stay_on_a_fresh_relation() {
+    for (old, new) in [
+        ("spawn.append_select_specs!(specs)", "self.append_select_specs!(specs)"),
+        ("spawn.append_select_specs!(specs)", "spawn.append_select_specs!([])"),
+        ("joined = format_select_specs(specs)", "joined = other.format_select_specs(specs)"),
+        ("joined = format_select_specs(specs)", "joined = format_select_specs([])"),
+        ("def append_select_specs!(specs)", "def append_select_specs!(specs = [])"),
+    ] {
+        let start = SOURCE.find("    def select(*specs)").unwrap();
+        let ruby = format!("{}{}", &SOURCE[..start], SOURCE[start..].replacen(old, new, 1));
+        assert_ne!(ruby, SOURCE, "{old}");
+        assert!(hash::extend(&mut prepare_read(SOURCE, true).unwrap(), &ruby).is_err(), "{new}");
+    }
+}

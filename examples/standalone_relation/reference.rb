@@ -64,3 +64,15 @@ raise unless ordered.limit(-(2**63)).second.nil?
 raise unless ordered.limit(2).second.start_with?("8|")
 raise unless ordered.limit(1).bound_exists_sql(2).end_with?("LIMIT 1")
 raise unless ordered.offset(1).bound_exists_sql(2).end_with?("LIMIT 2 OFFSET 1")
+
+# A quoted dot inside one stored name differs from a table qualifier.
+require_relative "../../runtime/ruby/active_support_ext"
+class Article
+  def self.table_name = "entries"
+  def self.schema_columns = [:"a.b", :published]
+  def self.schema_boolean_columns = schema_columns
+  def self.decode_plucked(_column, value) = value
+end
+row = { "__rh_group_0" => 1 }
+raise unless root.group(:"a.b").send(:grouped_key, row) == true
+raise unless root.group(:"other.published").send(:grouped_key, row) == 1
