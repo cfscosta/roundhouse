@@ -317,16 +317,32 @@ db = Roundhouse.Db.conn()
     run_sqlite_app(&dir);
 }
 
+fn cached_beams(lib: &Path) -> Vec<PathBuf> {
+    // The compiler and runner both change into the emitted project.
+    fs::read_dir(lib.canonicalize().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name() != "app")
+        .map(|entry| entry.path().join("ebin"))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+#[test]
+fn relative_cache_survives_the_generated_projects_working_directory() {
+    let lib = scratch::dir_in(Path::new("."), "elixir-cache");
+    fs::create_dir_all(lib.join("app/ebin")).unwrap();
+    let dep = lib.join("exqlite/ebin");
+    fs::create_dir_all(&dep).unwrap();
+    assert_eq!(cached_beams(&lib), [dep.canonicalize().unwrap()]);
+}
+
 fn run_sqlite_app(dir: &Path) {
     if let Some(lib) = std::env::var_os("ELIXIR_MATRIX_LIB") {
         let mut deps = Vec::new();
-        for entry in fs::read_dir(lib).unwrap() {
-            let entry = entry.unwrap();
-            let ebin = entry.path().join("ebin");
-            if entry.file_name() != "app" && ebin.is_dir() {
-                deps.push("-pa".into());
-                deps.push(ebin.into_os_string());
-            }
+        for ebin in cached_beams(Path::new(&lib)) {
+            deps.push("-pa".into());
+            deps.push(ebin.into_os_string());
         }
         for (command, args) in [
             ("elixirc", &["-o", "beams", "lib"][..]),
