@@ -10,7 +10,7 @@ Controller source is compiler input only.
 
 ## Comparing the shared Rust binding
 
-Run the full comparison with `cargo test --test shared_relation_matrix -- --include-ignored`.
+Run the full comparison with `cargo test --test shared_relation_matrix shared_rust_queries -- --ignored`.
 It requires the Rails oracle, Cargo and SQLite. The Rust test is opt-in because it
 builds 77 generated applications twice. To keep a per-case JSON report, run
 
@@ -51,3 +51,9 @@ KOTLIN_MATRIX_CLASSPATH to the absolute classpath of the generated app's
 dependency jars (including kotlin-stdlib and sqlite-jdbc). Omit the application
 jar itself. In this mode kotlinc compiles each freshly generated source tree
 and the driver directly, without invoking Gradle.
+
+This driver also exercises the four applications in `regressions.jsonl`
+against Rails. They cover a fresh lookup after a preload, failed non-bang
+creation, a model named `Relation` and an overflowing integer bind. Run
+`ruby tests/support/shared_relation_matrix/oracle.rb --extended` to check
+the additional examples alongside the original 78.

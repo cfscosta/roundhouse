@@ -192,6 +192,8 @@ end"#,
 const DRIVER: &str = r#"package roundhouse
 
 import roundhouse.shared.integer
+import roundhouse.shared.integerBind
+import roundhouse.shared.integerKey
 
 fun main() {
     val longId = "9".repeat(20_000)
@@ -217,7 +219,14 @@ fun main() {
     Db.exec("UPDATE entries SET title = 'edited' WHERE id = 7")
     check(Article.lookup(7L)?.title == "edited")
     check(Article.byTitle("edited")?.id == 7L)
+    val input = roundhouse.shared.QueryParameter
+    check(input.integer(true) == 1L && input.integer(false) == 0L)
+    check(input.integerKey(null) == 0L && input.integerBind("abc") == 0L)
     val (_, invalidSql) = Db.captureSql {
+        for (invalid in listOf(true, false, listOf(1), mapOf("x" to 1))) {
+            check(runCatching { Article.byKey(invalid) }.exceptionOrNull() is IllegalArgumentException)
+            check(runCatching { Article.byBind(invalid) }.exceptionOrNull() is IllegalArgumentException)
+        }
         for (invalid in listOf(listOf("Alpha"), mapOf("x" to "y"))) {
             val failure = runCatching { Article.byTitle(invalid) }.exceptionOrNull()
             check(failure is IllegalArgumentException && failure.message == "expected a scalar query parameter for to_s")
@@ -242,7 +251,15 @@ fun main() {
 #[ignore = "builds the emitted Gradle project and executes its SQLite JDBC adapter"]
 fn emitted_model_reads_sqlite() {
     let app = fixture(
-        "def self.by_title(category)\n    Article.where(title: category.to_s).first\n  end",
+        r#"def self.by_title(category)
+    Article.where(title: category.to_s).first
+  end
+  def self.by_key(value)
+    Article.where(rank: value.to_i).first
+  end
+  def self.by_bind(value)
+    Article.where("rank = ?", value.to_i).first
+  end"#,
     );
     let out = generated(&app, &[FLAG, "--query-optimization=off"]);
     fs::write(out.join("src/main/kotlin/Read.kt"), DRIVER).unwrap();

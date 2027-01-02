@@ -48,7 +48,7 @@ ensure
   ActiveRecord::Base.connection_pool.disconnect!
 end
 
-cases = RelationMatrix.cases
+cases = ARGV.delete("--extended") ? RelationMatrix.extended_cases : RelationMatrix.cases
 operations = cases.each_with_index.to_h { |c, index| [c.fetch("key"), verify(c, index)] }
 if ARGV == ["--operations"]
   puts JSON.generate(operations)

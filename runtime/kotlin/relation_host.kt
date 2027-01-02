@@ -145,6 +145,9 @@ internal fun <M> loadEdge(parents: List<List<Long>>, key: String, filter: (Map<S
 // Keep failed scalar conversions distinct from an explicit nil (IS NULL).
 private val decimal = Regex("""^[\x09-\x0D ]*([+-]?[0-9](?:_?[0-9])*+)""")
 private fun integerInput(value: Any?, explicit: Boolean, bind: Boolean = false): Any {
+    require(!explicit || value == null || value is String || value is Number) {
+        "expected a string, number or nil for to_i"
+    }
     val digits = when (value) {
         null -> return 0L
         is Boolean -> return if (value) 1L else 0L

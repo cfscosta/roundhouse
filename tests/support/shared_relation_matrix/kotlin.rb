@@ -116,12 +116,12 @@ end
 
 abort "usage: ruby kotlin.rb PATH_TO_ROUNDHOUSE" unless ARGV.size == 1
 cli = File.realpath(ARGV.first)
-reference, status = Open3.capture2(RbConfig.ruby, File.join(__dir__, "oracle.rb"), "--operations")
+reference, status = Open3.capture2(RbConfig.ruby, File.join(__dir__, "oracle.rb"), "--extended", "--operations")
 exit(status.exitstatus || 1) unless status.success?
 operations = JSON.parse(reference)
 results = {}
 Dir.mktmpdir("relation-matrix") do |dir|
-  RelationMatrix.cases.each do |c|
+  RelationMatrix.extended_cases.each do |c|
     key = c.fetch("key")
     results[key] = %w[off on].to_h do |mode|
       Dir.mktmpdir("app", dir) do |root|
