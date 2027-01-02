@@ -37,7 +37,7 @@ pub fn emit_class_file(lc: &LibraryClass) -> EmittedFile {
     let last = name.rsplit("::").next().unwrap_or(name);
     EmittedFile {
         path: PathBuf::from(format!("src/main/kotlin/app/models/{last}.kt")),
-        content: format!("package roundhouse\n\n{}", emit_library_class(lc)),
+        content: format!("package roundhouse\n\n{}{}", super::relation::imports(), emit_library_class(lc)),
     }
 }
 
@@ -155,6 +155,11 @@ fn emit_object_body_ivars<'a>(
 }
 
 pub fn emit_library_class(lc: &LibraryClass) -> String {
+    emit_with_host_base(lc, None)
+}
+
+/// A compiled library may inherit a JVM primitive (e.g. Object.clone).
+pub(super) fn emit_with_host_base(lc: &LibraryClass, host_base: Option<&str>) -> String {
     let class = match lc.for_typed_emit() {
         Ok(class) => class,
         Err(detail) => return crate::emit::diagnostics::report_unsupported(
@@ -355,6 +360,7 @@ pub fn emit_library_class(lc: &LibraryClass) -> String {
         }
         None => class_name.clone(),
     };
+    let parent_clause = host_base.unwrap_or(&parent_clause);
     let header = match init {
         Some(m) => {
             format!("open class {declaration}({}){parent_clause}", method_params(&class_name, m).join(", "))
@@ -1007,7 +1013,7 @@ pub fn register_class_hierarchy(classes: &[LibraryClass]) {
 /// a typed-receiver send consults to keep its `()` (vs reading a property).
 /// Distinct from `instance_member_names`, which also includes accessor
 /// properties (used for `override` resolution).
-fn instance_method_names(lc: &LibraryClass) -> HashSet<String> {
+pub(super) fn instance_method_names(lc: &LibraryClass) -> HashSet<String> {
     lc.methods()
         .filter(|m| {
             m.receiver == MethodReceiver::Instance
@@ -1042,6 +1048,14 @@ fn emit_method(owner: &str, m: &MethodDef, modifier: &str) -> String {
         if let Some(first) = params.first_mut() {
             let pn = first.split(':').next().unwrap_or("").trim().to_string();
             *first = format!("{pn}: String");
+        }
+        // A model with only integer columns can infer Long for its writer.
+        // The JVM override must accept the same Any? as ActiveRecordBase.set.
+        if m.name.as_str() == "[]=" && super::expr::inherits_from(owner, "ActiveRecordBase")
+            && let Some(value) = params.get_mut(1)
+            && let Some((name, _)) = value.split_once(':')
+        {
+            *value = format!("{name}: Any?");
         }
     }
     // A method that `yield`s takes a `block` parameter in Kotlin (there's
@@ -1459,7 +1473,7 @@ fn infer_body_ivar_types<'a>(methods: impl Iterator<Item = &'a MethodDef> + Clon
     // assigned nil. Keep the property nullable in that case.
     for name in nilable_assigned {
         if let Some(ty) = out.get_mut(&name)
-            && (matches!(ty, Ty::TypeParam { .. }) || matches!(ty, Ty::Tuple { .. }) && ty.contains_class_param())
+            && ((super::relation::emitting_host() && ty == ty.peel_nilable()) || matches!(ty, Ty::TypeParam { .. }) || matches!(ty, Ty::Tuple { .. }) && ty.contains_class_param())
         {
             *ty = Ty::Union { variants: vec![ty.clone(), Ty::Nil].into() };
         }
@@ -1499,12 +1513,14 @@ fn collect_ivar_node_types(e: &Expr, out: &mut BTreeMap<String, Ty>) {
 /// Ivars some assignment gives a nil or nil-able value.
 fn collect_nilable_ivar_assigns(e: &Expr, out: &mut HashSet<String>) {
     if let ExprNode::Assign { target: LValue::Ivar { name }, value } = &*e.node {
-        let nilable = match value.ty.as_ref() {
+        let nilable = if super::relation::emitting_host() {
+            matches!(&*value.node, ExprNode::Lit { value: crate::expr::Literal::Nil })
+        } else { match value.ty.as_ref() {
             Some(Ty::Nil) => true,
             Some(Ty::Union { variants }) => variants.iter().any(|v| matches!(v, Ty::Nil)),
             None | Some(Ty::Untyped | Ty::Var { .. }) => true,
             _ => false,
-        };
+        }};
         if nilable {
             out.insert(camel(name.as_str()));
         }

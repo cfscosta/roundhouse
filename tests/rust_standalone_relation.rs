@@ -243,9 +243,9 @@ fn shared_runtime_is_opt_in_and_leaves_other_targets_alone() {
     linked_project(&[FLAG]);
     let input = app(CALLS, SCHEMA, RECORD, "");
     assert!(rejected(&input, "rust", &[]).contains("relation chain stays dynamic"));
-    let regular = rejected(&input, "kotlin", &[]);
+    let regular = rejected(&input, "go", &[]);
     assert!(regular.contains("relation chain stays dynamic"), "{regular}");
-    assert_eq!(regular, rejected(&input, "kotlin", &[FLAG]));
+    assert_eq!(regular, rejected(&input, "go", &[FLAG]));
 }
 
 #[test]
