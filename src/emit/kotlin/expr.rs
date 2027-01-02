@@ -1175,7 +1175,7 @@ fn emit_node(n: &ExprNode, e: &Expr) -> String {
             if method.as_str() == "to_s" && args.is_empty() && block.is_none()
                 && let Some(r) = recv && super::relation::bound_input(&e.span)
             {
-                return format!("({} ?: \"\").toString()", emit_expr(r));
+                return format!("roundhouse.shared.QueryParameter.text({})", emit_expr(r));
             }
             let rendered = emit_send(recv.as_ref(), method.as_str(), args, block.as_ref(), e.ty.as_ref());
             // Reading a collection through Box<*> gives a captured element

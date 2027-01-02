@@ -1,4 +1,6 @@
 //! Exercise the public opt-in and the generated JDBC read through a model.
+#[path = "support/prerequisite.rs"]
+mod prerequisite;
 #[path = "support/scratch.rs"]
 mod scratch;
 
@@ -115,19 +117,21 @@ fn shared_request_guards_use_ruby_truth_in_controllers() {
     let dir = scratch::dir("kotlin-guard");
     let fixtures =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/shared_relation_matrix");
-    let result = Command::new("ruby")
-        .current_dir(fixtures)
-        .args([
-            "-r./app",
-            "-e",
-            r#"
+    let Some(result) = prerequisite::output_of(
+        Command::new("ruby")
+            .current_dir(fixtures)
+            .args([
+                "-r./app",
+                "-e",
+                r#"
           c = RelationMatrix.cases.find { |row| row.fetch("key") == "conditional-first" }
           write_app(ARGV.fetch(0), c)
         "#,
-        ])
-        .arg(&dir)
-        .output()
-        .unwrap();
+            ])
+            .arg(&dir),
+    ) else {
+        return;
+    };
     assert!(
         result.status.success(),
         "{}",
@@ -187,7 +191,12 @@ end"#,
 
 const DRIVER: &str = r#"package roundhouse
 
+import roundhouse.shared.integer
+
 fun main() {
+    val longId = "9".repeat(20_000)
+    check(roundhouse.shared.QueryParameter.integer(longId) == emptyList<Any?>())
+    check(roundhouse.shared.QueryParameter.integer(" +1_2_3xyz") == 123L)
     // Constructing and forking a relation before opening SQLite must be lazy.
     val all = Article.where("rank >= ?", mutableListOf(0L))
     val subset = all.where("id = ?", mutableListOf(8L))
@@ -207,6 +216,14 @@ fun main() {
     check(rows.single().id == 8L && rows.single().subtitle == "sub")
     Db.exec("UPDATE entries SET title = 'edited' WHERE id = 7")
     check(Article.lookup(7L)?.title == "edited")
+    check(Article.byTitle("edited")?.id == 7L)
+    val (_, invalidSql) = Db.captureSql {
+        for (invalid in listOf(listOf("Alpha"), mapOf("x" to "y"))) {
+            val failure = runCatching { Article.byTitle(invalid) }.exceptionOrNull()
+            check(failure is IllegalArgumentException && failure.message == "expected a scalar query parameter for to_s")
+        }
+    }
+    check(invalidSql.isEmpty())
     val statements = mutableListOf<String>()
     val descriptor = roundhouse.shared.ModelDescriptor(Article._tableSql(), Article._columnsSql(), Article.tableName(), Article.schemaColumns()) { sql ->
         statements.add(sql)
@@ -224,7 +241,10 @@ fun main() {
 #[test]
 #[ignore = "builds the emitted Gradle project and executes its SQLite JDBC adapter"]
 fn emitted_model_reads_sqlite() {
-    let out = generated(&fixture(""), &[FLAG, "--query-optimization=off"]);
+    let app = fixture(
+        "def self.by_title(category)\n    Article.where(title: category.to_s).first\n  end",
+    );
+    let out = generated(&app, &[FLAG, "--query-optimization=off"]);
     fs::write(out.join("src/main/kotlin/Read.kt"), DRIVER).unwrap();
     let commands = if let Some(cp) = std::env::var_os("KOTLIN_MATRIX_CLASSPATH") {
         let mut build = Command::new("kotlinc");

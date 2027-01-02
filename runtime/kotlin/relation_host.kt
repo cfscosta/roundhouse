@@ -143,7 +143,7 @@ internal fun <M> loadEdge(parents: List<List<Long>>, key: String, filter: (Map<S
 }
 
 // Keep failed scalar conversions distinct from an explicit nil (IS NULL).
-private val decimal = Regex("""^[\x09-\x0D ]*([+-]?[0-9](?:_?[0-9])*)""")
+private val decimal = Regex("""^[\x09-\x0D ]*([+-]?[0-9](?:_?[0-9])*+)""")
 private fun integerInput(value: Any?, explicit: Boolean, bind: Boolean = false): Any {
     val digits = when (value) {
         null -> return 0L
@@ -183,3 +183,12 @@ fun QueryParameter.Companion.integer(value: Any?) = predicate(value) { integerIn
 fun QueryParameter.Companion.integerKey(value: Any?) = integerInput(value, true)
 fun QueryParameter.Companion.integerBind(value: Any?) = integerInput(value, true, true)
 fun QueryParameter.Companion.boolean(value: Any?) = predicate(value) { ActiveSupport.castBoolean(it) ?: SqlNull }
+
+// JVM collection rendering is not Ruby's Array/Hash#to_s. Fail before
+// executing a different predicate for a nested request parameter.
+fun QueryParameter.Companion.text(value: Any?): String {
+    require(value == null || value is String || value is Number || value is Boolean) {
+        "expected a scalar query parameter for to_s"
+    }
+    return value?.toString() ?: ""
+}
