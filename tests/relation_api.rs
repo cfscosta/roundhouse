@@ -259,3 +259,15 @@ fn batches_require_the_optional_size_and_order_and_the_same_row_type() {
         assert!(RelationApi::parse(&source).is_err(), "{decl}");
     }
 }
+
+#[test]
+fn create_terminal_uses_the_child_model_and_rejects_explicit_attributes_and_blocks() {
+    let api = RelationApi::parse(READS).unwrap();
+    let note = ClassId("Note".into());
+    let expr = call("rows.first_or_create");
+    let terminal = api.bind(&expr, &note).unwrap();
+    assert_eq!(print_ty(&terminal.result), "Note");
+    for method in ["rows.first_or_create(flagged: true)", "rows.first_or_create { |item| item }", "rows.first_or_create!"] {
+        assert!(api.bind(&call(method), &note).is_none());
+    }
+}

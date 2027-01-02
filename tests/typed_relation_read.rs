@@ -65,6 +65,9 @@ fn check_reads(exports: &str) -> Result<(), String> {
         "not",
         "all",
         "first",
+        "first_or_create",
+        "includes",
+        "preload",
         "to_a",
         "take",
         "second",
@@ -159,25 +162,25 @@ fn check_reads(exports: &str) -> Result<(), String> {
             raw.params[0].ty = sig.ret.clone();
             expected[2].ty = block.clone().unwrap();
         }
-        if name == "count" {
+        if matches!(name, "count" | "first_or_create") {
             let Some(Ty::Fn(raw)) = block.as_mut().map(std::sync::Arc::make_mut) else {
-                return Err("missing count block".into());
+                return Err(format!("missing {name} block"));
             };
             let Some(Ty::Fn(typed)) = sig.block.as_deref() else {
-                return Err("missing typed count block".into());
+                return Err(format!("missing typed {name} block"));
             };
             if print_ty(&raw.params[0].ty) != "ActiveRecord::Base"
                 || print_ty(&typed.params[0].ty) != "M"
             {
-                return Err("count block parameter".into());
+                return Err(format!("{name} block parameter"));
             }
             raw.params[0].ty = typed.params[0].ty.clone();
-            expected[0].ty = block.clone().unwrap();
+            expected.last_mut().unwrap().ty = block.clone().unwrap();
         }
         if (name != "initialize" && m.visibility != MethodVisibility::Public)
             || sig.params != expected
             || sig.block != block
-            || m.block_param.is_some()
+            || m.block_param.is_some() != (name == "first_or_create")
             || !sig.params.iter().filter(|p| p.kind != ParamKind::Block).map(|p| &p.kind).eq(&ruby)
         {
             return Err(format!("arguments of {name}"));
@@ -186,6 +189,7 @@ fn check_reads(exports: &str) -> Result<(), String> {
             "initialize" => ("nil", "nil"),
             "model" | "klass" => ("Class", "ActiveRecord::ModelDescriptor[M]"),
             "first" | "take" | "second" | "last" | "find_by" => ("ActiveRecord::Base?", "M?"),
+            "first_or_create" => ("ActiveRecord::Base", "M"),
             "ids" => ("Array[Integer]", "Array[Integer]"),
             "pluck" => ("Array[untyped]", "Array[untyped]"),
             "count" | "update_all" | "delete_all" | "sum_integer" => ("Integer", "Integer"),

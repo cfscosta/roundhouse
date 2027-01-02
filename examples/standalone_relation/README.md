@@ -168,3 +168,27 @@ the same read host and the following hooks, as in [write_driver.rs](write_driver
 The SQLite test compiles these two host files with the generated library.
 It checks reusing a loaded relation after updates and deletes, and batches
 whose updates remove rows from the filter.
+
+## Collection loads and scoped creation
+
+`emit_collection_relation_library(false)` adds `includes` and `preload` to
+the standalone write library. The caller must pass one literal collection
+name per call. The binding checks both edges of a through collection and
+requires unscoped `has_many` associations with integer keys. Filters and
+ordering refer only to the owners. Joining an included table, nested
+hashes and dynamic names fall outside this contract.
+
+The host's `preload_associations` returns the same owners in the same order
+with the requested association caches populated. The Ruby method checks
+for an empty page and caches the result. The [collection test](collection_driver.rs)
+checks that loading a page leaves its sibling unchanged.
+
+Passing `true` also compiles blockless `first_or_create()`. The caller must
+limit creation to scalar equalities on physical columns of the current
+model. An association host must supply the owner key and check persistence
+before building a child on a miss. The descriptor builds a record from
+the scope attributes and returns the saved value from `persist` so that
+the caller sees its generated key. The [creation test](creation_driver.rs)
+exercises an insert followed by a lookup. It uses a fixed SQLite model
+without callbacks or validation failures. These standalone contracts
+do not enable an application target.

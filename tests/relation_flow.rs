@@ -1709,3 +1709,67 @@ fn explicit_rails_rollback_bypasses_a_local_namesake() {
     assert!(tx.rollback);
     assert_eq!(tx.writes.len(), 1);
 }
+
+#[test]
+fn preload_preserves_owners_and_checks_the_entire_collection_path() {
+    let files = [
+        ("db/schema.rb", r#"ActiveRecord::Schema[8.1].define(version: 1) do
+            create_table "articles" do |t|
+              t.integer "category_id"
+            end
+            create_table "categories" do |t|
+              t.string "label"
+            end
+            create_table "notes" do |t|
+              t.integer "article_id"
+              t.string "wrong_id"
+            end
+            create_table "replies" do |t|
+              t.integer "note_id"
+            end
+        end"#),
+        ("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; self.abstract_class = true; end"),
+        ("app/models/category.rb", "class Category < ApplicationRecord; end"),
+        ("app/models/note.rb", "class Note < ApplicationRecord; belongs_to :article; has_many :replies; belongs_to :category, foreign_key: :id; end"),
+        ("app/models/reply.rb", "class Reply < ApplicationRecord; belongs_to :note; end"),
+        ("app/models/article.rb", r#"
+          class Article < ApplicationRecord
+            has_many :notes
+            has_many :replies, through: :notes
+            has_many :categories, through: :notes, source: :category
+            belongs_to :category
+            has_many :bad_notes, class_name: "Note", foreign_key: :missing_id
+            has_many :other_notes, class_name: "Note", foreign_key: :wrong_id
+            has_many :filtered, -> { where(id: 1) }, class_name: "Note"
+            def direct; Article.preload(:notes).to_a; end
+            def indirect; Article.includes(:replies).order(:id).to_a; end
+            def dynamic(name); Article.preload(name).to_a; end
+            def missing; Article.preload(:other).to_a; end
+            def bad; Article.includes(:bad_notes).to_a; end
+            def wrong_type; Article.preload(:other_notes).to_a; end
+            def filtered; Article.includes(:filtered).to_a; end
+            def singular; Article.preload(:category).to_a; end
+            def reverse; Article.includes(:categories).to_a; end
+            def nested; Article.preload(notes: :replies).to_a; end
+            def multiple; Article.includes(:notes, :replies).to_a; end
+          end
+        "#),
+    ];
+    let mut app = ingest_app_from_tree(
+        files.into_iter().map(|(p,s)| (p.into(),s.as_bytes().to_vec())).collect()
+    ).unwrap();
+    let _=analyze_and_lower_for(&mut app,BuildTarget::Rust);
+    // A belongs_to with a foreign key named id is joinable, but it
+    // cannot be loaded by a collection cache on the intermediate rows.
+    let path = roundhouse::lower::relation_api::join_path(&app, &article(&app).name, "categories").unwrap();
+    assert_eq!(path.len(), 2);
+    assert_eq!(path[1].owner_key.as_str(), "id");
+    assert_eq!(path[1].target_key.as_str(), "id");
+    let api=api();
+    let lower=|name|api.lower_method(&app,&article(&app).name,method(&app,name));
+    send(send(&lower("direct").unwrap().body,"to_a","Array[Article]"),"preload",ROWS);
+    send(send(send(&lower("indirect").unwrap().body,"to_a","Array[Article]"),"order",ROWS),"includes",ROWS);
+    for name in ["dynamic","missing","bad","wrong_type","filtered","singular","reverse","nested","multiple"] {
+        assert!(lower(name).is_err(),"admitted {name}");
+    }
+}

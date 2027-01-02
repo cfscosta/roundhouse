@@ -14,7 +14,7 @@ pub struct JoinEdge<'a> {
     pub target_key: Symbol,
 }
 
-fn edge<'a>(app: &'a App, owner: &'a Model, assoc: &Association) -> Option<JoinEdge<'a>> {
+fn edge<'a>(app: &'a App, owner: &'a Model, assoc: &Association, collections: bool) -> Option<JoinEdge<'a>> {
     let name = assoc.target()?;
     let target = app.models.iter().find(|m| m.name == *name)?;
     if crate::lower::default_scope::default_scope(target).is_some() {
@@ -34,7 +34,7 @@ fn edge<'a>(app: &'a App, owner: &'a Model, assoc: &Association) -> Option<JoinE
             polymorphic: false,
             scope: None,
             ..
-        } => (target, foreign_key, true),
+        } if !collections => (target, foreign_key, true),
         _ => return None,
     };
     let key = assoc.owner_key();
@@ -76,6 +76,15 @@ fn edge<'a>(app: &'a App, owner: &'a Model, assoc: &Association) -> Option<JoinE
 /// A normalized path such as notes.replies. Through reflections expand
 /// to the two real edges, using the same source selection as model reads.
 pub fn join_path<'a>(app: &'a App, owner: &ClassId, path: &str) -> Option<Vec<JoinEdge<'a>>> {
+    resolve_path(app, owner, path, false)
+}
+
+fn resolve_path<'a>(
+    app: &'a App,
+    owner: &ClassId,
+    path: &str,
+    collections: bool,
+) -> Option<Vec<JoinEdge<'a>>> {
     let mut model = app.models.iter().find(|m| m.name == *owner)?;
     let mut tables = vec![&model.table.0];
     let mut edges = Vec::new();
@@ -100,7 +109,7 @@ pub fn join_path<'a>(app: &'a App, owner: &ClassId, path: &str) -> Option<Vec<Jo
                 return None;
             }
             let first = model.associations().filter(|a| a.name() == via).last()?;
-            let step = edge(app, model, first)?;
+            let step = edge(app, model, first, collections)?;
             model = step.target;
             if tables.contains(&&model.table.0) {
                 return None;
@@ -112,7 +121,7 @@ pub fn join_path<'a>(app: &'a App, owner: &ClassId, path: &str) -> Option<Vec<Jo
                 return None;
             }
         }
-        let step = edge(app, model, source)?;
+        let step = edge(app, model, source, collections)?;
         model = step.target;
         if tables.contains(&&model.table.0) {
             return None;
@@ -354,4 +363,25 @@ pub(super) fn direct_collection(app: &App, owner: &ClassId, arg: &Expr) -> bool 
                 .last(),
             Some(Association::HasMany { through: None, .. })
         )
+}
+
+// Only literal collection names on unscoped integer-keyed paths. A
+// belongs_to edge or polymorphic owner needs a different cache contract.
+pub(super) fn preload_path<'a>(
+    app: &'a App,
+    owner: &ClassId,
+    arg: &Expr,
+) -> Option<Vec<JoinEdge<'a>>> {
+    let path = resolve_path(app, owner, symbol(arg)?.as_str(), true)?;
+    for edge in &path {
+        let foreign = super::projected_field(app, edge.target, edge.target_key.clone(), false)?;
+        if edge.owner_key.as_str() != "id"
+            || !integer_id(app, &edge.owner.name)
+            || !integer_id(app, &edge.target.name)
+            || !matches!(foreign.peel_nilable(), crate::Ty::Int)
+        {
+            return None;
+        }
+    }
+    Some(path)
 }
