@@ -33,7 +33,6 @@ function escape(value: unknown): string {
   throw new TypeError("expected a scalar query value");
 }
 
-const loaded = new WeakMap<object, Map<string, any[]>>();
 const RelationHost = {
   quote_column_name: (name: string) => '"' + name.replaceAll('"', '""') + '"',
   escape_value: escape,
@@ -57,7 +56,7 @@ const RelationHost = {
   unsupportedLock(): never { throw new Error("locking not supported"); },
   build<M>(rows: Relation<M>, attrs: Conditions) { return rows.build(attrs); },
   persist(_model, row) {
-    if (!row.save()) throw new Error("could not save associated record");
+    row.save();
     return row;
   },
   preload_associations(model: ModelDescriptor<any>, rows: any[], names: string[]) {
@@ -75,17 +74,19 @@ const RelationHost = {
         }
         groups = groups.map(group => group.flatMap(row => byOwner.get(row.id) ?? []));
       }
-      rows.forEach((row, i) => {
-        if (!loaded.has(row)) loaded.set(row, new Map());
-        loaded.get(row).set(name, groups[i]);
-      });
+      // Populate the generated reader's per-record cache. Other instances still load lazily.
+      rows.forEach((row, i) => row[`_preload_${name}`](groups[i]));
     }
     return rows;
   },
 };
 
 function integer(value: unknown, mode: "predicate" | "key" | "bind"): any {
-  if (typeof value === "boolean") return Number(value);
+  if (mode === "predicate" && typeof value === "boolean") return Number(value);
+  if (mode !== "predicate" && value != null && typeof value !== "string" &&
+      typeof value !== "bigint" && !(typeof value === "number" && Number.isFinite(value))) {
+    throw new TypeError("expected a value supporting to_i");
+  }
   if (typeof value === "number" && Number.isFinite(value)) value = BigInt(Math.trunc(value));
   if (typeof value === "string") {
     const prefix = /^[\t-\r ]*([+-]?\d(?:_?\d)*)/.exec(value);
@@ -93,7 +94,10 @@ function integer(value: unknown, mode: "predicate" | "key" | "bind"): any {
   }
   if (typeof value !== "bigint") return mode === "predicate" ? sqlNull : 0;
   if (value >= -(1n << 63n) && value < (1n << 63n)) return value;
-  return mode === "bind" ? (value < 0n ? -1e308 : 1e308) : [];
+  if (mode !== "bind") return [];
+  // SQLite represents integers beyond i64 as REAL. Preserve finite magnitudes.
+  const real = Number(value);
+  return Number.isFinite(real) ? real : Math.sign(real) * Number.MAX_VALUE;
 }
 
 function predicate(value: unknown, convert: (v: unknown) => any): any {
@@ -131,9 +135,4 @@ export const $RhRelationHost = {
     }
   },
   related,
-  loaded(row: object, key: string) {
-    const group = loaded.get(row)?.get(key);
-    if (!group) throw new Error("association is not loaded");
-    return group;
-  },
 };

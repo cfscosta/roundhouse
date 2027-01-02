@@ -81,14 +81,14 @@ end
 
 abort "usage: ruby typescript.rb PATH_TO_ROUNDHOUSE" unless ARGV.size == 1
 cli = File.realpath(ARGV.first)
-reference, status = Open3.capture2(RbConfig.ruby, File.join(__dir__, "oracle.rb"), "--operations")
+reference, status = Open3.capture2(RbConfig.ruby, File.join(__dir__, "oracle.rb"), "--extended", "--operations")
 exit(status.exitstatus || 1) unless status.success?
 operations = JSON.parse(reference)
 jobs = Integer(ENV.fetch("TYPESCRIPT_MATRIX_JOBS", "1"))
 abort "TYPESCRIPT_MATRIX_JOBS must be positive" unless jobs.positive?
 results = {}
 Dir.mktmpdir("relation-matrix") do |dir|
-  RelationMatrix.cases.each_slice(jobs) do |cases|
+  RelationMatrix.extended_cases.each_slice(jobs) do |cases|
     workers = cases.map do |c|
       Thread.new do
         key = c.fetch("key")

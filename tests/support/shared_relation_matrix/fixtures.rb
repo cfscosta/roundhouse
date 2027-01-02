@@ -15,6 +15,15 @@ module RelationMatrix
     rows
   end
 
+  # Keep the original Rust comparison independent of the additional
+  # application regressions exercised by the other drivers.
+  def self.extended_cases
+    rows = cases + File.readlines(File.join(__dir__, "regressions.jsonl"), encoding: "UTF-8").map { |line| JSON.parse(line) }
+    raise "expected 82 distinct cases" unless rows.map { |c| c.fetch("key") }.uniq.size == rows.size && rows.size == 82
+    raise "case without inputs" if rows.any? { |c| c.fetch("examples").empty? }
+    rows
+  end
+
   def self.models(c)
     sources = {
       "application_record" => "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
@@ -22,10 +31,16 @@ module RelationMatrix
     }
     if c.fetch("notes")
       replies = "  has_many :replies\n" if c.fetch("replies")
-      sources["note"] = "class Note < ApplicationRecord\n  belongs_to :article\n#{replies}end\n"
+      validation = "  validates :flagged, presence: true\n" if c["validate_flag"]
+      name = c.fetch("child", "Note")
+      sources[name.downcase] = "class #{name} < ApplicationRecord\n  belongs_to :article\n#{replies}#{validation}end\n"
     end
     sources["reply"] = "class Reply < ApplicationRecord\n  belongs_to :note\nend\n" if c.fetch("replies")
     sources
+  end
+
+  def self.child_table(c)
+    c.fetch("child", "Note").downcase + "s"
   end
 
   def self.schema(c)
@@ -38,7 +53,7 @@ module RelationMatrix
       end
     RUBY
     tables << <<~RUBY if c.fetch("notes")
-      create_table "notes" do |t|
+      create_table "#{child_table(c)}" do |t|
         t.integer "article_id"
         t.boolean "flagged", null: false, default: false
       end
@@ -59,7 +74,7 @@ module RelationMatrix
       (1,1,'Alpha',5,1),(5,0,NULL,0,3),(6,1,'O''Hare',10,2)
     SQL
     if c.fetch("notes")
-      inserts["notes"] = "INSERT INTO notes (id, article_id, flagged) VALUES (10,1,1),(11,1,0),(12,4,1),(13,4,1)"
+      inserts[child_table(c)] = "INSERT INTO #{child_table(c)} (id, article_id, flagged) VALUES (10,1,1),(11,1,0),(12,4,1),(13,4,1)"
     end
     if c.fetch("replies")
       inserts["replies"] = "INSERT INTO replies (id, note_id) VALUES (20,10),(21,10),(22,12),(23,13),(24,13)"

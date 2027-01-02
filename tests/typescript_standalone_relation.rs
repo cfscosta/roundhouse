@@ -186,6 +186,15 @@ assert.equal(input.is_present(false), false);
 assert.deepEqual(input.boolean([[false], true]), [true, true]);
 assert.throws(() => input.text(["post"]), TypeError);
 assert.throws(() => input.text({ key: "post" }), TypeError);
+assert.equal(input.integer(true), 1);
+assert.equal(input.integer(false), 0);
+for (const invalid of [true, false, [], {}]) {
+  assert.throws(() => new Relation(Article).where({ id: input.integer_key(invalid) }).first(), TypeError);
+  assert.throws(() => new Relation(Article).where("id = ?", [input.integer_bind(invalid)]).first(), TypeError);
+}
+assert.equal(input.integer_bind(null), 0);
+assert.equal(input.integer_bind("bad"), 0);
+assert.equal(input.integer_bind("-100000000000000000000"), -1e20);
 const parent = new Relation(Article).where("published = ?", [1]);
 const child = parent.where("id < ?", [4]);
 assert.equal(log.length, 0);

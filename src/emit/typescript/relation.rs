@@ -169,12 +169,6 @@ fn rewrite(e: &mut Expr, calls: &RelationCalls) {
         .find(|(id, key)| ty(r) == id.0.as_str() && name == format!("{key}_relation"))
     {
         call(HOST, "related", vec![r.clone(), lit_str(path.to_string())])
-    } else if calls
-        .preloads
-        .iter()
-        .any(|(id, key)| ty(r) == id.0.as_str() && name == key.as_str())
-    {
-        call(HOST, "loaded", vec![r.clone(), lit_str(name.into())])
     } else {
         if constant.is_some()
             && (matches!(&e.ty,Some(Ty::Class{id,..}) if id.0.as_str()==RELATION)
@@ -416,7 +410,7 @@ pub(super) fn emit_library(app: &App, calls: &RelationCalls) -> Result<EmittedFi
         for edge in &edges {
             targets.insert(edge.target.name.0.as_str().to_string());
             parts.push(format!(
-                "[{}, {:?}]",
+                "[$RhTarget{}, {:?}]",
                 edge.target.name.0,
                 edge.target_key.as_str()
             ))
@@ -441,10 +435,10 @@ pub(super) fn emit_library(app: &App, calls: &RelationCalls) -> Result<EmittedFi
         writeln!(
             content,
             r#"  if (row.constructor.table_name() === {:?} && name === {:?}) {{
-    const rows = new Relation({target}).where({{ {:?}: row.id }});
+    const rows = new Relation($RhTarget{target}).where({{ {:?}: row.id }});
     rows.build = attrs => {{
       if (!row.is_persisted()) throw new Error("unsaved parent");
-      const child = new {target}(attrs);
+      const child = new $RhTarget{target}(attrs);
       child.set_{inverse}(row);
       child._preload_{inverse}(row);
       return child;
@@ -461,7 +455,7 @@ pub(super) fn emit_library(app: &App, calls: &RelationCalls) -> Result<EmittedFi
     for target in targets {
         writeln!(
             content,
-            "import {{ {target} }} from \"../app/models/{}.js\";",
+            "import {{ {target} as $RhTarget{target} }} from \"../app/models/{}.js\";",
             crate::naming::snake_case(&target)
         )
         .unwrap();
