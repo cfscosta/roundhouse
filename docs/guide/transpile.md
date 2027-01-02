@@ -77,6 +77,11 @@ Ruby's collection formatting. Extract a scalar before building the query.
 Explicit `to_i` accepts strings, numbers and `nil` and rejects booleans
 and containers. Ordinary integer-column predicates keep their own casts.
 
+Node represents both integers and floats with JavaScript's `number`.
+For `to_s`, safe integer values use integer text, so `1.0` and `1` both
+produce `"1"`. Pass the original string if that distinction matters.
+Large numeric IDs outside the safe integer range should also arrive as strings.
+
 SQL optimization stays on by default. To exercise the binding without
 optimization, combine the flag with `--query-optimization=off`. This can
 expose unsupported cases the optimizer normally handles. The [standalone

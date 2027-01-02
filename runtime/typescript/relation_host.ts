@@ -123,6 +123,16 @@ export const $RhRelationHost = {
   is_present: value => QueryParameter.is_present(value),
   text(value: unknown) {
     if (value != null && typeof value === "object") throw new TypeError("expected scalar text");
+    if (typeof value === "number" && Number.isFinite(value)) {
+      if (Object.is(value, -0)) return "-0.0";
+      // JS collapses Integer and Float into number. Keep safe integers as
+      // request IDs, and format exponents like Ruby for floating-point values.
+      if ((value !== 0 && Math.abs(value) < 1e-4) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+        const [digits, exp] = value.toExponential().split("e");
+        const mantissa = digits.includes(".") ? digits : digits + ".0";
+        return mantissa + "e" + exp[0] + exp.slice(1).padStart(2, "0");
+      }
+    }
     return String(value ?? "");
   },
   transaction(block: () => string) {
