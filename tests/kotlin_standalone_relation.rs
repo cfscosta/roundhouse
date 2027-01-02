@@ -220,6 +220,9 @@ fun main() {
     Db.exec("UPDATE entries SET title = 'edited' WHERE id = 7")
     check(Article.lookup(7L)?.title == "edited")
     check(Article.byTitle("edited")?.id == 7L)
+    Db.exec("UPDATE entries SET title = '1.0e+23' WHERE id = 7")
+    check(Article.byTitle(1.0E23)?.id == 7L)
+    check(Article.byTitle("1e23") == null)
     val input = roundhouse.shared.QueryParameter
     check(input.integer(true) == 1L && input.integer(false) == 0L)
     check(input.integerKey(null) == 0L && input.integerBind("abc") == 0L)
@@ -232,6 +235,7 @@ fun main() {
     check(input.integerKey(1.0E20f) == emptyList<Any?>())
     check(input.integerBind(1.0E20f) == 1.0E20f.toDouble())
     check(input.text(1.0E7f) == "10000000.0" && input.text(-0.0) == "-0.0")
+    check(input.text(Double.MIN_VALUE) == "5.0e-324" && input.text(Float.MIN_VALUE) == "1.0e-45")
     check(input.text(1.0E15) == "1.0e+15" && input.text(1125899906842624.2) == "1125899906842624.2")
     val (_, invalidSql) = Db.captureSql {
         for (invalid in listOf(true, false, listOf(1), mapOf("x" to 1))) {

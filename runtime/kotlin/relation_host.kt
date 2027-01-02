@@ -1,6 +1,9 @@
 // JVM primitives for the compiled Ruby library.
 package roundhouse.shared
 
+import java.math.BigDecimal
+import java.math.MathContext
+import java.math.RoundingMode
 import roundhouse.Db
 import roundhouse.rhStrAt
 
@@ -193,12 +196,32 @@ fun QueryParameter.Companion.integerKey(value: Any?) = integerInput(value, true)
 fun QueryParameter.Companion.integerBind(value: Any?) = integerInput(value, true, true)
 fun QueryParameter.Companion.boolean(value: Any?) = predicate(value) { ActiveSupport.castBoolean(it) ?: SqlNull }
 
-// Use the JVM's shortest digits, with the same decimal point and exponent
-// conventions as Ruby Float#to_s (see ingest::schema::ruby_float).
+// Java 17 can print more digits than needed (1e23 becomes 9.999999999999999E22).
+// Round the exact value, never an already rounded decimal, as in ingest::schema::ruby_float.
+private fun shortestDecimal(value: Number): BigDecimal {
+    val exact = BigDecimal(value.toDouble())
+    fun matches(n: BigDecimal) = if (value is Float) n.toFloat() == value else n.toDouble() == value.toDouble()
+
+    // At most 9 (Float) or 17 (Double) significant digits round-trip.
+    val maxDigits = if (value is Float) 9 else 17
+    var best = exact.round(MathContext(maxDigits, RoundingMode.HALF_EVEN)).stripTrailingZeros()
+    while (best.precision() > 1) {
+        val digits = best.precision() - 1
+        val nearest = exact.round(MathContext(digits, RoundingMode.HALF_EVEN))
+        if (matches(nearest)) {
+            best = nearest.stripTrailingZeros()
+        } else {
+            // Powers of two have a wider interval away from zero.
+            val away = exact.round(MathContext(digits, RoundingMode.UP))
+            return if (matches(away)) away.stripTrailingZeros() else best
+        }
+    }
+    return best
+}
+
 private fun floatText(value: Number): String {
-    val raw = value.toString()
-    if (value.toDouble() == 0.0 || !value.toDouble().isFinite()) return raw
-    val decimal = raw.toBigDecimal().stripTrailingZeros()
+    if (value.toDouble() == 0.0 || !value.toDouble().isFinite()) return value.toString()
+    val decimal = shortestDecimal(value)
     val exponent = decimal.precision() - decimal.scale() - 1
     val scientific = exponent < -4 || (exponent >= 15 && decimal.scale() <= 0)
     val mantissa = if (scientific) decimal.scaleByPowerOfTen(-exponent) else decimal

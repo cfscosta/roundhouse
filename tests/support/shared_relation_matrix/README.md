@@ -58,3 +58,7 @@ creation, a model named `Relation`, an overflowing integer bind, numeric
 conversion to integers and text, and a fluent service stored in a local. Run
 `ruby tests/support/shared_relation_matrix/oracle.rb --extended` to check
 the additional examples alongside the original 78.
+
+The standalone Kotlin SQLite test also binds a numeric `1e23` through
+`to_s` and distinguishes it from the string `"1e23"`. Run it on Java 17
+to exercise the older JVM decimal formatting behavior.
