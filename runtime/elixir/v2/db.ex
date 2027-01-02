@@ -42,10 +42,7 @@ defmodule Db do
   # Run a SELECT, materialize every row, return an opaque stmt id.
   def prepare(sql) do
     observe(sql)
-    conn = Roundhouse.Db.conn()
-    {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
-    rows = drain(conn, stmt, [])
-    :ok = Exqlite.Sqlite3.release(conn, stmt)
+    rows = Roundhouse.Db.query_all(sql)
     id = next_id()
     put_stmt(id, %{remaining: rows, current: nil})
     id
@@ -55,7 +52,10 @@ defmodule Db do
   # last insert rowid for `last_insert_rowid/0`.
   def exec(sql) do
     observe(sql)
-    Process.put({__MODULE__, :last_rowid}, Roundhouse.Db.execute(sql))
+    Roundhouse.Db.with_connection(fn conn ->
+      Process.put({__MODULE__, :last_rowid}, Roundhouse.Db.execute(sql))
+      Process.put({__MODULE__, :changes}, Exqlite.Sqlite3.changes(conn))
+    end)
     :ok
   end
 
@@ -67,7 +67,7 @@ defmodule Db do
   # Rows affected by the most recent `exec` — what Rails'
   # `Model.delete_all` returns.
   def changes do
-    case Exqlite.Sqlite3.changes(Roundhouse.Db.conn()) do
+    case Process.get({__MODULE__, :changes}, 0) do
       {:ok, n} -> n
       n when is_integer(n) -> n
     end
@@ -209,13 +209,6 @@ defmodule Db do
   def escape_bool_opt(false), do: "0"
 
   # ---- cursor state (process dict, per-process like Roundhouse.Db) ----
-
-  defp drain(conn, stmt, acc) do
-    case Exqlite.Sqlite3.step(conn, stmt) do
-      {:row, row} -> drain(conn, stmt, [row | acc])
-      :done -> Enum.reverse(acc)
-    end
-  end
 
   defp column(id, i) do
     case stmt(id) do

@@ -40,24 +40,43 @@ defmodule Roundhouse.Db do
     :ok
   end
 
-  @doc """
-  Borrow the current connection. Test mode stores per-process via
-  `Process.put`; server mode stores globally via `:persistent_term`
-  so each Cowboy request worker can read the same sqlite handle.
-  Tests take precedence (an async spec shouldn't see a leaked prod
-  handle).
-  """
+  defp connection do
+    Process.get(:roundhouse_conn) || :persistent_term.get({__MODULE__, :conn}, nil) ||
+      raise "db not initialized; call setup_test_db/1 or open_production_db/2 first"
+  end
+
+  @doc "Borrow a connection. In shared Relation servers, use with_connection/1."
   @spec conn() :: Exqlite.Sqlite3.db()
   def conn do
-    case Process.get(:roundhouse_conn) do
-      nil ->
-        case :persistent_term.get({__MODULE__, :conn}, nil) do
-          nil -> raise "db not initialized; call setup_test_db/1 or open_production_db/2 first"
-          c -> c
-        end
+    case connection() do
+      {:shared, _} -> raise "server database access requires with_connection/1"
+      db -> db
+    end
+  end
 
-      c ->
-        c
+  # Server requests share one SQLite handle. Reserve it for the complete
+  # transaction, including reads, and for each standalone operation. Test
+  # connections and calls inside an existing lease are already process-local.
+  def with_connection(run) do
+    case connection() do
+      {:shared, db} ->
+        :global.trans({{__MODULE__, db}, self()}, fn ->
+          # A killed owner cannot run its catch/after clauses. Never allow
+          # the next request to inherit an abandoned transaction.
+          if Exqlite.Sqlite3.transaction_status(db) == {:ok, :transaction} do
+            :ok = Exqlite.Sqlite3.execute(db, "ROLLBACK")
+          end
+
+          Process.put(:roundhouse_conn, db)
+          try do
+            run.(db)
+          after
+            Process.delete(:roundhouse_conn)
+          end
+        end, [node()])
+
+      db ->
+        run.(db)
     end
   end
 
@@ -68,19 +87,20 @@ defmodule Roundhouse.Db do
   """
   @spec execute(String.t(), list()) :: integer()
   def execute(sql, params \\ []) do
-    conn = conn()
-    {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
-    :ok = Exqlite.Sqlite3.bind(stmt, params)
-    :done = Exqlite.Sqlite3.step(conn, stmt)
-    id = unwrap_rowid(Exqlite.Sqlite3.last_insert_rowid(conn))
-    :ok = Exqlite.Sqlite3.release(conn, stmt)
-    id
+    with_connection(fn conn ->
+      {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
+      :ok = Exqlite.Sqlite3.bind(stmt, params)
+      :done = Exqlite.Sqlite3.step(conn, stmt)
+      id = unwrap_rowid(Exqlite.Sqlite3.last_insert_rowid(conn))
+      :ok = Exqlite.Sqlite3.release(conn, stmt)
+      id
+    end)
   end
 
   @doc false
   @spec last_insert_rowid() :: integer()
   def last_insert_rowid do
-    unwrap_rowid(Exqlite.Sqlite3.last_insert_rowid(conn()))
+    with_connection(fn db -> unwrap_rowid(Exqlite.Sqlite3.last_insert_rowid(db)) end)
   end
 
   # Older exqlite returned the bare integer; 0.36+ returns
@@ -92,29 +112,31 @@ defmodule Roundhouse.Db do
   @doc "Run a single-row SELECT; returns the row list or nil."
   @spec query_one(String.t(), list()) :: list() | nil
   def query_one(sql, params \\ []) do
-    conn = conn()
-    {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
-    :ok = Exqlite.Sqlite3.bind(stmt, params)
+    with_connection(fn conn ->
+      {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
+      :ok = Exqlite.Sqlite3.bind(stmt, params)
 
-    result =
-      case Exqlite.Sqlite3.step(conn, stmt) do
-        {:row, row} -> row
-        :done -> nil
-      end
+      result =
+        case Exqlite.Sqlite3.step(conn, stmt) do
+          {:row, row} -> row
+          :done -> nil
+        end
 
-    :ok = Exqlite.Sqlite3.release(conn, stmt)
-    result
+      :ok = Exqlite.Sqlite3.release(conn, stmt)
+      result
+    end)
   end
 
   @doc "Run a multi-row SELECT; returns a list of row lists."
   @spec query_all(String.t(), list()) :: [list()]
   def query_all(sql, params \\ []) do
-    conn = conn()
-    {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
-    :ok = Exqlite.Sqlite3.bind(stmt, params)
-    rows = drain(conn, stmt, [])
-    :ok = Exqlite.Sqlite3.release(conn, stmt)
-    rows
+    with_connection(fn conn ->
+      {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, sql)
+      :ok = Exqlite.Sqlite3.bind(stmt, params)
+      rows = drain(conn, stmt, [])
+      :ok = Exqlite.Sqlite3.release(conn, stmt)
+      rows
+    end)
   end
 
   defp drain(conn, stmt, acc) do
@@ -141,7 +163,7 @@ defmodule Roundhouse.Db do
   """
   @spec open_production_db(String.t(), String.t()) :: :ok
   def open_production_db(path, schema_sql) do
-    if prev = Process.get(:roundhouse_conn) do
+    if prev = Process.delete(:roundhouse_conn) do
       Exqlite.Sqlite3.close(prev)
     end
 
@@ -178,7 +200,9 @@ defmodule Roundhouse.Db do
       end)
     end
 
-    :persistent_term.put({__MODULE__, :conn}, conn)
+    # Only projects linked to the shared Relation use its transaction protocol.
+    handle = if Code.ensure_loaded?(Roundhouse.RelationHost), do: {:shared, conn}, else: conn
+    :persistent_term.put({__MODULE__, :conn}, handle)
     :ok
   end
 end

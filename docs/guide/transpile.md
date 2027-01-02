@@ -70,6 +70,18 @@ loads. Use literal column names for `pluck` so the compiler can type the result.
 Unsupported queries keep their diagnostics. The flag leaves other targets
 unchanged.
 
+For bound request parameters on Elixir, explicit `to_s` accepts
+strings, numbers, booleans and `nil`. Lists and maps raise before SQL runs.
+Ruby can stringify these containers, but the binding does not implement
+Ruby's collection formatting. Extract a scalar before building the query.
+Explicit `to_i` accepts strings, numbers and `nil` and rejects booleans
+and containers. Ordinary integer-column predicates keep their own casts.
+
+Elixir servers linked to the shared Relation reserve their SQLite connection
+throughout a transaction. Custom Elixir code that needs the raw handle should
+use `Roundhouse.Db.with_connection(fn conn -> ... end)` and keep all use
+of the handle inside that callback.
+
 SQL optimization stays on by default. To exercise the binding without
 optimization, combine the flag with `--query-optimization=off`. This can
 expose unsupported cases the optimizer normally handles. The [standalone

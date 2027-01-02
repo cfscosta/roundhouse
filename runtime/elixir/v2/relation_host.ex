@@ -48,7 +48,7 @@ defmodule Roundhouse.RelationHost do
   def columns(values), do: Map.new(values, fn {name, value} -> {to_string(name), value} end)
 
   def persist(model, row) do
-    {saved, true} = model.save(row)
+    {saved, _valid} = model.save(row)
     saved
   end
 
@@ -104,6 +104,10 @@ defmodule Roundhouse.RelationHost do
   end
 
   def transaction(block) do
+    Roundhouse.Db.with_connection(fn _ -> run_transaction(block) end)
+  end
+
+  defp run_transaction(block) do
     Db.exec("BEGIN")
 
     try do
@@ -120,9 +124,9 @@ defmodule Roundhouse.RelationHost do
 
   def preload_associations(model, rows, names) do
     Enum.reduce(names, rows, fn name, owners ->
+      {install, edges} = Models.edges(model, name)
       groups =
-        Enum.reduce(Models.edges(model, name), Enum.map(owners, &[&1]), fn {target, fk},
-                                                                           parents ->
+        Enum.reduce(edges, Enum.map(owners, &[&1]), fn {target, fk}, parents ->
           ids = parents |> List.flatten() |> Enum.map(& &1.id) |> Enum.uniq()
 
           grouped =
@@ -136,16 +140,15 @@ defmodule Roundhouse.RelationHost do
           Enum.map(parents, fn group -> Enum.flat_map(group, &Map.get(grouped, &1.id, [])) end)
         end)
 
-      Enum.zip_with(owners, groups, &Map.put(&1, {:preloaded, name}, &2))
+      Enum.zip_with(owners, groups, install)
     end)
   end
-
-  def loaded(row, name), do: Map.fetch!(row, {:preloaded, name})
 end
 
 defmodule Roundhouse.QueryInput do
   @moduledoc false
   def text(value) when not is_map(value) and not is_list(value), do: to_string(value)
+  def text(_), do: raise(ArgumentError, "expected scalar text")
   def integer_key(value), do: cast(value, :key)
   def integer_bind(value), do: cast(value, :bind)
   def integer(value), do: predicate(value, &cast(&1, :predicate))
@@ -183,15 +186,15 @@ defmodule Roundhouse.QueryInput do
 
   defp predicate(value, cast), do: cast.(value)
 
-  defp cast(true, _), do: 1
-  defp cast(false, _), do: 0
+  defp cast(true, :predicate), do: 1
+  defp cast(false, :predicate), do: 0
   defp cast(n, mode) when is_float(n), do: cast(trunc(n), mode)
 
   defp cast(n, _)
        when is_integer(n) and n >= -9_223_372_036_854_775_808 and n <= 9_223_372_036_854_775_807,
        do: n
 
-  defp cast(n, :bind) when is_integer(n), do: max(-1.0e308, min(n, 1.0e308)) * 1.0
+  defp cast(n, :bind) when is_integer(n), do: max(-1.7976931348623157e308, min(n, 1.7976931348623157e308)) * 1.0
   defp cast(n, _) when is_integer(n), do: []
 
   defp cast(s, mode) when is_binary(s) do
@@ -202,5 +205,6 @@ defmodule Roundhouse.QueryInput do
   end
 
   defp cast(_, :predicate), do: :sql_null
-  defp cast(_, _), do: 0
+  defp cast(nil, _), do: 0
+  defp cast(_, _), do: raise(ArgumentError, "expected a value supporting to_i")
 end

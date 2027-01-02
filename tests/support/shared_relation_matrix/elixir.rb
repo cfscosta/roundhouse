@@ -70,14 +70,16 @@ def probe(cli, root, c, mode, operations)
   if (lib = ENV["ELIXIR_MATRIX_LIB"])
     paths = Dir[File.join(File.realpath(lib), "*/ebin")].reject { |p| p.end_with?("/app/ebin") }
     deps = paths.flat_map { |path| ["-pa", path] }
-    build = ["elixirc", *deps, "-o", "beams", "lib"]
+    builds = [["elixirc", *deps, "-o", "beams", "lib"]]
     run = ["elixir", *deps, "-pa", "beams", "matrix.exs"]
   else
-    build = ["mix", "deps.get"]
-    run = ["mix", "run", "matrix.exs"]
+    builds = [["mix", "deps.get"], ["mix", "compile"]]
+    run = ["mix", "run", "--no-compile", "matrix.exs"]
   end
-  log, status = Open3.capture2e(*build, chdir: project)
-  return ["build_failed", log] unless status.success?
+  builds.each do |build|
+    log, status = Open3.capture2e(*build, chdir: project)
+    return ["build_failed", log] unless status.success?
+  end
   out, err, status = Open3.capture3(*run, chdir: project)
   return ["execution_failed", err] unless status.success?
 
@@ -92,14 +94,14 @@ end
 
 abort "usage: ruby elixir.rb PATH_TO_ROUNDHOUSE" unless ARGV.size == 1
 cli = File.realpath(ARGV.first)
-reference, status = Open3.capture2(RbConfig.ruby, File.join(__dir__, "oracle.rb"), "--operations")
+reference, status = Open3.capture2(RbConfig.ruby, File.join(__dir__, "oracle.rb"), "--extended", "--operations")
 exit(status.exitstatus || 1) unless status.success?
 operations = JSON.parse(reference)
 jobs = Integer(ENV.fetch("ELIXIR_MATRIX_JOBS", "1"))
 abort "ELIXIR_MATRIX_JOBS must be positive" unless jobs.positive?
 results = {}
 Dir.mktmpdir("relation-matrix") do |dir|
-  RelationMatrix.cases.each_slice(jobs) do |cases|
+  RelationMatrix.extended_cases.each_slice(jobs) do |cases|
     workers = cases.map do |c|
       Thread.new do
         key = c.fetch("key")

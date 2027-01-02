@@ -115,8 +115,7 @@ fn the_flag_only_retires_diagnostics_for_bound_reads() {
     }
 }
 
-#[test]
-fn optimization_keeps_its_normal_path() {
+fn ordinary_app() -> PathBuf {
     let dir = app("");
     fs::write(
         dir.join("app/models/article.rb"),
@@ -127,6 +126,12 @@ end
 "#,
     )
     .unwrap();
+    dir
+}
+
+#[test]
+fn optimization_keeps_its_normal_path() {
+    let dir = ordinary_app();
     let model = |flags: &[&str]| {
         let (out, result) = cli(&dir, flags);
         assert!(
@@ -151,8 +156,31 @@ fn elixir_model_hydrates_rows_and_keeps_sibling_relations_independent() {
         dir.join("read.exs"),
         r#"
 alias ActiveRecord.Relation
+alias Roundhouse.QueryInput
 
 [true, true] = Roundhouse.QueryInput.boolean([[false], true])
+1 = QueryInput.integer(true)
+0 = QueryInput.integer(false)
+0 = QueryInput.integer_key(nil)
+0 = QueryInput.integer_bind("bad")
+{_, []} = Db.capture_sql(fn ->
+  for v <- [true, false, [], %{}], cast <- [&QueryInput.integer_bind/1, &QueryInput.integer_key/1] do
+    try do
+      Article.lookup(cast.(v))
+      raise "invalid to_i accepted"
+    rescue
+      ArgumentError -> :ok
+    end
+  end
+  for v <- [[], %{}] do
+    try do
+      QueryInput.text(v)
+      raise "non-scalar to_s accepted"
+    rescue
+      ArgumentError -> :ok
+    end
+  end
+end)
 # Construction and filtering must not need a connection.
 base = Relation.new(Article)
 hit = Relation.where(base, "id = ?", [7])
@@ -177,9 +205,92 @@ narrow = base |> Relation.where(%{id: [7, 8], rank: 2}) |> Relation.where_not(%{
 {_, [_, _]} = Relation.to_a(base)
 {_, []} = Relation.to_a(Relation.where(base, %{id: []}))
 {_, nil} = Relation.first(Relation.where(base, %{id: [nil]}))
+
+# A second request must neither see uncommitted rows nor join the rollback.
+:ok = Roundhouse.Db.open_production_db(":memory:", "CREATE TABLE widgets(id INTEGER PRIMARY KEY)")
+owner = self()
+writer = Task.async(fn ->
+  receive do
+    :start -> send(owner, :reading)
+  end
+  # No unreserved raw connection may bypass the transaction.
+  try do
+    Roundhouse.Db.conn()
+    raise "unreserved server connection"
+  rescue
+    e in RuntimeError -> true = String.contains?(e.message, "with_connection")
+  end
+  before = Roundhouse.Db.query_all("SELECT id FROM widgets")
+  Db.exec("INSERT INTO widgets VALUES (2)")
+  send(owner, :inserted)
+  before
+end)
+:ok = Roundhouse.RelationHost.transaction(fn ->
+  true = Roundhouse.Db.with_connection(fn conn -> conn == Roundhouse.Db.conn() end)
+  Db.exec("INSERT INTO widgets VALUES (1)")
+  send(writer.pid, :start)
+  receive do
+    :reading -> :ok
+  after
+    1000 -> raise "writer did not start"
+  end
+  receive do
+    :inserted -> raise "writer joined another request's transaction"
+  after
+    50 -> :rollback
+  end
+end)
+[] = Task.await(writer)
+[[2]] = Roundhouse.Db.query_all("SELECT id FROM widgets")
+
+# Killing an owner skips its exception handler. Reclaim the handle safely.
+{pid, monitor} = spawn_monitor(fn ->
+  Roundhouse.RelationHost.transaction(fn ->
+    Db.exec("INSERT INTO widgets VALUES (3)")
+    Process.exit(self(), :kill)
+  end)
+end)
+receive do
+  {:DOWN, ^monitor, :process, ^pid, :killed} -> :ok
+after
+  1000 -> raise "transaction owner did not exit"
+end
+[[2]] = Roundhouse.Db.query_all("SELECT id FROM widgets")
 "#,
     )
     .unwrap();
+    run_sqlite_app(&dir);
+}
+
+#[test]
+#[ignore = "compiles the ordinary generated Mix project and runs SQLite"]
+fn flag_off_preserves_the_server_connection_and_manual_transactions() {
+    let (dir, result) = cli(&ordinary_app(), &[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::write(
+        dir.join("read.exs"),
+        r#"
+false = Code.ensure_loaded?(Roundhouse.RelationHost)
+:ok = Roundhouse.Db.open_production_db(":memory:", "CREATE TABLE widgets(id INTEGER PRIMARY KEY)")
+db = Roundhouse.Db.conn()
+:ok = Db.exec("BEGIN")
+:ok = Db.exec("INSERT INTO widgets VALUES (9)")
+1 = Db.changes()
+[[9]] = Roundhouse.Db.query_all("SELECT id FROM widgets")
+:ok = Db.exec("ROLLBACK")
+[] = Roundhouse.Db.query_all("SELECT id FROM widgets")
+^db = Roundhouse.Db.conn()
+"#,
+    )
+    .unwrap();
+    run_sqlite_app(&dir);
+}
+
+fn run_sqlite_app(dir: &Path) {
     if let Some(lib) = std::env::var_os("ELIXIR_MATRIX_LIB") {
         let mut deps = Vec::new();
         for entry in fs::read_dir(lib).unwrap() {
@@ -195,7 +306,7 @@ narrow = base |> Relation.where(%{id: [7, 8], rank: 2}) |> Relation.where_not(%{
             ("elixir", &["-pa", "beams", "read.exs"][..]),
         ] {
             let result = Command::new(command)
-                .current_dir(&dir)
+                .current_dir(dir)
                 .args(&deps)
                 .args(args)
                 .output()
@@ -210,7 +321,7 @@ narrow = base |> Relation.where(%{id: [7, 8], rank: 2}) |> Relation.where_not(%{
     }
     for args in [&["deps.get"][..], &["run", "read.exs"]] {
         let result = Command::new("mix")
-            .current_dir(&dir)
+            .current_dir(dir)
             .args(args)
             .output()
             .unwrap();

@@ -16,7 +16,9 @@ const RELATION: &str = "ActiveRecord::Relation";
 const HOST: &str = "Roundhouse::RelationHost";
 
 fn call(module: &str, name: &str, args: Vec<Expr>) -> Expr {
-    let path = module.split("::").map(Into::into).collect();
+    // These are already resolved Elixir modules. Do not resolve the final
+    // segment again against application models (e.g. a model named Relation).
+    let path = vec![module.replace("::", ".").into()];
     Expr::new(
         Span::synthetic(),
         N::Send {
@@ -69,7 +71,7 @@ pub(super) fn emit(app: &App, calls: &RelationCalls) -> Result<EmittedFile, Stri
             .join(", ");
         writeln!(
             content,
-            "  def edges({}, {:?}), do: [{parts}]",
+            "  def edges({0}, {1:?}), do: {{&{0}._preload_{1}/2, [{parts}]}}",
             owner.0,
             key.as_str()
         )
@@ -194,12 +196,12 @@ fn rewrite(e: &mut Expr, calls: &RelationCalls) {
             "related",
             vec![r.clone(), lit_str(path.to_string())],
         )
-    } else if calls
+    } else if let Some((owner, _)) = calls
         .preloads
         .iter()
-        .any(|(id, key)| ty(r) == id.0.as_str() && name == key.as_str())
+        .find(|(id, key)| ty(r) == id.0.as_str() && name == key.as_str())
     {
-        call(HOST, "loaded", vec![r.clone(), lit_str(name.into())])
+        call(owner.0.as_str(), name, vec![r.clone()])
     } else if ty(r) == RELATION
         || (const_name.is_some()
             && matches!(
