@@ -194,6 +194,7 @@ const DRIVER: &str = r#"package roundhouse
 import roundhouse.shared.integer
 import roundhouse.shared.integerBind
 import roundhouse.shared.integerKey
+import roundhouse.shared.text
 
 fun main() {
     val longId = "9".repeat(20_000)
@@ -222,10 +223,20 @@ fun main() {
     val input = roundhouse.shared.QueryParameter
     check(input.integer(true) == 1L && input.integer(false) == 0L)
     check(input.integerKey(null) == 0L && input.integerBind("abc") == 0L)
+    for (number in listOf(1.0E7, 1.0E7f)) {
+        check(input.integerKey(number) == 10_000_000L)
+        check(input.integerBind(number) == 10_000_000L)
+    }
+    check(input.integer(1.0E-4f) == 0L && input.integerBind(-1.7f) == -1L)
+    check(input.integerBind("1.0E7") == 1L)
+    check(input.integerKey(1.0E20f) == emptyList<Any?>())
+    check(input.integerBind(1.0E20f) == 1.0E20f.toDouble())
+    check(input.text(1.0E7f) == "10000000.0" && input.text(-0.0) == "-0.0")
+    check(input.text(1.0E15) == "1.0e+15" && input.text(1125899906842624.2) == "1125899906842624.2")
     val (_, invalidSql) = Db.captureSql {
         for (invalid in listOf(true, false, listOf(1), mapOf("x" to 1))) {
-            check(runCatching { Article.byKey(invalid) }.exceptionOrNull() is IllegalArgumentException)
-            check(runCatching { Article.byBind(invalid) }.exceptionOrNull() is IllegalArgumentException)
+            check(runCatching { Article.byKey(invalid) }.exceptionOrNull() is NoMethodError)
+            check(runCatching { Article.byBind(invalid) }.exceptionOrNull() is NoMethodError)
         }
         for (invalid in listOf(listOf("Alpha"), mapOf("x" to "y"))) {
             val failure = runCatching { Article.byTitle(invalid) }.exceptionOrNull()

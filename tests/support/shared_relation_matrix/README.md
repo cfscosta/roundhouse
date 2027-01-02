@@ -52,8 +52,9 @@ dependency jars (including kotlin-stdlib and sqlite-jdbc). Omit the application
 jar itself. In this mode kotlinc compiles each freshly generated source tree
 and the driver directly, without invoking Gradle.
 
-This driver also exercises the four applications in `regressions.jsonl`
+This driver also exercises the seven applications in `regressions.jsonl`
 against Rails. They cover a fresh lookup after a preload, failed non-bang
-creation, a model named `Relation` and an overflowing integer bind. Run
+creation, a model named `Relation`, an overflowing integer bind, numeric
+conversion to integers and text, and a fluent service stored in a local. Run
 `ruby tests/support/shared_relation_matrix/oracle.rb --extended` to check
 the additional examples alongside the original 78.

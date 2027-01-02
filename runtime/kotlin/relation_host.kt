@@ -145,8 +145,15 @@ internal fun <M> loadEdge(parents: List<List<Long>>, key: String, filter: (Map<S
 // Keep failed scalar conversions distinct from an explicit nil (IS NULL).
 private val decimal = Regex("""^[\x09-\x0D ]*([+-]?[0-9](?:_?[0-9])*+)""")
 private fun integerInput(value: Any?, explicit: Boolean, bind: Boolean = false): Any {
-    require(!explicit || value == null || value is String || value is Number) {
-        "expected a string, number or nil for to_i"
+    if (explicit && value != null && value !is String && value !is Number) {
+        throw roundhouse.NoMethodError("undefined method 'to_i' for ${value.javaClass.simpleName}")
+    }
+    if (value is Double || value is Float) {
+        val real = (value as Number).toDouble()
+        require(real.isFinite()) { "cannot convert non-finite value to integer" }
+        // Long.MAX_VALUE rounds up to 2^63 as a Double, so the upper bound is exclusive.
+        if (real >= Long.MIN_VALUE.toDouble() && real < -Long.MIN_VALUE.toDouble()) return real.toLong()
+        return if (bind) real else mutableListOf<Any?>()
     }
     val digits = when (value) {
         null -> return 0L
@@ -157,7 +164,6 @@ private fun integerInput(value: Any?, explicit: Boolean, bind: Boolean = false):
     } ?: return if (explicit) 0L else SqlNull
     digits.toLongOrNull()?.let { return it }
     val real = digits.toDoubleOrNull() ?: return SqlNull
-    if (real >= Long.MIN_VALUE.toDouble() && real < -Long.MIN_VALUE.toDouble() && value is Double) return real.toLong()
     return if (bind) real.coerceIn(-Double.MAX_VALUE, Double.MAX_VALUE) else mutableListOf<Any?>()
 }
 
@@ -187,11 +193,27 @@ fun QueryParameter.Companion.integerKey(value: Any?) = integerInput(value, true)
 fun QueryParameter.Companion.integerBind(value: Any?) = integerInput(value, true, true)
 fun QueryParameter.Companion.boolean(value: Any?) = predicate(value) { ActiveSupport.castBoolean(it) ?: SqlNull }
 
+// Use the JVM's shortest digits, with the same decimal point and exponent
+// conventions as Ruby Float#to_s (see ingest::schema::ruby_float).
+private fun floatText(value: Number): String {
+    val raw = value.toString()
+    if (value.toDouble() == 0.0 || !value.toDouble().isFinite()) return raw
+    val decimal = raw.toBigDecimal().stripTrailingZeros()
+    val exponent = decimal.precision() - decimal.scale() - 1
+    val scientific = exponent < -4 || (exponent >= 15 && decimal.scale() <= 0)
+    val mantissa = if (scientific) decimal.scaleByPowerOfTen(-exponent) else decimal
+    val digits = mantissa.toPlainString() + if (mantissa.scale() <= 0) ".0" else ""
+    if (!scientific) return digits
+    val sign = if (exponent < 0) "-" else "+"
+    return digits + "e" + sign + kotlin.math.abs(exponent).toString().padStart(2, '0')
+}
+
 // JVM collection rendering is not Ruby's Array/Hash#to_s. Fail before
 // executing a different predicate for a nested request parameter.
 fun QueryParameter.Companion.text(value: Any?): String {
     require(value == null || value is String || value is Number || value is Boolean) {
         "expected a scalar query parameter for to_s"
     }
+    if (value is Float || value is Double) return floatText(value as Number)
     return value?.toString() ?: ""
 }
