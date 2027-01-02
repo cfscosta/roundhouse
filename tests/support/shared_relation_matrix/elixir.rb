@@ -65,6 +65,12 @@ def probe(cli, root, c, mode, operations)
   src = File.join(project, "lib")
   name = c.fetch("name")
   return ["ordinary", name] unless linked?(src, name)
+  if c.fetch("key") == "local-service-chain"
+    # Both calls build the same lazy filter, so SQL observation alone
+    # cannot catch duplicate evaluation during instance dispatch.
+    model = File.read(File.join(src, "article.ex"))
+    return ["duplicate_receiver", name] unless model.scan(/\.keep_enabled\(/).size == 1
+  end
 
   File.write(File.join(project, "matrix.exs"), driver(c, name))
   if (lib = ENV["ELIXIR_MATRIX_LIB"])

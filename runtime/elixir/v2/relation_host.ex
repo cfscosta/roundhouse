@@ -147,8 +147,41 @@ end
 
 defmodule Roundhouse.QueryInput do
   @moduledoc false
+  # Keep the VM's shortest digits, but use Ruby's decimal and exponent
+  # conventions. The VM also prints some ordinary numbers (1.0e7) with e.
+  def text(value) when is_float(value) and value == 0.0, do: Float.to_string(value)
+  def text(value) when is_float(value) and value < 0, do: "-" <> text(-value)
+  def text(value) when is_float(value) do
+    {mantissa, power} =
+      case String.split(Float.to_string(value), "e") do
+        [plain] -> {plain, 0}
+        [digits, exp] -> {digits, String.to_integer(exp)}
+      end
+
+    [whole, fraction] = String.split(mantissa, ".")
+    raw = whole <> fraction
+    significant = String.trim_leading(raw, "0")
+    point = power + byte_size(significant) - byte_size(fraction)
+    digits = String.trim_trailing(significant, "0")
+
+    if point < -3 or (point > 15 and point >= byte_size(digits)) do
+      sign = if point < 1, do: "-", else: "+"
+      fixed(digits, 1) <> "e" <> sign <> String.pad_leading(Integer.to_string(abs(point - 1)), 2, "0")
+    else
+      fixed(digits, point)
+    end
+  end
+
   def text(value) when not is_map(value) and not is_list(value), do: to_string(value)
   def text(_), do: raise(ArgumentError, "expected scalar text")
+
+  defp fixed(digits, point) when point <= 0, do: "0." <> String.duplicate("0", -point) <> digits
+  defp fixed(digits, point) when point >= byte_size(digits), do: String.pad_trailing(digits, point, "0") <> ".0"
+  defp fixed(digits, point) do
+    {whole, fraction} = String.split_at(digits, point)
+    whole <> "." <> fraction
+  end
+
   def integer_key(value), do: cast(value, :key)
   def integer_bind(value), do: cast(value, :bind)
   def integer(value), do: predicate(value, &cast(&1, :predicate))

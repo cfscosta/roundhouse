@@ -166,6 +166,16 @@ fn rewrite(e: &mut Expr, calls: &RelationCalls) {
     };
     let mut out = if name == "to_a" && matches!(r.ty, Some(Ty::Array { .. })) && args.is_empty() {
         r.clone()
+    } else if let Some(Ty::Class { id, .. }) = &r.ty
+        && calls.filters.contains(id)
+        && matches!(&*r.node, N::Send { .. })
+        && block.is_none()
+    {
+        // Calling through receiver.__struct__ would evaluate a fluent
+        // receiver twice. The service module is known at this point.
+        let mut params = vec![r.clone()];
+        params.extend(args.iter().cloned());
+        call(id.0.as_str(), &super::library::elixir_fn_name(name), params)
     } else if const_name == Some("QueryParameter") {
         call(
             if name == "present?" {
@@ -303,7 +313,12 @@ fn rebind_steps(e: &mut Expr, steps: &[(String, String)]) {
         );
         return;
     }
-    e.node.for_each_child_mut(&mut |v| rebind_steps(v, steps));
+    // Only standalone steps update a local for a later statement. A reader
+    // such as filters.keep_enabled.ids consumes its receiver directly.
+    // Wrapping that receiver in an assignment loses its service type.
+    if !matches!(&*e.node, N::Send { .. }) {
+        e.node.for_each_child_mut(&mut |v| rebind_steps(v, steps));
+    }
 }
 
 pub(super) fn bind_classes(

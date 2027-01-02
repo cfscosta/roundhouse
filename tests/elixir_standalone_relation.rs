@@ -163,6 +163,13 @@ alias Roundhouse.QueryInput
 0 = QueryInput.integer(false)
 0 = QueryInput.integer_key(nil)
 0 = QueryInput.integer_bind("bad")
+10_000_000 = QueryInput.integer_key(1.0e7)
+-1 = QueryInput.integer_bind(-1.7)
+"10000000.0" = QueryInput.text(1.0e7)
+"-0.0" = QueryInput.text(-0.0)
+"1.0e+15" = QueryInput.text(1.0e15)
+"1125899906842624.2" = QueryInput.text(1125899906842624.2)
+"1.0e-07" = QueryInput.text(1.0e-7)
 {_, []} = Db.capture_sql(fn ->
   for v <- [true, false, [], %{}], cast <- [&QueryInput.integer_bind/1, &QueryInput.integer_key/1] do
     try do
@@ -256,6 +263,26 @@ after
   1000 -> raise "transaction owner did not exit"
 end
 [[2]] = Roundhouse.Db.query_all("SELECT id FROM widgets")
+
+# Queue a burst of readers behind an active lease. Releasing it must
+# unblock the whole queue without per-request retry sleeps.
+readers = Roundhouse.Db.with_connection(fn _ ->
+  for _ <- 1..16 do
+    reader = Task.async(fn ->
+      send(owner, :waiting)
+      Roundhouse.Db.with_connection(fn _ ->
+        Process.sleep(2)
+        Roundhouse.Db.query_all("SELECT id FROM widgets")
+      end)
+    end)
+    receive do
+      :waiting -> reader
+    after
+      1000 -> raise "reader did not start"
+    end
+  end
+end)
+true = Task.await_many(readers, 2000) == List.duplicate([[2]], 16)
 "#,
     )
     .unwrap();

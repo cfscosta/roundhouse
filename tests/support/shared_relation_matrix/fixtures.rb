@@ -19,7 +19,7 @@ module RelationMatrix
   # application regressions exercised by the other drivers.
   def self.extended_cases
     rows = cases + File.readlines(File.join(__dir__, "regressions.jsonl"), encoding: "UTF-8").map { |line| JSON.parse(line) }
-    raise "expected 82 distinct cases" unless rows.map { |c| c.fetch("key") }.uniq.size == rows.size && rows.size == 82
+    raise "expected 85 distinct cases" unless rows.map { |c| c.fetch("key") }.uniq.size == rows.size && rows.size == 85
     raise "case without inputs" if rows.any? { |c| c.fetch("examples").empty? }
     rows
   end
@@ -73,6 +73,13 @@ module RelationMatrix
       (4,1,'Beta',15,2),(2,1,NULL,-1,1),(3,0,'Echo',5,2),
       (1,1,'Alpha',5,1),(5,0,NULL,0,3),(6,1,'O''Hare',10,2)
     SQL
+    if c["float_titles"]
+      inserts["articles"] = <<~SQL.strip
+        INSERT INTO articles (id, lol, name) VALUES
+        (1,1,'1.0e+20'),(2,1,'1.0e-05'),(3,1,'-2.35e-07'),
+        (4,1,'0.0001'),(5,1,'1.23456789'),(6,1,'123')
+      SQL
+    end
     if c.fetch("notes")
       inserts[child_table(c)] = "INSERT INTO #{child_table(c)} (id, article_id, flagged) VALUES (10,1,1),(11,1,0),(12,4,1),(13,4,1)"
     end

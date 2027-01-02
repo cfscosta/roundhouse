@@ -59,24 +59,52 @@ defmodule Roundhouse.Db do
   # connections and calls inside an existing lease are already process-local.
   def with_connection(run) do
     case connection() do
-      {:shared, db} ->
-        :global.trans({{__MODULE__, db}, self()}, fn ->
-          # A killed owner cannot run its catch/after clauses. Never allow
-          # the next request to inherit an abandoned transaction.
-          if Exqlite.Sqlite3.transaction_status(db) == {:ok, :transaction} do
-            :ok = Exqlite.Sqlite3.execute(db, "ROLLBACK")
-          end
+      {:shared, owner} ->
+        ticket = Process.monitor(owner)
+        send(owner, {:checkout, self(), ticket})
 
-          Process.put(:roundhouse_conn, db)
-          try do
-            run.(db)
-          after
-            Process.delete(:roundhouse_conn)
-          end
-        end, [node()])
+        receive do
+          {:granted, ^ticket, db} ->
+            Process.put(:roundhouse_conn, db)
+            try do
+              run.(db)
+            after
+              Process.delete(:roundhouse_conn)
+              send(owner, {:release, ticket})
+              Process.demonitor(ticket, [:flush])
+            end
+
+          {:DOWN, ^ticket, :process, ^owner, reason} ->
+            exit({:database_owner_down, reason})
+        end
 
       db ->
         run.(db)
+    end
+  end
+
+  # The mailbox is the FIFO. While leased, leave later checkouts in the
+  # mailbox and wake immediately on release or death of the borrower.
+  defp serve(db) do
+    receive do
+      {:checkout, pid, ticket} ->
+        monitor = Process.monitor(pid)
+        send(pid, {:granted, ticket, db})
+
+        receive do
+          {:release, ^ticket} -> Process.demonitor(monitor, [:flush])
+          {:DOWN, ^monitor, :process, ^pid, _} -> :ok
+        end
+
+        # A killed request skips its catch/after clauses.
+        if Exqlite.Sqlite3.transaction_status(db) == {:ok, :transaction} do
+          :ok = Exqlite.Sqlite3.execute(db, "ROLLBACK")
+        end
+
+        serve(db)
+
+      :close ->
+        Exqlite.Sqlite3.close(db)
     end
   end
 
@@ -155,8 +183,8 @@ defmodule Roundhouse.Db do
 
   @doc """
   Open a file-backed SQLite connection, apply the schema DDL when
-  the target DB has no tables yet, and install it in the process
-  dict. Used by `Roundhouse.Server.start/2` at process boot; skips
+  the target DB has no tables yet, and publish the handle to request
+  processes. Used by `Roundhouse.Server.start/2` at process boot; skips
   schema on a populated DB so a compare-staged seed isn't
   clobbered. Mirrors the rust/python/go/crystal open_production_db
   siblings.
@@ -201,8 +229,14 @@ defmodule Roundhouse.Db do
     end
 
     # Only projects linked to the shared Relation use its transaction protocol.
-    handle = if Code.ensure_loaded?(Roundhouse.RelationHost), do: {:shared, conn}, else: conn
+    handle =
+      if Code.ensure_loaded?(Roundhouse.RelationHost),
+        do: {:shared, spawn(fn -> serve(conn) end)},
+        else: conn
+
+    old = :persistent_term.get({__MODULE__, :conn}, nil)
     :persistent_term.put({__MODULE__, :conn}, handle)
+    if match?({:shared, _}, old), do: send(elem(old, 1), :close)
     :ok
   end
 end
