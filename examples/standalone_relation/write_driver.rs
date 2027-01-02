@@ -35,7 +35,7 @@ impl<M> ModelDescriptor<M> {
 #[test]
 fn bulk_write_counts_and_windowed_delete() {
     read("INSERT INTO entries VALUES (9, 'Other', NULL, 1, 0)".into());
-    let mut articles = Relation::new(ModelDescriptor(Some(read), "id"));
+    let mut articles = Relation::new(ModelDescriptor { hydrate: Some(read), key: "id", ..Default::default() });
     let mut chosen = articles.filter_hash(HashMap::from([("id".into(), json!([8, 7]))]), vec![]);
     assert_eq!(chosen.to_a().len(), 2);
     let count = chosen.update_all(HashMap::from([
@@ -79,7 +79,7 @@ fn bulk_write_counts_and_windowed_delete() {
         INSERT INTO entries VALUES (1,'a',NULL,1,1),(2,'b',NULL,1,2),(3,'c',NULL,1,3)"#
             .into(),
     );
-    let mut reserved = Relation::new(ModelDescriptor(Some(read), "order"));
+    let mut reserved = Relation::new(ModelDescriptor { hydrate: Some(read), key: "order", ..Default::default() });
     let mut limited = reserved
         .filter_hash(HashMap::from([("published".into(), json!(true))]), vec![])
         .order_sql(r#""order" ASC"#)

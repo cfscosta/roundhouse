@@ -42,6 +42,7 @@ pub enum Form {
     IntegerColumn,
     Join,
     Association,
+    Preload,
     IntegerIds,
     Projection,
 }
@@ -299,6 +300,14 @@ impl RelationApi {
                 [PUBLIC, "zero"] if matches!(params, [p] if matches!(p.kind, ParamKind::Block | ParamKind::Rest | ParamKind::Optional)) => {
                     (message.clone(), None, Form::NoArgs)
                 }
+                [PUBLIC, "create"]
+                    if matches!(params, [attrs, block] if attrs.kind == ParamKind::Optional
+                        && symbol_map(&attrs.ty) && block.kind == ParamKind::Block)
+                        && matches!(&*sig.ret, Ty::TypeParam { binder, index: 0 }
+                            if binder.owner.0.as_str() == OWNER) =>
+                {
+                    (message.clone(), None, Form::NoArgs)
+                }
                 [PUBLIC, "integer"]
                     if params.len() == 1 && head.is_some_and(|t| accepts(t, |t| *t == Ty::Int)) =>
                 {
@@ -310,12 +319,12 @@ impl RelationApi {
                 {
                     (message.clone(), None, Form::SameModel)
                 }
-                [PUBLIC, kind @ ("column" | "join")]
+                [PUBLIC, kind @ ("column" | "join" | "preload")]
                     if generic_relation(&sig.ret)
                         && matches!(params, [p] if p.kind == ParamKind::Rest
                             && matches!(&*p.ty, Ty::Array { elem } if accepts(elem, |t| *t == Ty::Sym))) =>
                 {
-                    (message.clone(), None, if *kind == "join" { Form::Join } else { Form::Column })
+                    (message.clone(), None, match *kind { "join" => Form::Join, "preload" => Form::Preload, _ => Form::Column })
                 }
                 [PUBLIC, path, "association"]
                     if generic_relation(&sig.ret)
@@ -436,6 +445,7 @@ impl RelationApi {
                     (Form::SameModel, [arg]) => arg.ty == Some(relation_ty(model)),
                     (Form::Association, [arg]) => app.is_some_and(|app| joins::direct_collection(app, model, arg)),
                     (Form::IntegerIds, []) => app.is_some_and(|app| joins::integer_id(app, model)),
+                    (Form::Preload, [arg]) => app.is_some_and(|app| joins::preload_path(app,model,arg).is_some()),
                     (Form::Join, [arg]) => app.is_some_and(|app| {
                         joins::path_name(arg).and_then(|path| join_path(app, model, path.as_str())).is_some()
                     }),

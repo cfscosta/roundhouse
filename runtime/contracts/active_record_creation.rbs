@@ -1,0 +1,10 @@
+module ActiveRecord
+  class ModelDescriptor[M < Base]
+    def build: (Hash[String, untyped] attributes) -> M
+    def persist: (M record) -> M
+  end
+  class Relation[M < Base]
+    def new_in_scope: (Hash[String, untyped] attributes) -> M
+    def merge_scalar_scope: (Hash[String, untyped] values) -> void
+  end
+end

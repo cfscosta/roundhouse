@@ -1,0 +1,13 @@
+module ActiveRecord
+  class ModelDescriptor[M < Base]
+    def preload_associations: (Array[M] rows, Array[Symbol] names) -> Array[M]
+  end
+  class Relation[M < Base]
+    @includes: Array[Symbol]
+    def preload: (*Symbol names) -> Relation[M]
+    def includes: (*Symbol names) -> Relation[M]
+    def include_names!: (Array[Symbol] names) -> Relation[M]
+    def own_includes: () -> Relation[M]
+    def copy_symbol_list: (Array[Symbol] xs) -> Array[Symbol]
+  end
+end

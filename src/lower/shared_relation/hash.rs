@@ -83,8 +83,13 @@ fn instance(relation: &mut LibraryClass, source: &str, subquery: bool) -> Result
         {
             return Err(format!("reassigned predicate input in {name}"));
         }
-        let env =
-            Domain { subquery, hash: hash.then_some(&param), scalar: (!hash && !list).then_some(&param) };
+        let env = Domain {
+            subquery,
+            hash: hash.then_some(&param),
+            scalar: (!hash && !list).then_some(&param),
+            seed: name == "where_hash_args!"
+                && relation.methods().any(|m| m.name.as_str() == "first_or_create"),
+        };
         simplify(&mut m.body, &env);
         specialize(&mut m)?;
         discard_each_result(&mut m.body);
@@ -107,6 +112,7 @@ fn scalar(ty: &Ty) -> bool {
 // alias, codec, enum, decimal scale or nested list. A qualified key also
 // requires schema validation of the joined column before calling the host.
 struct Domain<'a> {
+    seed: bool,
     subquery: bool,
     hash: Option<&'a Symbol>,
     scalar: Option<&'a Symbol>,
@@ -131,7 +137,7 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         && let [_, value] = params.as_slice()
         && !super::super::params_permit::assigns_local(body, value)
     {
-        simplify(body, &Domain { subquery: domain.subquery, hash: None, scalar: Some(value) });
+        simplify(body, &Domain { seed: false, subquery: domain.subquery, hash: None, scalar: Some(value) });
         return;
     }
     if let N::Send { method, block: Some(b), .. } = &mut *e.node
@@ -140,7 +146,7 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
         && let [v] = params.as_slice()
         && !super::super::params_permit::assigns_local(body, v)
     {
-        simplify(body, &Domain { subquery: domain.subquery, hash: None, scalar: Some(v) });
+        simplify(body, &Domain { seed: false, subquery: domain.subquery, hash: None, scalar: Some(v) });
     }
     if matches!(&*e.node, N::Lambda { .. }) {
         return;
@@ -243,9 +249,14 @@ fn simplify(e: &mut Expr, domain: &Domain<'_>) {
             [v],
         ) if matches!(*v.node, N::Var { .. }) => false,
         ("own_column?", [v]) if matches!(*v.node, N::Var { .. }) => true,
-        // A terminal read cannot observe any attributes seeded for create.
+        // Only creation observes equality seeds. Its caller guarantees
+        // scalar values and physical column names on the current model.
         ("merge_seedable_scope", [v]) if matches!(&*v.node, N::Var {name,..} if Some(name)==domain.hash) =>
         {
+            if domain.seed {
+                *method = "merge_scalar_scope".into();
+                return;
+            }
             *e.node = N::Lit { value: Literal::Nil };
             e.ty = Some(Ty::Nil);
             return;

@@ -427,6 +427,12 @@ pub fn emit_write_relation_library() -> Result<String, String> {
     emit_prepared_relation(crate::lower::shared_relation::prepare_write()?)
 }
 
+/// Compile collection reads and, when requested, scoped creation.
+/// The descriptor host supplies association loading and persistence.
+pub fn emit_collection_relation_library(create: bool) -> Result<String, String> {
+    emit_prepared_relation(crate::lower::shared_relation::prepare_collections(create)?)
+}
+
 pub(crate) fn emit_prepared_relation(mut relation: crate::dialect::LibraryClass) -> Result<String, String> {
     use crate::lower::shared_relation::CONTRACT;
     for m in relation.methods_mut() {

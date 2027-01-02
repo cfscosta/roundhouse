@@ -40,7 +40,13 @@ impl ActiveRecord {
 }
 
 #[derive(Clone, Default)]
-pub struct ModelDescriptor<M>(Option<fn(String) -> Vec<M>>, &'static str);
+pub struct ModelDescriptor<M> {
+    hydrate: Option<fn(String) -> Vec<M>>,
+    key: &'static str,
+    preload: Option<fn(Vec<M>, Vec<String>) -> Vec<M>>,
+    build: Option<fn(HashMap<String, Value>) -> M>,
+    persist: Option<fn(M) -> M>,
+}
 
 impl<M> ModelDescriptor<M> {
     fn decode_plucked(&self, _name: impl AsRef<str>, value: Option<i64>) -> Option<i64> {
@@ -60,7 +66,7 @@ impl<M> ModelDescriptor<M> {
         ["id", "title", "subtitle", "published", "rank", "order", "a.b"].map(String::from).to_vec()
     }
     fn primary_key(&self) -> String {
-        self.1.into()
+        self.key.into()
     }
     fn _table_sql(&self) -> String {
         "entries".into()
@@ -69,7 +75,7 @@ impl<M> ModelDescriptor<M> {
         "id".into()
     }
     fn _hydrate_all(&self, sql: String) -> Vec<M> {
-        (self.0.unwrap())(sql)
+        (self.hydrate.unwrap())(sql)
     }
 }
 
@@ -103,7 +109,7 @@ fn cells(sql: String) -> Vec<String> {
 
 fn main() {
     read("INSERT INTO entries VALUES (9, 'O''Hare', NULL, 1, 0)".into());
-    let mut articles = Relation::new(ModelDescriptor(Some(read), "id"));
+    let mut articles = Relation::new(ModelDescriptor { hydrate: Some(read), key: "id", ..Default::default() });
     let mut ranked = articles.filter_hash(HashMap::from([("rank".into(), json!(0))]), vec![]);
     let ids = ranked.select("id");
     let matches = HashMap::from([("id".into(), ids)]);

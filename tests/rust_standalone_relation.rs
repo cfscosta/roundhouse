@@ -143,14 +143,38 @@ fn closed_writes_leave_the_read_only_host_unchanged() {
         "\n",
         include_str!("../examples/standalone_relation/write_driver.rs")
     );
-    run_driver("standalone-bulk-writes", &source, driver, true, "test");
+    run_driver("standalone-bulk-writes", &source, driver, true, &["test"]);
+}
+
+#[test]
+#[ignore = "executes the standalone collection and creation contracts on SQLite"]
+fn collection_records_survive_loading_and_creation() {
+    use roundhouse::emit::rust::emit_collection_relation_library;
+    let reads = emit_collection_relation_library(false).unwrap();
+    assert!(!reads.contains("pub fn first_or_create("));
+    let source = emit_collection_relation_library(true).unwrap();
+    let driver = concat!(
+        include_str!("../examples/standalone_relation/hash_driver.rs"),
+        "\n",
+        include_str!("../examples/standalone_relation/write_driver.rs"),
+        "\n",
+        include_str!("../examples/standalone_relation/collection_driver.rs")
+    );
+    run_driver("standalone-collections", &reads, driver, true, &["test", "collection_records"]);
+    let creation = concat!(
+        "\nmod hash_ext {\n",
+        include_str!("../runtime/rust/hash_ext.rs"),
+        "\n}\n",
+        include_str!("../examples/standalone_relation/creation_driver.rs")
+    );
+    run_driver("standalone-creation", &source, &format!("{driver}{creation}"), true, &["test", "scoped_creation"]);
 }
 
 fn run_hash_driver(name: &str, source: &str, driver: &str, seed: bool) {
-    run_driver(name, source, driver, seed, "run");
+    run_driver(name, source, driver, seed, &["run"]);
 }
 
-fn run_driver(name: &str, source: &str, driver: &str, seed: bool, command: &str) {
+fn run_driver(name: &str, source: &str, driver: &str, seed: bool, command: &[&str]) {
     let dir = scratch::dir(name);
     std::fs::write(dir.join("main.rs"), format!("{source}\n{driver}")).unwrap();
     std::fs::write(
@@ -173,11 +197,14 @@ serde_json = "1"
             .current_dir(&dir)
             .args(["entries.db", include_str!("../examples/standalone_relation/seed.sql")]));
     }
-    run(Command::new("cargo").current_dir(&dir).args([
-        command,
+    let output = run(Command::new("cargo").current_dir(&dir).args(command).args([
         "--offline",
         "--quiet",
         "--target-dir",
         "target",
     ]));
+    if let ["test", test] = command {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed;"), "expected one test matching {test}: {stdout}");
+    }
 }
